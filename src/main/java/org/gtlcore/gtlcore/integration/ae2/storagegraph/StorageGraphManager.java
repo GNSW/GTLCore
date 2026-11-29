@@ -224,7 +224,7 @@ public final class StorageGraphManager {
             }
             PreciseStorageAmount precise = preciseOf(source);
             for (var entry : gtlcore$viewAmounts(source).entrySet()) {
-                if (precise != null && TerminalDisplayRead.tracks(out)) {
+                if (precise != null && entry.getValue() == Long.MAX_VALUE && TerminalDisplayRead.tracks(out)) {
                     BigInteger exact = precise.getExactStoredAmount(entry.getKey());
                     if (exact.signum() > 0) {
                         TerminalDisplayRead.addExact(out, entry.getKey(), exact);
@@ -238,7 +238,7 @@ public final class StorageGraphManager {
                 }
             }
         }
-        if (keyCounterTotal(opaque) > 0L) {
+        if (!opaque.isEmpty()) {
             StorageGraphDiagnostics.logCompatFallback(snapshot.uniqueSourceCount(), snapshot.opaqueSourceCount());
             out.addAll(opaque);
         }

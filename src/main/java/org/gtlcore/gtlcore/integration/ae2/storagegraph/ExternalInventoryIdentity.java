@@ -2,10 +2,6 @@ package org.gtlcore.gtlcore.integration.ae2.storagegraph;
 
 import appeng.api.storage.MEStorage;
 
-import java.util.Collections;
-import java.util.Map;
-import java.util.WeakHashMap;
-
 /**
  * Canonical identity of an external inventory behind a storage bus. Only inventories whose physical
  * container can be proven (currently the block adjacent to a storage bus) are registered here; an
@@ -13,8 +9,8 @@ import java.util.WeakHashMap;
  */
 public final class ExternalInventoryIdentity {
 
-    private static final Map<MEStorage, Long> IDENTITIES = Collections.synchronizedMap(new WeakHashMap<>());
-    private static final Map<MEStorage, Boolean> INFINITE = Collections.synchronizedMap(new WeakHashMap<>());
+    private static final WeakIdentityMap<MEStorage, Long> IDENTITIES = new WeakIdentityMap<>();
+    private static final WeakIdentityMap<MEStorage, Boolean> INFINITE = new WeakIdentityMap<>();
 
     private ExternalInventoryIdentity() {}
 

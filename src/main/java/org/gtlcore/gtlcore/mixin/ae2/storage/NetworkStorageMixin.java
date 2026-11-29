@@ -103,7 +103,8 @@ public abstract class NetworkStorageMixin implements ThroughputStorageView, Manu
                 ownContext = true;
             }
             try {
-                long legacy = original.call(what, amount, mode, source);
+                long legacy = StorageOperationContext.current() == null ? original.call(what, amount, mode, source) :
+                        NetworkExtractionSimulation.network(() -> original.call(what, amount, mode, source));
                 StorageGraphManager.shadowInsert((MEStorage) (Object) this, what, amount, mode, source, legacy);
                 return legacy;
             } finally {
@@ -220,6 +221,18 @@ public abstract class NetworkStorageMixin implements ThroughputStorageView, Manu
             return original.call(storage, what, amount, mode, source);
         }
         return NetworkExtractionSimulation.mounted(storage, what, amount,
+                requested -> original.call(storage, what, requested, mode, source));
+    }
+
+    @WrapOperation(method = "insert",
+                   remap = false,
+                   at = @At(value = "INVOKE", target = "Lappeng/api/storage/MEStorage;insert(Lappeng/api/stacks/AEKey;JLappeng/api/config/Actionable;Lappeng/api/networking/security/IActionSource;)J"))
+    private long gtlcore$simulateMountedInsertion(MEStorage storage, AEKey what, long amount, Actionable mode,
+                                                  IActionSource source, Operation<Long> original) {
+        if (mode != Actionable.SIMULATE || StorageOperationContext.current() == null) {
+            return original.call(storage, what, amount, mode, source);
+        }
+        return NetworkExtractionSimulation.mountedInsert(storage, what, amount,
                 requested -> original.call(storage, what, requested, mode, source));
     }
 

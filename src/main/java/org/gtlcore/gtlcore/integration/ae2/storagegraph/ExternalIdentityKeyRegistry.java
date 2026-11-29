@@ -8,14 +8,13 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.WeakHashMap;
 import java.util.concurrent.atomic.AtomicLong;
 
 public final class ExternalIdentityKeyRegistry {
 
-    private static final Map<Object, Long> OWNERS = Collections.synchronizedMap(new WeakHashMap<>());
+    private static final WeakIdentityMap<Object, Long> OWNERS = new WeakIdentityMap<>();
     private static final Map<Object, ValueEntry> VALUES = Collections.synchronizedMap(new HashMap<>());
-    private static final Map<Object, Long> WEAK_VALUES = Collections.synchronizedMap(new WeakHashMap<>());
+    private static final WeakIdentityMap<Object, Long> WEAK_VALUES = new WeakIdentityMap<>();
     private static final Map<PairKey, Long> PAIRS = Collections.synchronizedMap(new HashMap<>());
     private static final Map<ViewKey, Long> VIEWS = Collections.synchronizedMap(new HashMap<>());
     private static final AtomicLong NEXT = new AtomicLong(1L);
@@ -63,9 +62,7 @@ public final class ExternalIdentityKeyRegistry {
         synchronized (VALUES) {
             ValueEntry existing = VALUES.get(value);
             if (existing != null) {
-                if (owner != null) {
-                    existing.owner = new WeakReference<>(owner);
-                }
+                existing.addOwner(owner);
                 return existing.id;
             }
             long id = NEXT.getAndIncrement();
@@ -122,7 +119,7 @@ public final class ExternalIdentityKeyRegistry {
                 PAIRS.keySet().removeIf(pair -> !live.contains(pair.first()) || !live.contains(pair.second()));
             }
             synchronized (VALUES) {
-                VALUES.values().removeIf(entry -> entry.owner != null && entry.owner.get() == null);
+                VALUES.values().removeIf(ValueEntry::dead);
             }
         }
     }
@@ -154,13 +151,33 @@ public final class ExternalIdentityKeyRegistry {
     private static final class ValueEntry {
 
         private final long id;
-        private WeakReference<Object> owner;
+        private final List<WeakReference<Object>> owners = new ArrayList<>();
+        private boolean permanent;
         private final IdentityKey key;
 
         private ValueEntry(long id, Object owner, IdentityKey key) {
             this.id = id;
-            this.owner = owner == null ? null : new WeakReference<>(owner);
             this.key = key;
+            addOwner(owner);
+        }
+
+        private void addOwner(Object owner) {
+            if (owner == null) {
+                permanent = true;
+                return;
+            }
+            owners.removeIf(ref -> ref.get() == null);
+            for (var ref : owners) {
+                if (ref.get() == owner) {
+                    return;
+                }
+            }
+            owners.add(new WeakReference<>(owner));
+        }
+
+        private boolean dead() {
+            owners.removeIf(ref -> ref.get() == null);
+            return !permanent && owners.isEmpty();
         }
     }
 }

@@ -33,6 +33,7 @@ public abstract class DriveWatcherMixin {
         if (mode != Actionable.SIMULATE || context == null) {
             return original.call(what, amount, mode, source);
         }
+        context.markCanonicalVisit(insert);
         long id = SourceRegistry.idFor(storage).runtimeId();
         long used = insert ? context.usedCanonicalInsert(id, what) : context.usedCanonicalExtract(id, what);
         long probe = amount > Long.MAX_VALUE - used ? Long.MAX_VALUE : amount + used;

@@ -1,5 +1,7 @@
 package org.gtlcore.gtlcore.integration.ae2.storage;
 
+import org.gtlcore.gtlcore.integration.ae2.storagegraph.StorageOperationContext;
+
 import java.util.HashMap;
 import java.util.IdentityHashMap;
 import java.util.Map;
@@ -63,26 +65,36 @@ public final class NetworkExtractionSimulation {
      * Keys use value equality; inventories must use identity, not equals().
      */
     public static long mounted(Object storage, Object key, long requested, LongUnaryOperator extraction) {
+        return mounted(storage, key, requested, extraction, false);
+    }
+
+    public static long mountedInsert(Object storage, Object key, long requested, LongUnaryOperator insertion) {
+        return mounted(storage, key, requested, insertion, true);
+    }
+
+    private static long mounted(Object storage, Object key, long requested,
+                                LongUnaryOperator extraction, boolean insert) {
         Context context = ACTIVE.get();
         if (context == null || requested <= 0) {
             return extraction.applyAsLong(requested);
         }
-        if (org.gtlcore.gtlcore.integration.ae2.storagegraph.StorageOperationContext.current() != null) {
-            return extraction.applyAsLong(requested);
-        }
-        Map<Object, Long> amounts = context.extracted.get(storage);
+        StorageOperationContext ledger = StorageOperationContext.current();
+        long canonicalVisits = ledger == null ? 0L : ledger.canonicalVisits(insert);
+        Map<Object, Map<Object, Long>> terminals = insert ? context.inserted : context.extracted;
+        Map<Object, Long> amounts = terminals.get(storage);
         long used = amounts == null ? 0 : amounts.getOrDefault(key, 0L);
         long probe = requested > Long.MAX_VALUE - used ? Long.MAX_VALUE : requested + used;
         long visits = context.networkVisits;
         long available = extraction.applyAsLong(probe);
-        if (context.networkVisits != visits) {
+        if (context.networkVisits != visits ||
+                (ledger != null && ledger.canonicalVisits(insert) != canonicalVisits)) {
             return available;
         }
         long extracted = available <= used ? 0 : Math.min(requested, available - used);
         if (extracted > 0) {
             if (amounts == null) {
                 amounts = new HashMap<>();
-                context.extracted.put(storage, amounts);
+                terminals.put(storage, amounts);
             }
             amounts.put(key, used + extracted);
         }
@@ -105,6 +117,7 @@ public final class NetworkExtractionSimulation {
     private static final class Context {
 
         private final Map<Object, Map<Object, Long>> extracted = new IdentityHashMap<>();
+        private final Map<Object, Map<Object, Long>> inserted = new IdentityHashMap<>();
         private final Map<Object, Map<Object, Long>> networks = new IdentityHashMap<>();
         private long networkVisits;
     }

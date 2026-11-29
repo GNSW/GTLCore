@@ -28,6 +28,8 @@ public final class StorageOperationContext {
     private final Map<Long, Map<AEKey, Long>> simulatedCanonicalInsert = new HashMap<>();
     private final Map<Long, Map<AEKey, Long>> networkExtract = new HashMap<>();
     private final Map<Long, Map<AEKey, Long>> networkInsert = new HashMap<>();
+    private long canonicalExtractVisits;
+    private long canonicalInsertVisits;
     private int depth;
 
     private StorageOperationContext(long operationId, long graphEpoch, Actionable mode, IActionSource actionSource) {
@@ -147,6 +149,18 @@ public final class StorageOperationContext {
 
     public void recordNetworkInsert(long network, AEKey key, long amount) {
         recordSimulated(networkInsert, network, key, amount);
+    }
+
+    public long canonicalVisits(boolean insert) {
+        return insert ? canonicalInsertVisits : canonicalExtractVisits;
+    }
+
+    public void markCanonicalVisit(boolean insert) {
+        if (insert) {
+            canonicalInsertVisits++;
+        } else {
+            canonicalExtractVisits++;
+        }
     }
 
     private static <K> long used(Map<K, Map<AEKey, Long>> used, K source, AEKey key) {

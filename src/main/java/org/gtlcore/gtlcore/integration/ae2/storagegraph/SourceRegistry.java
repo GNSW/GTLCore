@@ -6,13 +6,12 @@ import appeng.api.storage.MEStorage;
 
 import java.util.Collection;
 import java.util.HashMap;
-import java.util.WeakHashMap;
 
 /** Assigns a stable source id per physical object and invalidates it when its delegate changes. */
 public final class SourceRegistry {
 
-    private static final WeakHashMap<MEStorage, Entry> ENTRIES = new WeakHashMap<>();
-    private static final WeakHashMap<MEStorage, Long> EXTERNAL_OWNERS = new WeakHashMap<>();
+    private static final WeakIdentityMap<MEStorage, Entry> ENTRIES = new WeakIdentityMap<>();
+    private static final WeakIdentityMap<MEStorage, Long> EXTERNAL_OWNERS = new WeakIdentityMap<>();
     private static final HashMap<Long, Integer> EXTERNAL_REFS = new HashMap<>();
     private static final HashMap<Long, SourceId> EXTERNAL = new HashMap<>();
     private static long nextId = 1L;

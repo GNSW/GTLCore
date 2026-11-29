@@ -86,6 +86,7 @@ public final class StorageGraphManager {
         synchronized (StorageGraphManager.class) {
             policyEpoch++;
             CACHE.clear();
+            DEPENDENTS.clear();
             epoch = policyEpoch;
         }
         StorageGraphDiagnostics.logPolicyChange(epoch);

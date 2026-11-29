@@ -68,6 +68,7 @@ public abstract class ExternalStorageFacadeMixin {
         if (mode != Actionable.SIMULATE || canonical == 0L || context == null) {
             return original.call(what, amount, mode, source);
         }
+        context.markCanonicalVisit(false);
         long ledger = SourceRegistry.idFor((MEStorage) (Object) this, canonical).runtimeId();
         long used = context.usedCanonicalExtract(ledger, what);
         long probe = amount > Long.MAX_VALUE - used ? Long.MAX_VALUE : amount + used;
@@ -87,6 +88,7 @@ public abstract class ExternalStorageFacadeMixin {
         if (mode != Actionable.SIMULATE || canonical == 0L || context == null) {
             return original.call(what, amount, mode, source);
         }
+        context.markCanonicalVisit(true);
         long ledger = SourceRegistry.idFor((MEStorage) (Object) this, canonical).runtimeId();
         long used = context.usedCanonicalInsert(ledger, what);
         long probe = amount > Long.MAX_VALUE - used ? Long.MAX_VALUE : amount + used;

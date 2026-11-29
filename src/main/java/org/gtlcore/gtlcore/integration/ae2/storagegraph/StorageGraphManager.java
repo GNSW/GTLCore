@@ -2,13 +2,17 @@ package org.gtlcore.gtlcore.integration.ae2.storagegraph;
 
 import org.gtlcore.gtlcore.config.ConfigHolder;
 import org.gtlcore.gtlcore.config.StorageGraphMode;
+import org.gtlcore.gtlcore.integration.ae2.storage.PreciseStorageAmount;
+import org.gtlcore.gtlcore.integration.ae2.storage.TerminalDisplayRead;
 
 import appeng.api.config.Actionable;
 import appeng.api.networking.security.IActionSource;
 import appeng.api.stacks.AEKey;
 import appeng.api.stacks.KeyCounter;
 import appeng.api.storage.MEStorage;
+import appeng.me.storage.DriveWatcher;
 
+import java.math.BigInteger;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.IdentityHashMap;
@@ -218,7 +222,15 @@ public final class StorageGraphManager {
             if (source.physical() == null) {
                 continue;
             }
+            PreciseStorageAmount precise = preciseOf(source);
             for (var entry : gtlcore$viewAmounts(source).entrySet()) {
+                if (precise != null && TerminalDisplayRead.tracks(out)) {
+                    BigInteger exact = precise.getExactStoredAmount(entry.getKey());
+                    if (exact.signum() > 0) {
+                        TerminalDisplayRead.addExact(out, entry.getKey(), exact);
+                        continue;
+                    }
+                }
                 if (source.kind() == SourceKind.INFINITE || source.kind() == SourceKind.FINITE) {
                     unique.add(entry.getKey(), entry.getValue());
                 } else if (source.kind() != SourceKind.VIRTUAL) {
@@ -232,6 +244,36 @@ public final class StorageGraphManager {
         }
         out.addAll(unique);
         return true;
+    }
+
+    private static PreciseStorageAmount preciseOf(Source source) {
+        PreciseStorageAmount direct = precise(source.physical());
+        if (direct != null) {
+            return direct;
+        }
+        for (SourceRoute route : source.routes()) {
+            PreciseStorageAmount leaf = precise(route.leafView());
+            if (leaf != null) {
+                return leaf;
+            }
+            for (MEStorage view : route.path()) {
+                PreciseStorageAmount found = precise(view);
+                if (found != null) {
+                    return found;
+                }
+            }
+        }
+        return null;
+    }
+
+    private static PreciseStorageAmount precise(MEStorage storage) {
+        if (storage instanceof PreciseStorageAmount precise) {
+            return precise;
+        }
+        if (storage instanceof DriveWatcher watcher && watcher.getCell() instanceof PreciseStorageAmount precise) {
+            return precise;
+        }
+        return null;
     }
 
     private static boolean compatFallback() {

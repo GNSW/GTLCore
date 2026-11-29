@@ -2,10 +2,14 @@ package org.gtlcore.gtlcore.integration.ae2.storage;
 
 import org.gtlcore.gtlcore.integration.ae2.storagegraph.StorageOperationContext;
 
+import appeng.api.config.Actionable;
+import appeng.api.networking.security.IActionSource;
+import appeng.api.stacks.AEKey;
 import appeng.me.storage.CompositeStorage;
 import appeng.me.storage.DelegatingMEInventory;
 import appeng.me.storage.DriveWatcher;
 import appeng.me.storage.ExternalStorageFacade;
+import appeng.me.storage.MEInventoryHandler;
 import appeng.me.storage.NetworkStorage;
 
 import java.util.HashMap;
@@ -85,9 +89,10 @@ public final class NetworkExtractionSimulation {
             return extraction.applyAsLong(requested);
         }
         StorageOperationContext ledger = StorageOperationContext.current();
-        if (ledger != null && instrumented(storage)) {
+        if (instrumented(storage, insert, ledger != null)) {
             return extraction.applyAsLong(requested);
         }
+        long terminalVisits = insert ? context.insertTerminalVisits : context.extractTerminalVisits;
         long canonicalVisits = ledger == null ? 0L : ledger.canonicalVisits(insert);
         Map<Object, Map<Object, Long>> terminals = insert ? context.inserted : context.extracted;
         Map<Object, Long> amounts = terminals.get(storage);
@@ -96,8 +101,14 @@ public final class NetworkExtractionSimulation {
         long visits = context.networkVisits;
         long available = extraction.applyAsLong(probe);
         if (context.networkVisits != visits ||
+                (insert ? context.insertTerminalVisits : context.extractTerminalVisits) != terminalVisits ||
                 (ledger != null && ledger.canonicalVisits(insert) != canonicalVisits)) {
             return available;
+        }
+        if (insert) {
+            context.insertTerminalVisits++;
+        } else {
+            context.extractTerminalVisits++;
         }
         long extracted = available <= used ? 0 : Math.min(requested, available - used);
         if (extracted > 0) {
@@ -123,17 +134,43 @@ public final class NetworkExtractionSimulation {
         }
     }
 
+    private record Dispatch(int extract, int insert) {}
+
+    private static final ClassValue<Dispatch> DISPATCH = new ClassValue<>() {
+
+        @Override
+        protected Dispatch computeValue(Class<?> type) {
+            return new Dispatch(dispatch(type, "extract"), dispatch(type, "insert"));
+        }
+    };
+
+    private static int dispatch(Class<?> type, String method) {
+        try {
+            Class<?> declaring = type.getMethod(method, AEKey.class, long.class,
+                    Actionable.class, IActionSource.class).getDeclaringClass();
+            if (declaring == DelegatingMEInventory.class || declaring == MEInventoryHandler.class ||
+                    declaring == CompositeStorage.class || declaring == NetworkStorage.class) {
+                return 1;
+            }
+            if (declaring == ExternalStorageFacade.class || declaring == DriveWatcher.class) {
+                return 2;
+            }
+        } catch (ReflectiveOperationException | SecurityException ignored) {}
+        return 0;
+    }
+
     /**
      * Terminals whose own SIMULATE path already maintains a ledger. Their mounted call must pass the
      * original request through: widening the probe here would return more than the caller asked for
      * once the leaf records its own share.
      */
-    private static boolean instrumented(Object storage) {
-        return storage instanceof ExternalStorageFacade ||
-                storage instanceof DriveWatcher ||
-                storage instanceof DelegatingMEInventory ||
-                storage instanceof CompositeStorage ||
-                storage instanceof NetworkStorage;
+    private static boolean instrumented(Object storage, boolean insert, boolean hasLedger) {
+        if (storage == null) {
+            return false;
+        }
+        Dispatch dispatch = DISPATCH.get(storage.getClass());
+        int kind = insert ? dispatch.insert() : dispatch.extract();
+        return kind == 1 || (kind == 2 && hasLedger);
     }
 
     private static final class Context {
@@ -142,5 +179,7 @@ public final class NetworkExtractionSimulation {
         private final Map<Object, Map<Object, Long>> inserted = new IdentityHashMap<>();
         private final Map<Object, Map<Object, Long>> networks = new IdentityHashMap<>();
         private long networkVisits;
+        private long extractTerminalVisits;
+        private long insertTerminalVisits;
     }
 }

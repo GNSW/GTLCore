@@ -32,6 +32,9 @@ public final class SophisticatedStorageIdentity {
         }
         long identity = gtlcore$chestIdentity(level, pos, blockEntity);
         if (identity == 0L) {
+            if (blockEntity instanceof ChestBlockEntity) {
+                return;
+            }
             UUID contents = gtlcore$contentsUuid(blockEntity);
             identity = contents == null ? ExternalIdentityKeyRegistry.intern(blockEntity) :
                     ExternalIdentityKeyRegistry.internValue(blockEntity, contents);

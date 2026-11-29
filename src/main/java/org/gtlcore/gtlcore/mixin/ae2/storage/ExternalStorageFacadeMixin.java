@@ -1,5 +1,6 @@
 package org.gtlcore.gtlcore.mixin.ae2.storage;
 
+import org.gtlcore.gtlcore.integration.ae2.storagegraph.ExternalIdentityKeyRegistry;
 import org.gtlcore.gtlcore.integration.ae2.storagegraph.ExternalInventoryIdentity;
 import org.gtlcore.gtlcore.integration.ae2.storagegraph.SourceRegistry;
 import org.gtlcore.gtlcore.integration.ae2.storagegraph.StorageOperationContext;

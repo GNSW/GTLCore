@@ -60,7 +60,7 @@ public final class GtmStorageIdentity {
         if (identity == 0L) {
             return false;
         }
-        long key = identity * 31L * 31L + keyType.getId().hashCode();
+        long key = identity;
         if (infinite) {
             ExternalInventoryIdentity.putInfinite(facade, key);
         } else {

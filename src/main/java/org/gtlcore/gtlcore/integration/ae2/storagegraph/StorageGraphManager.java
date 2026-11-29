@@ -66,6 +66,10 @@ public final class StorageGraphManager {
             if (roots != null) {
                 for (MEStorage root : roots) {
                     CACHE.remove(root);
+                    DEPENDENTS.values().removeIf(set -> {
+                        set.remove(root);
+                        return set.isEmpty();
+                    });
                 }
             }
             DEPENDENTS.values().removeIf(set -> {

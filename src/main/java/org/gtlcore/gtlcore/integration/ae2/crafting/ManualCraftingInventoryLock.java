@@ -243,13 +243,15 @@ public final class ManualCraftingInventoryLock {
         Integer previousDepth = PROBE_DEPTH.get();
         PROBE_DEPTH.set(previousDepth == null ? 1 : previousDepth + 1);
         try {
-            StorageOperationContext probe = StorageOperationContext.begin(Actionable.SIMULATE, source, 0L);
-            try {
-                return NetworkExtractionSimulation.isolated(
-                        () -> storage.extract(what, amount, Actionable.SIMULATE, source));
-            } finally {
-                StorageOperationContext.end(probe);
-            }
+            return StorageOperationContext.isolated(() -> {
+                StorageOperationContext probe = StorageOperationContext.begin(Actionable.SIMULATE, source, 0L);
+                try {
+                    return NetworkExtractionSimulation.isolated(
+                            () -> storage.extract(what, amount, Actionable.SIMULATE, source));
+                } finally {
+                    StorageOperationContext.end(probe);
+                }
+            });
         } finally {
             if (previous == null) queries.remove(storage);
             else queries.put(storage, previous);
@@ -269,17 +271,19 @@ public final class ManualCraftingInventoryLock {
         Integer previousDepth = PROBE_DEPTH.get();
         PROBE_DEPTH.set(previousDepth == null ? 1 : previousDepth + 1);
         try {
-            StorageOperationContext probe = StorageOperationContext.begin(Actionable.SIMULATE, source, 0L);
-            try {
-                if (storage instanceof AvailabilityView view) {
+            return StorageOperationContext.isolated(() -> {
+                StorageOperationContext probe = StorageOperationContext.begin(Actionable.SIMULATE, source, 0L);
+                try {
+                    if (storage instanceof AvailabilityView view) {
+                        return NetworkExtractionSimulation.isolated(
+                                () -> view.gtlcore$getAvailableAmount(what, source));
+                    }
                     return NetworkExtractionSimulation.isolated(
-                            () -> view.gtlcore$getAvailableAmount(what, source));
+                            () -> storage.extract(what, Long.MAX_VALUE, Actionable.SIMULATE, source));
+                } finally {
+                    StorageOperationContext.end(probe);
                 }
-                return NetworkExtractionSimulation.isolated(
-                        () -> storage.extract(what, Long.MAX_VALUE, Actionable.SIMULATE, source));
-            } finally {
-                StorageOperationContext.end(probe);
-            }
+            });
         } finally {
             availabilityQueries.remove(storage);
             if (availabilityQueries.isEmpty()) {
@@ -441,7 +445,6 @@ public final class ManualCraftingInventoryLock {
 
         @Override
         public void close() {
-            boolean released = false;
             synchronized (RESERVED) {
                 if (!this.active) {
                     return;
@@ -449,20 +452,15 @@ public final class ManualCraftingInventoryLock {
                 this.active = false;
 
                 var reserved = RESERVED.get(this.storage);
-                if (reserved == null) {
-                    released = true;
-                } else {
+                if (reserved != null) {
                     reserved.removeAll(this.amounts);
                     reserved.removeZeros();
                     if (reserved.isEmpty()) {
                         RESERVED.remove(this.storage);
                     }
-                    released = true;
                 }
             }
-            if (released) {
-                ManualCraftingInventoryLockLogger.released(this.id, this.storage, this.amounts);
-            }
+            ManualCraftingInventoryLockLogger.released(this.id, this.storage, this.amounts);
         }
     }
 }

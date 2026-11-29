@@ -34,12 +34,16 @@ public final class SophisticatedStorageIdentity {
         if (identity == 0L) {
             UUID contents = gtlcore$contentsUuid(blockEntity);
             identity = contents == null ? ExternalIdentityKeyRegistry.intern(blockEntity) :
-                    ExternalIdentityKeyRegistry.internValue(contents);
+                    ExternalIdentityKeyRegistry.internValue(blockEntity, contents);
         }
         if (identity == 0L) {
             return;
         }
-        long key = identity * 31L * 31L + facade.getKeyType().getId().hashCode();
+        long key = ExternalIdentityKeyRegistry.internValue(blockEntity,
+                new ExternalIdentityKeyRegistry.IdentityKey(identity, facade.getKeyType()));
+        if (key == 0L) {
+            return;
+        }
         ExternalInventoryIdentity.put(facade, key);
     }
 

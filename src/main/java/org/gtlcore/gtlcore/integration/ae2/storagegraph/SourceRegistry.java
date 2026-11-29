@@ -6,13 +6,12 @@ import appeng.api.storage.MEStorage;
 
 import java.util.Collection;
 import java.util.HashMap;
-import java.util.IdentityHashMap;
 import java.util.WeakHashMap;
 
 /** Assigns a stable source id per physical object and invalidates it when its delegate changes. */
 public final class SourceRegistry {
 
-    private static final IdentityHashMap<MEStorage, Entry> ENTRIES = new IdentityHashMap<>();
+    private static final WeakHashMap<MEStorage, Entry> ENTRIES = new WeakHashMap<>();
     private static final WeakHashMap<MEStorage, Long> EXTERNAL_OWNERS = new WeakHashMap<>();
     private static final HashMap<Long, Integer> EXTERNAL_REFS = new HashMap<>();
     private static final HashMap<Long, SourceId> EXTERNAL = new HashMap<>();
@@ -74,9 +73,13 @@ public final class SourceRegistry {
 
     public static void cleanup() {
         synchronized (ENTRIES) {
-            java.util.Set<Long> live = new java.util.HashSet<>(EXTERNAL_OWNERS.values());
-            EXTERNAL_REFS.keySet().removeIf(key -> !live.contains(key));
-            EXTERNAL.keySet().removeIf(key -> !live.contains(key));
+            java.util.Map<Long, Integer> counts = new java.util.HashMap<>();
+            for (Long key : EXTERNAL_OWNERS.values()) {
+                counts.merge(key, 1, Integer::sum);
+            }
+            EXTERNAL_REFS.clear();
+            EXTERNAL_REFS.putAll(counts);
+            EXTERNAL.keySet().removeIf(key -> !counts.containsKey(key));
         }
     }
 

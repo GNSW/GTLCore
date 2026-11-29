@@ -67,6 +67,9 @@ public final class NetworkExtractionSimulation {
         if (context == null || requested <= 0) {
             return extraction.applyAsLong(requested);
         }
+        if (org.gtlcore.gtlcore.integration.ae2.storagegraph.StorageOperationContext.current() != null) {
+            return extraction.applyAsLong(requested);
+        }
         Map<Object, Long> amounts = context.extracted.get(storage);
         long used = amounts == null ? 0 : amounts.getOrDefault(key, 0L);
         long probe = requested > Long.MAX_VALUE - used ? Long.MAX_VALUE : requested + used;

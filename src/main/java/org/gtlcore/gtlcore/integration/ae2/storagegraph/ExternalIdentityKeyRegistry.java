@@ -2,6 +2,7 @@ package org.gtlcore.gtlcore.integration.ae2.storagegraph;
 
 import appeng.api.stacks.AEKeyType;
 
+import java.lang.ref.WeakReference;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
@@ -13,7 +14,7 @@ import java.util.concurrent.atomic.AtomicLong;
 public final class ExternalIdentityKeyRegistry {
 
     private static final Map<Object, Long> OWNERS = Collections.synchronizedMap(new WeakHashMap<>());
-    private static final Map<Object, Long> VALUES = Collections.synchronizedMap(new HashMap<>());
+    private static final Map<Object, ValueEntry> VALUES = Collections.synchronizedMap(new HashMap<>());
     private static final Map<Object, Long> WEAK_VALUES = Collections.synchronizedMap(new WeakHashMap<>());
     private static final Map<PairKey, Long> PAIRS = Collections.synchronizedMap(new HashMap<>());
     private static final Map<ViewKey, Long> VIEWS = Collections.synchronizedMap(new HashMap<>());
@@ -51,17 +52,24 @@ public final class ExternalIdentityKeyRegistry {
         }
     }
 
-    public static long internValue(Object value) {
+    public static long internValue(Object owner, Object value) {
+        return internValue(owner, value, null);
+    }
+
+    public static long internValue(Object owner, Object value, IdentityKey key) {
         if (value == null) {
             return 0L;
         }
         synchronized (VALUES) {
-            Long existing = VALUES.get(value);
+            ValueEntry existing = VALUES.get(value);
             if (existing != null) {
-                return existing;
+                if (owner != null) {
+                    existing.owner = new WeakReference<>(owner);
+                }
+                return existing.id;
             }
             long id = NEXT.getAndIncrement();
-            VALUES.put(value, id);
+            VALUES.put(value, new ValueEntry(id, owner, key));
             return id;
         }
     }
@@ -113,6 +121,9 @@ public final class ExternalIdentityKeyRegistry {
             synchronized (PAIRS) {
                 PAIRS.keySet().removeIf(pair -> !live.contains(pair.first()) || !live.contains(pair.second()));
             }
+            synchronized (VALUES) {
+                VALUES.values().removeIf(entry -> entry.owner != null && entry.owner.get() == null);
+            }
         }
     }
 
@@ -137,4 +148,19 @@ public final class ExternalIdentityKeyRegistry {
     public record ViewKey(long ownerId, AEKeyType keyType, List<Integer> signature) {}
 
     public record PairKey(long first, long second, AEKeyType keyType) {}
+
+    public record IdentityKey(long identity, AEKeyType keyType) {}
+
+    private static final class ValueEntry {
+
+        private final long id;
+        private WeakReference<Object> owner;
+        private final IdentityKey key;
+
+        private ValueEntry(long id, Object owner, IdentityKey key) {
+            this.id = id;
+            this.owner = owner == null ? null : new WeakReference<>(owner);
+            this.key = key;
+        }
+    }
 }

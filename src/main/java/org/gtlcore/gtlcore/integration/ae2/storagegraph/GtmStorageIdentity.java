@@ -48,7 +48,8 @@ public final class GtmStorageIdentity {
         if (ownerId == 0L) {
             return false;
         }
-        if (machine.getCoverContainer().getCoverAtSide(side) != null) {
+        boolean singleSlot = machine instanceof QuantumChestMachine || machine instanceof QuantumTankMachine;
+        if (!singleSlot && machine.getCoverContainer().getCoverAtSide(side) != null) {
             return false;
         }
         long identity;

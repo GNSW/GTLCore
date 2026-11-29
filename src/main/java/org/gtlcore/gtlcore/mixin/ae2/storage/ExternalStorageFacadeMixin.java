@@ -65,7 +65,7 @@ public abstract class ExternalStorageFacadeMixin {
                                          Operation<Long> original) {
         long canonical = ExternalInventoryIdentity.get((MEStorage) (Object) this);
         StorageOperationContext context = StorageOperationContext.current();
-        if (mode != Actionable.SIMULATE || canonical == 0L || context == null) {
+        if (mode != Actionable.SIMULATE || context == null) {
             return original.call(what, amount, mode, source);
         }
         context.markCanonicalVisit(false);
@@ -85,7 +85,7 @@ public abstract class ExternalStorageFacadeMixin {
                                         Operation<Long> original) {
         long canonical = ExternalInventoryIdentity.get((MEStorage) (Object) this);
         StorageOperationContext context = StorageOperationContext.current();
-        if (mode != Actionable.SIMULATE || canonical == 0L || context == null) {
+        if (mode != Actionable.SIMULATE || context == null) {
             return original.call(what, amount, mode, source);
         }
         context.markCanonicalVisit(true);

@@ -2,6 +2,12 @@ package org.gtlcore.gtlcore.integration.ae2.storage;
 
 import org.gtlcore.gtlcore.integration.ae2.storagegraph.StorageOperationContext;
 
+import appeng.me.storage.CompositeStorage;
+import appeng.me.storage.DelegatingMEInventory;
+import appeng.me.storage.DriveWatcher;
+import appeng.me.storage.ExternalStorageFacade;
+import appeng.me.storage.NetworkStorage;
+
 import java.util.HashMap;
 import java.util.IdentityHashMap;
 import java.util.Map;
@@ -79,6 +85,9 @@ public final class NetworkExtractionSimulation {
             return extraction.applyAsLong(requested);
         }
         StorageOperationContext ledger = StorageOperationContext.current();
+        if (ledger != null && instrumented(storage)) {
+            return extraction.applyAsLong(requested);
+        }
         long canonicalVisits = ledger == null ? 0L : ledger.canonicalVisits(insert);
         Map<Object, Map<Object, Long>> terminals = insert ? context.inserted : context.extracted;
         Map<Object, Long> amounts = terminals.get(storage);
@@ -112,6 +121,19 @@ public final class NetworkExtractionSimulation {
                 ACTIVE.set(previous);
             }
         }
+    }
+
+    /**
+     * Terminals whose own SIMULATE path already maintains a ledger. Their mounted call must pass the
+     * original request through: widening the probe here would return more than the caller asked for
+     * once the leaf records its own share.
+     */
+    private static boolean instrumented(Object storage) {
+        return storage instanceof ExternalStorageFacade ||
+                storage instanceof DriveWatcher ||
+                storage instanceof DelegatingMEInventory ||
+                storage instanceof CompositeStorage ||
+                storage instanceof NetworkStorage;
     }
 
     private static final class Context {

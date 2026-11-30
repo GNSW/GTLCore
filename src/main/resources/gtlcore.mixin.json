@@ -154,6 +154,7 @@
     "gtmt.TerminalPatternPerformanceMixin",
     "ldlib.BlockInfoAccessor",
     "ldlib.MachineBlockInfoMixin",
+    "adastra.AdAstraDataMixin",
     "adastra.ModUtilsMixin",
     "adastra.RocketMixin",
     "adastra.VehicleItemMixin",

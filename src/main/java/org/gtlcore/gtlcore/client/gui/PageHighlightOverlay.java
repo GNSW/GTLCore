@@ -42,12 +42,6 @@ public final class PageHighlightOverlay {
 
     private static void gtlcore$highlightParts(Minecraft minecraft, net.minecraft.client.multiplayer.ClientLevel level,
                                                IFancyUIProvider page) {
-        if (page instanceof IMultiPart part && part.self() != null) {
-            BlockPos pos = part.self().getPos();
-            gtlcore$sendPositionMessage(minecraft, page.getTitle(), pos);
-            gtlcore$highlight(minecraft, level, java.util.List.of(pos));
-            return;
-        }
         if (!(minecraft.screen instanceof ModularUIGuiContainer container)) {
             return;
         }
@@ -72,7 +66,6 @@ public final class PageHighlightOverlay {
                 if (seen.add(pos)) {
                     positions.add(pos);
                     gtlcore$sendPositionMessage(minecraft, name, pos);
-                    break;
                 }
             }
         }
@@ -83,34 +76,40 @@ public final class PageHighlightOverlay {
 
     private static void gtlcore$highlight(Minecraft minecraft, net.minecraft.client.multiplayer.ClientLevel level,
                                           java.util.List<BlockPos> positions) {
-        if (positions.isEmpty()) {
-            return;
-        }
-        gtlcore$resetGlodiumQueue();
-        long time = System.currentTimeMillis() + HIGHLIGHT_DURATION_MILLIS;
+        int minX = Integer.MAX_VALUE;
+        int minY = Integer.MAX_VALUE;
+        int minZ = Integer.MAX_VALUE;
+        int maxX = Integer.MIN_VALUE;
+        int maxY = Integer.MIN_VALUE;
+        int maxZ = Integer.MIN_VALUE;
         for (BlockPos pos : positions) {
-            org.gtlcore.gtlcore.client.renderer.BlockHighlightHandler.highlight(pos, level.dimension(), time);
+            minX = Math.min(minX, pos.getX());
+            minY = Math.min(minY, pos.getY());
+            minZ = Math.min(minZ, pos.getZ());
+            maxX = Math.max(maxX, pos.getX());
+            maxY = Math.max(maxY, pos.getY());
+            maxZ = Math.max(maxZ, pos.getZ());
         }
+        net.minecraft.world.phys.AABB box = new net.minecraft.world.phys.AABB(
+                minX, minY, minZ, maxX + 1.0D, maxY + 1.0D, maxZ + 1.0D);
+        gtlcore$resetGlodiumQueue();
+        org.gtlcore.gtlcore.client.renderer.BlockHighlightHandler.highlight(positions.get(0), null, level.dimension(),
+                System.currentTimeMillis() + HIGHLIGHT_DURATION_MILLIS, box);
     }
 
     private static void gtlcore$resetGlodiumQueue() {
         try {
             Class<?> handler = Class.forName("com.glodblock.github.glodium.client.render.highlight.HighlightHandler");
+            Field queueField = handler.getDeclaredField("BLOCK_QUEUE");
+            queueField.setAccessible(true);
+            Object current = queueField.get(null);
+            it.unimi.dsi.fastutil.PriorityQueue<?> fresh = (it.unimi.dsi.fastutil.PriorityQueue<?>) current
+                    .getClass().getDeclaredConstructor().newInstance();
+            queueField.set(null, fresh);
             Field blocksField = handler.getDeclaredField("BLOCKS");
             blocksField.setAccessible(true);
             if (blocksField.get(null) instanceof it.unimi.dsi.fastutil.objects.ObjectSet<?> blocks) {
                 blocks.clear();
-            }
-            Field queueField = handler.getDeclaredField("BLOCK_QUEUE");
-            queueField.setAccessible(true);
-            Object queue = queueField.get(null);
-            if (queue != null && queue.getClass().getName().equals("it.unimi.dsi.fastutil.objects.ObjectHeapPriorityQueue")) {
-                Field sizeField = queue.getClass().getDeclaredField("size");
-                sizeField.setAccessible(true);
-                sizeField.setInt(queue, 0);
-                Field heapField = queue.getClass().getDeclaredField("heap");
-                heapField.setAccessible(true);
-                heapField.set(queue, java.lang.reflect.Array.newInstance(Object.class, 0));
             }
         } catch (ReflectiveOperationException ignored) {
             // Glodium absent or its internals changed; fall back to the existing queue.

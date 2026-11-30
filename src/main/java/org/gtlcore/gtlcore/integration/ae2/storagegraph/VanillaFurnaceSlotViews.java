@@ -7,6 +7,8 @@ import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
 import net.minecraft.world.level.block.entity.AbstractFurnaceBlockEntity;
 import net.minecraft.world.level.block.entity.BlastFurnaceBlockEntity;
+import net.minecraft.world.level.block.entity.BlockEntity;
+import net.minecraft.world.level.block.entity.BrewingStandBlockEntity;
 import net.minecraft.world.level.block.entity.FurnaceBlockEntity;
 import net.minecraft.world.level.block.entity.SmokerBlockEntity;
 import net.minecraftforge.items.IItemHandler;
@@ -74,23 +76,27 @@ public final class VanillaFurnaceSlotViews {
             return false;
         }
         if (owner == null || !supported(owner.getClass())) return false;
-        AbstractFurnaceBlockEntity furnace = (AbstractFurnaceBlockEntity) owner;
-        if (furnace.isRemoved() || furnace.getContainerSize() != 3) return false;
-        int[] slots = mapping(furnace, side);
-        if (!validMapping(slots, handler.getSlots(), furnace.getContainerSize())) return false;
+        if (!(owner instanceof WorldlyContainer worldly) || !(owner instanceof BlockEntity blockEntity)) return false;
+        if (blockEntity.isRemoved() || worldly.getContainerSize() != expectedSlots(worldly)) return false;
+        int[] slots = mapping(worldly, side);
+        if (!validMapping(slots, handler.getSlots(), worldly.getContainerSize())) return false;
         // Same interner/domain as the existing full InvWrapper path; no position hash or face in identity.
-        long domain = ExternalIdentityKeyRegistry.internPair(furnace, AEKeyType.items(), AEKeyType.items());
+        long domain = ExternalIdentityKeyRegistry.internPair(worldly, AEKeyType.items(), AEKeyType.items());
         if (domain == 0) return false;
-        VIEWS.put(facade, new View(furnace, handler, side, slots, domain));
+        VIEWS.put(facade, new View(worldly, blockEntity, handler, side, slots, domain));
         ExternalInventoryIdentity.put(facade, domain);
         return true;
     }
 
     private static boolean supported(Class<?> type) {
-        return type == FurnaceBlockEntity.class || type == BlastFurnaceBlockEntity.class || type == SmokerBlockEntity.class;
+        return type == FurnaceBlockEntity.class || type == BlastFurnaceBlockEntity.class || type == SmokerBlockEntity.class || type == BrewingStandBlockEntity.class;
     }
 
-    private static int[] mapping(AbstractFurnaceBlockEntity owner, Direction side) {
+    private static int expectedSlots(WorldlyContainer owner) {
+        return owner instanceof BrewingStandBlockEntity ? 5 : 3;
+    }
+
+    private static int[] mapping(WorldlyContainer owner, Direction side) {
         if (side != null) return owner.getSlotsForFace(side).clone();
         int[] result = new int[owner.getContainerSize()];
         for (int i = 0; i < result.length; i++) result[i] = i;
@@ -153,14 +159,16 @@ public final class VanillaFurnaceSlotViews {
 
     public static final class View {
 
-        private final AbstractFurnaceBlockEntity owner;
+        private final WorldlyContainer owner;
+        private final BlockEntity blockEntity;
         private final IItemHandler handler;
         private final Direction side;
         private final int[] physicalSlots;
         private final long domain;
 
-        private View(AbstractFurnaceBlockEntity owner, IItemHandler handler, Direction side, int[] slots, long domain) {
+        private View(WorldlyContainer owner, BlockEntity blockEntity, IItemHandler handler, Direction side, int[] slots, long domain) {
             this.owner = owner;
+            this.blockEntity = blockEntity;
             this.handler = handler;
             this.side = side;
             this.physicalSlots = slots;
@@ -168,7 +176,7 @@ public final class VanillaFurnaceSlotViews {
         }
 
         private boolean valid() {
-            return !owner.isRemoved() && owner.getContainerSize() == 3 && handler.getSlots() == physicalSlots.length && Arrays.equals(physicalSlots, mapping(owner, side));
+            return !blockEntity.isRemoved() && owner.getContainerSize() == expectedSlots(owner) && handler.getSlots() == physicalSlots.length && Arrays.equals(physicalSlots, mapping(owner, side));
         }
 
         private PhysicalItemSlotAccounting.SlotId slotId(int local) {
@@ -204,7 +212,7 @@ public final class VanillaFurnaceSlotViews {
                         // Furnace.canPlaceItem rejects a second empty bucket if the fuel slot
                         // already contains one. Native simulation sees the physical slot, not
                         // our earlier virtual insertion. This also covers mixed full/sided views.
-                        if (physicalSlots[slot] == 1 && probe > request && key.toStack(1).is(Items.BUCKET)) return 0;
+                        if (owner instanceof AbstractFurnaceBlockEntity && physicalSlots[slot] == 1 && probe > request && key.toStack(1).is(Items.BUCKET)) return 0;
                         ItemStack leftover = handler.insertItem(slot, key.toStack(probe), true);
                         if (!leftover.isEmpty() && !key.matches(leftover)) return -1;
                         return probe - leftover.getCount();

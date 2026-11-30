@@ -137,7 +137,6 @@
     "gtm.MultiblockInfoCategoryMixin"
   ],
   "mixins": [
-    "fastutil.ObjectHeapPriorityQueueMixin",
     "gtm.api.machine.MetaMachineRenderDisabledMixin",
     "ftbquests.QuestTranslationReloadMixin",
     "toolbelt.ToolBeltInventoryMixin",

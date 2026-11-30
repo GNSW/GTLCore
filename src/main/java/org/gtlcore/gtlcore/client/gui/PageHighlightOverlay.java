@@ -86,34 +86,9 @@ public final class PageHighlightOverlay {
         if (positions.isEmpty()) {
             return;
         }
-        gtlcore$resetGlodiumQueue();
         long time = System.currentTimeMillis() + HIGHLIGHT_DURATION_MILLIS;
         for (BlockPos pos : positions) {
             org.gtlcore.gtlcore.client.renderer.BlockHighlightHandler.highlight(pos, level.dimension(), time);
-        }
-    }
-
-    private static void gtlcore$resetGlodiumQueue() {
-        try {
-            Class<?> handler = Class.forName("com.glodblock.github.glodium.client.render.highlight.HighlightHandler");
-            Field blocksField = handler.getDeclaredField("BLOCKS");
-            blocksField.setAccessible(true);
-            if (blocksField.get(null) instanceof it.unimi.dsi.fastutil.objects.ObjectSet<?> blocks) {
-                blocks.clear();
-            }
-            Field queueField = handler.getDeclaredField("BLOCK_QUEUE");
-            queueField.setAccessible(true);
-            Object queue = queueField.get(null);
-            if (queue != null && queue.getClass().getName().equals("it.unimi.dsi.fastutil.objects.ObjectHeapPriorityQueue")) {
-                Field sizeField = queue.getClass().getDeclaredField("size");
-                sizeField.setAccessible(true);
-                sizeField.setInt(queue, 0);
-                Field heapField = queue.getClass().getDeclaredField("heap");
-                heapField.setAccessible(true);
-                heapField.set(queue, java.lang.reflect.Array.newInstance(Object.class, 0));
-            }
-        } catch (ReflectiveOperationException ignored) {
-            // Glodium absent or its internals changed; fall back to the existing queue.
         }
     }
 

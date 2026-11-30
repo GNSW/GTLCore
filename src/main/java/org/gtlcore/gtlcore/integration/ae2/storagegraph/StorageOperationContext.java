@@ -2,6 +2,7 @@ package org.gtlcore.gtlcore.integration.ae2.storagegraph;
 
 import appeng.api.config.Actionable;
 import appeng.api.networking.security.IActionSource;
+import appeng.api.stacks.AEItemKey;
 import appeng.api.stacks.AEKey;
 
 import java.util.HashMap;
@@ -31,6 +32,15 @@ public final class StorageOperationContext {
     private long canonicalExtractVisits;
     private long canonicalInsertVisits;
     private int depth;
+
+    private PhysicalItemSlotAccounting.Ledger<AEItemKey> itemSlotLedger;
+
+    public PhysicalItemSlotAccounting.Ledger<AEItemKey> itemSlotLedger() {
+        if (itemSlotLedger == null) {
+            itemSlotLedger = new PhysicalItemSlotAccounting.Ledger<>();
+        }
+        return itemSlotLedger;
+    }
 
     private StorageOperationContext(long operationId, long graphEpoch, Actionable mode, IActionSource actionSource) {
         this.operationId = operationId;

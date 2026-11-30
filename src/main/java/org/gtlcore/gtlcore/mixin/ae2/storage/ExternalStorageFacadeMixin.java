@@ -4,6 +4,7 @@ import org.gtlcore.gtlcore.integration.ae2.storagegraph.ExternalIdentityKeyRegis
 import org.gtlcore.gtlcore.integration.ae2.storagegraph.ExternalInventoryIdentity;
 import org.gtlcore.gtlcore.integration.ae2.storagegraph.SourceRegistry;
 import org.gtlcore.gtlcore.integration.ae2.storagegraph.StorageOperationContext;
+import org.gtlcore.gtlcore.integration.ae2.storagegraph.VanillaFurnaceSlotViews;
 
 import net.minecraft.core.Direction;
 import net.minecraft.world.CompoundContainer;
@@ -23,13 +24,22 @@ import appeng.me.storage.ExternalStorageFacade;
 import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
 @Mixin(ExternalStorageFacade.class)
-public abstract class ExternalStorageFacadeMixin {
+public abstract class ExternalStorageFacadeMixin implements VanillaFurnaceSlotViews.FacadeVisibility {
+
+    @Shadow(remap = false)
+    protected boolean extractableOnly;
+
+    @Override
+    public boolean gtlcore$isExtractableOnly() {
+        return extractableOnly;
+    }
 
     @Inject(method = "of(Lnet/minecraftforge/items/IItemHandler;)Lappeng/me/storage/ExternalStorageFacade;",
             at = @At("RETURN"),
@@ -38,6 +48,9 @@ public abstract class ExternalStorageFacadeMixin {
                                                      CallbackInfoReturnable<ExternalStorageFacade> cir) {
         ExternalStorageFacade facade = cir.getReturnValue();
         if (facade == null) {
+            return;
+        }
+        if (VanillaFurnaceSlotViews.tryRegister(handler, facade)) {
             return;
         }
         Container container;
@@ -68,6 +81,11 @@ public abstract class ExternalStorageFacadeMixin {
         if (mode != Actionable.SIMULATE || context == null) {
             return original.call(what, amount, mode, source);
         }
+        VanillaFurnaceSlotViews.View slotView = VanillaFurnaceSlotViews.viewOf((MEStorage) (Object) this);
+        if (slotView != null) {
+            context.markCanonicalVisit(false);
+            return slotView.simulate(context.itemSlotLedger(), what, amount, false);
+        }
         context.markCanonicalVisit(false);
         long ledger = SourceRegistry.idFor((MEStorage) (Object) this, canonical).runtimeId();
         long used = context.usedCanonicalExtract(ledger, what);
@@ -87,6 +105,11 @@ public abstract class ExternalStorageFacadeMixin {
         StorageOperationContext context = StorageOperationContext.current();
         if (mode != Actionable.SIMULATE || context == null) {
             return original.call(what, amount, mode, source);
+        }
+        VanillaFurnaceSlotViews.View slotView = VanillaFurnaceSlotViews.viewOf((MEStorage) (Object) this);
+        if (slotView != null) {
+            context.markCanonicalVisit(true);
+            return slotView.simulate(context.itemSlotLedger(), what, amount, true);
         }
         context.markCanonicalVisit(true);
         long ledger = SourceRegistry.idFor((MEStorage) (Object) this, canonical).runtimeId();

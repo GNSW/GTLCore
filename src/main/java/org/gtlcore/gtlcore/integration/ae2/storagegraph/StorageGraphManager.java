@@ -161,11 +161,20 @@ public final class StorageGraphManager {
         if (snapshot == null) {
             return;
         }
+        Map<SourceId, Map<AEKey, Long>> slotted = VanillaFurnaceSlotViews.prepare(snapshot,
+                StorageGraphManager::isVisibleOnRoute);
+        if (slotted == null) {
+            return;
+        }
         for (Source source : snapshot.sources()) {
             if (source.physical() == null) {
                 continue;
             }
-            for (var entry : gtlcore$viewAmounts(source).entrySet()) {
+            Map<AEKey, Long> amounts = slotted.get(source.id());
+            if (amounts == null) {
+                amounts = gtlcore$viewAmounts(source);
+            }
+            for (var entry : amounts.entrySet()) {
                 out.add(entry.getKey(), entry.getValue());
             }
         }
@@ -216,14 +225,21 @@ public final class StorageGraphManager {
             StorageGraphDiagnostics.logIncomplete(snapshot);
             return false;
         }
+        Map<SourceId, Map<AEKey, Long>> slotted = VanillaFurnaceSlotViews.prepare(snapshot,
+                StorageGraphManager::isVisibleOnRoute);
+        if (slotted == null) {
+            return false;
+        }
         KeyCounter unique = new KeyCounter();
         KeyCounter opaque = new KeyCounter();
         for (Source source : snapshot.sources()) {
             if (source.physical() == null) {
                 continue;
             }
-            PreciseStorageAmount precise = preciseOf(source);
-            for (var entry : gtlcore$viewAmounts(source).entrySet()) {
+            Map<AEKey, Long> slottedAmounts = slotted.get(source.id());
+            boolean slotAware = slottedAmounts != null;
+            PreciseStorageAmount precise = slotAware ? null : preciseOf(source);
+            for (var entry : (slotAware ? slottedAmounts : gtlcore$viewAmounts(source)).entrySet()) {
                 if (precise != null && entry.getValue() == Long.MAX_VALUE && TerminalDisplayRead.tracks(out)) {
                     BigInteger exact = precise.getExactStoredAmount(entry.getKey());
                     if (exact.signum() > 0) {

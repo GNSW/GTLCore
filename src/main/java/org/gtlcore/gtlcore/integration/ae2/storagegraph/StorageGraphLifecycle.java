@@ -15,5 +15,6 @@ public final class StorageGraphLifecycle {
     public static void onServerStopped(ServerStoppedEvent event) {
         StorageGraphManager.reset();
         ExternalIdentityKeyRegistry.clear();
+        VanillaFurnaceSlotViews.clear();
     }
 }

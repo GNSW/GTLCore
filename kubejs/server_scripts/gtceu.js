@@ -4039,7 +4039,6 @@ ServerEvents.recipes((event) => {
 
     //echo
     const echos = [
-        "minecraft:echo_shard",
         "minecraft:sculk_catalyst",
         "minecraft:sculk_shrieker",
         "minecraft:sculk_sensor"

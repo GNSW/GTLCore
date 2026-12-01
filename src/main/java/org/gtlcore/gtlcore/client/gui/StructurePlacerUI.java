@@ -197,7 +197,9 @@ public final class StructurePlacerUI {
 
         panel.addWidget(dynamicLabel(172, 20, 152, () -> lineFor(be,
                 org.gtlcore.gtlcore.common.structure.material.StructureMaterialType.FRAME)));
-        panel.addWidget(dynamicLabel(172, 64, 152, () -> be.isMaterialsAdequate() ? Component.translatable("ui.quantum_chromodynamic_charge.structure.material.adequate") : Component.translatable("ui.quantum_chromodynamic_charge.structure.material.insufficient")));
+        panel.addWidget(dynamicLabel(172, 64, 152, () -> be.currentStructure() == null ?
+                Component.translatable("ui.quantum_chromodynamic_charge.structure.status.no_blueprint") :
+                be.isMaterialsAdequate() ? Component.translatable("ui.quantum_chromodynamic_charge.structure.material.adequate") : Component.translatable("ui.quantum_chromodynamic_charge.structure.material.insufficient")));
 
         panel.addWidget(button(240, 80, 80, 18,
                 "ui.quantum_chromodynamic_charge.structure.material.load",

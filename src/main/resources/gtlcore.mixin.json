@@ -115,6 +115,8 @@
     "jei.TagGroupGridMixin",
     "jei.TagGroupFocusMixin",
     "jei.TagGroupInputMixin",
+    "jei.GuiEventHandlerMixin",
+    "jei.ClientInputHandlerMixin",
     "ldlib.CustomBakedModelFixed",
     "ldlib.WorldSceneRendererMixin",
     "mc.AbstractContainerScreenAccessor",

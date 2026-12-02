@@ -16,6 +16,7 @@ import org.gtlcore.gtlcore.common.structure.transform.StructureTransform;
 
 import com.gregtechceu.gtceu.api.gui.GuiTextures;
 
+import com.lowdragmc.lowdraglib.gui.modular.ModularUIGuiContainer;
 import com.lowdragmc.lowdraglib.gui.texture.ColorBorderTexture;
 import com.lowdragmc.lowdraglib.gui.texture.ColorRectTexture;
 import com.lowdragmc.lowdraglib.gui.texture.GuiTextureGroup;
@@ -33,6 +34,7 @@ import com.lowdragmc.lowdraglib.utils.TrackedDummyWorld;
 
 import net.minecraft.ChatFormatting;
 import net.minecraft.client.Minecraft;
+import net.minecraft.client.gui.GuiGraphics;
 import net.minecraft.core.BlockPos;
 import net.minecraft.network.chat.Component;
 import net.minecraft.world.level.block.state.BlockState;
@@ -289,6 +291,8 @@ public final class BlueprintBrowserPanel extends WidgetGroup {
             scene.setSize(new Size(screenWidth, screenHeight));
             fullscreenButton.setSelfPosition(screenWidth - 20, 2);
             closeButton.setSelfPosition(screenWidth - 54, screenHeight - 20);
+            fullscreenButton.setHoverTooltips(Component.translatable(
+                    "ui.quantum_chromodynamic_charge.structure.browser.fullscreen_exit"));
         } else {
             setSize(baseWidth, baseHeight);
             setSelfPosition(0, 0);
@@ -296,7 +300,26 @@ public final class BlueprintBrowserPanel extends WidgetGroup {
             scene.setSize(new Size(baseWidth - LIST_W - 20, baseHeight - 74));
             fullscreenButton.setSelfPosition(baseWidth - 20, 34);
             closeButton.setSelfPosition(baseWidth - 54, baseHeight - 34);
+            fullscreenButton.setHoverTooltips(Component.translatable(
+                    "ui.quantum_chromodynamic_charge.structure.browser.fullscreen"));
         }
+    }
+
+    /**
+     * 覆盖页不在背景阶段绘制：整个覆盖页挪到 {@link #drawInForeground} 里画，
+     * 这样它的绘制顺序一定排在所有控件的背景之后（包括 XEI 物品面板等夹在两次绘制之间的内容），
+     * 视觉上永远压在最上层；同时不会额外增加绘制次数，性能与原来一致。
+     */
+    @Override
+    public void drawInBackground(GuiGraphics graphics, int mouseX, int mouseY, float partialTicks) {
+        // 背景/场景/按钮统一在 foreground 阶段补画
+    }
+
+    @Override
+    public void drawInForeground(GuiGraphics graphics, int mouseX, int mouseY, float partialTicks) {
+        // 先补画自身背景与所有子控件的背景（等价于原来的背景阶段），再走正常的 foreground
+        super.drawInBackground(graphics, mouseX, mouseY, partialTicks);
+        super.drawInForeground(graphics, mouseX, mouseY, partialTicks);
     }
 
     /** 窗口/分辨率变化（含换显示器、改 GUI 缩放）时重排，保证全屏始终贴合当前屏幕。 */
@@ -308,13 +331,34 @@ public final class BlueprintBrowserPanel extends WidgetGroup {
         }
     }
 
+    /**
+     * 全屏预览是否正开着。
+     * <p>
+     * JEI 的物品列表与按钮是在 {@code ScreenEvent.Render.Post} 里绘制的，晚于本界面本身，
+     * 因此全屏时会被画在全屏页上方；这种情况由 {@code mixin.jei.GuiEventHandlerMixin} 跳过 JEI 的绘制。
+     * </p>
+     */
+    public static boolean isFullscreenPreviewOpen() {
+        if (!(Minecraft.getInstance().screen instanceof ModularUIGuiContainer container)) {
+            return false;
+        }
+        for (Widget widget : container.modularUI.mainGroup.widgets) {
+            if (widget instanceof BlueprintBrowserPanel panel) {
+                return panel.isVisible() && panel.fullscreen;
+            }
+        }
+        return false;
+    }
+
     /** 打开选择页（仅客户端）。 */
     public void show() {
-        // 进入时把高亮定位到当前已应用的蓝图，方便直接预览/确认
+        // 进入时把高亮定位到当前已应用的蓝图，方便直接预览/确认；没选蓝图时不高亮任何一项
         if (be.isLocalBlueprintSelected()) {
             highlighted = "f:" + be.localBlueprintPath();
-        } else {
+        } else if (be.getPresetIndex() >= 0) {
             highlighted = "s:" + be.getPresetIndex() + ":" + be.getStructureIndex();
+        } else {
+            highlighted = "";
         }
         fullscreen = false;
         // 每次从主界面打开蓝图选择都让服务端重扫一次目录，新放进来的蓝图立刻可见

@@ -104,7 +104,7 @@ public class StructurePlacerBlockEntity extends BlockEntity implements IUIHolder
      */
     private boolean creativeUser;
 
-    private int presetIndex;
+    private int presetIndex = -1;
     private int structureIndex;
     private int offsetX;
     private int offsetY = -1;
@@ -475,6 +475,8 @@ public class StructurePlacerBlockEntity extends BlockEntity implements IUIHolder
             }
         }
         clampIndices();
+        // 刚放下的结构放置器不预选蓝图：presetIndex = -1 表示「未选择」
+        if (presetIndex < 0) return null;
         return structureAt(presetIndex, structureIndex);
     }
 
@@ -536,7 +538,16 @@ public class StructurePlacerBlockEntity extends BlockEntity implements IUIHolder
 
     private void clampIndices() {
         int presets = StructureTemplateRegistry.presetCount();
-        if (presets <= 0) return;
+        if (presets <= 0) {
+            presetIndex = -1;
+            structureIndex = 0;
+            return;
+        }
+        if (presetIndex < 0) {
+            // 未选择蓝图：保持 -1，不自动落到第一张
+            structureIndex = 0;
+            return;
+        }
         presetIndex = Mth.clamp(presetIndex, 0, presets - 1);
         int structs = structureCount(presetIndex);
         structureIndex = Mth.clamp(structureIndex, 0, Math.max(0, structs - 1));
@@ -1164,6 +1175,10 @@ public class StructurePlacerBlockEntity extends BlockEntity implements IUIHolder
         }
         if (isExporting()) {
             return Component.translatable("ui.quantum_chromodynamic_charge.structure.exporting");
+        }
+        // 未选择蓝图时既不能放置也不需要材料，先提示去选蓝图
+        if (currentStructure() == null) {
+            return Component.translatable("ui.quantum_chromodynamic_charge.structure.status.no_blueprint");
         }
         if (!materialsAdequate) {
             return Component.translatable("ui.quantum_chromodynamic_charge.structure.material.insufficient");

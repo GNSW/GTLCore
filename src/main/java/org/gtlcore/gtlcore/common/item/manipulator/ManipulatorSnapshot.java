@@ -3,7 +3,6 @@ package org.gtlcore.gtlcore.common.item.manipulator;
 import org.gtlcore.gtlcore.GTLCore;
 import org.gtlcore.gtlcore.common.data.GTLMachines;
 import org.gtlcore.gtlcore.common.item.ConfigurationCopyBehavior;
-import org.gtlcore.gtlcore.common.item.patternpacker.PatternBufferPackUtil;
 import org.gtlcore.gtlcore.common.machine.multiblock.part.ae.MEPatternBufferPartMachine;
 import org.gtlcore.gtlcore.common.machine.multiblock.part.ae.MEPatternBufferPartMachineBase;
 import org.gtlcore.gtlcore.common.machine.multiblock.part.ae.MEPatternBufferProxyPartMachine;
@@ -95,8 +94,16 @@ public record ManipulatorSnapshot(BlockState state, ItemStack item, CompoundTag 
         settings.mode = ManipulatorSettings.Mode.MOVE;
         ManipulatorSnapshot result = capture(level, pos, player, settings);
         result.data.remove("BufferProxies");
+        // Unlike Manipulator MOVE (which keeps proxy positions so ManipulatorConnections.rebindProxyBuffers
+        // can rebind proxies inside the moved selection), standalone packing detaches all proxies,
+        // so saved proxy coordinates must not carry over to the new location. Keep mainNode/nodeHolder/coords
+        // untouched to match Manipulator MOVE restore.
         if (result.data.contains("Persistent", Tag.TAG_COMPOUND)) {
-            PatternBufferPackUtil.stripTopLevelStaleKeys(result.data.getCompound("Persistent"));
+            CompoundTag persistent = result.data.getCompound("Persistent");
+            persistent.remove("proxies");
+            if (persistent.contains("machine", Tag.TAG_COMPOUND)) {
+                persistent.getCompound("machine").remove("proxies");
+            }
         }
         return result;
     }

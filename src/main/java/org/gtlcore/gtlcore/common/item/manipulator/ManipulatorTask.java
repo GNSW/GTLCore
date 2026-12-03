@@ -445,7 +445,8 @@ public final class ManipulatorTask {
         }
     }
 
-    private static void invalidateController(ServerLevel level, IMultiController controller) {
+    public static void invalidateController(ServerLevel level, IMultiController controller) {
+        if (controller == null || controller.self() == null || controller.self().isInValid()) return;
         if (controller.isFormed()) controller.onStructureInvalid();
         MultiblockWorldSavedData.getOrCreate(level).removeMapping(controller.getMultiblockState());
     }

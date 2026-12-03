@@ -3,12 +3,12 @@ package org.gtlcore.gtlcore.common.item.patternpacker;
 import org.gtlcore.gtlcore.common.data.GTLItems;
 import org.gtlcore.gtlcore.common.item.manipulator.ManipulatorSavedData;
 import org.gtlcore.gtlcore.common.item.manipulator.ManipulatorSnapshot;
+import org.gtlcore.gtlcore.common.item.manipulator.ManipulatorTask;
 
 import com.gregtechceu.gtceu.api.blockentity.MetaMachineBlockEntity;
 import com.gregtechceu.gtceu.api.machine.MetaMachine;
 import com.gregtechceu.gtceu.api.machine.feature.multiblock.IMultiController;
 import com.gregtechceu.gtceu.api.machine.feature.multiblock.IMultiPart;
-import com.gregtechceu.gtceu.api.pattern.MultiblockWorldSavedData;
 
 import net.minecraft.ChatFormatting;
 import net.minecraft.core.BlockPos;
@@ -149,15 +149,8 @@ public class PatternTapeItem extends Item {
 
         proxyReleaser.run();
 
-        if (!controllers.isEmpty()) {
-            MultiblockWorldSavedData mwsd = MultiblockWorldSavedData.getOrCreate(serverLevel);
-            for (IMultiController controller : controllers) {
-                if (controller != null && controller.self() != null && !controller.self().isInValid()) {
-                    controller.onStructureInvalid();
-                    mwsd.removeMapping(controller.getMultiblockState());
-                    mwsd.addAsyncLogic(controller);
-                }
-            }
+        for (IMultiController controller : controllers) {
+            ManipulatorTask.invalidateController(serverLevel, controller);
         }
 
         UUID packId = savedData.putPackedBuffer(blockId, snapshot, wirelessFreq, snapshotBytes);

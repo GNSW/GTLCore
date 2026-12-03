@@ -58,30 +58,6 @@ public final class PatternBufferPackUtil {
         return machine instanceof MEPatternBufferPartMachineBase || machine instanceof MEPatternBufferPartMachine || machine instanceof IMECraftPatternContainer;
     }
 
-    /**
-     * Strips stale runtime binding and root coordinates from top-level Persistent BlockEntity tags
-     * without touching nested pattern items or data tags.
-     */
-    public static void stripTopLevelStaleKeys(@Nullable CompoundTag root) {
-        if (root == null) {
-            return;
-        }
-        root.remove("x");
-        root.remove("y");
-        root.remove("z");
-        stripMachineBindingKeys(root);
-        if (root.contains("machine", Tag.TAG_COMPOUND)) {
-            stripMachineBindingKeys(root.getCompound("machine"));
-        }
-    }
-
-    private static void stripMachineBindingKeys(CompoundTag tag) {
-        tag.remove("proxies");
-        tag.remove("mainNode");
-        tag.remove("nodeHolder");
-        tag.remove("controllerPositions");
-    }
-
     public static Runnable captureProxyReleaser(@Nullable MetaMachine machine) {
         if (machine instanceof MEPatternBufferPartMachineBase gtlBuffer) {
             List<MEPatternBufferProxyPartMachine> gtlProxies = List.copyOf(gtlBuffer.getProxies());

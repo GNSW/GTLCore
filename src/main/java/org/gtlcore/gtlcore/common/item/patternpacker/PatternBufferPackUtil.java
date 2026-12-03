@@ -7,18 +7,20 @@ import org.gtlcore.gtlcore.common.machine.multiblock.part.ae.MEPatternBufferProx
 import org.gtlcore.gtlcore.integration.ae2.wireless.WirelessAeNetworkRuntime;
 import org.gtlcore.gtlcore.integration.ae2.wireless.WirelessAeSavedData;
 
+import com.gregtechceu.gtceu.api.block.IMachineBlock;
 import com.gregtechceu.gtceu.api.machine.MetaMachine;
 import com.gregtechceu.gtceu.integration.ae2.machine.MEPatternBufferPartMachine;
 import com.gregtechceu.gtceu.integration.ae2.machine.feature.IGridConnectedMachine;
 
 import net.minecraft.core.BlockPos;
 import net.minecraft.nbt.CompoundTag;
-import net.minecraft.nbt.ListTag;
 import net.minecraft.nbt.Tag;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.world.level.block.Block;
+import net.minecraftforge.registries.ForgeRegistries;
 
 import appeng.api.inventories.InternalInventory;
 import appeng.api.networking.IManagedGridNode;
@@ -31,72 +33,78 @@ import java.util.UUID;
 
 public final class PatternBufferPackUtil {
 
-    private static final Set<String> STALE_LOCATION_KEYS = Set.of(
-            "proxies",
-            "mainNode",
-            "nodeHolder",
-            "controllerPositions");
+    private static final Set<ResourceLocation> ALLOWED_BLOCK_IDS = Set.of(
+            new ResourceLocation("gtlcore", "me_mini_pattern_buffer"),
+            new ResourceLocation("gtlcore", "me_extend_pattern_buffer"),
+            new ResourceLocation("gtlcore", "me_recipe_pattern_buffer"),
+            new ResourceLocation("gtlcore", "me_stocking_pattern_buffer"),
+            new ResourceLocation("gtlcore", "me_final_pattern_buffer"),
+            new ResourceLocation("gtlcore", "me_craft_pattern_container"),
+            new ResourceLocation("gtlcore", "me_wildcard_pattern_buffer"),
+            new ResourceLocation("gtlcore", "me_stocking_wildcard_pattern_buffer"),
+            new ResourceLocation("gtceu", "me_pattern_buffer"));
 
     private PatternBufferPackUtil() {}
 
-    public static boolean isPackablePatternBuffer(@Nullable MetaMachine machine) {
-        if (machine == null) {
+    public static boolean isPackableBlock(@Nullable Block block) {
+        if (!(block instanceof IMachineBlock)) {
             return false;
         }
-        if (machine instanceof MEPatternBufferPartMachineBase || machine instanceof MEPatternBufferPartMachine || machine instanceof IMECraftPatternContainer) {
-            return true;
-        }
-        ResourceLocation id = machine.getDefinition().getId();
-        if (id == null) {
-            return false;
-        }
-        String path = id.getPath();
-        return (path.contains("pattern_buffer") && !path.contains("proxy")) || path.contains("craft_pattern_container");
+        ResourceLocation id = ForgeRegistries.BLOCKS.getKey(block);
+        return id != null && ALLOWED_BLOCK_IDS.contains(id);
     }
 
-    public static void sanitizeForStorage(@Nullable CompoundTag root) {
+    public static boolean isPackableMachine(@Nullable MetaMachine machine) {
+        return machine instanceof MEPatternBufferPartMachineBase || machine instanceof MEPatternBufferPartMachine || machine instanceof IMECraftPatternContainer;
+    }
+
+    /**
+     * Strips stale runtime binding and root coordinates from top-level Persistent BlockEntity tags
+     * without touching nested pattern items or data tags.
+     */
+    public static void stripTopLevelStaleKeys(@Nullable CompoundTag root) {
         if (root == null) {
             return;
         }
         root.remove("x");
         root.remove("y");
         root.remove("z");
-        stripStaleKeysRecursively(root);
+        stripMachineBindingKeys(root);
+        if (root.contains("machine", Tag.TAG_COMPOUND)) {
+            stripMachineBindingKeys(root.getCompound("machine"));
+        }
     }
 
-    private static void stripStaleKeysRecursively(CompoundTag tag) {
-        for (String key : STALE_LOCATION_KEYS) {
-            tag.remove(key);
-        }
-        for (String key : tag.getAllKeys()) {
-            Tag child = tag.get(key);
-            if (child instanceof CompoundTag nested) {
-                stripStaleKeysRecursively(nested);
-            } else if (child instanceof ListTag list) {
-                for (Tag elem : list) {
-                    if (elem instanceof CompoundTag elemTag) {
-                        stripStaleKeysRecursively(elemTag);
+    private static void stripMachineBindingKeys(CompoundTag tag) {
+        tag.remove("proxies");
+        tag.remove("mainNode");
+        tag.remove("nodeHolder");
+        tag.remove("controllerPositions");
+    }
+
+    public static Runnable captureProxyReleaser(@Nullable MetaMachine machine) {
+        if (machine instanceof MEPatternBufferPartMachineBase gtlBuffer) {
+            List<MEPatternBufferProxyPartMachine> gtlProxies = List.copyOf(gtlBuffer.getProxies());
+            return () -> {
+                for (MEPatternBufferProxyPartMachine proxy : gtlProxies) {
+                    if (proxy != null && !proxy.isInValid()) {
+                        proxy.setBuffer(null);
                     }
                 }
-            }
-        }
-    }
-
-    public static void releaseAllProxies(@Nullable MetaMachine machine) {
-        if (machine instanceof MEPatternBufferPartMachineBase gtlBuffer) {
-            for (MEPatternBufferProxyPartMachine proxy : List.copyOf(gtlBuffer.getProxies())) {
-                if (proxy != null) {
-                    proxy.setBuffer(null);
-                }
-            }
+            };
         }
         if (machine instanceof MEPatternBufferPartMachine gtBuffer) {
-            for (var proxy : List.copyOf(gtBuffer.getProxies())) {
-                if (proxy != null) {
-                    proxy.setBuffer(null);
+            List<com.gregtechceu.gtceu.integration.ae2.machine.MEPatternBufferProxyPartMachine> gtProxies = List
+                    .copyOf(gtBuffer.getProxies());
+            return () -> {
+                for (var proxy : gtProxies) {
+                    if (proxy != null && !proxy.isInValid()) {
+                        proxy.setBuffer(null);
+                    }
                 }
-            }
+            };
         }
+        return () -> {};
     }
 
     public static int countPatterns(@Nullable MetaMachine machine, CompoundTag fullTag) {

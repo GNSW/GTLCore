@@ -1,5 +1,9 @@
 package org.gtlcore.gtlcore.common.item.patternpacker;
 
+import org.gtlcore.gtlcore.GTLCore;
+import org.gtlcore.gtlcore.common.item.manipulator.ManipulatorSavedData;
+import org.gtlcore.gtlcore.common.item.manipulator.ManipulatorSettings;
+
 import com.gregtechceu.gtceu.api.block.IMachineBlock;
 import com.gregtechceu.gtceu.api.blockentity.MetaMachineBlockEntity;
 import com.gregtechceu.gtceu.api.data.RotationState;
@@ -49,14 +53,21 @@ public class PackedPatternBufferItem extends Item {
 
         ItemStack stack = context.getItemInHand();
         CompoundTag itemTag = stack.getTag();
-        if (itemTag == null || !itemTag.hasUUID("PackId") || !itemTag.contains("BlockId")) {
+        if (itemTag == null || !itemTag.hasUUID("PackId")) {
             player.displayClientMessage(Component.translatable("message.gtlcore.pattern_tape.missing_data"), true);
             return InteractionResult.FAIL;
         }
 
-        ResourceLocation blockId = ResourceLocation.tryParse(itemTag.getString("BlockId"));
-        Block targetBlock = blockId != null ? ForgeRegistries.BLOCKS.getValue(blockId) : null;
-        if (targetBlock == null) {
+        UUID packId = itemTag.getUUID("PackId");
+        ManipulatorSavedData savedData = ManipulatorSavedData.get(serverLevel.getServer());
+        ManipulatorSavedData.PackedPatternBuffer record = savedData.takePackedBuffer(packId);
+        if (record == null) {
+            player.displayClientMessage(Component.translatable("message.gtlcore.pattern_tape.missing_data"), true);
+            return InteractionResult.FAIL;
+        }
+
+        Block targetBlock = ForgeRegistries.BLOCKS.getValue(record.blockId());
+        if (!PatternBufferPackUtil.isPackableBlock(targetBlock)) {
             player.displayClientMessage(Component.translatable("message.gtlcore.pattern_tape.missing_data"), true);
             return InteractionResult.FAIL;
         }
@@ -66,6 +77,7 @@ public class PackedPatternBufferItem extends Item {
         BlockPos placePos = clickedState.canBeReplaced() ? clickedPos : clickedPos.relative(context.getClickedFace());
 
         if (!serverLevel.isInWorldBounds(placePos) || !serverLevel.getBlockState(placePos).canBeReplaced()) {
+            savedData.restorePackedBuffer(packId, record);
             player.displayClientMessage(Component.translatable("message.gtlcore.pattern_tape.cannot_place"), true);
             return InteractionResult.FAIL;
         }
@@ -73,65 +85,59 @@ public class PackedPatternBufferItem extends Item {
         if (player.isSpectator() || !player.mayBuild() || !serverLevel.mayInteract(player, placePos) || ForgeEventFactory.onBlockPlace(
                 player, BlockSnapshot.create(serverLevel.dimension(), serverLevel, placePos),
                 context.getClickedFace())) {
+            savedData.restorePackedBuffer(packId, record);
             player.displayClientMessage(Component.translatable("message.gtlcore.pattern_tape.no_permission"), true);
             return InteractionResult.FAIL;
         }
 
-        UUID packId = itemTag.getUUID("PackId");
-        CompoundTag savedData = PackedBufferStorage.peekCopy(serverLevel.getServer(), packId);
-        if (savedData == null) {
-            player.displayClientMessage(Component.translatable("message.gtlcore.pattern_tape.missing_data"), true);
-            return InteractionResult.FAIL;
-        }
-
+        BlockState originalState = serverLevel.getBlockState(placePos);
         Direction facing = resolvePlacementFacing(context, targetBlock);
         BlockState newState = buildOrientedState(targetBlock, facing);
 
-        serverLevel.setBlock(placePos, newState, Block.UPDATE_ALL);
-        targetBlock.setPlacedBy(serverLevel, placePos, newState, player, new ItemStack(targetBlock.asItem()));
-
-        BlockEntity newBe = serverLevel.getBlockEntity(placePos);
-        if (newBe == null) {
+        if (!serverLevel.setBlock(placePos, newState, Block.UPDATE_ALL) || !serverLevel.getBlockState(placePos).is(targetBlock)) {
+            serverLevel.setBlock(placePos, originalState, Block.UPDATE_ALL);
+            savedData.restorePackedBuffer(packId, record);
             player.displayClientMessage(Component.translatable("message.gtlcore.pattern_tape.cannot_place"), true);
             return InteractionResult.FAIL;
         }
 
-        MetaMachine initialMachine = (newBe instanceof MetaMachineBlockEntity mmbe) ? mmbe.getMetaMachine() : null;
-        if (initialMachine != null) {
-            initialMachine.onUnload();
-        }
+        try {
+            targetBlock.setPlacedBy(serverLevel, placePos, newState, player, new ItemStack(targetBlock.asItem()));
+            record.snapshot().restore(serverLevel, placePos, player, new ManipulatorSettings());
 
-        PatternBufferPackUtil.sanitizeForStorage(savedData);
-        savedData.putInt("x", placePos.getX());
-        savedData.putInt("y", placePos.getY());
-        savedData.putInt("z", placePos.getZ());
-        newBe.load(savedData);
-
-        if (newBe instanceof MetaMachineBlockEntity mmbe) {
-            MetaMachine machine = mmbe.getMetaMachine();
-            if (machine != null) {
-                if (facing != null && machine.hasFrontFacing() && machine.isFacingValid(facing)) {
-                    machine.setFrontFacing(facing);
+            BlockEntity newBe = serverLevel.getBlockEntity(placePos);
+            if (newBe instanceof MetaMachineBlockEntity mmbe) {
+                MetaMachine machine = mmbe.getMetaMachine();
+                if (machine != null) {
+                    if (facing != null && machine.hasFrontFacing() && machine.isFacingValid(facing) && machine.getCoverContainer().getCoverAtSide(facing) == null) {
+                        machine.setFrontFacing(facing);
+                    }
+                    PatternBufferPackUtil.onRestored(machine, player);
                 }
-                PatternBufferPackUtil.onRestored(machine, player);
-                machine.onLoad();
             }
+
+            if (record.wirelessFreq() != null) {
+                PatternBufferPackUtil.restoreWirelessFrequency(serverLevel, placePos, record.wirelessFreq());
+            }
+
+            BlockEntity finalBe = serverLevel.getBlockEntity(placePos);
+            if (finalBe != null) {
+                finalBe.setChanged();
+            }
+            BlockState currentState = serverLevel.getBlockState(placePos);
+            serverLevel.sendBlockUpdated(placePos, currentState, currentState, Block.UPDATE_ALL);
+            serverLevel.updateNeighborsAt(placePos, targetBlock);
+        } catch (RuntimeException exception) {
+            GTLCore.LOGGER.error("Failed to restore packed pattern buffer {} at {}", packId, placePos, exception);
+            serverLevel.removeBlockEntity(placePos);
+            serverLevel.setBlock(placePos, originalState, Block.UPDATE_ALL);
+            savedData.restorePackedBuffer(packId, record);
+            player.displayClientMessage(Component.translatable("mm.error.restore"), true);
+            return InteractionResult.FAIL;
         }
 
-        if (itemTag.hasUUID("WirelessFreq")) {
-            PatternBufferPackUtil.restoreWirelessFrequency(serverLevel, placePos, itemTag.getUUID("WirelessFreq"));
-        }
-
-        newBe.setChanged();
-        BlockState currentState = serverLevel.getBlockState(placePos);
-        serverLevel.sendBlockUpdated(placePos, currentState, currentState, Block.UPDATE_ALL);
-        serverLevel.updateNeighborsAt(placePos, targetBlock);
-
-        // Consume saved data and item only after full successful restore; keep intact in Creative mode
-        if (!player.isCreative()) {
-            PackedBufferStorage.consume(serverLevel.getServer(), packId);
-            stack.shrink(1);
-        }
+        // PackIds are strictly single-use, including in Creative mode, so copied stacks cannot dupe buffers
+        stack.shrink(1);
 
         player.displayClientMessage(
                 Component.translatable("message.gtlcore.pattern_tape.restored", targetBlock.getName()), true);
@@ -186,7 +192,7 @@ public class PackedPatternBufferItem extends Item {
         int count = tag.getInt("PatternCount");
         tooltip.add(Component.translatable("tooltip.gtlcore.packed_pattern_buffer.count", count)
                 .withStyle(ChatFormatting.AQUA));
-        if (tag.hasUUID("WirelessFreq")) {
+        if (tag.getBoolean("HasWireless") || tag.hasUUID("WirelessFreq")) {
             tooltip.add(Component.translatable("tooltip.gtlcore.packed_pattern_buffer.wireless")
                     .withStyle(ChatFormatting.LIGHT_PURPLE));
         }

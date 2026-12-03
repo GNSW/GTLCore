@@ -1,6 +1,8 @@
 package org.gtlcore.gtlcore.common.item.patternpacker;
 
 import org.gtlcore.gtlcore.common.data.GTLItems;
+import org.gtlcore.gtlcore.common.item.manipulator.ManipulatorSavedData;
+import org.gtlcore.gtlcore.common.item.manipulator.ManipulatorSnapshot;
 
 import com.gregtechceu.gtceu.api.blockentity.MetaMachineBlockEntity;
 import com.gregtechceu.gtceu.api.machine.MetaMachine;
@@ -65,8 +67,10 @@ public class PatternTapeItem extends Item {
 
         Level level = context.getLevel();
         if (level.isClientSide) {
-            BlockEntity clientBe = level.getBlockEntity(context.getClickedPos());
-            if (clientBe instanceof MetaMachineBlockEntity mmbe && PatternBufferPackUtil.isPackablePatternBuffer(mmbe.getMetaMachine())) {
+            BlockPos clientPos = context.getClickedPos();
+            BlockState clientState = level.getBlockState(clientPos);
+            BlockEntity clientBe = level.getBlockEntity(clientPos);
+            if (PatternBufferPackUtil.isPackableBlock(clientState.getBlock()) && clientBe instanceof MetaMachineBlockEntity mmbe && PatternBufferPackUtil.isPackableMachine(mmbe.getMetaMachine())) {
                 return InteractionResult.SUCCESS;
             }
             return InteractionResult.PASS;
@@ -76,24 +80,13 @@ public class PatternTapeItem extends Item {
         }
 
         BlockPos pos = context.getClickedPos();
-        BlockEntity be = serverLevel.getBlockEntity(pos);
-        if (!(be instanceof MetaMachineBlockEntity mmbe)) {
-            player.displayClientMessage(Component.translatable("message.gtlcore.pattern_tape.not_pattern_buffer"),
-                    true);
-            return InteractionResult.FAIL;
-        }
-
-        MetaMachine machine = mmbe.getMetaMachine();
-        if (!PatternBufferPackUtil.isPackablePatternBuffer(machine)) {
-            player.displayClientMessage(Component.translatable("message.gtlcore.pattern_tape.not_pattern_buffer"),
-                    true);
-            return InteractionResult.FAIL;
-        }
-
-        BlockState state = be.getBlockState();
+        BlockState state = serverLevel.getBlockState(pos);
         Block block = state.getBlock();
         ResourceLocation blockId = ForgeRegistries.BLOCKS.getKey(block);
-        if (blockId == null) {
+        BlockEntity be = serverLevel.getBlockEntity(pos);
+        if (blockId == null || !PatternBufferPackUtil.isPackableBlock(block) || !(be instanceof MetaMachineBlockEntity mmbe) || !PatternBufferPackUtil.isPackableMachine(mmbe.getMetaMachine())) {
+            player.displayClientMessage(Component.translatable("message.gtlcore.pattern_tape.not_pattern_buffer"),
+                    true);
             return InteractionResult.FAIL;
         }
 
@@ -102,24 +95,21 @@ public class PatternTapeItem extends Item {
             return InteractionResult.FAIL;
         }
 
-        // Capture wireless ME binding before BreakEvent triggers WirelessAeNetworkRuntime cleanup
-        UUID wirelessFreq = PatternBufferPackUtil.captureWirelessFrequency(serverLevel, pos);
-
-        BlockEvent.BreakEvent breakEvent = new BlockEvent.BreakEvent(serverLevel, pos, state, player);
-        if (MinecraftForge.EVENT_BUS.post(breakEvent)) {
-            player.displayClientMessage(Component.translatable("message.gtlcore.pattern_tape.no_permission"), true);
+        MetaMachine machine = mmbe.getMetaMachine();
+        ManipulatorSnapshot snapshot = ManipulatorSnapshot.capturePatternBuffer(serverLevel, pos, player);
+        long snapshotBytes = snapshot.save().sizeInBytes();
+        ManipulatorSavedData savedData = ManipulatorSavedData.get(serverLevel.getServer());
+        if (!savedData.canStorePackedBuffer(snapshotBytes)) {
+            player.displayClientMessage(Component.translatable("mm.error.snapshot_size"), true);
             return InteractionResult.FAIL;
         }
 
-        // Release bound proxy mirrors cleanly before capturing snapshot
-        PatternBufferPackUtil.releaseAllProxies(machine);
-
+        // Capture read-only state and rollback snapshot before posting BreakEvent or touching world/proxies
+        UUID wirelessFreq = PatternBufferPackUtil.captureWirelessFrequency(serverLevel, pos);
         CompoundTag fullTag = be.saveWithFullMetadata();
         int patternCount = PatternBufferPackUtil.countPatterns(machine, fullTag);
         String customName = PatternBufferPackUtil.extractCustomName(machine, fullTag);
-        PatternBufferPackUtil.sanitizeForStorage(fullTag);
-
-        UUID packId = PackedBufferStorage.save(serverLevel.getServer(), fullTag);
+        Runnable proxyReleaser = PatternBufferPackUtil.captureProxyReleaser(machine);
 
         Set<IMultiController> controllers = new LinkedHashSet<>();
         if (machine instanceof IMultiPart part && part.getControllers() != null) {
@@ -130,10 +120,34 @@ public class PatternTapeItem extends Item {
             }
         }
 
-        // Unload grid node/cover ticks cleanly and remove BE before setBlock so internal patterns/covers do not spill
+        BlockEvent.BreakEvent breakEvent = new BlockEvent.BreakEvent(serverLevel, pos, state, player);
+        if (MinecraftForge.EVENT_BUS.post(breakEvent)) {
+            player.displayClientMessage(Component.translatable("message.gtlcore.pattern_tape.no_permission"), true);
+            return InteractionResult.FAIL;
+        }
+
+        // Unload grid node/cover ticks and remove BE before setBlock so internal patterns/covers do not spill
         machine.onUnload();
         serverLevel.removeBlockEntity(pos);
-        serverLevel.setBlock(pos, Blocks.AIR.defaultBlockState(), Block.UPDATE_ALL);
+        boolean removed = serverLevel.setBlock(pos, Blocks.AIR.defaultBlockState(), Block.UPDATE_ALL);
+        if (!removed || !serverLevel.getBlockState(pos).isAir()) {
+            serverLevel.setBlock(pos, state, Block.UPDATE_ALL);
+            CompoundTag rollbackTag = fullTag.copy();
+            rollbackTag.putInt("x", pos.getX());
+            rollbackTag.putInt("y", pos.getY());
+            rollbackTag.putInt("z", pos.getZ());
+            BlockEntity restoredBe = BlockEntity.loadStatic(pos, state, rollbackTag);
+            if (restoredBe != null) {
+                serverLevel.setBlockEntity(restoredBe);
+            }
+            if (wirelessFreq != null) {
+                PatternBufferPackUtil.restoreWirelessFrequency(serverLevel, pos, wirelessFreq);
+            }
+            player.displayClientMessage(Component.translatable("message.gtlcore.pattern_tape.no_permission"), true);
+            return InteractionResult.FAIL;
+        }
+
+        proxyReleaser.run();
 
         if (!controllers.isEmpty()) {
             MultiblockWorldSavedData mwsd = MultiblockWorldSavedData.getOrCreate(serverLevel);
@@ -146,6 +160,9 @@ public class PatternTapeItem extends Item {
             }
         }
 
+        UUID packId = savedData.putPackedBuffer(blockId, snapshot, wirelessFreq, snapshotBytes);
+
+        // Client item NBT carries only the server reference UUID plus display-only tooltip hints
         ItemStack parcel = GTLItems.PACKED_PATTERN_BUFFER.asStack();
         CompoundTag itemTag = parcel.getOrCreateTag();
         itemTag.putUUID("PackId", packId);
@@ -155,7 +172,7 @@ public class PatternTapeItem extends Item {
             itemTag.putString("CustomName", customName);
         }
         if (wirelessFreq != null) {
-            itemTag.putUUID("WirelessFreq", wirelessFreq);
+            itemTag.putBoolean("HasWireless", true);
         }
 
         if (!player.getInventory().add(parcel)) {

@@ -3,6 +3,7 @@ package org.gtlcore.gtlcore.common.item.manipulator;
 import org.gtlcore.gtlcore.GTLCore;
 import org.gtlcore.gtlcore.common.data.GTLMachines;
 import org.gtlcore.gtlcore.common.item.ConfigurationCopyBehavior;
+import org.gtlcore.gtlcore.common.item.patternpacker.PatternBufferPackUtil;
 import org.gtlcore.gtlcore.common.machine.multiblock.part.ae.MEPatternBufferPartMachine;
 import org.gtlcore.gtlcore.common.machine.multiblock.part.ae.MEPatternBufferPartMachineBase;
 import org.gtlcore.gtlcore.common.machine.multiblock.part.ae.MEPatternBufferProxyPartMachine;
@@ -82,6 +83,22 @@ public record ManipulatorSnapshot(BlockState state, ItemStack item, CompoundTag 
             ManipulatorResources.add(cost, AEFluidKey.of(state.getFluidState().getType()), net.minecraftforge.fluids.FluidType.BUCKET_VOLUME);
         }
         return new ManipulatorSnapshot(state, item, new CompoundTag(), cost);
+    }
+
+    public static ManipulatorSnapshot capturePatternBuffer(ServerLevel level, BlockPos pos, ServerPlayer player) {
+        BlockEntity be = level.getBlockEntity(pos);
+        ManipulatorSettings settings = new ManipulatorSettings();
+        if (be instanceof MetaMachineBlockEntity holder && holder.getMetaMachine() instanceof MEPatternBufferPartMachine) {
+            settings.mode = ManipulatorSettings.Mode.BUILD;
+            return capture(level, pos, player, settings);
+        }
+        settings.mode = ManipulatorSettings.Mode.MOVE;
+        ManipulatorSnapshot result = capture(level, pos, player, settings);
+        result.data.remove("BufferProxies");
+        if (result.data.contains("Persistent", Tag.TAG_COMPOUND)) {
+            PatternBufferPackUtil.stripTopLevelStaleKeys(result.data.getCompound("Persistent"));
+        }
+        return result;
     }
 
     public static ManipulatorSnapshot capture(ServerLevel level, BlockPos pos, ServerPlayer player, ManipulatorSettings settings) {

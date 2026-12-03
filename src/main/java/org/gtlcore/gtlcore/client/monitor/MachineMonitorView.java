@@ -32,21 +32,21 @@ import java.text.*;
 import java.util.*;
 
 /** The sole layout used by the physical screen and its inspection UI. Coordinates follow the reference image. */
-final class MachineMonitorView {
+public final class MachineMonitorView {
 
     private static final float BODY_HEIGHT = 200;
     static final int ROW_HEIGHT = 10;
     // Two information lines and the existing gutter above the reference layout.
     static final int HEADER_HEIGHT = ROW_HEIGHT * 3;
     static final int ROWS_TOP = HEADER_HEIGHT + 98;
-    static final float WIDTH = 300, HEIGHT = BODY_HEIGHT + HEADER_HEIGHT;
+    public static final float WIDTH = 300, HEIGHT = BODY_HEIGHT + HEADER_HEIGHT;
     static final int BORDER = 0x2D3035;
     private static final int BASE = 0x0B0C0E, PANEL = 0x17191C, GREEN = 0x5FD07E, TEXT = 0xE0E2E6, MUTED = 0x90969F;
     private static final DecimalFormat DECIMAL = new DecimalFormat("#,##0.##", DecimalFormatSymbols.getInstance(Locale.US));
     // One layout pixel at the required physical screen size.
     static final float LAYER_DEPTH = Math.min(MachineMonitorRuntime.SCREEN_WIDTH / WIDTH, MachineMonitorRuntime.SCREEN_HEIGHT / BODY_HEIGHT);
 
-    enum Layer {
+    public enum Layer {
 
         MARGIN,
         FRAME,
@@ -56,7 +56,7 @@ final class MachineMonitorView {
         PROGRESS_FILL,
         CONTENT;
 
-        float depth() {
+        public float depth() {
             return (ordinal() + 1) * LAYER_DEPTH;
         }
     }
@@ -178,19 +178,19 @@ final class MachineMonitorView {
         canvas.text(Component.translatable("monitor.gtlcore.machine.label." + key), x, y, GREEN, 80);
     }
 
-    static List<Row> rows(ListTag data) {
+    public static List<Row> rows(ListTag data) {
         List<Row> result = new ArrayList<>();
         for (Tag tag : data) result.add(new Row((CompoundTag) tag));
         return result;
     }
 
-    static final class Row {
+    public static final class Row {
 
-        final List<ItemStack> items = new ArrayList<>();
-        final List<FluidStack> fluids = new ArrayList<>();
-        final long amount, maxAmount;
-        final boolean nonConsumed, tick;
-        final int chance, maxChance;
+        public final List<ItemStack> items = new ArrayList<>();
+        public final List<FluidStack> fluids = new ArrayList<>();
+        public final long amount, maxAmount;
+        public final boolean nonConsumed, tick;
+        public final int chance, maxChance;
 
         private Row(CompoundTag tag) {
             for (Tag item : tag.getList("Items", Tag.TAG_COMPOUND)) items.add(ItemStack.of((CompoundTag) item));
@@ -213,17 +213,17 @@ final class MachineMonitorView {
         }
 
         FluidStack fluid() {
-            return fluids.get(Math.floorMod(alternative(), fluids.size()));
+            return fluids.isEmpty() ? FluidStack.empty() : fluids.get(Math.floorMod(alternative(), fluids.size()));
         }
 
-        Component name() {
+        public Component name() {
             Component name = items.isEmpty() ? fluid().getDisplayName() : item().getHoverName();
             int alternatives = items.size() + fluids.size();
             if (alternatives > 1) name = Component.translatable("monitor.gtlcore.machine.alternatives", name);
             return chance > 0 && chance < maxChance ? Component.translatable("monitor.gtlcore.machine.chanced", name) : name;
         }
 
-        String amount(boolean compact) {
+        public String amount(boolean compact) {
             String value = amount(amount, compact);
             if (maxAmount > amount) value += "–" + amount(maxAmount, compact);
             return value + (tick ? "/t" : "");
@@ -234,7 +234,7 @@ final class MachineMonitorView {
             return decimal(value) + (fluids.isEmpty() ? "" : " mB");
         }
 
-        String rate(CompoundTag state, boolean compact) {
+        public String rate(CompoundTag state, boolean compact) {
             int duration = state.getInt("MaxProgress");
             if (nonConsumed || (!tick && (state.getBoolean("Computation") || duration <= 0)) || (chance > 0 && chance < maxChance)) return "—";
             String value = rate(amount, duration, compact);
@@ -249,7 +249,7 @@ final class MachineMonitorView {
         }
     }
 
-    interface Canvas {
+    public interface Canvas {
 
         void rect(float x, float y, float width, float height, int color, Layer layer);
 
@@ -285,11 +285,11 @@ final class MachineMonitorView {
         }
     }
 
-    static final class GuiCanvas implements Canvas {
+    public static final class GuiCanvas implements Canvas {
 
         private final GuiGraphics graphics;
 
-        GuiCanvas(GuiGraphics graphics) {
+        public GuiCanvas(GuiGraphics graphics) {
             this.graphics = graphics;
         }
 
@@ -323,12 +323,12 @@ final class MachineMonitorView {
         }
     }
 
-    static final class WorldCanvas implements Canvas {
+    public static final class WorldCanvas implements Canvas {
 
         private final PoseStack pose;
         private final MultiBufferSource buffers;
 
-        WorldCanvas(PoseStack pose, MultiBufferSource buffers) {
+        public WorldCanvas(PoseStack pose, MultiBufferSource buffers) {
             this.pose = pose;
             this.buffers = buffers;
         }

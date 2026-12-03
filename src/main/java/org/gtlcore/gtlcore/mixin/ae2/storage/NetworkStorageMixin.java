@@ -64,7 +64,7 @@ public abstract class NetworkStorageMixin implements ThroughputStorageView, Manu
     }
 
     @WrapMethod(method = "getAvailableStacks", remap = false)
-    private void gtlcore$shadowAvailableStacks(KeyCounter out, Operation<Void> original) {
+    private void gtlcore$wrapAvailableStacks(KeyCounter out, Operation<Void> original) {
         StorageGraphMode mode = StorageGraphManager.mode();
         if (mode == StorageGraphMode.ON) {
             if (StorageGraphManager.fillUniqueIfExact((MEStorage) (Object) this, out)) {

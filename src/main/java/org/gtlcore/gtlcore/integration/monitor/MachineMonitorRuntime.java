@@ -4,6 +4,7 @@ import org.gtlcore.gtlcore.config.ConfigHolder;
 
 import net.minecraft.core.*;
 import net.minecraft.nbt.CompoundTag;
+import net.minecraft.resources.ResourceLocation;
 import net.minecraft.server.level.*;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraftforge.common.MinecraftForge;
@@ -25,6 +26,7 @@ public final class MachineMonitorRuntime {
     private final Map<Long, Set<BlockPos>> chunkScreens = new HashMap<>();
     private final Map<Long, Set<BlockPos>> waitingChunks = new HashMap<>();
     private final Map<UUID, Set<Long>> watched = new HashMap<>();
+    private final Map<BlockPos, BlockPos> targets = new HashMap<>();
     private Build build;
 
     private MachineMonitorRuntime(ServerLevel level) {
@@ -33,6 +35,48 @@ public final class MachineMonitorRuntime {
 
     public static MachineMonitorRuntime get(ServerLevel level) {
         return LEVELS.computeIfAbsent(level, MachineMonitorRuntime::new);
+    }
+
+    /** True while any formed screen can receive monitor contents; callers skip building them otherwise. */
+    public static boolean anyActive() {
+        for (MachineMonitorRuntime runtime : LEVELS.values()) {
+            if (!runtime.displays.isEmpty()) return true;
+        }
+        return false;
+    }
+
+    /**
+     * True while a formed screen is bound to the machine at {@code pos}; callers skip per-machine capture otherwise.
+     */
+    public static boolean isTargeted(ServerLevel level, BlockPos pos) {
+        MachineMonitorRuntime runtime = LEVELS.get(level);
+        if (runtime == null || pos == null) return false;
+        for (BlockPos target : runtime.targets.values()) {
+            if (target.equals(pos)) return true;
+        }
+        return false;
+    }
+
+    public void syncTarget(MachineMonitorBlockEntity panel) {
+        BlockPos master = panel.master();
+        if (master != null) putTarget(master, parseTarget(panel.target()));
+    }
+
+    private void syncTarget(BlockPos master) {
+        var panel = panel(master);
+        putTarget(master, panel == null ? null : parseTarget(panel.target()));
+    }
+
+    private void putTarget(BlockPos master, BlockPos target) {
+        if (target == null) targets.remove(master);
+        else targets.put(master, target);
+    }
+
+    private BlockPos parseTarget(CompoundTag binding) {
+        if (binding == null || binding.isEmpty() || !binding.hasUUID("Identity")) return null;
+        var dimension = ResourceLocation.tryParse(binding.getString("Dimension"));
+        if (dimension == null || !dimension.equals(level.dimension().location())) return null;
+        return BlockPos.of(binding.getLong("Position"));
     }
 
     public static void register() {
@@ -123,8 +167,18 @@ public final class MachineMonitorRuntime {
         }
     }
 
+    public void concurrentPage(ServerPlayer player, BlockPos master, int page) {
+        if (player.serverLevel() != level || player.distanceToSqr(master.getCenter()) > 64.0 * 64.0) return;
+        var display = displays.get(master);
+        if (display == null) return;
+        display.concurrentPage = Math.max(0, page);
+        display.forceFull = true;
+        display.update();
+    }
+
     private void remove(BlockPos master) {
         Display previous = displays.remove(master);
+        targets.remove(master);
         if (previous == null) return;
         for (long chunk : previous.chunks) {
             var entries = chunkScreens.get(chunk);
@@ -255,6 +309,7 @@ public final class MachineMonitorRuntime {
                     BlockPos origin = seed.relative(right, minX - x(seed)).atY(minY);
                     var display = new Display(master, origin, facing, width, height);
                     displays.put(master, display);
+                    syncTarget(master);
                     for (long chunk : display.chunks) chunkScreens.computeIfAbsent(chunk, key -> new HashSet<>()).add(master);
                     display.update();
                 }
@@ -305,6 +360,7 @@ public final class MachineMonitorRuntime {
         private final MachineMonitorData sampler = new MachineMonitorData();
         private CompoundTag state = new CompoundTag();
         private int page;
+        private int concurrentPage;
         private boolean forceFull = true;
         private long sampledAt;
 
@@ -332,10 +388,16 @@ public final class MachineMonitorRuntime {
             var controller = panel(master);
             if (controller == null) return;
             int oldVersion = state.getInt("ContentVersion");
-            CompoundTag next = sampler.sample(level, controller.target());
+            CompoundTag binding = controller.target();
+            if (concurrentPage > 0 && !binding.isEmpty()) {
+                binding = binding.copy();
+                binding.putInt("ConcurrentPage", concurrentPage);
+            }
+            CompoundTag next = sampler.sample(level, binding);
             sampledAt = level.getGameTime();
             if (oldVersion != next.getInt("ContentVersion")) page = 0;
             next.putInt("Page", page);
+            next.putInt("ConcurrentPage", concurrentPage);
             boolean changed = !next.equals(state);
             state = next;
             if (forceFull || changed) broadcast(forceFull || oldVersion != state.getInt("ContentVersion"));

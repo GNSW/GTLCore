@@ -52,7 +52,7 @@ public final class MachineMonitorClient {
         if (open) minecraft.setScreen(new MachineMonitorScreen(master, BlockPos.of(message.getLong("Clicked"))));
     }
 
-    static Display display(BlockPos master) {
+    public static Display display(BlockPos master) {
         return DISPLAYS.get(master);
     }
 
@@ -90,16 +90,16 @@ public final class MachineMonitorClient {
         DISPLAYS.clear();
     }
 
-    static final class Display {
+    public static final class Display {
 
-        final BlockPos origin;
-        final Direction facing;
-        final int width;
-        final int height;
-        final AABB bounds;
-        final List<MachineMonitorView.Row> inputs;
-        final List<MachineMonitorView.Row> outputs;
-        CompoundTag state;
+        public final BlockPos origin;
+        public final Direction facing;
+        public final int width;
+        public final int height;
+        public final AABB bounds;
+        public final List<MachineMonitorView.Row> inputs;
+        public final List<MachineMonitorView.Row> outputs;
+        public CompoundTag state;
         private double previousProgress;
         private long receivedAt;
         private long interpolationMillis;

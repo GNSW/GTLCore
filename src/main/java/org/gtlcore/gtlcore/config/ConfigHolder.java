@@ -431,7 +431,7 @@ public class ConfigHolder {
         @Configurable
         @Configurable.Range(min = 1, max = 20)
         @Configurable.Comment("config.gtlcore.option.machineMonitorUpdatesPerSecond.comment")
-        public int machineMonitorUpdatesPerSecond = 10;
+        public int machineMonitorUpdatesPerSecond = 5;
 
         @Configurable
         @Configurable.Comment("config.gtlcore.option.multiblockRetryBackoff.comment")

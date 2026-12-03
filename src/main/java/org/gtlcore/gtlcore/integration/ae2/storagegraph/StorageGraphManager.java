@@ -11,6 +11,8 @@ import appeng.api.stacks.AEKey;
 import appeng.api.stacks.KeyCounter;
 import appeng.api.storage.MEStorage;
 import appeng.me.storage.DriveWatcher;
+import it.unimi.dsi.fastutil.objects.Reference2LongOpenHashMap;
+import it.unimi.dsi.fastutil.objects.Reference2ObjectOpenHashMap;
 
 import java.math.BigInteger;
 import java.util.ArrayDeque;
@@ -170,35 +172,67 @@ public final class StorageGraphManager {
             if (source.physical() == null) {
                 continue;
             }
-            Map<AEKey, Long> amounts = slotted.get(source.id());
-            if (amounts == null) {
-                amounts = gtlcore$viewAmounts(source);
-            }
-            for (var entry : amounts.entrySet()) {
-                out.add(entry.getKey(), entry.getValue());
+            Map<AEKey, Long> slottedAmounts = slotted.get(source.id());
+            if (slottedAmounts == null) {
+                for (var entry : gtlcore$viewAmounts(source).reference2LongEntrySet()) {
+                    out.add(entry.getKey(), entry.getLongValue());
+                }
+            } else {
+                for (var entry : slottedAmounts.entrySet()) {
+                    out.add(entry.getKey(), entry.getValue());
+                }
             }
         }
     }
 
-    private static Map<AEKey, Long> gtlcore$viewAmounts(Source source) {
-        Map<AEKey, Long> best = new java.util.HashMap<>();
-        IdentityHashMap<MEStorage, KeyCounter> cache = new IdentityHashMap<>();
+    private static Reference2LongOpenHashMap<AEKey> gtlcore$viewAmounts(Source source) {
+        return gtlcore$viewAmounts(source, null);
+    }
+
+    private static Reference2LongOpenHashMap<AEKey> gtlcore$viewAmounts(Source source, java.util.Set<AEKey> wanted) {
+        Reference2LongOpenHashMap<AEKey> best = new Reference2LongOpenHashMap<>();
+        Reference2ObjectOpenHashMap<MEStorage, KeyCounter> cache = new Reference2ObjectOpenHashMap<>();
         for (SourceRoute route : source.routes()) {
             MEStorage leaf = route.leafView() != null ? route.leafView() : source.physical();
             if (leaf == null) {
                 continue;
             }
-            KeyCounter viewKeys = cache.computeIfAbsent(leaf, storage -> {
-                KeyCounter counter = new KeyCounter();
-                storage.getAvailableStacks(counter);
-                return counter;
-            });
+            if (wanted != null && leaf instanceof StorageKeyAmount amounts) {
+                boolean exact = true;
+                for (AEKey key : wanted) {
+                    long amount = amounts.gtlcore$amountOf(key);
+                    if (amount < 0L) {
+                        exact = false;
+                        break;
+                    }
+                    if (amount == 0L || !isVisibleOnRoute(route, key)) {
+                        continue;
+                    }
+                    long value = source.kind() == SourceKind.INFINITE ? Integer.MAX_VALUE : amount;
+                    long current = best.getLong(key);
+                    if (value > current || !best.containsKey(key)) {
+                        best.put(key, value);
+                    }
+                }
+                if (exact) {
+                    continue;
+                }
+            }
+            KeyCounter viewKeys = cache.get(leaf);
+            if (viewKeys == null) {
+                viewKeys = new KeyCounter();
+                leaf.getAvailableStacks(viewKeys);
+                cache.put(leaf, viewKeys);
+            }
             for (var entry : viewKeys) {
                 if (!isVisibleOnRoute(route, entry.getKey())) {
                     continue;
                 }
                 long value = source.kind() == SourceKind.INFINITE ? Integer.MAX_VALUE : entry.getLongValue();
-                best.merge(entry.getKey(), value, Math::max);
+                long current = best.getLong(entry.getKey());
+                if (value > current || !best.containsKey(entry.getKey())) {
+                    best.put(entry.getKey(), value);
+                }
             }
         }
         return best;
@@ -214,6 +248,10 @@ public final class StorageGraphManager {
     }
 
     public static boolean fillUniqueIfExact(MEStorage root, KeyCounter out) {
+        return fillUniqueIfExact(root, out, null);
+    }
+
+    public static boolean fillUniqueIfExact(MEStorage root, KeyCounter out, java.util.Set<AEKey> wanted) {
         if (root == null || out == null || mode() != StorageGraphMode.ON) {
             return false;
         }
@@ -237,20 +275,14 @@ public final class StorageGraphManager {
                 continue;
             }
             Map<AEKey, Long> slottedAmounts = slotted.get(source.id());
-            boolean slotAware = slottedAmounts != null;
-            PreciseStorageAmount precise = slotAware ? null : preciseOf(source);
-            for (var entry : (slotAware ? slottedAmounts : gtlcore$viewAmounts(source)).entrySet()) {
-                if (precise != null && entry.getValue() == Long.MAX_VALUE && TerminalDisplayRead.tracks(out)) {
-                    BigInteger exact = precise.getExactStoredAmount(entry.getKey());
-                    if (exact.signum() > 0) {
-                        TerminalDisplayRead.addExact(out, entry.getKey(), exact);
-                        continue;
-                    }
+            PreciseStorageAmount precise = slottedAmounts != null ? null : preciseOf(source);
+            if (slottedAmounts == null) {
+                for (var entry : gtlcore$viewAmounts(source, wanted).reference2LongEntrySet()) {
+                    accumulateAmount(source, precise, unique, opaque, out, wanted, entry.getKey(), entry.getLongValue());
                 }
-                if (source.kind() == SourceKind.INFINITE || source.kind() == SourceKind.FINITE) {
-                    unique.add(entry.getKey(), entry.getValue());
-                } else if (source.kind() != SourceKind.VIRTUAL) {
-                    opaque.add(entry.getKey(), entry.getValue());
+            } else {
+                for (var entry : slottedAmounts.entrySet()) {
+                    accumulateAmount(source, precise, unique, opaque, out, wanted, entry.getKey(), entry.getValue());
                 }
             }
         }
@@ -260,6 +292,26 @@ public final class StorageGraphManager {
         }
         out.addAll(unique);
         return true;
+    }
+
+    private static void accumulateAmount(Source source, PreciseStorageAmount precise, KeyCounter unique,
+                                         KeyCounter opaque, KeyCounter out, java.util.Set<AEKey> wanted,
+                                         AEKey key, long value) {
+        if (wanted != null && !wanted.contains(key)) {
+            return;
+        }
+        if (precise != null && value == Long.MAX_VALUE && TerminalDisplayRead.tracks(out)) {
+            BigInteger exact = precise.getExactStoredAmount(key);
+            if (exact.signum() > 0) {
+                TerminalDisplayRead.addExact(out, key, exact);
+                return;
+            }
+        }
+        if (source.kind() == SourceKind.INFINITE || source.kind() == SourceKind.FINITE) {
+            unique.add(key, value);
+        } else if (source.kind() != SourceKind.VIRTUAL) {
+            opaque.add(key, value);
+        }
     }
 
     private static PreciseStorageAmount preciseOf(Source source) {

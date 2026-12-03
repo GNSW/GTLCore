@@ -43,7 +43,9 @@ public final class MachineMonitorBlockEntity extends BlockEntity {
     public void bind(CompoundTag binding) {
         target = binding.copy();
         setChanged();
-        MachineMonitorRuntime.get((ServerLevel) level).refresh(worldPosition);
+        var runtime = MachineMonitorRuntime.get((ServerLevel) level);
+        runtime.syncTarget(this);
+        runtime.refresh(worldPosition);
     }
 
     @Override

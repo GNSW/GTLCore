@@ -4,6 +4,9 @@ import org.gtlcore.gtlcore.api.recipe.ingredient.LongIngredient;
 import org.gtlcore.gtlcore.utils.NumberUtils;
 
 import com.gregtechceu.gtceu.api.capability.recipe.*;
+import com.gregtechceu.gtceu.api.machine.feature.multiblock.IMultiController;
+import com.gregtechceu.gtceu.api.machine.feature.multiblock.IMultiPart;
+import com.gregtechceu.gtceu.api.machine.trait.IRecipeHandlerTrait;
 import com.gregtechceu.gtceu.api.recipe.GTRecipe;
 import com.gregtechceu.gtceu.api.recipe.content.Content;
 import com.gregtechceu.gtceu.api.recipe.ingredient.*;
@@ -11,6 +14,9 @@ import com.gregtechceu.gtceu.api.recipe.ingredient.*;
 import net.minecraft.nbt.*;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.crafting.Ingredient;
+import net.minecraftforge.fluids.FluidStack;
+
+import it.unimi.dsi.fastutil.objects.Object2ObjectLinkedOpenHashMap;
 
 import java.util.*;
 
@@ -24,6 +30,15 @@ public final class MachineMonitorEntries {
     public static ListTag inputs(GTRecipe recipe) {
         if (recipe.data.contains(BATCH_INPUTS)) return recipe.data.getList(BATCH_INPUTS, Tag.TAG_COMPOUND).copy();
         return entries(recipe.inputs, recipe.tickInputs);
+    }
+
+    public static void appendInputs(ListTag rows, GTRecipe recipe) {
+        if (recipe.data.contains(BATCH_INPUTS)) {
+            rows.addAll(recipe.data.getList(BATCH_INPUTS, Tag.TAG_COMPOUND));
+            return;
+        }
+        append(rows, recipe.inputs, false);
+        append(rows, recipe.tickInputs, true);
     }
 
     public static ListTag outputs(GTRecipe recipe) {
@@ -87,14 +102,19 @@ public final class MachineMonitorEntries {
     }
 
     public static ListTag merge(ListTag rows) {
-        Map<CompoundTag, CompoundTag> grouped = new LinkedHashMap<>();
+        Map<CompoundTag, CompoundTag> grouped = new Object2ObjectLinkedOpenHashMap<>();
         for (Tag tag : rows) {
             var row = (CompoundTag) tag;
-            var key = row.copy();
-            key.remove("Amount");
-            key.remove("MaxAmount");
+            var key = new CompoundTag();
+            key.putBoolean("Tick", row.getBoolean("Tick"));
+            key.putBoolean("NonConsumed", row.getBoolean("NonConsumed"));
+            key.putInt("Chance", row.getInt("Chance"));
+            key.putInt("MaxChance", row.getInt("MaxChance"));
+            key.putInt("TierChanceBoost", row.getInt("TierChanceBoost"));
+            if (row.contains("Items")) key.put("Items", row.get("Items"));
+            if (row.contains("Fluids")) key.put("Fluids", row.get("Fluids"));
             var previous = grouped.get(key);
-            if (previous == null) grouped.put(key, row.copy());
+            if (previous == null) grouped.put(key, row);
             else if (row.getBoolean("NonConsumed")) {
                 // Shared catalysts are required, not consumed once per subrecipe.
                 previous.putLong("Amount", Math.max(previous.getLong("Amount"), row.getLong("Amount")));
@@ -106,6 +126,89 @@ public final class MachineMonitorEntries {
         ListTag result = new ListTag();
         result.addAll(grouped.values());
         return result;
+    }
+
+    /** The controller's input handlers, so several recipes can share one traversal. */
+    public static List<IRecipeHandler<?>> inputHandlers(IMultiController controller) {
+        List<IRecipeHandler<?>> handlers = new ArrayList<>();
+        for (IMultiPart part : controller.getParts()) {
+            for (IRecipeHandlerTrait<?> trait : part.getRecipeHandlers()) {
+                if (trait.getHandlerIO() == IO.IN) handlers.add(trait);
+            }
+        }
+        return handlers;
+    }
+
+    public static void applyActualItems(IMultiController controller, ListTag inputs) {
+        applyActualItems(inputHandlers(controller), inputs);
+    }
+
+    /**
+     * Narrows every row's alternatives to the stacks the controller actually holds. Without this a
+     * multi-choice ingredient keeps all of its variants and the monitor cycles between their icons.
+     */
+    public static void applyActualItems(List<IRecipeHandler<?>> handlers, ListTag inputs) {
+        List<ItemStack> heldItems = null;
+        List<FluidStack> heldFluids = null;
+        for (Tag rowTag : inputs) {
+            if (!(rowTag instanceof CompoundTag row)) continue;
+            ListTag items = row.getList("Items", Tag.TAG_COMPOUND);
+            if (items.size() > 1) {
+                if (heldItems == null) heldItems = collectItems(handlers);
+                ListTag matched = new ListTag();
+                for (Tag alt : items) {
+                    ItemStack stack = ItemStack.of((CompoundTag) alt);
+                    if (!stack.isEmpty() && holdsItem(heldItems, stack)) matched.add(alt.copy());
+                }
+                if (!matched.isEmpty()) row.put("Items", matched);
+            }
+            ListTag fluids = row.getList("Fluids", Tag.TAG_COMPOUND);
+            if (fluids.size() > 1) {
+                if (heldFluids == null) heldFluids = collectFluids(handlers);
+                ListTag matched = new ListTag();
+                for (Tag alt : fluids) {
+                    FluidStack stack = FluidStack.loadFluidStackFromNBT((CompoundTag) alt);
+                    if (!stack.isEmpty() && holdsFluid(heldFluids, stack)) matched.add(alt.copy());
+                }
+                if (!matched.isEmpty()) row.put("Fluids", matched);
+            }
+        }
+    }
+
+    private static List<ItemStack> collectItems(List<IRecipeHandler<?>> handlers) {
+        List<ItemStack> held = new ArrayList<>();
+        for (IRecipeHandler<?> handler : handlers) {
+            if (handler.getCapability() != ItemRecipeCapability.CAP) continue;
+            for (Object content : handler.getContents()) {
+                if (content instanceof ItemStack stack && !stack.isEmpty()) held.add(stack);
+            }
+        }
+        return held;
+    }
+
+    private static List<FluidStack> collectFluids(List<IRecipeHandler<?>> handlers) {
+        List<FluidStack> held = new ArrayList<>();
+        for (IRecipeHandler<?> handler : handlers) {
+            if (handler.getCapability() != FluidRecipeCapability.CAP) continue;
+            for (Object content : handler.getContents()) {
+                if (content instanceof FluidStack stack && !stack.isEmpty()) held.add(stack);
+            }
+        }
+        return held;
+    }
+
+    private static boolean holdsItem(List<ItemStack> held, ItemStack stack) {
+        for (ItemStack present : held) {
+            if (ItemStack.isSameItemSameTags(present, stack)) return true;
+        }
+        return false;
+    }
+
+    private static boolean holdsFluid(List<FluidStack> held, FluidStack stack) {
+        for (FluidStack present : held) {
+            if (present.isFluidEqual(stack)) return true;
+        }
+        return false;
     }
 
     /** Keeps Jade's long-count wire format; the monitor retains the richer rows as well. */

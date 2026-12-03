@@ -29,6 +29,7 @@ public final class MachineMonitorPackets {
     public static void register() {
         CHANNEL.registerMessage(0, Snapshot.class, Snapshot::write, Snapshot::read, Snapshot::handle, Optional.of(NetworkDirection.PLAY_TO_CLIENT));
         CHANNEL.registerMessage(1, Action.class, Action::write, Action::read, Action::handle, Optional.of(NetworkDirection.PLAY_TO_SERVER));
+        CHANNEL.registerMessage(2, ConcurrentPage.class, ConcurrentPage::write, ConcurrentPage::read, ConcurrentPage::handle, Optional.of(NetworkDirection.PLAY_TO_SERVER));
     }
 
     public static void send(ServerPlayer player, ResourceLocation dimension, CompoundTag data, boolean open) {
@@ -37,6 +38,10 @@ public final class MachineMonitorPackets {
 
     public static void action(BlockPos clicked, int page, boolean unlink) {
         CHANNEL.sendToServer(new Action(clicked, page, unlink));
+    }
+
+    public static void concurrentPage(BlockPos master, int page) {
+        CHANNEL.sendToServer(new ConcurrentPage(master, page));
     }
 
     private record Snapshot(ResourceLocation dimension, CompoundTag data, boolean open) {
@@ -54,6 +59,27 @@ public final class MachineMonitorPackets {
         private void handle(Supplier<NetworkEvent.Context> supplier) {
             var context = supplier.get();
             context.enqueueWork(() -> DistExecutor.unsafeRunWhenOn(Dist.CLIENT, () -> () -> MachineMonitorClient.receive(dimension, data, open)));
+            context.setPacketHandled(true);
+        }
+    }
+
+    private record ConcurrentPage(BlockPos master, int page) {
+
+        private void write(FriendlyByteBuf buffer) {
+            buffer.writeBlockPos(master);
+            buffer.writeVarInt(page);
+        }
+
+        private static ConcurrentPage read(FriendlyByteBuf buffer) {
+            return new ConcurrentPage(buffer.readBlockPos(), buffer.readVarInt());
+        }
+
+        private void handle(Supplier<NetworkEvent.Context> supplier) {
+            var context = supplier.get();
+            context.enqueueWork(() -> {
+                var player = context.getSender();
+                if (player != null) MachineMonitorRuntime.get(player.serverLevel()).concurrentPage(player, master, page);
+            });
             context.setPacketHandled(true);
         }
     }

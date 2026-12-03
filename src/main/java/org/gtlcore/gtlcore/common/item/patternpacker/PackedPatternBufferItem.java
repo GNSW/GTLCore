@@ -68,6 +68,7 @@ public class PackedPatternBufferItem extends Item {
 
         Block targetBlock = ForgeRegistries.BLOCKS.getValue(record.blockId());
         if (!PatternBufferPackUtil.isPackableBlock(targetBlock)) {
+            savedData.restorePackedBuffer(packId, record);
             player.displayClientMessage(Component.translatable("message.gtlcore.pattern_tape.missing_data"), true);
             return InteractionResult.FAIL;
         }

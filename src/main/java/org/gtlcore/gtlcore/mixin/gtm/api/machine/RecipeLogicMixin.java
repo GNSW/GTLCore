@@ -7,6 +7,7 @@ import org.gtlcore.gtlcore.api.machine.trait.IRecipeStatus;
 import org.gtlcore.gtlcore.api.machine.trait.MEStock.IOptimizedMEList;
 import org.gtlcore.gtlcore.api.recipe.BatchProcessing;
 import org.gtlcore.gtlcore.api.recipe.IGTRecipe;
+import org.gtlcore.gtlcore.api.recipe.RecipeCandidates;
 import org.gtlcore.gtlcore.api.recipe.RecipeResult;
 
 import com.gregtechceu.gtceu.api.capability.recipe.FluidRecipeCapability;
@@ -360,8 +361,8 @@ public abstract class RecipeLogicMixin implements ILockRecipe, IRecipeStatus {
             }
 
             if (any) {
-                iterator.reset();
-                return Collections.singleton(recipe).iterator();
+                // 不再只返回第一条：后面的候选按需拉取，只有当前这条被判定不可用时才会继续查下一条。
+                return new RecipeCandidates(holder, this.machine.getRecipeType(), canHandle, this, recipe);
             } else {
                 for (var logic : this.machine.getRecipeType().getCustomRecipeLogicRunners()) {
                     recipe = logic.createCustomRecipe(holder);

@@ -136,7 +136,10 @@
     "ae2.integration.ItemIngredientConverterMixin",
     "ae2.integration.ReiEncodePatternTransferHandlerMixin",
     "extendedae.NumberInputFieldMixin",
-    "gtm.MultiblockInfoCategoryMixin"
+    "gtm.MultiblockInfoCategoryMixin",
+    "gtm.client.MaterialFrameModelMixin",
+    "gtm.client.SimpleCoverRendererMixin",
+    "glodium.HighlightRenderMixin"
   ],
   "mixins": [
     "gtm.api.machine.MetaMachineRenderDisabledMixin",
@@ -457,7 +460,9 @@
     "ae2.storage.DriveWatcherMixin",
     "ae2.storage.ForgeExternalStorageStrategyMixin",
     "ae2.service.TerminalCraftingProvidersMixin",
-    "travelanchors.EventListenerMixin"
+    "travelanchors.EventListenerMixin",
+    "gtm.api.transfer.InfiniteFluidTransferProxyMixin",
+    "gtm.api.gui.fancy.MEFilterSidebarMixin"
   ],
   "injectors": {
     "defaultRequire": 1,

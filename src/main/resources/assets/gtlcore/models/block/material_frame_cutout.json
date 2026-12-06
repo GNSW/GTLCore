@@ -1,0 +1,51 @@
+{
+  "parent": "minecraft:block/block",
+  "render_type": "minecraft:cutout",
+  "textures": {
+    "particle": "#all"
+  },
+  "elements": [
+    {
+      "from": [0, 0, 0],
+      "to": [16, 16, 16],
+      "faces": {
+        "down":  { "texture": "#all", "cullface": "down" },
+        "up":    { "texture": "#all", "cullface": "up" },
+        "north": { "texture": "#all", "cullface": "north" },
+        "south": { "texture": "#all", "cullface": "south" },
+        "west":  { "texture": "#all", "cullface": "west" },
+        "east":  { "texture": "#all", "cullface": "east" }
+      }
+    },
+    {
+      "from": [0, 0, 0],
+      "to": [16, 0.25, 16],
+      "faces": { "up": { "texture": "#all", "uv": [0, 16, 16, 0] } }
+    },
+    {
+      "from": [0, 15.75, 0],
+      "to": [16, 16, 16],
+      "faces": { "down": { "texture": "#all", "uv": [0, 16, 16, 0] } }
+    },
+    {
+      "from": [0, 0, 0],
+      "to": [16, 16, 0.25],
+      "faces": { "south": { "texture": "#all", "uv": [16, 0, 0, 16] } }
+    },
+    {
+      "from": [0, 0, 15.75],
+      "to": [16, 16, 16],
+      "faces": { "north": { "texture": "#all", "uv": [16, 0, 0, 16] } }
+    },
+    {
+      "from": [0, 0, 0],
+      "to": [0.25, 16, 16],
+      "faces": { "east": { "texture": "#all", "uv": [16, 0, 0, 16] } }
+    },
+    {
+      "from": [15.75, 0, 0],
+      "to": [16, 16, 16],
+      "faces": { "west": { "texture": "#all", "uv": [16, 0, 0, 16] } }
+    }
+  ]
+}

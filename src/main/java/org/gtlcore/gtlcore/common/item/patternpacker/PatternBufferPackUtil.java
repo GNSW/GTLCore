@@ -7,7 +7,6 @@ import org.gtlcore.gtlcore.common.machine.multiblock.part.ae.MEPatternBufferProx
 import org.gtlcore.gtlcore.integration.ae2.wireless.WirelessAeNetworkRuntime;
 import org.gtlcore.gtlcore.integration.ae2.wireless.WirelessAeSavedData;
 
-import com.gregtechceu.gtceu.api.block.IMachineBlock;
 import com.gregtechceu.gtceu.api.machine.MetaMachine;
 import com.gregtechceu.gtceu.integration.ae2.machine.MEPatternBufferPartMachine;
 import com.gregtechceu.gtceu.integration.ae2.machine.feature.IGridConnectedMachine;
@@ -15,12 +14,9 @@ import com.gregtechceu.gtceu.integration.ae2.machine.feature.IGridConnectedMachi
 import net.minecraft.core.BlockPos;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.nbt.Tag;
-import net.minecraft.resources.ResourceLocation;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
-import net.minecraft.world.level.block.Block;
-import net.minecraftforge.registries.ForgeRegistries;
 
 import appeng.api.inventories.InternalInventory;
 import appeng.api.networking.IManagedGridNode;
@@ -28,31 +24,11 @@ import appeng.helpers.patternprovider.PatternContainer;
 import org.jetbrains.annotations.Nullable;
 
 import java.util.List;
-import java.util.Set;
 import java.util.UUID;
 
 public final class PatternBufferPackUtil {
 
-    private static final Set<ResourceLocation> ALLOWED_BLOCK_IDS = Set.of(
-            new ResourceLocation("gtlcore", "me_mini_pattern_buffer"),
-            new ResourceLocation("gtlcore", "me_extend_pattern_buffer"),
-            new ResourceLocation("gtlcore", "me_recipe_pattern_buffer"),
-            new ResourceLocation("gtlcore", "me_stocking_pattern_buffer"),
-            new ResourceLocation("gtlcore", "me_final_pattern_buffer"),
-            new ResourceLocation("gtlcore", "me_craft_pattern_container"),
-            new ResourceLocation("gtlcore", "me_wildcard_pattern_buffer"),
-            new ResourceLocation("gtlcore", "me_stocking_wildcard_pattern_buffer"),
-            new ResourceLocation("gtceu", "me_pattern_buffer"));
-
     private PatternBufferPackUtil() {}
-
-    public static boolean isPackableBlock(@Nullable Block block) {
-        if (!(block instanceof IMachineBlock)) {
-            return false;
-        }
-        ResourceLocation id = ForgeRegistries.BLOCKS.getKey(block);
-        return id != null && ALLOWED_BLOCK_IDS.contains(id);
-    }
 
     public static boolean isPackableMachine(@Nullable MetaMachine machine) {
         return machine instanceof MEPatternBufferPartMachineBase || machine instanceof MEPatternBufferPartMachine || machine instanceof IMECraftPatternContainer;

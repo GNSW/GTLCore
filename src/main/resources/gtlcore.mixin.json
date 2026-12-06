@@ -138,8 +138,7 @@
     "extendedae.NumberInputFieldMixin",
     "gtm.MultiblockInfoCategoryMixin",
     "gtm.client.MaterialFrameModelMixin",
-    "gtm.client.SimpleCoverRendererMixin",
-    "glodium.HighlightRenderMixin"
+    "gtm.client.SimpleCoverRendererMixin"
   ],
   "mixins": [
     "gtm.api.machine.MetaMachineRenderDisabledMixin",

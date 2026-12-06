@@ -68,9 +68,8 @@ public class PatternTapeItem extends Item {
         Level level = context.getLevel();
         if (level.isClientSide) {
             BlockPos clientPos = context.getClickedPos();
-            BlockState clientState = level.getBlockState(clientPos);
             BlockEntity clientBe = level.getBlockEntity(clientPos);
-            if (PatternBufferPackUtil.isPackableBlock(clientState.getBlock()) && clientBe instanceof MetaMachineBlockEntity mmbe && PatternBufferPackUtil.isPackableMachine(mmbe.getMetaMachine())) {
+            if (clientBe instanceof MetaMachineBlockEntity mmbe && PatternBufferPackUtil.isPackableMachine(mmbe.getMetaMachine())) {
                 return InteractionResult.SUCCESS;
             }
             return InteractionResult.PASS;
@@ -84,7 +83,7 @@ public class PatternTapeItem extends Item {
         Block block = state.getBlock();
         ResourceLocation blockId = ForgeRegistries.BLOCKS.getKey(block);
         BlockEntity be = serverLevel.getBlockEntity(pos);
-        if (blockId == null || !PatternBufferPackUtil.isPackableBlock(block) || !(be instanceof MetaMachineBlockEntity mmbe) || !PatternBufferPackUtil.isPackableMachine(mmbe.getMetaMachine())) {
+        if (blockId == null || !(be instanceof MetaMachineBlockEntity mmbe) || !PatternBufferPackUtil.isPackableMachine(mmbe.getMetaMachine())) {
             player.displayClientMessage(Component.translatable("message.gtlcore.pattern_tape.not_pattern_buffer"),
                     true);
             return InteractionResult.FAIL;

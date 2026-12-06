@@ -132,7 +132,7 @@ public class PatternTestBehavior implements IItemUIFactory {
     }
 
     public void useAe2PatternGenerator(HeldItemUIFactory.HeldItemHolder playerInventoryHolder) {
-        if (playerInventoryHolder.getPlayer() instanceof ServerPlayer serverPlayer) {
+        if (playerInventoryHolder.getPlayer() instanceof ServerPlayer serverPlayer && serverPlayer.isCreative()) {
             /*
              * 获取样板 入口
              */
@@ -162,7 +162,7 @@ public class PatternTestBehavior implements IItemUIFactory {
     }
 
     public void useAnalysisRecipesBaby(HeldItemUIFactory.HeldItemHolder playerInventoryHolder) {
-        if (playerInventoryHolder.getPlayer() instanceof ServerPlayer) {
+        if (playerInventoryHolder.getPlayer() instanceof ServerPlayer serverPlayer && serverPlayer.isCreative()) {
             /*
              * 分析配方冲突 入口
              */

@@ -3,7 +3,6 @@ package org.gtlcore.gtlcore.api.recipe;
 import org.gtlcore.gtlcore.api.machine.trait.*;
 import org.gtlcore.gtlcore.api.recipe.chance.LongChanceLogic;
 import org.gtlcore.gtlcore.api.recipe.ingredient.LongIngredient;
-import org.gtlcore.gtlcore.common.machine.multiblock.part.assembly.FilteredAssemblyRouting;
 
 import com.gregtechceu.gtceu.api.capability.recipe.*;
 import com.gregtechceu.gtceu.api.recipe.GTRecipe;
@@ -42,20 +41,7 @@ public final class RecipeRunner {
             return RecipeResult.SUCCESS;
         }
 
-        return handleContents(io, recipe, holder, recipeContent, simulated, strategy) ? RecipeResult.SUCCESS : io == IO.IN ? RecipeResult.FAIL_INPUT : simulated ? generateOutputFailReason(recipeContent) : RecipeResult.fail(null);
-    }
-
-    /**
-     * 先让机器过滤 ME 库存输入总成决定的扣料路由处理输入，返回 null 时退回原有逻辑。
-     */
-    private static boolean handleContents(IO io, GTRecipe recipe, IRecipeCapabilityHolder holder,
-                                          Reference2ObjectOpenHashMap<RecipeCapability<?>, List<Object>> recipeContent,
-                                          boolean simulated, RecipeCacheStrategy strategy) {
-        Boolean filtered = FilteredAssemblyRouting.tryHandle(io, recipe, holder, recipeContent, simulated, strategy);
-        if (filtered != null) {
-            return filtered;
-        }
-        return handleContentsInternal(io, recipe, holder, recipeContent, simulated, strategy);
+        return handleContentsInternal(io, recipe, holder, recipeContent, simulated, strategy) ? RecipeResult.SUCCESS : io == IO.IN ? RecipeResult.FAIL_INPUT : simulated ? generateOutputFailReason(recipeContent) : RecipeResult.fail(null);
     }
 
     private static Reference2ObjectOpenHashMap<RecipeCapability<?>, List<Object>> fillContent(

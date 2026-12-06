@@ -1902,6 +1902,5 @@
   "gtceu.universal.tooltip.item_transfer_rate_stacks": "§b传输速率：§f%s组/s",
   "gtceu.universal.tooltip.item_transfer_rate": "§b传输速率：§f%s物品/s",
   "gtceu.universal.tooltip.fluid_transfer_rate": "§b传输速率：§f%s mB/t",
-  "gtceu.creative.chest.ipc": "每次输出物品量",
-  "block.gtceu.machine_filtered_me_input_assembly": "机器过滤 ME 库存输入总成"
+  "gtceu.creative.chest.ipc": "每次输出物品量"
 }

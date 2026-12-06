@@ -1901,6 +1901,5 @@
   "tagprefix.venus_stone": "Venus Stone %s Ore",
   "gtceu.universal.tooltip.item_transfer_rate_stacks": "§bTransfer Rate: §f%s stacks/s",
   "gtceu.universal.tooltip.item_transfer_rate": "§bTransfer Rate: §f%s items/s",
-  "gtceu.universal.tooltip.fluid_transfer_rate": "§bTransfer Rate: §f%s mB/t",
-  "block.gtceu.machine_filtered_me_input_assembly": "Machine-Filtered ME Stocking Input Assembly"
+  "gtceu.universal.tooltip.fluid_transfer_rate": "§bTransfer Rate: §f%s mB/t"
 }

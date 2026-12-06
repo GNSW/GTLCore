@@ -77,6 +77,10 @@ public class ForgeCommonEventListener {
     @SubscribeEvent(priority = EventPriority.HIGHEST)
     public static void onRightClickBlock(PlayerInteractEvent.RightClickBlock event) {
         if (GTLPlushies.isExtendedFishbig(event.getLevel().getBlockState(event.getPos()).getBlock())) {
+            // Only an empty hand toggles the bounce. With any item held the interaction must fall
+            // through to vanilla, otherwise blocks and new plushies cannot be placed on the doll
+            // (sneak-right-click included), mirroring PlushieBlock#use.
+            if (!event.getItemStack().isEmpty()) return;
             event.setCanceled(true);
             event.setCancellationResult(InteractionResult.sidedSuccess(event.getLevel().isClientSide));
             if (!event.getLevel().isClientSide && !event.getEntity().isSpectator() &&

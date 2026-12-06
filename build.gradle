@@ -33,6 +33,8 @@ loom {
     }
     forge {
         mixinConfigs = mixinConfigNames
+        // Built-in ME Placement Tool renderers use the same Access Transformer entries as AE2.
+        accessTransformer(file('src/main/resources/META-INF/accesstransformer.cfg'))
 
         dataGen {
             mod(mod_id)
@@ -52,6 +54,22 @@ repositories {
         dir 'libs'
     }
     mavenCentral()
+    maven {
+        name 'ModMaven'
+        url 'https://modmaven.dev'
+        content {
+            // Only the optional Mekanism integration is consumed from this repository.
+            includeGroup 'mekanism'
+        }
+    }
+    maven {
+        name 'Shedaniel'
+        url 'https://maven.shedaniel.me/'
+        content {
+            includeGroup 'me.shedaniel'
+            includeGroup 'me.shedaniel.cloth'
+        }
+    }
     maven {
         name 'FirstDarkDev'
         url "https://maven.firstdarkdev.xyz/snapshots/"
@@ -124,8 +142,14 @@ dependencies {
     // The preview header compatibility Mixin references JEI's existing screen bounds type.
     modCompileOnly("mezz.jei:jei-$project.minecraft_version-forge:$project.jei_version") { transitive = false }
     modCompileOnly("curse.maven:emi-580555:6420945") { transitive = false }
-    modCompileOnly("me.shedaniel:RoughlyEnoughItems-api:12.1.725") { transitive = false }
+    // REI's Forge artifact already ships the Mojmap-mapped API classes; the separate "api"
+    // artifact is intermediary-mapped and must not be placed on a Forge compile classpath.
+    modCompileOnly("me.shedaniel:RoughlyEnoughItems-forge:12.1.725") { transitive = false }
+    // Rectangle type used by the RoughlyEnoughItems API surface.
+    compileOnly("me.shedaniel.cloth:basic-math:0.6.1")
     modCompileOnly("top.theillusivec4.curios:curios-forge:5.14.1+1.20.1:api") { transitive = false }
+    // Optional Mekanism configuration-card support used by the built-in ME Placement Tool.
+    modCompileOnly("mekanism:Mekanism:$project.minecraft_version-$project.mekanism_version") { transitive = false }
 
     modImplementation("com.gregtechceu.gtceu:gtceu-$project.minecraft_version:$project.gtceu_version") { transitive = false }
     modImplementation("com.lowdragmc.ldlib:ldlib-forge-$project.minecraft_version:$project.ldlib_version") { transitive = false }
@@ -272,7 +296,8 @@ spotless {
     java {
         target 'src/main/java/**/*.java', 'src/test/java/**/*.java'
         // Portable CGSE sources retain the formatting of their source repository.
-        targetExclude 'src/main/java/org/cgse/**/*.java'
+        // Built-in ME Placement Tool sources are vendored verbatim and keep upstream formatting.
+        targetExclude 'src/main/java/org/cgse/**/*.java', 'src/main/java/com/moakiee/**/*.java'
 
         def orderFile = file("$rootDir/spotless/spotless.importorder")
         def formatFile = file("$rootDir/spotless/spotless.eclipseformat.xml")

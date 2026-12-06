@@ -185,8 +185,10 @@ tasks.register('verifyPackagedVre') {
                     def data = nested.readAllBytes()
                     def name = label + '!' + entry.name
                     checkBytes(name, data)
+                    // GTLCore's own AT file is expected (built-in ME Placement Tool); the nested
+                    // libraries must not reintroduce the removed lighting transformers.
                     if (entry.name == 'META-INF/accesstransformer.cfg'
-                            && (label == 'GTLCore' || label == 'VRE adapter' || label.contains('voxel-region-')))
+                            && (label == 'VRE adapter' || label.contains('voxel-region-')))
                         throw new GradleException("Unexpected removed lighting AT in ${name}")
                     if (entry.name.endsWith('.jar')) checkArchive(name, data)
                 }
@@ -194,7 +196,6 @@ tasks.register('verifyPackagedVre') {
         }
         fileTree(layout.buildDirectory.get().asFile).matching {
             include '**/ca/spottedleaf/**', '**/vre-starlight*', '**/META-INF/starlight/**'
-            include '**/META-INF/accesstransformer.cfg'
         }.files.each { stale ->
             throw new GradleException("Removed lighting build output remains: ${stale}; run clean")
         }

@@ -63,6 +63,8 @@ public class CommonProxy {
         eventBus.addGenericListener(RecipeConditionType.class, this::registerRecipeConditions);
         eventBus.addGenericListener(GTRecipeType.class, this::registerRecipeTypes);
         eventBus.addGenericListener(MachineDefinition.class, this::registerMachines);
+        // Built-in ME Placement Tool content (registry namespace "meplacementtool" kept for compatibility).
+        com.moakiee.meplacementtool.MEPlacementToolMod.init(eventBus);
     }
 
     public static void init() {

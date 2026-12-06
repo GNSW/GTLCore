@@ -1,0 +1,11 @@
+GTLCore bundles ME Placement Tool as built-in content.
+
+ME Placement Tool
+  Authors: MOAKIEE, CystrySU, _leng
+  License: LGPL-3.0-only (see META-INF/licenses/LGPL-3.0.txt)
+  Upstream: https://github.com/MOAKIEE/ME-Placement-Tool
+  Vendored sources: src/main/java/com/moakiee, assets/meplacementtool, data/meplacementtool
+  Registry namespace "meplacementtool" is preserved for save, recipe and guide compatibility.
+
+The code is included unchanged except for mod wiring: the standalone @Mod entry point was replaced by
+a GTLCore-hosted initializer, and event/config subscriptions now belong to GTLCore's mod id.

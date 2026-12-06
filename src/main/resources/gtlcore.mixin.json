@@ -462,7 +462,6 @@
     "ae2.service.TerminalCraftingProvidersMixin",
     "travelanchors.EventListenerMixin",
     "gtm.api.transfer.InfiniteFluidTransferProxyMixin",
-    "gtm.api.machine.RecipeLogicCoilCandidatesMixin",
     "gtm.api.gui.fancy.MEFilterSidebarMixin"
   ],
   "injectors": {

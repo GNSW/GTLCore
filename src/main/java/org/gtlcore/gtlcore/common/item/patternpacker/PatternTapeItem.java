@@ -180,6 +180,6 @@ public class PatternTapeItem extends Item {
     @Override
     public void appendHoverText(ItemStack stack, @Nullable Level level, List<Component> tooltip, TooltipFlag flag) {
         tooltip.add(Component.translatable("tooltip.gtlcore.pattern_tape.usage").withStyle(ChatFormatting.GRAY));
-        tooltip.add(Component.translatable("tooltip.gtlcore.pattern_tape.unlimited").withStyle(ChatFormatting.AQUA));
+        tooltip.add(Component.translatable("tooltip.gtlcore.pattern_tape.desc").withStyle(ChatFormatting.AQUA));
     }
 }

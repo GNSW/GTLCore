@@ -4,15 +4,18 @@ import org.gtlcore.gtlcore.api.machine.trait.AECraft.IMECraftPatternContainer;
 import org.gtlcore.gtlcore.common.machine.multiblock.part.ae.MECraftPatternContainerPartMachine;
 import org.gtlcore.gtlcore.common.machine.multiblock.part.ae.MEPatternBufferPartMachineBase;
 import org.gtlcore.gtlcore.common.machine.multiblock.part.ae.MEPatternBufferProxyPartMachine;
+import org.gtlcore.gtlcore.common.machine.multiblock.part.ae.MERecipePatternBufferPartMachine;
 import org.gtlcore.gtlcore.integration.ae2.wireless.WirelessAeNetworkRuntime;
 import org.gtlcore.gtlcore.integration.ae2.wireless.WirelessAeSavedData;
 
+import com.gregtechceu.gtceu.GTCEu;
 import com.gregtechceu.gtceu.api.block.IMachineBlock;
 import com.gregtechceu.gtceu.api.machine.MetaMachine;
 import com.gregtechceu.gtceu.integration.ae2.machine.MEPatternBufferPartMachine;
 import com.gregtechceu.gtceu.integration.ae2.machine.feature.IGridConnectedMachine;
 
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.Direction;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.nbt.Tag;
 import net.minecraft.resources.ResourceLocation;
@@ -27,6 +30,7 @@ import appeng.api.networking.IManagedGridNode;
 import appeng.helpers.patternprovider.PatternContainer;
 import org.jetbrains.annotations.Nullable;
 
+import java.util.EnumSet;
 import java.util.List;
 import java.util.Set;
 import java.util.UUID;
@@ -34,15 +38,15 @@ import java.util.UUID;
 public final class PatternBufferPackUtil {
 
     private static final Set<ResourceLocation> ALLOWED_BLOCK_IDS = Set.of(
-            new ResourceLocation("gtlcore", "me_mini_pattern_buffer"),
-            new ResourceLocation("gtlcore", "me_extend_pattern_buffer"),
-            new ResourceLocation("gtlcore", "me_recipe_pattern_buffer"),
-            new ResourceLocation("gtlcore", "me_stocking_pattern_buffer"),
-            new ResourceLocation("gtlcore", "me_final_pattern_buffer"),
-            new ResourceLocation("gtlcore", "me_craft_pattern_container"),
-            new ResourceLocation("gtlcore", "me_wildcard_pattern_buffer"),
-            new ResourceLocation("gtlcore", "me_stocking_wildcard_pattern_buffer"),
-            new ResourceLocation("gtceu", "me_pattern_buffer"));
+            GTCEu.id("me_pattern_buffer"),
+            GTCEu.id("me_mini_pattern_buffer"),
+            GTCEu.id("me_extend_pattern_buffer"),
+            GTCEu.id("me_recipe_pattern_buffer"),
+            GTCEu.id("me_stocking_pattern_buffer"),
+            GTCEu.id("me_final_pattern_buffer"),
+            GTCEu.id("me_craft_pattern_container"),
+            GTCEu.id("me_wildcard_pattern_buffer"),
+            GTCEu.id("me_stocking_wildcard_pattern_buffer"));
 
     private PatternBufferPackUtil() {}
 
@@ -84,6 +88,9 @@ public final class PatternBufferPackUtil {
     }
 
     public static int countPatterns(@Nullable MetaMachine machine, CompoundTag fullTag) {
+        if (machine instanceof MERecipePatternBufferPartMachine recipeBuffer) {
+            return recipeBuffer.getAvailablePatterns().size();
+        }
         if (machine instanceof PatternContainer container) {
             InternalInventory inv = container.getTerminalPatternInventory();
             if (inv != null) {
@@ -137,10 +144,15 @@ public final class PatternBufferPackUtil {
     }
 
     public static void onRestored(@Nullable MetaMachine machine, @Nullable ServerPlayer player) {
-        if (machine instanceof IGridConnectedMachine gridMachine && player != null) {
+        if (machine instanceof IGridConnectedMachine gridMachine) {
             IManagedGridNode mainNode = gridMachine.getMainNode();
             if (mainNode != null) {
-                mainNode.setOwningPlayer(player);
+                if (player != null) {
+                    mainNode.setOwningPlayer(player);
+                }
+                if (machine.getHolder().self().getPersistentData().getBoolean("isAllFacing")) {
+                    mainNode.setExposedOnSides(EnumSet.allOf(Direction.class));
+                }
             }
         }
     }

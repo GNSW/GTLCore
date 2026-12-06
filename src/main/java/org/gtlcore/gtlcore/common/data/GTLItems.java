@@ -2,6 +2,8 @@ package org.gtlcore.gtlcore.common.data;
 
 import org.gtlcore.gtlcore.client.renderer.item.VirtualIngredientRenderer;
 import org.gtlcore.gtlcore.common.item.*;
+import org.gtlcore.gtlcore.common.item.patternpacker.PackedPatternBufferItem;
+import org.gtlcore.gtlcore.common.item.patternpacker.PatternTapeItem;
 import org.gtlcore.gtlcore.integration.ae2.CircuitInfinityCell;
 import org.gtlcore.gtlcore.integration.ae2.FastInfinityCell;
 import org.gtlcore.gtlcore.integration.ae2.InfinityCell;
@@ -334,6 +336,19 @@ public class GTLItems {
             .item("me_pattern_buffer_cut", MEPatternBufferCutItem::new)
             .properties(stack -> stack.stacksTo(1))
             .onRegister(attach(MEPatternBufferCutBehavior.INSTANCE))
+            .model(NonNullBiConsumer.noop())
+            .register();
+
+    public static final ItemEntry<PatternTapeItem> PATTERN_TAPE = REGISTRATE
+            .item("pattern_tape", PatternTapeItem::new)
+            .properties(p -> p.stacksTo(1))
+            .model(NonNullBiConsumer.noop())
+            .register();
+
+    public static final ItemEntry<PackedPatternBufferItem> PACKED_PATTERN_BUFFER = REGISTRATE
+            .item("packed_pattern_buffer", PackedPatternBufferItem::new)
+            .properties(p -> p.stacksTo(1))
+            .removeTab(GTLCreativeModeTabs.GTL_CORE.getKey())
             .model(NonNullBiConsumer.noop())
             .register();
 

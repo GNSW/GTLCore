@@ -2002,5 +2002,21 @@
   "ui.quantum_chromodynamic_charge.structure.export_author": "Author",
   "ui.quantum_chromodynamic_charge.structure.export_name_hint": "Empty = timestamp; otherwise used as the file name",
   "ui.quantum_chromodynamic_charge.structure.export_author_hint": "Written to the blueprint author field",
-  "ui.quantum_chromodynamic_charge.structure.blueprint.author": "§7Author: %s"
+  "ui.quantum_chromodynamic_charge.structure.blueprint.author": "§7Author: %s",
+  "item.gtlcore.pattern_tape": "Pattern Buffer Packing Tape",
+  "item.gtlcore.packed_pattern_buffer": "Packed Pattern Buffer",
+  "tooltip.gtlcore.pattern_tape.usage": "Sneak + Right-Click an ME Pattern Buffer (excluding Proxy) or Craft Pattern Container to pack it safely",
+  "tooltip.gtlcore.pattern_tape.unlimited": "Unlimited Durability | Losslessly keeps patterns, shared slots, catalysts, internal buffers, wireless link & covers",
+  "tooltip.gtlcore.packed_pattern_buffer.machine": "Original: %s",
+  "tooltip.gtlcore.packed_pattern_buffer.custom_name": "Custom Name: %s",
+  "tooltip.gtlcore.packed_pattern_buffer.count": "Patterns: %s",
+  "tooltip.gtlcore.packed_pattern_buffer.wireless": "Preserves Wireless ME Network binding",
+  "tooltip.gtlcore.packed_pattern_buffer.tip": "Right-click to place and rebuild AE2 grid node & all settings",
+  "tooltip.gtlcore.packed_pattern_buffer.empty": "Invalid or empty package",
+  "message.gtlcore.pattern_tape.packed": "Losslessly packed %s (%s pattern(s))",
+  "message.gtlcore.pattern_tape.not_pattern_buffer": "Target is not a packable ME Pattern Buffer or Craft Pattern Container (Proxies excluded)",
+  "message.gtlcore.pattern_tape.no_permission": "You do not have permission to modify blocks here",
+  "message.gtlcore.pattern_tape.missing_data": "Server-side data for this package could not be found",
+  "message.gtlcore.pattern_tape.cannot_place": "Cannot place block at target position",
+  "message.gtlcore.pattern_tape.restored": "Restored %s with all patterns and settings!"
 }

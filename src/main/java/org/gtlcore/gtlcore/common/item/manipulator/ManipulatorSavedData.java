@@ -9,6 +9,7 @@ import net.minecraft.nbt.CompoundTag;
 import net.minecraft.nbt.ListTag;
 import net.minecraft.nbt.Tag;
 import net.minecraft.network.chat.Component;
+import net.minecraft.resources.ResourceLocation;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
@@ -24,6 +25,7 @@ import net.minecraftforge.eventbus.api.SubscribeEvent;
 import net.minecraftforge.fml.common.Mod;
 
 import appeng.api.stacks.AEKey;
+import org.jetbrains.annotations.Nullable;
 
 import java.util.LinkedHashMap;
 import java.util.Map;
@@ -32,7 +34,15 @@ import java.util.UUID;
 @Mod.EventBusSubscriber(modid = GTLCore.MOD_ID)
 public final class ManipulatorSavedData extends SavedData {
 
+    public record PackedPatternBuffer(
+                                      ResourceLocation blockId,
+                                      ManipulatorSnapshot snapshot,
+                                      @Nullable UUID wirelessFreq,
+                                      long byteSize) {}
+
     private final Map<UUID, ManipulatorTask> tasks = new LinkedHashMap<>();
+    private final Map<UUID, PackedPatternBuffer> packedBuffers = new LinkedHashMap<>();
+    private long packedBufferBytes = 0L;
     private static ServerLevel captureLevel;
     private static BlockPos capturePos;
     private static boolean discardOre;
@@ -48,6 +58,22 @@ public final class ManipulatorSavedData extends SavedData {
             var task = new ManipulatorTask(data, (CompoundTag) t);
             data.tasks.put(task.id, task);
         }
+        for (Tag t : tag.getList("PackedBuffers", Tag.TAG_COMPOUND)) {
+            CompoundTag entry = (CompoundTag) t;
+            if (!entry.hasUUID("Id") || !entry.contains("BlockId", Tag.TAG_STRING) || !entry.contains("Snapshot", Tag.TAG_COMPOUND)) {
+                continue;
+            }
+            ResourceLocation blockId = ResourceLocation.tryParse(entry.getString("BlockId"));
+            if (blockId == null) {
+                continue;
+            }
+            ManipulatorSnapshot snapshot = ManipulatorSnapshot.read(entry.getCompound("Snapshot"));
+            UUID wirelessFreq = entry.hasUUID("WirelessFreq") ? entry.getUUID("WirelessFreq") : null;
+            long byteSize = snapshot.save().sizeInBytes();
+            data.packedBuffers.put(entry.getUUID("Id"),
+                    new PackedPatternBuffer(blockId, snapshot, wirelessFreq, byteSize));
+            data.packedBufferBytes += byteSize;
+        }
         return data;
     }
 
@@ -56,7 +82,61 @@ public final class ManipulatorSavedData extends SavedData {
         ListTag list = new ListTag();
         tasks.values().forEach(task -> list.add(task.save()));
         tag.put("Tasks", list);
+
+        ListTag packed = new ListTag();
+        packedBuffers.forEach((id, record) -> {
+            CompoundTag entry = new CompoundTag();
+            entry.putUUID("Id", id);
+            entry.putString("BlockId", record.blockId().toString());
+            entry.put("Snapshot", record.snapshot().save());
+            if (record.wirelessFreq() != null) {
+                entry.putUUID("WirelessFreq", record.wirelessFreq());
+            }
+            packed.add(entry);
+        });
+        tag.put("PackedBuffers", packed);
         return tag;
+    }
+
+    public boolean canStorePackedBuffer(long entryBytes) {
+        long limit = ConfigHolder.INSTANCE.manipulator.maxSnapshotBytes;
+        return entryBytes > 0 && entryBytes <= limit && packedBufferBytes <= limit - entryBytes;
+    }
+
+    public UUID putPackedBuffer(
+                                ResourceLocation blockId,
+                                ManipulatorSnapshot snapshot,
+                                @Nullable UUID wirelessFreq,
+                                long entryBytes) {
+        UUID id = UUID.randomUUID();
+        packedBuffers.put(id, new PackedPatternBuffer(blockId, snapshot, wirelessFreq, entryBytes));
+        packedBufferBytes += entryBytes;
+        setDirty();
+        return id;
+    }
+
+    @Nullable
+    public PackedPatternBuffer takePackedBuffer(UUID id) {
+        PackedPatternBuffer record = packedBuffers.remove(id);
+        if (record == null) {
+            return null;
+        }
+        packedBufferBytes = Math.max(0L, packedBufferBytes - record.byteSize());
+        setDirty();
+        return record;
+    }
+
+    public void restorePackedBuffer(UUID id, PackedPatternBuffer record) {
+        if (record == null) {
+            return;
+        }
+        PackedPatternBuffer previous = packedBuffers.put(id, record);
+        if (previous == null) {
+            packedBufferBytes += record.byteSize();
+        } else {
+            packedBufferBytes = Math.max(0L, packedBufferBytes - previous.byteSize() + record.byteSize());
+        }
+        setDirty();
     }
 
     public ManipulatorTask task(ServerPlayer player, ItemStack stack) {

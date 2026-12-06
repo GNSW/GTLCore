@@ -84,6 +84,30 @@ public record ManipulatorSnapshot(BlockState state, ItemStack item, CompoundTag 
         return new ManipulatorSnapshot(state, item, new CompoundTag(), cost);
     }
 
+    public static ManipulatorSnapshot capturePatternBuffer(ServerLevel level, BlockPos pos, ServerPlayer player) {
+        BlockEntity be = level.getBlockEntity(pos);
+        ManipulatorSettings settings = new ManipulatorSettings();
+        if (be instanceof MetaMachineBlockEntity holder && holder.getMetaMachine() instanceof MEPatternBufferPartMachine) {
+            settings.mode = ManipulatorSettings.Mode.BUILD;
+            return capture(level, pos, player, settings);
+        }
+        settings.mode = ManipulatorSettings.Mode.MOVE;
+        ManipulatorSnapshot result = capture(level, pos, player, settings);
+        result.data.remove("BufferProxies");
+        // Unlike Manipulator MOVE (which keeps proxy positions so ManipulatorConnections.rebindProxyBuffers
+        // can rebind proxies inside the moved selection), standalone packing detaches all proxies,
+        // so saved proxy coordinates must not carry over to the new location. Keep mainNode/nodeHolder/coords
+        // untouched to match Manipulator MOVE restore.
+        if (result.data.contains("Persistent", Tag.TAG_COMPOUND)) {
+            CompoundTag persistent = result.data.getCompound("Persistent");
+            persistent.remove("proxies");
+            if (persistent.contains("machine", Tag.TAG_COMPOUND)) {
+                persistent.getCompound("machine").remove("proxies");
+            }
+        }
+        return result;
+    }
+
     public static ManipulatorSnapshot capture(ServerLevel level, BlockPos pos, ServerPlayer player, ManipulatorSettings settings) {
         BlockState state = level.getBlockState(pos);
         ItemStack item = state.isAir() ? ItemStack.EMPTY : new ItemStack(state.getBlock().asItem());

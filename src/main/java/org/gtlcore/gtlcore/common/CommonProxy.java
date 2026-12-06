@@ -45,14 +45,17 @@ public class CommonProxy {
         GTLStats.register(eventBus);
         GTLRecipes.register(eventBus);
         GTLPlushies.register(eventBus);
+        GTLStructureContent.register(eventBus);
         GTLWirelessAeContent.register(eventBus);
         org.gtlcore.gtlcore.integration.gtmt.monitor.EnergyMonitorContent.register(eventBus);
+        org.gtlcore.gtlcore.integration.monitor.MachineMonitorContent.register(eventBus);
         WirelessAeNetworkRuntime.register(MinecraftForge.EVENT_BUS);
         WirelessAePackets.register();
         org.gtlcore.gtlcore.network.ManipulatorPackets.register();
         InfiniteSprayCanPackets.register();
         org.gtlcore.gtlcore.network.PlushieHeadPackets.register();
         MinecraftForge.EVENT_BUS.addListener(org.gtlcore.gtlcore.common.command.WineJumpCommand::register);
+        MinecraftForge.EVENT_BUS.addListener(org.gtlcore.gtlcore.common.structure.material.StructureMaterials::onItemTooltip);
         org.gtlcore.gtlcore.integration.ftbquests.QuestTranslationNetwork.register();
         CuriosTerminalLocator.register();
         eventBus.addListener(this::commonSetup);
@@ -71,6 +74,8 @@ public class CommonProxy {
         GTLCreativeModeTabs.init();
         ConfigHolder.init();
         AreaShape.register();
+        // 触发内置结构预设加载（读取 classpath 下的 platforms/*.mbs）
+        org.gtlcore.gtlcore.common.structure.registry.StructureTemplateRegistry.presetCount();
     }
 
     private void commonSetup(final FMLCommonSetupEvent event) {

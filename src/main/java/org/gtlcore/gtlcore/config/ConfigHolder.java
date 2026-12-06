@@ -313,6 +313,14 @@ public class ConfigHolder {
         public AEGraphSeedPolicy ae2GraphSeedPolicy = AEGraphSeedPolicy.PRESERVE;
 
         @Configurable
+        @Configurable.Comment("config.gtlcore.option.ae2StorageGraphEnabled.comment")
+        public boolean ae2StorageGraphEnabled = true;
+
+        @Configurable
+        @Configurable.Comment("config.gtlcore.option.ae2StorageGraphCompatFallback.comment")
+        public boolean ae2StorageGraphCompatFallback = true;
+
+        @Configurable
         @Configurable.Comment("config.gtlcore.option.ae2GraphByteCostMode.comment")
         public CraftingCostModel.Mode ae2GraphByteCostMode = CraftingCostModel.Mode.COMPACT;
 
@@ -416,6 +424,25 @@ public class ConfigHolder {
     public static class PerformanceOptions {
 
         @Configurable
+        @Configurable.Range(min = 1)
+        @Configurable.Comment("config.gtlcore.option.machineMonitorStructureBlocksPerTick.comment")
+        public int machineMonitorStructureBlocksPerTick = 16 * 16;
+
+        @Configurable
+        @Configurable.Range(min = 1, max = 20)
+        @Configurable.Comment("config.gtlcore.option.machineMonitorUpdatesPerSecond.comment")
+        public int machineMonitorUpdatesPerSecond = 5;
+
+        @Configurable
+        @Configurable.Comment("config.gtlcore.option.multiblockRetryBackoff.comment")
+        public boolean multiblockRetryBackoff = true;
+
+        @Configurable
+        @Configurable.Comment("config.gtlcore.option.multiblockRetryMaxSeconds.comment")
+        @Configurable.Range(min = 1, max = Integer.MAX_VALUE)
+        public int multiblockRetryMaxSeconds = 10;
+
+        @Configurable
         @Configurable.Comment("config.gtlcore.option.ae2CraftingServiceUpdateInterval.comment")
         @Configurable.Range(min = 1, max = 16)
         public int ae2CraftingServiceUpdateInterval = 4;
@@ -471,11 +498,23 @@ public class ConfigHolder {
     public static class DiagnosticsOptions {
 
         @Configurable
+        @Configurable.Comment("config.gtlcore.option.multiblockRetryLogging.comment")
+        public boolean multiblockRetryLogging = false;
+
+        @Configurable
         public DebugLoggingOptions debugLogging = new DebugLoggingOptions();
 
         @Configurable
         @Configurable.Comment("config.gtlcore.option.ae2GraphDiagnosticLogging.comment")
         public boolean ae2GraphDiagnosticLogging = false;
+
+        @Configurable
+        @Configurable.Comment("config.gtlcore.option.ae2StorageGraphShadow.comment")
+        public boolean ae2StorageGraphShadow = false;
+
+        @Configurable
+        @Configurable.Comment("config.gtlcore.option.ae2StorageGraphLogging.comment")
+        public boolean ae2StorageGraphLogging = false;
     }
 
     public static class InteractionOptions {

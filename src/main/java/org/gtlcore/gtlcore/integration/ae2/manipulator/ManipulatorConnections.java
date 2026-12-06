@@ -134,7 +134,11 @@ public final class ManipulatorConnections {
                     return false;
                 }
                 frequency = core.getFrequency();
-            } else if (s.mode != ManipulatorSettings.Mode.MOVE) continue;
+            } else if (s.mode != ManipulatorSettings.Mode.MOVE) {
+                if (saved.getCore(frequency) == null) {
+                    continue;
+                }
+            }
             Direction side = binding.contains("Side") ? ManipulatorGeometry.direction(Direction.values()[binding.getInt("Side")], s) : null;
             var member = WirelessAeSavedData.MemberKey.of(level.dimension(), op.target(), side);
             saved.addMember(frequency, member);

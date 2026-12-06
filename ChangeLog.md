@@ -1,5 +1,3 @@
-<<<<<<< Updated upstream
-=======
 ## 未发布
 ### 新增
 - 内置 ME Placement Tool（ME 放置工具，源自 MOAKIEE/ME-Placement-Tool，LGPL-3.0-only）
@@ -37,7 +35,6 @@
   盖在全屏页上方，且会吃掉「退出全屏 / 关闭」按钮上的点击），退出全屏后自动恢复；
   全屏尺寸随窗口缩放/换显示器自动重排
 
->>>>>>> Stashed changes
 ## v1.2
 ### 新增
 - 空岛模式(双模式通过配置文件调节)

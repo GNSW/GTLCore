@@ -151,6 +151,10 @@ dependencies {
     // Optional Mekanism configuration-card support used by the built-in ME Placement Tool.
     modCompileOnly("mekanism:Mekanism:$project.minecraft_version-$project.mekanism_version") { transitive = false }
 
+    modCompileOnly(files('libs/sophisticatedcore-1.20.1-1.5.33.2475.jar'))
+    modCompileOnly(files('libs/sophisticatedstorage-1.20.1-1.5.17.2230.jar'))
+    modCompileOnly(files('libs/sophisticatedbackpacks-1.20.1-3.26.20.2248.jar'))
+
     modImplementation("com.gregtechceu.gtceu:gtceu-$project.minecraft_version:$project.gtceu_version") { transitive = false }
     modImplementation("com.lowdragmc.ldlib:ldlib-forge-$project.minecraft_version:$project.ldlib_version") { transitive = false }
     modImplementation("com.tterrag.registrate:Registrate:$project.registrate_version")

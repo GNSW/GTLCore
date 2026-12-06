@@ -11,6 +11,7 @@ import org.gtlcore.gtlcore.common.machine.generator.WirelessChargingStationMachi
 import org.gtlcore.gtlcore.common.machine.multiblock.electric.CoilWorkableElectricMultipleRecipesMultiblockMachine;
 import org.gtlcore.gtlcore.common.machine.multiblock.part.*;
 import org.gtlcore.gtlcore.common.machine.multiblock.part.ae.*;
+import org.gtlcore.gtlcore.common.machine.multiblock.part.assembly.FilteredAssemblyPartMachine;
 import org.gtlcore.gtlcore.common.machine.multiblock.part.maintenance.*;
 import org.gtlcore.gtlcore.integration.wildcard.WildcardPatternCompat;
 
@@ -668,6 +669,22 @@ public class GTLMachines {
             .tooltips(
                     Component.translatable("gtceu.machine.dual_hatch.import.tooltip"),
                     Component.translatable("gtlcore.machine.me.dual_import.tooltip"),
+                    Component.translatable("gtceu.machine.me.copy_paste.tooltip"),
+                    Component.translatable("gtceu.universal.enabled"))
+            .compassNode("dual_hatch")
+            .tooltipBuilder(GTL_ADD)
+            .register();
+
+    public static final MachineDefinition MACHINE_FILTERED_ME_INPUT_ASSEMBLY = REGISTRATE
+            .machine("machine_filtered_me_input_assembly", FilteredAssemblyPartMachine::new)
+            .langValue("Machine Filtered ME Input Assembly")
+            .tier(LuV)
+            .abilities(PartAbility.IMPORT_ITEMS, PartAbility.IMPORT_FLUIDS)
+            .rotationState(RotationState.ALL)
+            .renderer(() -> new OverlayTieredMachineRenderer(LuV, GTCEu.id("block/machine/part/me_pattern_buffer")))
+            .tooltips(
+                    Component.translatable("gui.gtlcore.assembly.tooltip"),
+                    Component.translatable("gtceu.machine.dual_hatch.import.tooltip"),
                     Component.translatable("gtceu.machine.me.copy_paste.tooltip"),
                     Component.translatable("gtceu.universal.enabled"))
             .compassNode("dual_hatch")

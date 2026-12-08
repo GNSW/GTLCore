@@ -1,5 +1,6 @@
 package org.gtlcore.gtlcore.common.item.manipulator;
 
+import org.gtlcore.gtlcore.api.pattern.PatternRetryController;
 import org.gtlcore.gtlcore.config.ConfigHolder;
 import org.gtlcore.gtlcore.integration.ae2.manipulator.ManipulatorConnections;
 import org.gtlcore.gtlcore.integration.ae2.manipulator.ManipulatorNetwork;
@@ -449,6 +450,9 @@ public final class ManipulatorTask {
         if (controller == null || controller.self() == null || controller.self().isInValid()) return;
         if (controller.isFormed()) controller.onStructureInvalid();
         MultiblockWorldSavedData.getOrCreate(level).removeMapping(controller.getMultiblockState());
+        // 成型控制器本已不在异步检测队列里，方块变化通知又只覆盖已成型结构；失效后不重新挂回的话，
+        // 只有拆掉主机重放才会再检查结构
+        if (controller instanceof PatternRetryController retry) retry.gtlcore$onStructureBlockChanged(false);
     }
 
     private boolean commit(ServerLevel level, ServerPlayer player, ItemStack tool, IGrid grid, Operation op) {

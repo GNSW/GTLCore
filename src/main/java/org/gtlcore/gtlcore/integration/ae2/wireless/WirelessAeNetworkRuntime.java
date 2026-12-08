@@ -705,7 +705,7 @@ public final class WirelessAeNetworkRuntime {
             return;
         BlockPos pos = resolveWirelessTargetPos(level, clickedPos);
         if (!level.hasChunkAt(pos) || !level.mayInteract(player, pos) || !isWirelessMeTarget(level, pos)) return;
-        GlobalPos member = GlobalPos.of(level.dimension(), pos);
+        GlobalPos member = GlobalPos.of(level.dimension(), pos.immutable());
         WirelessAeSavedData data = WirelessAeSavedData.get(level.getServer());
         Set<UUID> frequencies = new HashSet<>();
         for (UUID frequency : data.getFrequencies()) {
@@ -727,7 +727,7 @@ public final class WirelessAeNetworkRuntime {
     }
 
     private static void clearMemberBinding(ServerLevel level, BlockPos pos) {
-        GlobalPos member = GlobalPos.of(level.dimension(), pos);
+        GlobalPos member = GlobalPos.of(level.dimension(), pos.immutable());
         clearMemberRetries(key -> key.pos().equals(member));
         forgetWiredConnectionChecksAt(member);
         TICK_TARGET_NODE_CACHE.keySet().removeIf(key -> key.pos().equals(member));

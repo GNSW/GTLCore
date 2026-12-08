@@ -117,9 +117,13 @@ public class PackedPatternBufferItem extends Item {
                 }
             }
 
-            if (record.wirelessFreq() != null) {
+            // 与物操移动同源：优先消费快照里逐条带 Side 的 Wireless 绑定，旧包裹才退回单值 wirelessFreq
+            if (!PatternBufferPackUtil.restoreWireless(serverLevel, placePos, record.snapshot().data()) &&
+                    record.wirelessFreq() != null) {
                 PatternBufferPackUtil.restoreWirelessFrequency(serverLevel, placePos, record.wirelessFreq());
             }
+            // 打包时这些镜像被解除绑定；回放到新坐标，否则它们永久指向已消失的旧缓冲区
+            PatternBufferPackUtil.rebindBoundProxies(serverLevel, placePos, itemTag.getLongArray("Proxies"));
 
             BlockEntity finalBe = serverLevel.getBlockEntity(placePos);
             if (finalBe != null) {

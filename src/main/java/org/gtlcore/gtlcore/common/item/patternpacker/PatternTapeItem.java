@@ -105,6 +105,7 @@ public class PatternTapeItem extends Item {
 
         // Capture read-only state and rollback snapshot before posting BreakEvent or touching world/proxies
         UUID wirelessFreq = PatternBufferPackUtil.captureWirelessFrequency(serverLevel, pos);
+        long[] proxyPositions = PatternBufferPackUtil.captureBoundProxyPositions(machine);
         CompoundTag fullTag = be.saveWithFullMetadata();
         int patternCount = PatternBufferPackUtil.countPatterns(machine, fullTag);
         String customName = PatternBufferPackUtil.extractCustomName(machine, fullTag);
@@ -162,6 +163,9 @@ public class PatternTapeItem extends Item {
         itemTag.putInt("PatternCount", patternCount);
         if (!customName.isEmpty()) {
             itemTag.putString("CustomName", customName);
+        }
+        if (proxyPositions.length > 0) {
+            itemTag.putLongArray("Proxies", proxyPositions);
         }
         if (wirelessFreq != null) {
             itemTag.putBoolean("HasWireless", true);

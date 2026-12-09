@@ -183,26 +183,32 @@ public final class MatterManipulatorBehavior extends ComponentItem {
     public static void action(ServerPlayer player, ItemStack stack, Action action, int material) {
         if (!(stack.getItem() instanceof MatterManipulatorBehavior) || isMarker(stack)) return;
         var s = ManipulatorSettings.read(stack);
+        // 快捷键改完设置后没有任何可见反馈；actionbar 和标尺一样用 displayClientMessage(..., true) 就地回显
+        Component feedback = null;
         switch (action) {
             case COPY -> {
                 s.mode = ManipulatorSettings.Mode.COPY;
                 s.paste = false;
                 s.clearTarget();
+                feedback = Component.translatable("mm.action.copy");
             }
             case CUT -> {
                 s.mode = ManipulatorSettings.Mode.MOVE;
                 s.paste = false;
                 s.clearTarget();
+                feedback = Component.translatable("mm.action.cut");
             }
             case PASTE -> {
                 s.paste = true;
                 s.clearTarget();
+                feedback = Component.translatable("mm.action.paste");
             }
             case CLEAR -> {
                 s.a = null;
                 s.b = null;
                 s.clearTarget();
                 s.dimension = "";
+                feedback = Component.translatable("mm.action.clear");
             }
             case RESET -> {
                 for (int i = 0; i < 3; i++) {
@@ -211,16 +217,23 @@ public final class MatterManipulatorBehavior extends ComponentItem {
                     s.repeat[i] = 1;
                     s.spacing[i] = 0;
                 }
+                feedback = Component.translatable("mm.action.reset");
             }
             case PICK, WHITELIST -> {
                 HitResult hit = player.pick(player.getBlockReach(), 0, false);
-                if (!(hit instanceof BlockHitResult block) || hit.getType() != HitResult.Type.BLOCK) return;
+                if (!(hit instanceof BlockHitResult block) || hit.getType() != HitResult.Type.BLOCK) {
+                    player.displayClientMessage(Component.translatable("mm.action.no_block"), true);
+                    return;
+                }
                 BlockState state = player.level().getBlockState(block.getBlockPos());
                 if (action == Action.WHITELIST) {
-                    if (!s.whitelist.contains(state)) s.whitelist.add(state);
+                    boolean present = s.whitelist.contains(state);
+                    if (!present) s.whitelist.add(state);
+                    feedback = Component.translatable(present ? "mm.action.whitelist_present" : "mm.action.whitelist_add", state.getBlock().getName());
                 } else {
                     if (material < 0) java.util.Arrays.fill(s.materials, state);
                     else if (material < s.materials.length) s.materials[material] = state;
+                    feedback = Component.translatable("mm.action.pick", state.getBlock().getName());
                 }
             }
             case MENU -> HeldItemUIFactory.INSTANCE.openUI(player,
@@ -228,6 +241,7 @@ public final class MatterManipulatorBehavior extends ComponentItem {
         }
         s.save(stack);
         player.getInventory().setChanged();
+        if (feedback != null) player.displayClientMessage(feedback, true);
     }
 
     public enum Action {

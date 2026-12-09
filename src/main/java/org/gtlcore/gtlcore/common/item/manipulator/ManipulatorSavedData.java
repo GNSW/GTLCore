@@ -149,11 +149,14 @@ public final class ManipulatorSavedData extends SavedData {
         CompoundTag tag = stack.getOrCreateTag();
         if (!tag.hasUUID("ManipulatorId")) tag.putUUID("ManipulatorId", UUID.randomUUID());
         ManipulatorTask previous = task(player, stack);
+        ManipulatorSettings settings = ManipulatorSettings.read(stack);
         if (previous != null && !previous.cancelled && !previous.finished() && planMode == 0) {
             previous.resume();
+            org.gtlcore.gtlcore.GTLCore.LOGGER.info("manipulator start: resume={} cursor={}/{} message={} settingsChanged={}",
+                    previous.id, previous.cursor, previous.operationCount(), previous.message,
+                    !settings.save().equals(previous.settings.save()));
             return;
         }
-        ManipulatorSettings settings = ManipulatorSettings.read(stack);
         try {
             validate(player, settings);
             if (previous != null) {
@@ -169,8 +172,14 @@ public final class ManipulatorSavedData extends SavedData {
             var task = new ManipulatorTask(this, player, stack, settings, planMode);
             tasks.put(task.id, task);
             tag.putUUID("ManipulatorTask", task.id);
+            org.gtlcore.gtlcore.GTLCore.LOGGER.info("manipulator start: id={} mode={} volume={} plan={} resume=false",
+                    task.id, settings.mode, settings.volume(), planMode);
             setDirty();
         } catch (IllegalArgumentException | ArithmeticException exception) {
+            // 拒绝启动时把原因写到工具状态里：actionbar 一闪而过，tooltip 会一直显示上一次的"已暂停"
+            tag.putString("ManipulatorStatus", exception.getMessage());
+            org.gtlcore.gtlcore.GTLCore.LOGGER.info("manipulator start rejected: {} volume={} mode={} target={}",
+                    exception.getMessage(), settings.volume(), settings.mode, settings.hasTarget());
             player.displayClientMessage(Component.translatable(exception.getMessage()), true);
         }
     }
@@ -210,14 +219,19 @@ public final class ManipulatorSavedData extends SavedData {
             }
             ItemStack tool = findTool(player, task.toolId);
             if (tool.isEmpty()) {
+                // 工具被放进容器/其他槽位时这里是静默暂停：tooltip 保留上一次的状态，看不出停下的原因
+                if (!task.paused) org.gtlcore.gtlcore.GTLCore.LOGGER.info("manipulator paused: tool not found id={} cursor={}/{}", task.id, task.cursor, task.operationCount());
                 task.paused = true;
                 task.disconnect();
                 continue;
             }
             task.tick(player, tool, deadline);
+            // 扫描阶段 operations 为空，只报 completed/operationCount 就是一直停在 0/0，看不出还在推进
+            long progress = task.ready ? task.completed() : task.scan;
+            long total = task.ready ? task.operationCount() : task.scanTotal();
             String status = task.unsupportedBlocks ?
-                    "mm.error.unsupported_blocks|" + task.completed() + "/" + task.operationCount() :
-                    task.message + " " + task.completed() + "/" + task.operationCount();
+                    "mm.error.unsupported_blocks|" + progress + "/" + total :
+                    task.message + " " + progress + "/" + total;
             if (task.failure != null) status += " @ " + task.failure.toShortString();
             if (!tool.getOrCreateTag().getString("ManipulatorStatus").equals(status)) {
                 tool.getOrCreateTag().putString("ManipulatorStatus", status);

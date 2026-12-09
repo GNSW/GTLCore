@@ -69,7 +69,7 @@ public final class ManipulatorTask {
     private final ManipulatorNetwork network;
     public final ManipulatorPlanService plans;
     private long quota;
-    private boolean ready;
+    boolean ready;
     public final Map<String, CompoundTag> p2pBindings = new LinkedHashMap<>();
     private int finishCursor;
     private int finishPhase;
@@ -136,6 +136,9 @@ public final class ManipulatorTask {
 
     public void status(String key) {
         if (!message.equals(key)) {
+            // 状态只在跳变时记一次：tooltip 上的原因会被后续状态覆盖，事后很难判断为什么停下
+            org.gtlcore.gtlcore.GTLCore.LOGGER.info("manipulator status: {} -> {} cursor={}/{} ready={} failure={}",
+                    message, key, cursor, operations.size(), ready, failure);
             message = key;
             changed();
         }
@@ -161,13 +164,8 @@ public final class ManipulatorTask {
         }
         IGrid grid = network.connect(player);
         plans.tick(player, grid);
-        boolean held = player.isUsingItem() && player.getUseItem() == tool && tool.getOrCreateTag().getBoolean("ManipulatorExecuted");
-        if (!undo.active) network.tick(player, grid, held && !paused && ready ? remaining : Map.of());
+        if (!undo.active) network.tick(player, grid, !paused && ready ? remaining : Map.of());
         if (paused) return;
-        if (!held && planMode == 0) {
-            status("mm.status.paused");
-            return;
-        }
         if (!settings.dimension.equals(player.level().dimension().location().toString())) {
             status("mm.error.dimension");
             return;
@@ -366,6 +364,18 @@ public final class ManipulatorTask {
         return undo.active ? undo.total : operations.size();
     }
 
+    /** 扫描阶段的总格数：此时 operations 还是空的，tooltip 只能靠这个显示进度，否则一直是 0/0。 */
+    public long scanTotal() {
+        long total = settings.volume();
+        if (!settings.template()) return total;
+        try {
+            for (int repeat : settings.repeat) total = Math.multiplyExact(total, repeat);
+        } catch (ArithmeticException exception) {
+            return Long.MAX_VALUE;
+        }
+        return total;
+    }
+
     public boolean finished() {
         return undo.active ? !undo.available() : ready && cursor == operations.size() && finishPhase == 2;
     }
@@ -426,13 +436,32 @@ public final class ManipulatorTask {
     }
 
     private boolean sourceMatches(ServerLevel level, Operation op) {
-        if (level.getBlockState(op.source()) != op.snapshot().state()) return false;
+        BlockState sourceState = level.getBlockState(op.source());
+        BlockState expectedState = op.snapshot().state();
+        if (sourceState != expectedState) {
+            // 搬运整座结构时主机中途失效会触发区块方块通知，选区里尚未搬运的管道/线缆/part 属性
+            // 可能就地改变；只要方块类型相同就仍是同一块，属性差异按恢复快照覆盖即可
+            if (sourceState.getBlock() != expectedState.getBlock()) return false;
+            org.gtlcore.gtlcore.GTLCore.LOGGER.info("manipulator source properties drifted at {}: {} -> {}",
+                    op.source(), expectedState, sourceState);
+        }
         BlockEntity source = level.getBlockEntity(op.source());
         CompoundTag persistent = op.snapshot().data().getCompound("Persistent");
-        if (source == null) return persistent.isEmpty();
+        if (source == null) {
+            if (!persistent.isEmpty()) {
+                org.gtlcore.gtlcore.GTLCore.LOGGER.info("manipulator source entity vanished at {}: {}",
+                        op.source(), persistent.getString("id"));
+            }
+            return persistent.isEmpty();
+        }
         if (persistent.isEmpty()) return false;
         var type = BuiltInRegistries.BLOCK_ENTITY_TYPE.getKey(source.getType());
-        return type != null && type.toString().equals(persistent.getString("id"));
+        if (type == null || !type.toString().equals(persistent.getString("id"))) {
+            org.gtlcore.gtlcore.GTLCore.LOGGER.info("manipulator source entity type drifted at {}: {} -> {}",
+                    op.source(), persistent.getString("id"), type);
+            return false;
+        }
+        return true;
     }
 
     private static void invalidateStructure(ServerLevel level, BlockPos pos) {
@@ -529,7 +558,9 @@ public final class ManipulatorTask {
             status("mm.status.energy");
             return false;
         }
-        CompoundTag previous = level.getBlockEntity(current.target()) == null ? null : level.getBlockEntity(current.target()).saveWithFullMetadata();
+        // 只有「没有 undo 帧」的回滚路径才会用到这份 NBT（见 finally）；undo 开启时每格白白多序列化一次
+        BlockEntity targetEntity = undo.enabled ? null : level.getBlockEntity(current.target());
+        CompoundTag previous = targetEntity == null ? null : targetEntity.saveWithFullMetadata();
         BlockSnapshot before = BlockSnapshot.create(level.dimension(), level, current.target());
         Map<AEKey, Long> recovered = new LinkedHashMap<>();
         boolean success = false;

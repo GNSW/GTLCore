@@ -3,12 +3,17 @@ package org.gtlcore.gtlcore.api.pattern;
 import org.gtlcore.gtlcore.GTLCore;
 
 import com.gregtechceu.gtceu.api.pattern.util.RelativeDirection;
+import com.gregtechceu.gtceu.common.block.LampBlock;
 
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.StairBlock;
+import net.minecraft.world.level.block.TrapDoorBlock;
+import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.block.state.properties.StairsShape;
 
 import java.util.HashMap;
 import java.util.HashSet;
@@ -25,6 +30,7 @@ public class DebugBlockPattern {
     public int[][] aisleRepetitions;
     public Map<Character, Set<String>> symbolMap;
     public Map<Block, Character> legend = new HashMap<>();
+    public Map<BlockState, Character> stateLegend = new HashMap<>();
 
     public DebugBlockPattern() {
         symbolMap = new HashMap<>();
@@ -43,7 +49,9 @@ public class DebugBlockPattern {
             aisleRepetition[1] = 1;
         }
 
+        BlockState air = Blocks.AIR.defaultBlockState();
         legend.put(Blocks.AIR, ' ');
+        stateLegend.put(air, ' ');
 
         int nextSymbol = 0;
 
@@ -51,8 +59,9 @@ public class DebugBlockPattern {
             for (int y = minY; y <= maxY; y++) {
                 StringBuilder builder = new StringBuilder();
                 for (int z = minZ; z <= maxZ; z++) {
-                    Block block = world.getBlockState(new BlockPos(x, y, z)).getBlock();
-                    Character symbol = legend.get(block);
+                    BlockState state = world.getBlockState(new BlockPos(x, y, z));
+                    BlockState key = keyState(state);
+                    Character symbol = stateLegend.get(key);
                     if (symbol == null) {
                         if (nextSymbol >= SYMBOLS.length()) {
                             GTLCore.LOGGER.error("结构导出：方块种类超过 {} 种，超出部分的符号需要手工改", SYMBOLS.length());
@@ -60,9 +69,10 @@ public class DebugBlockPattern {
                         } else {
                             symbol = SYMBOLS.charAt(nextSymbol++);
                         }
-                        legend.put(block, symbol);
-                        symbolMap.computeIfAbsent(symbol, key -> new HashSet<>()).add(String.valueOf(symbol)); // any
+                        stateLegend.put(key, symbol);
+                        symbolMap.computeIfAbsent(symbol, k -> new HashSet<>()).add(String.valueOf(symbol)); // any
                     }
+                    legend.putIfAbsent(state.getBlock(), symbol);
                     builder.append(symbol);
                 }
                 pattern[x - minX][y - minY] = builder.toString();
@@ -70,6 +80,28 @@ public class DebugBlockPattern {
         }
         var dirs = getDir(Direction.NORTH);
         changeDir(dirs[0], dirs[1], dirs[2]);
+    }
+
+    /**
+     * 楼梯/活板门按「朝向 + 上下（+ 开合）」单独占符号，其余方块仍按 Block 合并。
+     *
+     * <p>
+     * 归一的属性（SHAPE / POWERED / WATERLOGGED）在导出时不写：它们会随邻居和环境自行变化。
+     */
+    private static BlockState keyState(BlockState state) {
+        Block block = state.getBlock();
+        if (block instanceof StairBlock) {
+            return state.setValue(StairBlock.SHAPE, StairsShape.STRAIGHT)
+                    .setValue(StairBlock.WATERLOGGED, false);
+        }
+        if (block instanceof TrapDoorBlock) {
+            return state.setValue(TrapDoorBlock.POWERED, false)
+                    .setValue(TrapDoorBlock.WATERLOGGED, false);
+        }
+        if (block instanceof LampBlock) {
+            return state.setValue(LampBlock.POWERED, false);
+        }
+        return block.defaultBlockState();
     }
 
     public static RelativeDirection[] getDir(Direction facing) {
@@ -214,6 +246,7 @@ public class DebugBlockPattern {
                     aisleRepetitions[i], 0, newPattern.aisleRepetitions[i], 0, aisleRepetitions[i].length);
         }
 
+        newPattern.stateLegend.putAll(stateLegend);
         symbolMap.forEach((k, v) -> newPattern.symbolMap.put(k, new HashSet<>(v)));
 
         return newPattern;

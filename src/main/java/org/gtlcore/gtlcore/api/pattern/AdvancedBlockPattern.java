@@ -5,6 +5,7 @@ import org.gtlcore.gtlcore.integration.ae2.WirelessTerminalGridResolver;
 import org.gtlcore.gtlcore.integration.ae2.wireless.CuriosCompat;
 import org.gtlcore.gtlcore.integration.terminal.StableBlockCandidates;
 import org.gtlcore.gtlcore.mixin.gtm.api.machine.IMultiblockStateInvoker;
+import org.gtlcore.gtlcore.utils.DirectionalBlockStates;
 
 import com.gregtechceu.gtceu.api.machine.IMachineBlockEntity;
 import com.gregtechceu.gtceu.api.machine.MetaMachine;
@@ -191,6 +192,7 @@ public class AdvancedBlockPattern extends BlockPattern {
         Object2IntOpenHashMap<SimplePredicate> cacheGlobal = new Object2IntOpenHashMap<>(buildState.getGlobalCount());
         Object2IntOpenHashMap<SimplePredicate> cacheLayer = new Object2IntOpenHashMap<>(buildState.getLayerCount());
         Object2ObjectOpenHashMap<BlockPos, Object> blocks = new Object2ObjectOpenHashMap<>();
+        Object2ObjectOpenHashMap<BlockPos, BlockState> exactStates = new Object2ObjectOpenHashMap<>();
         ObjectOpenHashSet<BlockPos> placeBlockPos = new ObjectOpenHashSet<>();
         blocks.put(centerPos, controller);
         if (controller.isFormed() && autoBuildSetting.isReplaceMode()) controller.onStructureInvalid();
@@ -327,6 +329,16 @@ public class AdvancedBlockPattern extends BlockPattern {
 
                     if (found == null && fluidToPlace == null) continue;
 
+                    BlockInfo exactInfo = null;
+                    if (found != null) {
+                        for (BlockInfo info : infos) {
+                            if (info.getItemStackForm().is(found.getItem())) {
+                                exactInfo = info;
+                                break;
+                            }
+                        }
+                    }
+
                     // check can get old coilBlock
                     IItemHandler holderHandler = null;
                     int holderSlot = -1;
@@ -372,6 +384,10 @@ public class AdvancedBlockPattern extends BlockPattern {
                         if (world.getBlockEntity(pos) instanceof IMachineBlockEntity machineBlockEntity) {
                             blocks.put(pos, machineBlockEntity.getMetaMachine());
                         } else blocks.put(pos, world.getBlockState(pos));
+                        if (exactInfo != null && isExactState(exactInfo) &&
+                                world.getBlockState(pos).getBlock() == exactInfo.getBlockState().getBlock()) {
+                            exactStates.put(pos, exactInfo.getBlockState());
+                        }
                     }
                 }
             }
@@ -399,6 +415,9 @@ public class AdvancedBlockPattern extends BlockPattern {
                 }
             }
         }));
+        // 精确 state 的候选（楼梯/活板门/灯）要在 resetFacing 之后再落一次，否则朝向会被按控制器重算。
+        exactStates.forEach((pos, state) -> world.setBlock(pos,
+                DirectionalBlockStates.toActualState(state, frontFacing), 3));
     }
 
     public void dismantleMultiblock(IMultiController controller, Player player,
@@ -1048,6 +1067,12 @@ public class AdvancedBlockPattern extends BlockPattern {
             }
         }
         return -1;
+    }
+
+    /** 候选是否明确指定了非默认状态；只有这种候选才需要覆盖放置结果。 */
+    private static boolean isExactState(BlockInfo info) {
+        return !info.hasBlockEntity() &&
+                info.getBlockState() != info.getBlockState().getBlock().defaultBlockState();
     }
 
     private void resetFacing(BlockPos pos, BlockState blockState, Direction facing,

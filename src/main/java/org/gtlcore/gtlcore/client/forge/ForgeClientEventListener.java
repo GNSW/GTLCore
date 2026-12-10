@@ -349,27 +349,31 @@ public class ForgeClientEventListener {
      * <p>
      * 不能用 {@code RenderBufferUtils.renderCubeFace}：LDLib 1.0.29.b 里它收 {@code BufferBuilder}、1.0.33.b 改成
      * {@code VertexConsumer}，字节码描述符不兼容，运行期会 NoSuchMethodError。{@code VertexConsumer.vertex(Matrix4f, ...)}
-     * 两个版本都有，自己铺 6 个面就不再依赖那个重载。
+     * 两个版本都有，自己铺 6 个面就不再依赖那个重载。每个顶点还必须调 {@code endVertex()} 提交：1.20.1 的
+     * {@code BufferBuilder.endVertex()} 会推进顶点计数、重置写指针，漏掉时所有顶点写进同一槽位，整个面不显示。
      */
     private static void renderBoxFill(PoseStack poseStack, VertexConsumer buffer,
                                       float x1, float y1, float z1, float x2, float y2, float z2,
                                       float r, float g, float b, float a) {
         Matrix4f matrix = poseStack.last().pose();
-        quad(buffer, matrix, x1, y1, z1, x2, y1, z1, x2, y1, z2, x1, y1, z2, r, g, b, a);
-        quad(buffer, matrix, x1, y2, z1, x1, y2, z2, x2, y2, z2, x2, y2, z1, r, g, b, a);
-        quad(buffer, matrix, x1, y1, z1, x1, y2, z1, x2, y2, z1, x2, y1, z1, r, g, b, a);
-        quad(buffer, matrix, x1, y1, z2, x2, y1, z2, x2, y2, z2, x1, y2, z2, r, g, b, a);
-        quad(buffer, matrix, x1, y1, z1, x1, y1, z2, x1, y2, z2, x1, y2, z1, r, g, b, a);
-        quad(buffer, matrix, x2, y1, z1, x2, y2, z1, x2, y2, z2, x2, y1, z2, r, g, b, a);
+        quad(buffer, matrix, x1, y1, z1, x1, y1, z2, x1, y2, z2, x1, y2, z1, 0.6f, r, g, b, a);
+        quad(buffer, matrix, x2, y1, z1, x2, y2, z1, x2, y2, z2, x2, y1, z2, 0.6f, r, g, b, a);
+        quad(buffer, matrix, x1, y1, z1, x2, y1, z1, x2, y1, z2, x1, y1, z2, 0.5f, r, g, b, a);
+        quad(buffer, matrix, x1, y2, z1, x1, y2, z2, x2, y2, z2, x2, y2, z1, 1.0f, r, g, b, a);
+        quad(buffer, matrix, x1, y1, z1, x2, y1, z1, x2, y2, z1, x1, y2, z1, 0.8f, r, g, b, a);
+        quad(buffer, matrix, x1, y1, z2, x1, y2, z2, x2, y2, z2, x2, y1, z2, 0.8f, r, g, b, a);
     }
 
     private static void quad(VertexConsumer buffer, Matrix4f matrix,
                              float x1, float y1, float z1, float x2, float y2, float z2,
                              float x3, float y3, float z3, float x4, float y4, float z4,
-                             float r, float g, float b, float a) {
-        buffer.vertex(matrix, x1, y1, z1).color(r, g, b, a);
-        buffer.vertex(matrix, x2, y2, z2).color(r, g, b, a);
-        buffer.vertex(matrix, x3, y3, z3).color(r, g, b, a);
-        buffer.vertex(matrix, x4, y4, z4).color(r, g, b, a);
+                             float brightness, float r, float g, float b, float a) {
+        r *= brightness;
+        g *= brightness;
+        b *= brightness;
+        buffer.vertex(matrix, x1, y1, z1).color(r, g, b, a).endVertex();
+        buffer.vertex(matrix, x2, y2, z2).color(r, g, b, a).endVertex();
+        buffer.vertex(matrix, x3, y3, z3).color(r, g, b, a).endVertex();
+        buffer.vertex(matrix, x4, y4, z4).color(r, g, b, a).endVertex();
     }
 }

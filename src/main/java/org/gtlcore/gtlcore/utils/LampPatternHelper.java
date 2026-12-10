@@ -52,11 +52,21 @@ public final class LampPatternHelper {
         return info(color, borderless, false, true, false);
     }
 
+    /**
+     * 只比灯本身和三个显示开关，不比 {@code POWERED}：POWERED 会被红石改写，比较它会让被红石点亮的灯匹配失败。
+     */
     public static TraceabilityPredicate predicate(DyeColor color, boolean borderless,
                                                   boolean lit, boolean inverted, boolean bloom) {
+        LampBlock lamp = lamp(color, borderless);
         BlockInfo info = info(color, borderless, lit, inverted, bloom);
         return Predicates.custom(
-                state -> state.getBlockState() == info.getBlockState(),
+                worldState -> {
+                    BlockState current = worldState.getBlockState();
+                    return current.getBlock() == lamp &&
+                            current.getValue(LampBlock.LIGHT) == lit &&
+                            current.getValue(LampBlock.INVERTED) == inverted &&
+                            current.getValue(LampBlock.BLOOM) == bloom;
+                },
                 () -> new BlockInfo[] { info });
     }
 

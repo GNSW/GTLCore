@@ -2,6 +2,7 @@ package org.gtlcore.gtlcore.common.item;
 
 import org.gtlcore.gtlcore.GTLCore;
 import org.gtlcore.gtlcore.api.pattern.DebugBlockPattern;
+import org.gtlcore.gtlcore.utils.DirectionalBlockStates;
 import org.gtlcore.gtlcore.utils.Registries;
 
 import com.gregtechceu.gtceu.api.block.MetaMachineBlock;
@@ -11,6 +12,7 @@ import com.gregtechceu.gtceu.api.item.component.IItemUIFactory;
 import com.gregtechceu.gtceu.api.machine.MetaMachine;
 import com.gregtechceu.gtceu.api.machine.feature.multiblock.IMultiController;
 import com.gregtechceu.gtceu.api.pattern.util.RelativeDirection;
+import com.gregtechceu.gtceu.common.block.LampBlock;
 
 import com.lowdragmc.lowdraglib.gui.factory.HeldItemUIFactory;
 import com.lowdragmc.lowdraglib.gui.modular.ModularUI;
@@ -35,11 +37,17 @@ import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.context.UseOnContext;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.Block;
+import net.minecraft.world.level.block.StairBlock;
+import net.minecraft.world.level.block.TrapDoorBlock;
+import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.block.state.properties.BlockStateProperties;
+import net.minecraft.world.level.block.state.properties.Half;
 
 import com.google.common.base.Joiner;
 import org.jetbrains.annotations.Nullable;
 
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -130,8 +138,8 @@ public class StructureWriteBehavior implements IItemUIFactory {
         for (String[] aisle : blockPattern.pattern) {
             aisleLines.add(".aisle(\"" + Joiner.on("\", \"").join(aisle) + "\")");
         }
-        TreeMap<Character, Block> symbols = new TreeMap<>();
-        blockPattern.legend.forEach((block, symbol) -> symbols.put(symbol, block));
+        TreeMap<Character, BlockState> symbols = new TreeMap<>();
+        blockPattern.stateLegend.forEach((state, symbol) -> symbols.put(symbol, state));
 
         // aisle 的朝向是 capture 里 changeDir 出来的，start(dirs) 必须一起写，否则粘过去会镜像。
         StringBuilder report = new StringBuilder();
@@ -158,22 +166,64 @@ public class StructureWriteBehavior implements IItemUIFactory {
         DebugBlockPattern blockPattern = new DebugBlockPattern(level,
                 bounds[0].getX(), bounds[0].getY(), bounds[0].getZ(),
                 bounds[1].getX(), bounds[1].getY(), bounds[1].getZ());
-        RelativeDirection[] dirs = DebugBlockPattern.getDir(getDir(stack));
+        Direction stackFacing = getDir(stack);
+        RelativeDirection[] dirs = DebugBlockPattern.getDir(stackFacing);
         blockPattern.changeDir(dirs[0], dirs[1], dirs[2]);
+        // 符号表跟着结构朝向转成相对方向，否则导出的是世界方向，换个朝向粘贴就不对了。
+        Map<BlockState, Character> relative = new HashMap<>();
+        blockPattern.stateLegend.forEach((state, symbol) -> relative.put(DirectionalBlockStates.toRelativeState(state, stackFacing), symbol));
+        blockPattern.stateLegend = relative;
         return blockPattern;
     }
 
-    /** 按符号顺序输出 core 的 .where 链。 */
-    private static void appendWhereChain(StringBuilder out, TreeMap<Character, Block> symbols, char controllerSymbol) {
-        for (Map.Entry<Character, Block> entry : symbols.entrySet()) {
+    /** 按符号顺序输出 core 的 .where 链；楼梯/活板门保留朝向、上下（活板门还有开合）。 */
+    private static void appendWhereChain(StringBuilder out, TreeMap<Character, BlockState> symbols,
+                                         char controllerSymbol) {
+        for (Map.Entry<Character, BlockState> entry : symbols.entrySet()) {
             char symbol = entry.getKey();
             if (symbol == ' ') continue;
             out.append("                    .where(\"").append(symbol).append("\", ");
+            BlockState state = entry.getValue();
+            Block block = state.getBlock();
             if (symbol == controllerSymbol) {
                 out.append("Predicates.controller(Predicates.blocks(definition.get())))\n");
+            } else if (block instanceof StairBlock) {
+                out.append("StairsPatternHelper.predicate(Registries.getBlock(\"")
+                        .append(Registries.getBlockId(block))
+                        .append("\"), RelativeDirection.")
+                        .append(DirectionalBlockStates.toRelative(
+                                state.getValue(BlockStateProperties.HORIZONTAL_FACING), Direction.NORTH)
+                                .name())
+                        .append(", ")
+                        .append(state.getValue(BlockStateProperties.HALF) == Half.TOP)
+                        .append("))\n");
+            } else if (block instanceof TrapDoorBlock) {
+                out.append("TrapdoorPatternHelper.predicate(Registries.getBlock(\"")
+                        .append(Registries.getBlockId(block))
+                        .append("\"), RelativeDirection.")
+                        .append(DirectionalBlockStates.toRelative(
+                                state.getValue(BlockStateProperties.HORIZONTAL_FACING), Direction.NORTH)
+                                .name())
+                        .append(", ")
+                        .append(state.getValue(BlockStateProperties.HALF) == Half.TOP)
+                        .append(", ")
+                        .append(state.getValue(BlockStateProperties.OPEN))
+                        .append("))\n");
+            } else if (block instanceof LampBlock lamp) {
+                out.append("LampPatternHelper.predicate(DyeColor.")
+                        .append(lamp.color.name())
+                        .append(", ")
+                        .append(!lamp.bordered)
+                        .append(", ")
+                        .append(state.getValue(LampBlock.LIGHT))
+                        .append(", ")
+                        .append(state.getValue(LampBlock.INVERTED))
+                        .append(", ")
+                        .append(state.getValue(LampBlock.BLOOM))
+                        .append("))\n");
             } else {
                 out.append("Predicates.blocks(Registries.getBlock(\"")
-                        .append(Registries.getBlockId(entry.getValue()))
+                        .append(Registries.getBlockId(block))
                         .append("\")))\n");
             }
         }

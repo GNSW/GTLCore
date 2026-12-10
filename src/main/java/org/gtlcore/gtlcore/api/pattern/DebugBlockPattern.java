@@ -1,5 +1,7 @@
 package org.gtlcore.gtlcore.api.pattern;
 
+import org.gtlcore.gtlcore.GTLCore;
+
 import com.gregtechceu.gtceu.api.pattern.util.RelativeDirection;
 
 import net.minecraft.core.BlockPos;
@@ -14,6 +16,9 @@ import java.util.Map;
 import java.util.Set;
 
 public class DebugBlockPattern {
+
+    /** 导出用的符号表。只用不需要转义的可见字符，" 和 \ 会让生成的 Java 字符串非法。 */
+    private static final String SYMBOLS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789" + "!@#$%^&*()-_=+[]{};:',.<>/?|`~";
 
     public RelativeDirection[] structureDir;
     public String[][] pattern;
@@ -40,20 +45,25 @@ public class DebugBlockPattern {
 
         legend.put(Blocks.AIR, ' ');
 
-        char c = 'A'; // auto
+        int nextSymbol = 0;
 
         for (int x = minX; x <= maxX; x++) {
             for (int y = minY; y <= maxY; y++) {
                 StringBuilder builder = new StringBuilder();
                 for (int z = minZ; z <= maxZ; z++) {
                     Block block = world.getBlockState(new BlockPos(x, y, z)).getBlock();
-                    if (!legend.containsKey(block)) {
-                        legend.put(block, c);
-                        String name = String.valueOf(c);
-                        symbolMap.computeIfAbsent(c, key -> new HashSet<>()).add(name); // any
-                        c++;
+                    Character symbol = legend.get(block);
+                    if (symbol == null) {
+                        if (nextSymbol >= SYMBOLS.length()) {
+                            GTLCore.LOGGER.error("结构导出：方块种类超过 {} 种，超出部分的符号需要手工改", SYMBOLS.length());
+                            symbol = SYMBOLS.charAt(SYMBOLS.length() - 1);
+                        } else {
+                            symbol = SYMBOLS.charAt(nextSymbol++);
+                        }
+                        legend.put(block, symbol);
+                        symbolMap.computeIfAbsent(symbol, key -> new HashSet<>()).add(String.valueOf(symbol)); // any
                     }
-                    builder.append(legend.get(block));
+                    builder.append(symbol);
                 }
                 pattern[x - minX][y - minY] = builder.toString();
             }

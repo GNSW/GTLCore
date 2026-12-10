@@ -319,6 +319,7 @@
     "gtm.api.misc.EnergyContainerListMixin",
     "gtm.api.misc.LaserContainerListMixin",
     "gtm.api.pattern.BlockPatternMixin",
+    "gtm.api.pattern.FactoryBlockPatternMixin",
     "gtm.api.pattern.PredicateBlocksMixin",
     "gtm.api.pattern.TraceabilityPredicateMixin",
     "gtm.api.recipe.ChanceLogicOrMixin",

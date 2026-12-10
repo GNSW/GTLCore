@@ -814,7 +814,7 @@ public class PatternPreviewWidget extends WidgetGroup {
                 Direction moduleUp = moduleInfo.calculateModuleUp(hostFront, hostUp);
 
                 var result = initializeModule(moduleDef, moduleShapeInfo, moduleWorldPos,
-                        moduleFront, moduleUp, blockMap, hostBlockMap, moduleBlocks);
+                        moduleFront, moduleUp, moduleInfo.flipped(), blockMap, hostBlockMap, moduleBlocks);
 
                 if (result != null) {
                     moduleControllers.add(result);
@@ -833,6 +833,7 @@ public class PatternPreviewWidget extends WidgetGroup {
                                                                BlockPos moduleControllerWorldPos,
                                                                Direction moduleFront,
                                                                Direction moduleUp,
+                                                               boolean flipped,
                                                                Map<BlockPos, BlockInfo> blockMap,
                                                                Map<BlockPos, BlockInfo> hostBlockMap,
                                                                Set<BlockPos> moduleOnlyBlocks) {
@@ -870,7 +871,7 @@ public class PatternPreviewWidget extends WidgetGroup {
             BlockState blockState = info.getBlockState();
 
             BlockPos offsetLocal = localPos.subtract(moduleControllerPosInShape);
-            BlockPos offsetRotated = ModuleRenderInfo.applyGTTransform(offsetLocal, moduleFront, moduleUp);
+            BlockPos offsetRotated = ModuleRenderInfo.applyGTTransform(offsetLocal, moduleFront, moduleUp, flipped);
             BlockPos worldPos = moduleControllerWorldPos.offset(offsetRotated);
 
             if (blockState.getBlock() instanceof MetaMachineBlock machineBlock) {
@@ -882,13 +883,20 @@ public class PatternPreviewWidget extends WidgetGroup {
                     if (localPos.equals(moduleControllerPosInShape)) {
                         newFace = moduleFront;
                     } else {
-                        newFace = ModuleRenderInfo.calculateBlockFacing(originalFace, moduleFront);
+                        newFace = ModuleRenderInfo.calculateBlockFacing(originalFace, moduleFront, flipped);
                     }
 
                     if (rotationState.test(newFace)) {
                         blockState = blockState.setValue(rotationState.property, newFace);
                     }
                 }
+            }
+
+            // 翻转的模块在实机上是"扳手点正面两下"，也就是 upwardsFacing 取反；
+            // 预览的 checkPatternAt 直接读方块状态的这个属性，所以这里必须跟着改，否则模块不会成型。
+            if (flipped && blockState.hasProperty(IMachineBlock.UPWARDS_FACING_PROPERTY)) {
+                blockState = blockState.setValue(IMachineBlock.UPWARDS_FACING_PROPERTY,
+                        blockState.getValue(IMachineBlock.UPWARDS_FACING_PROPERTY).getOpposite());
             }
 
             if (previewController(info, worldPos) instanceof IMachineBlockEntity holder) {

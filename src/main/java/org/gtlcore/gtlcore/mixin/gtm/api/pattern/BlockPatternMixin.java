@@ -4,6 +4,7 @@ import org.gtlcore.gtlcore.api.pattern.AdvancedBlockPattern;
 import org.gtlcore.gtlcore.api.pattern.BlockPatternAccessor;
 import org.gtlcore.gtlcore.api.pattern.FixedPatternLayout;
 import org.gtlcore.gtlcore.api.pattern.PatternCapacityState;
+import org.gtlcore.gtlcore.api.pattern.PatternGroups;
 import org.gtlcore.gtlcore.api.pattern.PatternLayoutSearch;
 import org.gtlcore.gtlcore.api.pattern.PatternMatchLayout;
 import org.gtlcore.gtlcore.api.pattern.PreviewMatcherTiming;
@@ -73,6 +74,19 @@ public abstract class BlockPatternMixin implements BlockPatternAccessor {
     @Unique
     private volatile PatternMatchLayout gtlcore$matchLayout;
 
+    @Unique
+    private volatile PatternGroups gtlcore$groups;
+
+    @Override
+    public PatternGroups gtlcore$groups() {
+        return this.gtlcore$groups;
+    }
+
+    @Override
+    public void gtlcore$setGroups(PatternGroups groups) {
+        this.gtlcore$groups = groups;
+    }
+
     @WrapMethod(method = "checkPatternAt(Lcom/gregtechceu/gtceu/api/pattern/MultiblockState;Z)Z", remap = false)
     private boolean gtlcore$trackMatchCapacity(MultiblockState state, boolean savePredicate, Operation<Boolean> original) {
         if (!WorldPatternMatcher.useFixedLayout(state) ||
@@ -141,15 +155,20 @@ public abstract class BlockPatternMixin implements BlockPatternAccessor {
                 setActualRelativeOffset(1, 0, 0, frontFacing, upwardsFacing, isFlipped),
                 setActualRelativeOffset(0, 1, 0, frontFacing, upwardsFacing, isFlipped),
                 setActualRelativeOffset(0, 0, 1, frontFacing, upwardsFacing, isFlipped));
-        int[] fixedRepetitions = StructureDetectionScope.configuredRepetitions(worldState, this.aisleRepetitions);
+        PatternGroups groups = this.gtlcore$groups;
+        if (groups == null || groups.aisleCount() != this.fingerLength) {
+            groups = PatternGroups.identity(this.aisleRepetitions);
+        }
+        int[] fixedRepetitions = groups.fixedFromAisles(
+                StructureDetectionScope.configuredRepetitions(worldState, this.aisleRepetitions));
         if (fixedRepetitions == null && (PreviewMatcherTiming.useFixedLayout(worldState) ||
                 WorldPatternMatcher.useFixedLayout(worldState))) {
-            fixedRepetitions = FixedPatternLayout.repetitions(this.aisleRepetitions);
+            fixedRepetitions = groups.fixedRepetitions();
         }
-        if (fixedRepetitions != null && fixedRepetitions.length != this.fingerLength) fixedRepetitions = null;
+        if (fixedRepetitions != null && fixedRepetitions.length != groups.count()) fixedRepetitions = null;
         boolean incremental = fixedRepetitions == null && PreviewMatcherTiming.useIncrementalSearch(worldState) &&
-                PatternLayoutSearch.supports(this.aisleRepetitions, this.fingerLength);
-        int[] matchedRepetitions = new int[this.fingerLength];
+                PatternLayoutSearch.supports(groups);
+        int[] matchedRepetitions = new int[groups.count()];
         int minStartZ = -this.centerOffset[4];
         int maxStartZ = -this.centerOffset[3];
         for (int startZ = minStartZ; startZ <= maxStartZ; startZ++) {
@@ -160,12 +179,12 @@ public abstract class BlockPatternMixin implements BlockPatternAccessor {
             boolean matched;
             if (fixedRepetitions != null) {
                 ((IMultiblockStateInvoker) worldState).cleanState();
-                System.arraycopy(fixedRepetitions, 0, matchedRepetitions, 0, this.fingerLength);
-                matched = FixedPatternLayout.match(fixedRepetitions, startZ,
+                System.arraycopy(fixedRepetitions, 0, matchedRepetitions, 0, groups.count());
+                matched = FixedPatternLayout.match(groups, fixedRepetitions, startZ,
                         (aisle, z) -> gtlcore$matchSlice(worldState, traversal, savePredicate, aisle, z)) &&
                         gtlcore$hasRequiredGlobalCounts(worldState);
             } else if (incremental) {
-                matched = PatternLayoutSearch.match(this.aisleRepetitions, startZ, matchedRepetitions,
+                matched = PatternLayoutSearch.match(groups, startZ, matchedRepetitions,
                         new PatternLayoutSearch.Checks(
                                 ((IMultiblockStateInvoker) worldState)::cleanState,
                                 (aisle, z) -> gtlcore$matchSlice(worldState, traversal, savePredicate, aisle, z),
@@ -173,13 +192,13 @@ public abstract class BlockPatternMixin implements BlockPatternAccessor {
                                 () -> worldState.error == MultiblockState.UNLOAD_ERROR,
                                 PreviewMatcherTiming::replay, PreviewMatcherTiming::replayedSlice));
             } else {
-                matched = gtlcore$matchAisles(worldState, traversal, savePredicate, startZ, 0, startZ, matchedRepetitions);
+                matched = gtlcore$matchAisles(worldState, traversal, savePredicate, startZ, 0, startZ, matchedRepetitions, groups);
             }
             if (matched) {
                 worldState.setError(null);
                 worldState.setNeededFlip(isFlipped);
                 PatternMatchContext matchContext = worldState.getMatchContext();
-                matchContext.set(AdvancedBlockPattern.MATCHED_REPETITIONS_CONTEXT, matchedRepetitions.clone());
+                matchContext.set(AdvancedBlockPattern.MATCHED_REPETITIONS_CONTEXT, groups.expand(matchedRepetitions));
                 matchContext.set(AdvancedBlockPattern.MATCHED_MIN_Z_CONTEXT, startZ);
                 return true;
             }
@@ -193,27 +212,28 @@ public abstract class BlockPatternMixin implements BlockPatternAccessor {
     @Unique
     private boolean gtlcore$matchAisles(MultiblockState worldState, PatternMatchLayout.Traversal traversal,
                                         boolean savePredicate, int startZ,
-                                        int aisle, int z, int[] repetitions) {
-        if (aisle == 0 && worldState instanceof IMultiblockStateInvoker stateGet) stateGet.cleanState();
+                                        int group, int z, int[] repetitions, PatternGroups groups) {
+        if (group == 0 && worldState instanceof IMultiblockStateInvoker stateGet) stateGet.cleanState();
 
-        int minRepetitions = this.aisleRepetitions[aisle][0];
-        int maxRepetitions = this.aisleRepetitions[aisle][1];
+        int minRepetitions = groups.min(group);
+        int maxRepetitions = groups.max(group);
+        int size = groups.size(group);
         int validRepetitions = 0;
         while (validRepetitions < maxRepetitions &&
-                gtlcore$matchSlice(worldState, traversal, savePredicate, aisle, z + validRepetitions)) {
+                gtlcore$matchUnit(worldState, traversal, savePredicate, groups, group, z + validRepetitions * size)) {
             validRepetitions++;
         }
         if (worldState.error == MultiblockState.UNLOAD_ERROR) return false;
 
         for (int count = validRepetitions; count >= minRepetitions; count--) {
-            repetitions[aisle] = count;
-            Arrays.fill(repetitions, aisle + 1, repetitions.length, 0);
-            if (!gtlcore$replayLayout(worldState, traversal, savePredicate, startZ, aisle, repetitions)) {
+            repetitions[group] = count;
+            Arrays.fill(repetitions, group + 1, repetitions.length, 0);
+            if (!gtlcore$replayLayout(worldState, traversal, savePredicate, startZ, group, repetitions, groups)) {
                 if (worldState.error == MultiblockState.UNLOAD_ERROR) return false;
                 continue;
             }
-            if (aisle + 1 < this.fingerLength) {
-                if (gtlcore$matchAisles(worldState, traversal, savePredicate, startZ, aisle + 1, z + count, repetitions)) {
+            if (group + 1 < groups.count()) {
+                if (gtlcore$matchAisles(worldState, traversal, savePredicate, startZ, group + 1, z + count * size, repetitions, groups)) {
                     return true;
                 }
                 if (worldState.error == MultiblockState.UNLOAD_ERROR) return false;
@@ -221,24 +241,40 @@ public abstract class BlockPatternMixin implements BlockPatternAccessor {
                 return true;
             }
         }
-        repetitions[aisle] = 0;
+        repetitions[group] = 0;
         return false;
+    }
+
+    /** 匹配一组的一份：组内各片按顺序落在连续的 z 上。 */
+    @Unique
+    private boolean gtlcore$matchUnit(MultiblockState worldState, PatternMatchLayout.Traversal traversal,
+                                      boolean savePredicate, PatternGroups groups, int group, int z) {
+        int first = groups.start(group);
+        int size = groups.size(group);
+        for (int offset = 0; offset < size; offset++) {
+            if (!gtlcore$matchSlice(worldState, traversal, savePredicate, first + offset, z + offset)) return false;
+        }
+        return true;
     }
 
     @Unique
     private boolean gtlcore$replayLayout(MultiblockState worldState, PatternMatchLayout.Traversal traversal,
                                          boolean savePredicate, int startZ,
-                                         int lastAisle, int[] repetitions) {
+                                         int lastGroup, int[] repetitions, PatternGroups groups) {
         PreviewMatcherTiming.replay();
         WorldPatternTiming.replay(worldState);
         ((IMultiblockStateInvoker) worldState).cleanState();
         int z = startZ;
-        for (int aisle = 0; aisle <= lastAisle; aisle++) {
-            for (int repeat = 0; repeat < repetitions[aisle]; repeat++, z++) {
-                PreviewMatcherTiming.replayedSlice();
-                WorldPatternTiming.replayedSlice(worldState);
-                if (!gtlcore$matchSlice(worldState, traversal, savePredicate, aisle, z)) {
-                    return false;
+        for (int group = 0; group <= lastGroup; group++) {
+            int first = groups.start(group);
+            int size = groups.size(group);
+            for (int repeat = 0; repeat < repetitions[group]; repeat++) {
+                for (int offset = 0; offset < size; offset++, z++) {
+                    PreviewMatcherTiming.replayedSlice();
+                    WorldPatternTiming.replayedSlice(worldState);
+                    if (!gtlcore$matchSlice(worldState, traversal, savePredicate, first + offset, z)) {
+                        return false;
+                    }
                 }
             }
         }

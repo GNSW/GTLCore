@@ -4,9 +4,12 @@ import org.gtlcore.gtlcore.GTLCore;
 import org.gtlcore.gtlcore.api.pattern.DebugBlockPattern;
 import org.gtlcore.gtlcore.utils.Registries;
 
+import com.gregtechceu.gtceu.api.block.MetaMachineBlock;
 import com.gregtechceu.gtceu.api.gui.GuiTextures;
 import com.gregtechceu.gtceu.api.item.ComponentItem;
 import com.gregtechceu.gtceu.api.item.component.IItemUIFactory;
+import com.gregtechceu.gtceu.api.machine.MetaMachine;
+import com.gregtechceu.gtceu.api.machine.feature.multiblock.IMultiController;
 import com.gregtechceu.gtceu.api.pattern.util.RelativeDirection;
 
 import com.lowdragmc.lowdraglib.gui.factory.HeldItemUIFactory;
@@ -31,8 +34,17 @@ import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.context.UseOnContext;
 import net.minecraft.world.level.Level;
+import net.minecraft.world.level.block.Block;
 
 import com.google.common.base.Joiner;
+import org.jetbrains.annotations.Nullable;
+
+import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.TreeMap;
 
 public class StructureWriteBehavior implements IItemUIFactory {
 
@@ -104,34 +116,91 @@ public class StructureWriteBehavior implements IItemUIFactory {
     }
 
     private void exportLog(HeldItemUIFactory.HeldItemHolder playerInventoryHolder) {
-        if (getPos(playerInventoryHolder.getHeld()) != null &&
-                playerInventoryHolder.getPlayer() instanceof ServerPlayer) {
-            BlockPos[] blockPos = getPos(playerInventoryHolder.getHeld());
-            Direction direction = getDir(playerInventoryHolder.getHeld());
-            StringBuilder builder = new StringBuilder();
-            DebugBlockPattern blockPattern = new DebugBlockPattern(
-                    playerInventoryHolder.getPlayer().level(),
-                    blockPos[0].getX(),
-                    blockPos[0].getY(),
-                    blockPos[0].getZ(),
-                    blockPos[1].getX(),
-                    blockPos[1].getY(),
-                    blockPos[1].getZ());
-            RelativeDirection[] dirs = DebugBlockPattern.getDir(direction);
-            blockPattern.changeDir(dirs[0], dirs[1], dirs[2]);
-            builder.append(".pattern(definition -> FactoryBlockPattern.start()\n");
-            for (int i = 0; i < blockPattern.pattern.length; i++) {
-                String[] strings = blockPattern.pattern[i];
-                builder.append(".aisle(\"%s\")\n".formatted(Joiner.on("\", \"").join(strings)));
-            }
-            builder.append(".where(\"~\", Predicates.controller(Predicates.blocks(definition.get())))\n");
-            blockPattern.legend.forEach((b, c) -> {
-                if (c.equals(' ')) return;
-                builder.append(".where(\"").append(c).append("\", Predicates.blocks(Registries.getBlock(\"")
-                        .append(Registries.getBlockId(b)).append("\")))\n");
-            });
-            GTLCore.LOGGER.info(builder.toString());
+        if (!(playerInventoryHolder.getPlayer() instanceof ServerPlayer)) return;
+        ItemStack stack = playerInventoryHolder.getHeld();
+        Level level = playerInventoryHolder.getPlayer().level();
+        DebugBlockPattern blockPattern = capture(stack, level);
+        if (blockPattern == null) return;
+        BlockPos[] bounds = getPos(stack);
+        RelativeDirection[] dirs = DebugBlockPattern.getDir(getDir(stack));
+        char controllerSymbol = findControllerSymbol(level, bounds, blockPattern);
+        String startDirs = "FactoryBlockPattern.start(RelativeDirection.%s, RelativeDirection.%s, RelativeDirection.%s)"
+                .formatted(dirs[0].name(), dirs[1].name(), dirs[2].name());
+        List<String> aisleLines = new ArrayList<>();
+        for (String[] aisle : blockPattern.pattern) {
+            aisleLines.add(".aisle(\"" + Joiner.on("\", \"").join(aisle) + "\")");
         }
+        TreeMap<Character, Block> symbols = new TreeMap<>();
+        blockPattern.legend.forEach((block, symbol) -> symbols.put(symbol, block));
+
+        // aisle 的朝向是 capture 里 changeDir 出来的，start(dirs) 必须一起写，否则粘过去会镜像。
+        StringBuilder report = new StringBuilder();
+        report.append("===== .aside 链=====\n");
+        report.append("    public static final FactoryBlockPattern EXPORTED_STRUCTURE =\n");
+        report.append("            ").append(startDirs).append("\n");
+        for (int i = 0; i < aisleLines.size(); i++) {
+            report.append("                    ").append(aisleLines.get(i))
+                    .append(i + 1 == aisleLines.size() ? ";\n" : "\n");
+        }
+        report.append("===== .where 链 =====\n");
+        appendWhereChain(report, symbols, controllerSymbol);
+        if (controllerSymbol == 0) {
+            report.append("!! 选区内没找到控制器（IMultiController），控制器那片要手动改成 controller(...)\n");
+        }
+        GTLCore.LOGGER.info(report.toString());
+    }
+
+    /** 按物品记录的选区重建 DebugBlockPattern（朝向已按物品方向重排）；选区不完整返回 null。 */
+    @Nullable
+    public static DebugBlockPattern capture(ItemStack stack, Level level) {
+        BlockPos[] bounds = getPos(stack);
+        if (bounds == null) return null;
+        DebugBlockPattern blockPattern = new DebugBlockPattern(level,
+                bounds[0].getX(), bounds[0].getY(), bounds[0].getZ(),
+                bounds[1].getX(), bounds[1].getY(), bounds[1].getZ());
+        RelativeDirection[] dirs = DebugBlockPattern.getDir(getDir(stack));
+        blockPattern.changeDir(dirs[0], dirs[1], dirs[2]);
+        return blockPattern;
+    }
+
+    /** 按符号顺序输出 core 的 .where 链。 */
+    private static void appendWhereChain(StringBuilder out, TreeMap<Character, Block> symbols, char controllerSymbol) {
+        for (Map.Entry<Character, Block> entry : symbols.entrySet()) {
+            char symbol = entry.getKey();
+            if (symbol == ' ') continue;
+            out.append("                    .where(\"").append(symbol).append("\", ");
+            if (symbol == controllerSymbol) {
+                out.append("Predicates.controller(Predicates.blocks(definition.get())))\n");
+            } else {
+                out.append("Predicates.blocks(Registries.getBlock(\"")
+                        .append(Registries.getBlockId(entry.getValue()))
+                        .append("\")))\n");
+            }
+        }
+        out.append("                    .build()\n");
+    }
+
+    /** 选区内控制器的符号；找不到返回 0。控制器只能靠 MetaMachine 判断，方块 ID 上看不出来。 */
+    public static char findControllerSymbol(Level level, BlockPos[] bounds, DebugBlockPattern blockPattern) {
+        Set<Block> machineBlocks = new HashSet<>();
+        for (Block block : blockPattern.legend.keySet()) {
+            if (block instanceof MetaMachineBlock) machineBlocks.add(block);
+        }
+        if (machineBlocks.isEmpty()) return 0;
+        for (int x = bounds[0].getX(); x <= bounds[1].getX(); x++) {
+            for (int y = bounds[0].getY(); y <= bounds[1].getY(); y++) {
+                for (int z = bounds[0].getZ(); z <= bounds[1].getZ(); z++) {
+                    BlockPos pos = new BlockPos(x, y, z);
+                    Block block = level.getBlockState(pos).getBlock();
+                    if (!machineBlocks.contains(block)) continue;
+                    if (MetaMachine.getMachine(level, pos) instanceof IMultiController) {
+                        Character symbol = blockPattern.legend.get(block);
+                        return symbol != null ? symbol : 0;
+                    }
+                }
+            }
+        }
+        return 0;
     }
 
     private void changeDirX(HeldItemUIFactory.HeldItemHolder playerInventoryHolder) {

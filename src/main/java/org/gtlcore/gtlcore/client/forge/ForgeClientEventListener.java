@@ -49,6 +49,7 @@ import com.mojang.blaze3d.platform.GlStateManager;
 import com.mojang.blaze3d.platform.InputConstants;
 import com.mojang.blaze3d.systems.RenderSystem;
 import com.mojang.blaze3d.vertex.*;
+import org.joml.Matrix4f;
 import org.lwjgl.glfw.GLFW;
 
 import java.util.ArrayList;
@@ -297,7 +298,7 @@ public class ForgeClientEventListener {
                 buffer.begin(VertexFormat.Mode.QUADS, DefaultVertexFormat.POSITION_COLOR);
                 RenderSystem.setShader(GameRenderer::getPositionColorShader);
 
-                RenderBufferUtils.renderCubeFace(
+                renderBoxFill(
                         poseStack,
                         buffer,
                         poses[0].getX(),
@@ -309,8 +310,7 @@ public class ForgeClientEventListener {
                         0.2f,
                         0.2f,
                         1f,
-                        0.25f,
-                        true);
+                        0.25f);
 
                 tesselator.end();
 
@@ -341,5 +341,35 @@ public class ForgeClientEventListener {
                 poseStack.popPose();
             }
         }
+    }
+
+    /**
+     * 画一个半透明实心盒子。
+     *
+     * <p>
+     * 不能用 {@code RenderBufferUtils.renderCubeFace}：LDLib 1.0.29.b 里它收 {@code BufferBuilder}、1.0.33.b 改成
+     * {@code VertexConsumer}，字节码描述符不兼容，运行期会 NoSuchMethodError。{@code VertexConsumer.vertex(Matrix4f, ...)}
+     * 两个版本都有，自己铺 6 个面就不再依赖那个重载。
+     */
+    private static void renderBoxFill(PoseStack poseStack, VertexConsumer buffer,
+                                      float x1, float y1, float z1, float x2, float y2, float z2,
+                                      float r, float g, float b, float a) {
+        Matrix4f matrix = poseStack.last().pose();
+        quad(buffer, matrix, x1, y1, z1, x2, y1, z1, x2, y1, z2, x1, y1, z2, r, g, b, a);
+        quad(buffer, matrix, x1, y2, z1, x1, y2, z2, x2, y2, z2, x2, y2, z1, r, g, b, a);
+        quad(buffer, matrix, x1, y1, z1, x1, y2, z1, x2, y2, z1, x2, y1, z1, r, g, b, a);
+        quad(buffer, matrix, x1, y1, z2, x2, y1, z2, x2, y2, z2, x1, y2, z2, r, g, b, a);
+        quad(buffer, matrix, x1, y1, z1, x1, y1, z2, x1, y2, z2, x1, y2, z1, r, g, b, a);
+        quad(buffer, matrix, x2, y1, z1, x2, y2, z1, x2, y2, z2, x2, y1, z2, r, g, b, a);
+    }
+
+    private static void quad(VertexConsumer buffer, Matrix4f matrix,
+                             float x1, float y1, float z1, float x2, float y2, float z2,
+                             float x3, float y3, float z3, float x4, float y4, float z4,
+                             float r, float g, float b, float a) {
+        buffer.vertex(matrix, x1, y1, z1).color(r, g, b, a);
+        buffer.vertex(matrix, x2, y2, z2).color(r, g, b, a);
+        buffer.vertex(matrix, x3, y3, z3).color(r, g, b, a);
+        buffer.vertex(matrix, x4, y4, z4).color(r, g, b, a);
     }
 }

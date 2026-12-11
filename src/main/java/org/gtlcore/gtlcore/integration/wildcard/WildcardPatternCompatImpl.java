@@ -16,7 +16,6 @@ import appeng.api.crafting.IPatternDetails;
 import org.leodreamer.wildcard_pattern.WildcardItems;
 import org.leodreamer.wildcard_pattern.wildcard.WildcardPatternLogic;
 
-import java.util.ArrayList;
 import java.util.List;
 
 import static com.gregtechceu.gtceu.common.registry.GTRegistration.REGISTRATE;
@@ -92,7 +91,7 @@ public class WildcardPatternCompatImpl {
     }
 
     /**
-     * Expand a wildcard pattern into all its possible pattern details.
+     * Expand a wildcard pattern into pattern details in stable material order.
      *
      * @param wildcardStack the wildcard pattern ItemStack
      * @param level         the level for pattern decoding
@@ -103,8 +102,6 @@ public class WildcardPatternCompatImpl {
             return List.of();
         }
 
-        List<IPatternDetails> result = new ArrayList<>();
-        WildcardPatternLogic.decodePatterns(wildcardStack, level).forEach(result::add);
-        return result;
+        return WildcardPatternLogic.on(wildcardStack).generateAllPatterns(level, true).toList();
     }
 }

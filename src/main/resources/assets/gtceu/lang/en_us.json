@@ -562,6 +562,8 @@
   "gtceu.gui.content.chance_final_out": "Output Chance: final %s%%",
   "gtceu.gui.content.tier_boost_fix": "Tier Chance: %s%%/tier",
   "gtceu.gui.title.adv_me_config.ticks_per_cycle": "Delay between ME list updates",
+  "gtceu.gui.pattern_buffer_priority.title": "Priority",
+  "gtceu.gui.pattern_buffer_priority.tooltip": "Mirrors the AE2 Pattern Provider priority: higher value wins",
   "gtceu.heat_exchanger": "Heat Exchanger",
   "gtceu.hyper_reactor": "Hyper Reaction",
   "gtceu.incubator": "Incubator",

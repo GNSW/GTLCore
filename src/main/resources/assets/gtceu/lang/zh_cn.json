@@ -562,6 +562,8 @@
   "gtceu.gui.content.chance_final_out": "出产概率：最终 %s%%",
   "gtceu.gui.content.tier_boost_fix": "电压加成：%s%%/每级",
   "gtceu.gui.title.adv_me_config.ticks_per_cycle": "每次拉取间隔Tick",
+  "gtceu.gui.pattern_buffer_priority.title": "优先级",
+  "gtceu.gui.pattern_buffer_priority.tooltip": "参考 AE2 样板供应器的优先级：同一配方数值大的优先被选中",
   "gtceu.heat_exchanger": "热交换机",
   "gtceu.hyper_reactor": "超能反应",
   "gtceu.incubator": "培养缸",

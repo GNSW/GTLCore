@@ -1,5 +1,6 @@
 package org.gtlcore.gtlcore.common.machine.multiblock.part.ae;
 
+import org.gtlcore.gtlcore.api.gui.PatternBufferPriorityConfigurator;
 import org.gtlcore.gtlcore.api.gui.PatternBufferProxyPositionConfigurator;
 import org.gtlcore.gtlcore.api.machine.trait.IMERecipeHandlerTrait;
 import org.gtlcore.gtlcore.api.machine.trait.MEPart.IMEPatternPartMachine;
@@ -103,6 +104,11 @@ public abstract class MEPatternBufferPartMachineBase extends MEIOPartMachine
     @Setter
     @Getter
     protected String customName = "";
+
+    /** AE2 样板供应器那套的 priority；目前只参与图调度的 pattern 签名，改值会让调度重建。 */
+    @DescSynced
+    @Persisted
+    protected int patternPriority = 0;
 
     @Getter
     protected final Object2LongOpenHashMap<AEKey> buffer;
@@ -297,6 +303,8 @@ public abstract class MEPatternBufferPartMachineBase extends MEIOPartMachine
 
         configuratorPanel.attachConfigurators(new CircuitFancyConfigurator(sharedCircuitInventory.storage));
         configuratorPanel.attachConfigurators(new PatternBufferProxyPositionConfigurator(this::getBoundProxyPositions));
+        configuratorPanel.attachConfigurators(new PatternBufferPriorityConfigurator(
+                this::getPatternPriority, this::setPatternPriority));
     }
 
     // ========================================
@@ -315,6 +323,17 @@ public abstract class MEPatternBufferPartMachineBase extends MEIOPartMachine
         super.loadCustomPersistedData(tag);
         ListTag bufferTag = tag.getList("buffer", Tag.TAG_COMPOUND);
         AEUtils.loadInventory(bufferTag, AEKey::fromTagGeneric, buffer);
+    }
+
+    @Override
+    public int getPatternPriority() {
+        return patternPriority;
+    }
+
+    public void setPatternPriority(int patternPriority) {
+        this.patternPriority = patternPriority;
+        // ProviderState 在注册时就把 priority 拷成 final，不通知 AE2 重建的话改值不会生效。
+        ICraftingProvider.requestUpdate(getMainNode());
     }
 
     @Override

@@ -75,6 +75,8 @@ public class TagFilterMEStockBusPartMachine extends MEInputBusPartMachine implem
     @Persisted
     private boolean isCountSort = false;
 
+    private int autoPullSyncCounter;
+
     public TagFilterMEStockBusPartMachine(IMachineBlockEntity holder, Object... args) {
         super(holder, args);
     }
@@ -106,9 +108,12 @@ public class TagFilterMEStockBusPartMachine extends MEInputBusPartMachine implem
     @Override
     public void autoIO() {
         super.autoIO();
-        if (getOffsetTimer() % 50 == 0) {
-            refreshList();
-            syncME();
+        if (isWorkingEnabled() && isOnline() && shouldSyncME()) {
+            if (++autoPullSyncCounter >= getAutoPullSyncPeriods()) {
+                autoPullSyncCounter = 0;
+                refreshList();
+                syncME();
+            }
         }
     }
 

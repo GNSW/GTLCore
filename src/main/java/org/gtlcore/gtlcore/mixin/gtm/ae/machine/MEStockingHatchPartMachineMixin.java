@@ -15,11 +15,11 @@ import appeng.api.networking.IGridNodeListener;
 import appeng.api.stacks.GenericStack;
 import org.jetbrains.annotations.NotNull;
 import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.Overwrite;
 import org.spongepowered.asm.mixin.Shadow;
+import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
-import org.spongepowered.asm.mixin.injection.Constant;
 import org.spongepowered.asm.mixin.injection.Inject;
-import org.spongepowered.asm.mixin.injection.ModifyConstant;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
@@ -30,6 +30,17 @@ public abstract class MEStockingHatchPartMachineMixin extends MEInputHatchPartMa
 
     @Shadow(remap = false)
     public abstract void setAutoPullTest(Predicate<GenericStack> autoPullTest);
+
+    @Shadow(remap = false)
+    private boolean autoPull;
+
+    @Shadow(remap = false)
+    private void refreshList() {
+        throw new AssertionError();
+    }
+
+    @Unique
+    private int gtlcore$autoPullSyncCounter;
 
     public MEStockingHatchPartMachineMixin(IMachineBlockEntity holder, Object... args) {
         super(holder, args);
@@ -78,12 +89,22 @@ public abstract class MEStockingHatchPartMachineMixin extends MEInputHatchPartMa
         }
     }
 
-    @ModifyConstant(
-                    method = "autoIO",
-                    constant = @Constant(longValue = 100),
-                    remap = false)
-    private long replaceOffset(long constant) {
-        return getOffset() == 0 ? constant : getOffset();
+    /**
+     * @author gtlcore
+     * @reason cadence is owned by {@code shouldSyncME()}; the legacy {@code % 100} gate
+     *         would be evaluated against the same timer and could never align once the
+     *         coordinate phase was added, so keep only the central sync gate.
+     */
+    @Overwrite(remap = false)
+    public void autoIO() {
+        super.autoIO();
+        if (autoPull && isWorkingEnabled() && isOnline() && shouldSyncME()) {
+            if (++gtlcore$autoPullSyncCounter >= getAutoPullSyncPeriods()) {
+                gtlcore$autoPullSyncCounter = 0;
+                refreshList();
+                syncME();
+            }
+        }
     }
 
     @Inject(method = "writeConfigToTag",

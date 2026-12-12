@@ -189,6 +189,15 @@ public final class StorageGraphManager {
         return gtlcore$viewAmounts(source, null);
     }
 
+    private static boolean infinite(SourceKind kind) {
+        return kind == SourceKind.INFINITE || kind == SourceKind.INFINITE_EXACT;
+    }
+
+    /** A plain infinity cell is reported at AE2's own cap; INFINITE_EXACT keeps whatever the source said. */
+    private static long viewValue(SourceKind kind, long amount) {
+        return kind == SourceKind.INFINITE ? Integer.MAX_VALUE : amount;
+    }
+
     private static Reference2LongOpenHashMap<AEKey> gtlcore$viewAmounts(Source source, java.util.Set<AEKey> wanted) {
         Reference2LongOpenHashMap<AEKey> best = new Reference2LongOpenHashMap<>();
         Reference2ObjectOpenHashMap<MEStorage, KeyCounter> cache = new Reference2ObjectOpenHashMap<>();
@@ -208,7 +217,7 @@ public final class StorageGraphManager {
                     if (amount == 0L || !isVisibleOnRoute(route, key)) {
                         continue;
                     }
-                    long value = source.kind() == SourceKind.INFINITE ? Integer.MAX_VALUE : amount;
+                    long value = viewValue(source.kind(), amount);
                     long current = best.getLong(key);
                     if (value > current || !best.containsKey(key)) {
                         best.put(key, value);
@@ -228,7 +237,7 @@ public final class StorageGraphManager {
                 if (!isVisibleOnRoute(route, entry.getKey())) {
                     continue;
                 }
-                long value = source.kind() == SourceKind.INFINITE ? Integer.MAX_VALUE : entry.getLongValue();
+                long value = viewValue(source.kind(), entry.getLongValue());
                 long current = best.getLong(entry.getKey());
                 if (value > current || !best.containsKey(entry.getKey())) {
                     best.put(entry.getKey(), value);
@@ -307,7 +316,7 @@ public final class StorageGraphManager {
                 return;
             }
         }
-        if (source.kind() == SourceKind.INFINITE || source.kind() == SourceKind.FINITE) {
+        if (infinite(source.kind()) || source.kind() == SourceKind.FINITE) {
             unique.add(key, value);
         } else if (source.kind() != SourceKind.VIRTUAL) {
             opaque.add(key, value);

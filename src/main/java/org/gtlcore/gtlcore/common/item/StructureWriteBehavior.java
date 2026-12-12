@@ -37,6 +37,7 @@ import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.context.UseOnContext;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.Block;
+import net.minecraft.world.level.block.SlabBlock;
 import net.minecraft.world.level.block.StairBlock;
 import net.minecraft.world.level.block.TrapDoorBlock;
 import net.minecraft.world.level.block.state.BlockState;
@@ -209,6 +210,12 @@ public class StructureWriteBehavior implements IItemUIFactory {
                         .append(", ")
                         .append(state.getValue(BlockStateProperties.OPEN))
                         .append("))\n");
+            } else if (block instanceof SlabBlock) {
+                out.append("SlabPatternHelper.predicate(Registries.getBlock(\"")
+                        .append(Registries.getBlockId(block))
+                        .append("\"), SlabType.")
+                        .append(state.getValue(SlabBlock.TYPE).name())
+                        .append(")\n");
             } else if (block instanceof LampBlock lamp) {
                 out.append("LampPatternHelper.predicate(DyeColor.")
                         .append(lamp.color.name())

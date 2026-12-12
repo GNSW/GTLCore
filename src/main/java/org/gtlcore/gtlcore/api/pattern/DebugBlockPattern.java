@@ -10,9 +10,11 @@ import net.minecraft.core.Direction;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.SlabBlock;
 import net.minecraft.world.level.block.StairBlock;
 import net.minecraft.world.level.block.TrapDoorBlock;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.block.state.properties.BlockStateProperties;
 import net.minecraft.world.level.block.state.properties.StairsShape;
 
 import java.util.HashMap;
@@ -97,6 +99,9 @@ public class DebugBlockPattern {
         if (block instanceof TrapDoorBlock) {
             return state.setValue(TrapDoorBlock.POWERED, false)
                     .setValue(TrapDoorBlock.WATERLOGGED, false);
+        }
+        if (block instanceof SlabBlock) {
+            return state.setValue(BlockStateProperties.WATERLOGGED, false);
         }
         if (block instanceof LampBlock) {
             return state.setValue(LampBlock.POWERED, false);

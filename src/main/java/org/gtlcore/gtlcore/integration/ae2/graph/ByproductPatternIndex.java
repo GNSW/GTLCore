@@ -28,6 +28,10 @@ public final class ByproductPatternIndex {
                 .map(Map.Entry::getKey).iterator();
     }
 
+    Iterator<IPatternDetails> familyCandidates(AEKey key, boolean includeSecondary) {
+        return (includeSecondary ? fuzzyAll : fuzzyPrimary).getOrDefault(key.getPrimaryKey(), List.of()).iterator();
+    }
+
     List<IPatternDetails> fuzzySources(AEKey key, Collection<IPatternDetails> primary, boolean includeSecondary) {
         return ordered(primary, (includeSecondary ? fuzzyAll : fuzzyPrimary).getOrDefault(key.getPrimaryKey(), List.of()));
     }

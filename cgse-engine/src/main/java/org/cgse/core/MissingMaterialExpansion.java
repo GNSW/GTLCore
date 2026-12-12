@@ -79,6 +79,7 @@ final class MissingMaterialExpansion<K> implements AutoCloseable {
     private String retainedFailure;
     private List<PlanStep> steps;
     private Map<K, BigInteger> deficits;
+    private boolean terminalSeedReplacement;
     private int prefixIndex;
     private long memory;
     private BigInteger targetDelta = BigInteger.ZERO;
@@ -658,20 +659,30 @@ final class MissingMaterialExpansion<K> implements AutoCloseable {
                 if (prefixIndex > 0) steps.add(prefix.get(--prefixIndex));
                 else {
                     steps.add(original.steps()); deficits = new LinkedHashMap<>();
+                    // The suffix may have needed a cycle seed that the new
+                    // prefix now manufactures entirely from ordinary inputs.
+                    terminalSeedReplacement = budget.nextEnabled() && original.result() == GraphPlan.Result.MISSING_SEED &&
+                            compiler.mode() == GraphMode.FULL && compiler.verificationProducerIndexAvailable();
                     entries = required.entrySet().iterator(); phase = Phase.DEFICITS;
                 }
             }
             case DEFICITS -> {
                 if (entries.hasNext()) {
                     var entry = entries.next(); BigInteger value = missing(entry.getKey(), entry.getValue());
-                    if (value.signum() > 0) deficits.put(entry.getKey(), value);
+                    if (value.signum() > 0) {
+                        K key = entry.getKey();
+                        deficits.put(key, value);
+                        if (terminalSeedReplacement && (original.seeds().containsKey(key) || requestedSeeds.containsKey(key) ||
+                                compiler.hasVerificationProducer(key))) terminalSeedReplacement = false;
+                    }
                 } else { entries = null; phase = Phase.PUBLISH; }
             }
             case PUBLISH -> {
                 // These private builders are never mutated after transfer. The
                 // public constructors still defensively copy caller collections.
                 candidate = GraphPlan.ownedRefill(original, FrozenPlanSteps.owned(steps), recipes, required, deficits,
-                        deficits.isEmpty() ? GraphPlan.Result.FEASIBLE_NOT_PROVEN_OPTIMAL : original.result(), budget.nodes());
+                        deficits.isEmpty() ? GraphPlan.Result.FEASIBLE_NOT_PROVEN_OPTIMAL :
+                                terminalSeedReplacement ? GraphPlan.Result.MISSING_INPUT : original.result(), budget.nodes());
                 var funded = GraphPlan.ownedRefill(candidate, candidate.steps(), candidate.recipes(), candidate.initialExact(), Map.of(),
                         GraphPlan.Result.FEASIBLE_NOT_PROVEN_OPTIMAL, budget.nodes());
                 // Count/output totals are unused here. Skip them only after

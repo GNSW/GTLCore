@@ -2,22 +2,27 @@ package org.gtlcore.gtlcore.integration.ae2.graph;
 
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.nbt.Tag;
+import net.minecraft.world.item.Item;
 
 import appeng.api.stacks.AEItemKey;
 import appeng.api.stacks.AEKey;
+import com.gregtechceu.gtceu.api.item.IGTTool;
 import org.cgse.core.StateFamily;
 
 import java.util.Objects;
+import java.util.Set;
 
 /** Immutable, captured GT tool arithmetic. No ItemStack, recipe, capability or world callbacks. */
 final class GtlToolStateFamily implements StateFamily<AEKey> {
 
     private final String id;
+    private final Item item;
     private final CompoundTag signature;
     private final int maximum, damage, wearChance;
     private final long chargeMaximum, chargeCost;
     private final boolean unbreakable, electric, discharge;
     private final AEKey broken;
+    private final Set<AEKey> wearTerminals;
 
     GtlToolStateFamily(AEItemKey initial, String semantics, int maximum, int damage, boolean unbreakable,
                        boolean electric, long chargeMaximum, long chargeCost, boolean discharge, int wearChance, AEKey broken) {
@@ -32,8 +37,16 @@ final class GtlToolStateFamily implements StateFamily<AEKey> {
         this.broken = broken;
         if (maximum < 0 || damage < 0 || maximum > Integer.MAX_VALUE - damage || chargeMaximum < 0 || chargeCost < 0)
             throw new IllegalArgumentException("Invalid captured tool arithmetic");
+        item = initial.getItem();
         signature = normalized(initial);
         if (signature == null) throw new IllegalArgumentException("Unsupported captured tool NBT");
+        // Finite charge can only fall and wear can only increase. Lazy NBT
+        // writes add a missing field once. Infinite charge can rewrite a
+        // smaller stored charge upwards, so defer that case to exact traversal.
+        boolean rewritesCharge = electric && discharge && chargeCost > 0 &&
+                signature.getCompound("tag").getBoolean("Infinite");
+        boolean returnsTool = broken instanceof AEItemKey scrap && scrap.getItem() instanceof IGTTool;
+        wearTerminals = rewritesCharge || returnsTool ? null : broken == null ? Set.of() : Set.of(broken);
         id = "gt-tool-capacity/v1/" + semantics + "/max=" + maximum + "/damage=" + damage + "/unbreakable=" + unbreakable +
                 "/electric=" + electric + "/chargeMax=" + chargeMaximum + "/chargeCost=" + chargeCost + "/discharge=" + discharge +
                 "/chance=" + wearChance + "/broken=" + (broken == null ? "empty" : PatternFingerprint.key(broken)) +
@@ -46,8 +59,13 @@ final class GtlToolStateFamily implements StateFamily<AEKey> {
     }
 
     @Override
+    public Set<AEKey> monotoneWearTerminals() {
+        return wearTerminals;
+    }
+
+    @Override
     public boolean accepts(AEKey state) {
-        return state instanceof AEItemKey item && signature.equals(normalized(item));
+        return state instanceof AEItemKey key && key.getItem() == item && signature.equals(normalized(key));
     }
 
     @Override

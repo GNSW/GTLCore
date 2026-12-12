@@ -134,7 +134,15 @@ public final class GraphSnapshots {
         return worked;
     }
 
-    public record Timing(long activeNanos, long idleNanos, int tickSlices, int idleSlices, long maxSliceNanos) {}
+    public record Timing(long activeNanos, long idleNanos, int tickSlices, int idleSlices, long maxSliceNanos) {
+
+        static final Timing EMPTY = new Timing(0, 0, 0, 0, 0);
+
+        Timing plus(Timing other) {
+            return new Timing(activeNanos + other.activeNanos, idleNanos + other.idleNanos,
+                    tickSlices + other.tickSlices, idleSlices + other.idleSlices, Math.max(maxSliceNanos, other.maxSliceNanos));
+        }
+    }
 
     @SubscribeEvent
     public static void reload(OnDatapackSyncEvent event) {

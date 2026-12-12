@@ -39,13 +39,11 @@ final class RefillPreviewSelection<K> {
                 reverse = true;
                 entries = retained.missingExact().entrySet().iterator();
             } else {
-                // Prefer complete expansion to raw supplies over a cyclic or
-                // unexpanded loan. Within either class compare exact per-key
-                // deficits, never a sum of unrelated item/fluid quantities.
-                // Equal or incomparable bills keep the established policy
-                // order; only a demonstrated regression selects the old bill.
-                result = proposedTerminal != retainedTerminal ? (proposedTerminal ? proposed : retained) :
-                        more && !less ? retained : proposed;
+                // An exact per-key improvement wins even if available stock
+                // changes which source boundary is visible. Incomparable bills
+                // retain the existing terminal and catalyst policy priorities.
+                if (less != more) result = less ? proposed : retained;
+                else result = retainedTerminal && !proposedTerminal ? retained : proposed;
                 return true;
             }
         }

@@ -31,6 +31,7 @@ public final class AeGraphPlan implements ICraftingPlan {
     private final BigInteger exactBytes;
     private final CraftingCostModel.Mode costMode;
     private final boolean fallback;
+    private final boolean useJit;
     private final RequestPlanningWork.ReuseCandidate<AEKey> reuseCandidate;
     private final UUID id = UUID.randomUUID();
     private final Map<String, BigInteger> selectedCounts;
@@ -60,6 +61,13 @@ public final class AeGraphPlan implements ICraftingPlan {
     public AeGraphPlan(GraphPlan<AEKey> graph, Map<String, IPatternDetails> bindings, Set<AEKey> emitable,
                        Map<AEKey, Long> stock, boolean fallback,
                        RequestPlanningWork.ReuseCandidate<AEKey> reuseCandidate, Set<AEKey> impreciseStock) {
+        this(graph, bindings, emitable, stock, fallback, reuseCandidate, impreciseStock, false);
+    }
+
+    AeGraphPlan(GraphPlan<AEKey> graph, Map<String, IPatternDetails> bindings, Set<AEKey> emitable,
+                Map<AEKey, Long> stock, boolean fallback, RequestPlanningWork.ReuseCandidate<AEKey> reuseCandidate,
+                Set<AEKey> impreciseStock, boolean useJit) {
+        this.useJit = useJit;
         // Unknown saturated storages supply a lower bound only. Exact readers,
         // including a physical inventory of exactly MAX, can establish a deficit.
         for (var entry : graph.missingExact().entrySet()) {
@@ -95,6 +103,10 @@ public final class AeGraphPlan implements ICraftingPlan {
 
     public GraphPlan<AEKey> graph() {
         return graph;
+    }
+
+    boolean useJit() {
+        return useJit;
     }
 
     public boolean fallback() {

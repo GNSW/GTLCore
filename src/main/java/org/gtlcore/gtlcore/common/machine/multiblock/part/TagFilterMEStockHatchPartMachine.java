@@ -75,6 +75,8 @@ public class TagFilterMEStockHatchPartMachine extends MEInputHatchPartMachine im
     @Persisted
     private boolean isCountSort = false;
 
+    private int autoPullSyncCounter;
+
     public TagFilterMEStockHatchPartMachine(IMachineBlockEntity holder, Object... args) {
         super(holder, args);
     }
@@ -106,9 +108,12 @@ public class TagFilterMEStockHatchPartMachine extends MEInputHatchPartMachine im
     @Override
     public void autoIO() {
         super.autoIO();
-        if (getOffsetTimer() % 50 == 0) {
-            refreshList();
-            syncME();
+        if (isWorkingEnabled() && isOnline() && shouldSyncME()) {
+            if (++autoPullSyncCounter >= getAutoPullSyncPeriods()) {
+                autoPullSyncCounter = 0;
+                refreshList();
+                syncME();
+            }
         }
     }
 

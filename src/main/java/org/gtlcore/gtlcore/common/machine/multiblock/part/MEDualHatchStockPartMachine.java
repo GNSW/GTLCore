@@ -104,6 +104,8 @@ public class MEDualHatchStockPartMachine extends MEBusPartMachine implements IDa
     @Getter
     private int autoPullMode;
 
+    private int autoPullSyncCounter;
+
     public MEDualHatchStockPartMachine(IMachineBlockEntity holder, Object... args) {
         super(holder, IO.IN, args);
         fluidTank = createTank();
@@ -147,8 +149,11 @@ public class MEDualHatchStockPartMachine extends MEBusPartMachine implements IDa
             updateInventorySubscription();
         }
 
-        if (autoPullMode != AUTO_PULL_OFF && getOffsetTimer() % (getOffset() == 0 ? 50 : getOffset()) == 0) {
-            refreshList();
+        if (autoPullMode != AUTO_PULL_OFF && isOnline()) {
+            if (++autoPullSyncCounter >= getAutoPullSyncPeriods()) {
+                autoPullSyncCounter = 0;
+                refreshList();
+            }
         }
     }
 
@@ -325,8 +330,10 @@ public class MEDualHatchStockPartMachine extends MEBusPartMachine implements IDa
             if (this.autoPullMode == 0) {
                 this.aeItemHandler.clearInventory(0);
                 this.aeFluidHandler.clearInventory(0);
+                this.autoPullSyncCounter = 0;
             } else if (updateMEStatus()) {
                 this.refreshList();
+                this.autoPullSyncCounter = 0;
                 updateInventorySubscription();
             }
         }

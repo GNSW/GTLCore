@@ -7,9 +7,9 @@ import java.util.*;
 
 /** Searches execution with a restricted purchase boundary, then restores finite physical deficits. */
 final class RefillPlanningSearch<K> implements AutoCloseable {
-    private RefillFrontier.Comparison<K> comparing;
+    private RefillPublication<K> comparing;
     private boolean preferCandidate;
-    private int compareOption;
+    private boolean increasesSeedDeficit;
     private boolean retainTrades;
     private MissingMaterialExpansion<K> canonical;
     private RefillDeficitNormalization<K> canonicalDeficits;
@@ -48,7 +48,6 @@ final class RefillPlanningSearch<K> implements AutoCloseable {
     private Map<K, BigInteger> deficits;
     private Iterator<Map.Entry<K, BigInteger>> funding;
     private int phase, trial, originalProduced, proposedProduced;
-    private BigInteger proposedTotal = BigInteger.ZERO;
     private long memory, trialMemory, trialStarted, trialAllowance;
     private boolean done;
     private int coordinateTrials;
@@ -210,7 +209,7 @@ final class RefillPlanningSearch<K> implements AutoCloseable {
                 // purchase against the original stock before publication.
                 reserve(512L + 128L * (proposal.initialExact().size() + proposal.recipes().size()));
                 deficits = new LinkedHashMap<>(); funding = proposal.initialExact().entrySet().iterator();
-                proposedProduced = 0; proposedTotal = BigInteger.ZERO; phase = 4;
+                proposedProduced = 0; increasesSeedDeficit = false; phase = 4;
                 if (work != null) { work.close(); work = null; }
             }
             for (int i = 0; i < 64; i++) {
@@ -358,25 +357,30 @@ final class RefillPlanningSearch<K> implements AutoCloseable {
                             if (gap.signum() > 0) {
                                 if (!supplied.contains(key)) throw new IllegalStateException("Unfunded refill boundary witness");
                                 deficits.put(key, gap);
-                                proposedTotal = proposedTotal.add(gap);
                                 if (produced.contains(key)) proposedProduced++;
+                                if ((requestedSeeds.containsKey(key) || result.seeds().containsKey(key)) &&
+                                        gap.compareTo(result.missingExact().getOrDefault(key, BigInteger.ZERO)) > 0)
+                                    increasesSeedDeficit = true;
                             }
                         } else {
-                            // Prefer full expansion to purchased leaves. A cyclic
-                            // alternative must reduce both the produced boundary
-                            // count and the complete number of requested items.
-                            int currentProduced = 0; BigInteger currentTotal = BigInteger.ZERO;
-                            for (var entry : result.missingExact().entrySet()) {
-                                budget.check(); currentTotal = currentTotal.add(entry.getValue());
-                                if (produced.contains(entry.getKey())) currentProduced++;
+                            // Different keys have no common price. Prefer a
+                            // terminal boundary on an incomparable trade, and
+                            // compare possible improvements even when full.
+                            int currentProduced = 0;
+                            for (var key : result.missingExact().keySet()) {
+                                budget.check();
+                                if (produced.contains(key)) currentProduced++;
                             }
-                            boolean concentrated = proposedProduced < currentProduced && deficits.size() <= result.missingExact().size();
-                            boolean better = deficits.isEmpty() || proposedProduced == 0 ||
-                                    concentrated && proposedTotal.compareTo(currentTotal) <= 0;
-                            if (better || (concentrated || retainTrades) && result.alternatives().size() < 4) {
+                            // Collapsing several final reserves onto one seed through a
+                            // lossy chain can multiply its loan at every step. Keep the
+                            // trade available without promoting it on key count alone.
+                            boolean concentrated = !increasesSeedDeficit && proposedProduced < currentProduced &&
+                                    deficits.size() <= result.missingExact().size();
+                            boolean better = deficits.isEmpty() || concentrated || proposedProduced == 0 && currentProduced > 0;
+                            if (better || retainTrades || deficits.size() <= result.missingExact().size()) {
                                 var next = GraphPlan.ownedRefill(proposal, proposal.steps(), proposal.recipes(), proposal.initialExact(), deficits,
                                         deficits.isEmpty() ? GraphPlan.Result.FEASIBLE_NOT_PROVEN_OPTIMAL : original.result(), budget.nodes());
-                                proposal = next; preferCandidate = better; compareOption = -1;
+                                proposal = next; preferCandidate = better;
                                 if (compiler.mode() == GraphMode.FULL && proposal.preserveSeeds()) {
                                     Collection<GraphRecipe<K>> available = compiler.verificationCatalog();
                                     if (!excluded.isEmpty()) {
@@ -389,7 +393,7 @@ final class RefillPlanningSearch<K> implements AutoCloseable {
                                             external, proposal.target(), proposal.amount(), budget);
                                     phase = 7;
                                 } else {
-                                    comparing = new RefillFrontier.Comparison<>(proposal, result, budget);
+                                    beginComparison();
                                     phase = 6;
                                 }
                                 return false;
@@ -405,37 +409,35 @@ final class RefillPlanningSearch<K> implements AutoCloseable {
                         // while searching. Finite purchases cannot justify
                         // spending the last actual restart form at publication.
                         if (lost) { endTrial(); return false; }
-                        comparing = new RefillFrontier.Comparison<>(proposal, result, budget);
+                        beginComparison();
                         phase = 6; return false;
                     }
                     case 6 -> {
                         if (!comparing.step()) return false;
-                        if (comparing.rightDominates()) { endTrial(); break; }
-                        if (compareOption < 0 && (preferCandidate || comparing.improvesMissing() || comparing.leftDominates())) {
-                            var options = new ArrayList<GraphPlan<K>>();
-                            if (!proposal.feasible() && !comparing.leftDominates()) options.add(result.withAlternatives(List.of()));
-                            for (var old : result.alternatives()) if (options.size() < 4) options.add(old);
-                            result = proposal.withAlternatives(options);
+                        result = comparing.result();
+                        comparing.close();
+                        comparing = null;
+                        if (result.steps() == proposal.steps()) {
                             budget.note("refill_boundary_search", "verified; missing_keys=" + deficits.size() +
                                     "; produced_boundaries=" + proposedProduced + "; original_missing=" + original.missingExact().size());
                             if (coordinateTrial) { trialMemory = memory; endTrial(); return false; }
                             return finish();
                         }
-                        if (++compareOption < result.alternatives().size()) {
-                            comparing = new RefillFrontier.Comparison<>(proposal, result.alternatives().get(compareOption), budget);
-                            return false;
+                        for (var option : result.alternatives()) {
+                            if (option.steps() == proposal.steps()) trialMemory = memory;
                         }
-                        var options = new ArrayList<>(result.alternatives()); options.add(proposal);
-                        result = result.withAlternatives(options);
-                        // The archived proposal stays live during later trials.
-                        // Retain its conservative workspace charge until close.
-                        trialMemory = memory; endTrial();
+                        endTrial();
                     }
                     default -> throw new IllegalStateException("Refill search phase " + phase);
                 }
             }
             return false;
         } catch (PlanningBudget.Exhausted exhausted) { budget.failureDetail(failure); return finish(); }
+    }
+
+    private void beginComparison() {
+        comparing = new RefillPublication<>(result, proposal, budget);
+        if (preferCandidate) comparing.preferProposal();
     }
 
     private void refreshBoundaries() {

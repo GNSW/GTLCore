@@ -17,8 +17,9 @@ public final class CatalystPlanningWork<K> implements PlanningScheduler.Work<Gra
     private GraphPlanningWork<K> current;
     private GraphPlan<K> best, result, preview, pending;
     private RefillPreviewSelection<K> previewSelection;
+    private RefillPublication<K> publication;
     private int extra, low, high, attempts = 1;
-    private boolean first = true, baseline, minimum;
+    private boolean first = true, baseline, minimum, inventoryProof;
 
     public CatalystPlanningWork(CatalystPolicy policy, PlanningBudget budget, Function<CatalystPolicy, GraphPlanningWork<K>> factory) {
         this.policy = policy;
@@ -40,6 +41,7 @@ public final class CatalystPlanningWork<K> implements PlanningScheduler.Work<Gra
     private boolean consume() {
         if (pending == null) {
             pending = current.result();
+            inventoryProof |= current.originalProofComplete();
             budget.note("catalysts", "attempt=" + attempts + "; extra=" + extra + "; minimum=" + minimum + "; result=" + pending.result());
             if (completedPreview(pending)) {
                 if (preview == null) preview = pending;
@@ -48,8 +50,18 @@ public final class CatalystPlanningWork<K> implements PlanningScheduler.Work<Gra
         }
         if (previewSelection != null) {
             if (!previewSelection.step()) return false;
-            preview = previewSelection.result();
+            // These are completed jobs for the same request. The catalyst
+            // policy orders incomparable choices but cannot discard an
+            // alternative merely because it needs more stock on one key.
+            var first = previewSelection.result();
+            publication = new RefillPublication<>(first, first == preview ? pending : preview, budget);
             previewSelection = null;
+        }
+        if (publication != null) {
+            if (!publication.step()) return false;
+            preview = publication.result();
+            publication.close();
+            publication = null;
         }
         GraphPlan<K> candidate = pending;
         pending = null;
@@ -86,6 +98,8 @@ public final class CatalystPlanningWork<K> implements PlanningScheduler.Work<Gra
         next(low + (high - low + 1) / 2);
         return false;
     }
+
+    boolean originalProofComplete() { return inventoryProof && result != null && !result.feasible(); }
 
     private static boolean completedPreview(GraphPlan<?> plan) {
         return !plan.missingExact().isEmpty() && switch (plan.result()) {
@@ -135,6 +149,7 @@ public final class CatalystPlanningWork<K> implements PlanningScheduler.Work<Gra
         // completed feasible result first; interrupted comparisons keep the
         // already published preview unchanged.
         var candidate = pending == null ? current.limited(limit) : pending;
+        inventoryProof |= current.originalProofComplete();
         finish(withPreview(candidate));
         return result;
     }
@@ -149,6 +164,8 @@ public final class CatalystPlanningWork<K> implements PlanningScheduler.Work<Gra
         current.close();
         pending = null;
         previewSelection = null;
+        if (publication != null) publication.close();
+        publication = null;
         preview = null;
     }
 

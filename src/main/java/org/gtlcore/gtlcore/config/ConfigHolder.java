@@ -305,6 +305,22 @@ public class ConfigHolder {
         public AECraftingEngine ae2CraftingEngine = AECraftingEngine.GRAPH;
 
         @Configurable
+        @Configurable.Comment("config.gtlcore.option.ae2CgseNext.comment")
+        public boolean ae2CgseNext = true;
+
+        @Configurable
+        @Configurable.Comment("config.gtlcore.option.ae2CgseNextUnitFlow.comment")
+        public boolean ae2CgseNextUnitFlow = true;
+
+        @Configurable
+        @Configurable.Comment("config.gtlcore.option.ae2JitGraph.comment")
+        public boolean ae2JitGraph = true;
+
+        @Configurable
+        @Configurable.Comment("config.gtlcore.option.ae2JitGraphTemplates.comment")
+        public boolean ae2JitGraphTemplates = true;
+
+        @Configurable
         @Configurable.Comment("config.gtlcore.option.ae2GraphIntelligentScheduling.comment")
         public boolean ae2GraphIntelligentScheduling = true;
 
@@ -523,6 +539,16 @@ public class ConfigHolder {
         @Configurable.Range(min = 1, max = 600000)
         @Configurable.Comment("config.gtlcore.option.ae2GraphPlannerNoticeAfterMs.comment")
         public int ae2GraphPlannerNoticeAfterMs = 2000;
+
+        @Configurable
+        @Configurable.Range(min = 100, max = 5000)
+        @Configurable.Comment("config.gtlcore.option.ae2CgseNextProgressMs.comment")
+        public int ae2CgseNextProgressMs = 500;
+
+        @Configurable
+        @Configurable.Range(min = 0, max = 60000)
+        @Configurable.Comment("config.gtlcore.option.ae2CgseNextRateDelayMs.comment")
+        public int ae2CgseNextRateDelayMs = 500;
 
         @Configurable
         @Configurable.Comment("config.gtlcore.option.blackBlockList.comment")

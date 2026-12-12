@@ -187,6 +187,13 @@ public final class GraphPlan<K> {
         return copy;
     }
 
+    /** Shallow immutable copy of one checked word, without full-domain conclusions. */
+    GraphPlan<K> restrictedChoice() {
+        return ownedRefill(this, steps, recipes, initial, missing,
+                feasible() ? Result.FEASIBLE_NOT_PROVEN_OPTIMAL : Result.INCOMPLETE_MODEL, searchNodes)
+                .withMissingSourcesFrom(this);
+    }
+
     public long searchNodes() {
         return searchNodes;
     }

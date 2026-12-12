@@ -253,6 +253,7 @@ final class CountLcg implements AutoCloseable {
     private CountProof.Certificate certificate;
     private CountProof.Certificate differenceProof;
     private boolean lockBranching;
+    private int lowFirstColumns;
     private CountLockBranch.Session lockScores;
     private boolean lockVisited;
     private BigInteger[] savedValues;
@@ -368,6 +369,14 @@ final class CountLcg implements AutoCloseable {
     /** A complementary root arm may retain its numerical direction proposal. */
     CountLcg retainedFiniteHint() {
         retainFiniteHint = true;
+        return this;
+    }
+
+    /** Search finite prefix domains from below before applying activity or rounding hints. */
+    CountLcg lowFirstColumns(int count) {
+        if (complete) return this; // Workspace refusal retains no variable arrays.
+        if (count < 0 || count > low.length) throw new IllegalArgumentException("Invalid priority column count");
+        lowFirstColumns = count;
         return this;
     }
 
@@ -521,6 +530,14 @@ final class CountLcg implements AutoCloseable {
             if (satisfies(low)) {
                 counts = low.clone();
                 return finish("verified_witness");
+            }
+            for (int i = 0; i < lowFirstColumns; i++) {
+                charge();
+                if (high[i] == null || low[i].equals(high[i])) continue;
+                level++;
+                decisions++;
+                tighten(new Literal(i, false, low[i].add(high[i]).shiftRight(1)), null);
+                return false;
             }
             if (integerRelaxation && integerLpSession.pending()) {
                 long required = integerLpSession.continuationWork();

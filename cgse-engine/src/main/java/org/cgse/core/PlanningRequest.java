@@ -14,6 +14,7 @@ public class PlanningRequest<K, P> extends CompletableFuture<P> {
     private final LongSupplier clock;
     private volatile CompletableFuture<?> worker;
     private long lastNotice;
+    private boolean notified;
     private volatile Set<K> dependencies = Set.of();
 
     public PlanningRequest(PlanningBudget budget) {
@@ -43,9 +44,14 @@ public class PlanningRequest<K, P> extends CompletableFuture<P> {
     }
 
     public boolean noticeDue(long thresholdMilliseconds) {
+        return noticeDue(thresholdMilliseconds, 1000);
+    }
+
+    public boolean noticeDue(long thresholdMilliseconds, long intervalMilliseconds) {
         if (isDone() || budget.elapsedNanos() < thresholdMilliseconds * 1_000_000L) return false;
         long now = clock.getAsLong();
-        if (lastNotice != 0 && now - lastNotice < 1_000_000_000L) return false;
+        if (notified && now - lastNotice < java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(intervalMilliseconds)) return false;
+        notified = true;
         lastNotice = now;
         return true;
     }

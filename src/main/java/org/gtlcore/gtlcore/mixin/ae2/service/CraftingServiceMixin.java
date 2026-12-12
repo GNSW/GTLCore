@@ -107,6 +107,11 @@ public abstract class CraftingServiceMixin implements IMaxFastCraftingProviderVe
     }
 
     @Override
+    public Set<AEKey> gtlcore$emittableSnapshot() {
+        return ((org.gtlcore.gtlcore.integration.ae2.storage.TerminalCraftables) craftingProviders).gtlcore$emittableSnapshot();
+    }
+
+    @Override
     public Set<AEKey> gtlcore$terminalCraftables() {
         return ((org.gtlcore.gtlcore.integration.ae2.storage.TerminalCraftables) craftingProviders).gtlcore$terminalCraftables();
     }

@@ -48,6 +48,9 @@ public final class PlanningBudget {
         QUEUE_LIMIT
     }
 
+    /** Identifies where admission failed without changing the resource limit. */
+    public enum LimitSite { OTHER, CATALOG_VARIANTS, LOCAL_EXPANSION, GLOBAL_EXPANSION, GLOBAL_MEMORY }
+
     public enum Phase {
         QUEUED,
         SNAPSHOT,
@@ -66,6 +69,13 @@ public final class PlanningBudget {
     public enum CandidateOutcome { ACCEPTED, REJECTED, INCONCLUSIVE, ABANDONED, INVALID }
 
     private final long timeoutNanos;
+    private final boolean nextEnabled;
+    private boolean acyclicUnitFlow;
+    private java.util.function.BiPredicate<Object, Object> compatibleUnits =
+            (left, right) -> left instanceof String && right instanceof String;
+    private volatile boolean attemptStopped;
+    private volatile Limit lastObservedLimit;
+    private volatile LimitEvent lastLimit;
     private final long maxNodes;
     private final long maxCompilationNodes;
     private final long maxCachePreparationTicks;
@@ -159,6 +169,12 @@ public final class PlanningBudget {
     /** Independent cumulative search, compilation and optional retention allowances. Zero disables retention. */
     public PlanningBudget(long milliseconds, long maxNodes, long maxCompilationNodes, long maxCachePreparationWork,
                           long maxBytes, BooleanSupplier cancelled, LongSupplier clock) {
+        this(milliseconds, maxNodes, maxCompilationNodes, maxCachePreparationWork, maxBytes, cancelled, clock, false);
+    }
+
+    /** Select the engine once for the entire order, including independent attempts. */
+    public PlanningBudget(long milliseconds, long maxNodes, long maxCompilationNodes, long maxCachePreparationWork,
+                          long maxBytes, BooleanSupplier cancelled, LongSupplier clock, boolean nextEnabled) {
         if (milliseconds < 0 || maxNodes <= 0 || maxCompilationNodes <= 0 || maxCachePreparationWork < 0 || maxBytes <= 0)
             throw new IllegalArgumentException("Invalid planning limits");
         this.timeoutNanos = Math.multiplyExact(milliseconds, 1_000_000L);
@@ -169,6 +185,9 @@ public final class PlanningBudget {
         this.cancelled = cancelled;
         this.clock = clock;
         this.submitted = clock.getAsLong();
+        this.nextEnabled = nextEnabled;
+        this.acyclicUnitFlow = nextEnabled;
+        if (nextEnabled) enableMetrics();
     }
 
     /** Expand one configured allowance; workers share the resulting cap. */
@@ -377,10 +396,45 @@ public final class PlanningBudget {
         return counter.search + (counter.searchFraction == 0 ? 0 : 1);
     }
 
+    public boolean nextEnabled() { return nextEnabled; }
+
+    /** Optional orientation hint, enabled by default for NEXT requests. */
+    public PlanningBudget acyclicUnitFlow(boolean enabled) {
+        acyclicUnitFlow = enabled;
+        return this;
+    }
+
+    public boolean acyclicUnitFlow() { return acyclicUnitFlow; }
+
+    /** Configure before submitting. Physical keys require an explicit unit contract. */
+    public PlanningBudget unitCompatibility(java.util.function.BiPredicate<Object, Object> compatible) {
+        compatibleUnits = java.util.Objects.requireNonNull(compatible);
+        return this;
+    }
+
+    boolean sameUnit(Object a, Object b) {
+        return a != null && b != null && compatibleUnits.test(a, b);
+    }
+
     public Exhausted exhausted(Limit limit, String detail) {
+        return exhausted(limit, detail, LimitSite.OTHER);
+    }
+
+    Limit lastObservedLimit() { return lastObservedLimit; }
+
+    public Exhausted exhausted(Limit limit, String detail, LimitSite site) {
+        lastObservedLimit = limit;
+        if (nextEnabled) {
+            // Snapshot the worker before nested scheduling and validation scopes unwind.
+            var current = workerPhase();
+            var context = traceContext();
+            if (context == null) context = PlanningCostTrace.unscoped(current);
+            lastLimit = new LimitEvent(limit, current, context, detail);
+            note("limit_stage", context.origin() + "/" + context.stage());
+        }
         failureDetail = detail;
         note("limit", limit + ": " + detail);
-        return new Exhausted(limit, detail);
+        return new Exhausted(limit, detail, site);
     }
 
     public void failureDetail(String detail) {
@@ -404,7 +458,7 @@ public final class PlanningBudget {
 
     /** Cancellation/time check without charging another search state. */
     public void checkpoint() {
-        if (Thread.currentThread().isInterrupted() || cancelRequested.get() || cancelled.getAsBoolean())
+        if (attemptStopped || requestCancelled())
             throw new CancellationException("Graph planning cancelled");
         checkDeadline();
     }
@@ -421,12 +475,25 @@ public final class PlanningBudget {
     PlanningBudget independentSolve(BooleanSupplier requestCancelled) {
         var next = new PlanningBudget(timeoutNanos / 1_000_000L, maxNodes, maxCompilationNodes,
                 maxCachePreparationTicks / WORK_SCALE, maxBytes,
-                () -> requestCancelled.getAsBoolean() || cancelled.getAsBoolean(), clock).shareMemory(this);
-        if (metricsEnabled()) next.enableMetrics();
+                () -> requestCancelled.getAsBoolean() || cancelled.getAsBoolean(), clock, nextEnabled).shareMemory(this);
+        if (!nextEnabled && metricsEnabled()) next.enableMetrics();
         return next;
     }
 
+    /** Local reservation ceiling. The shared planning account has a separate limit. */
+    public long memoryLimitBytes() {
+        return maxBytes;
+    }
+
     public void reserve(long bytes) {
+        reserve(bytes, false);
+    }
+
+    void reserveExpansion(long bytes) {
+        reserve(bytes, true);
+    }
+
+    private void reserve(long bytes, boolean expansion) {
         if (bytes < 0) throw new IllegalArgumentException("Negative memory reservation");
         long previous;
         do {
@@ -434,11 +501,15 @@ public final class PlanningBudget {
             // Failed admission must never publish a temporary overflow or an
             // over-limit balance to another worker sharing this request.
             if (bytes > maxBytes - previous)
-                throw exhausted(Limit.MEMORY_LIMIT, "reserved_bytes=" + previous + "; requested_bytes=" + bytes + "; limit_bytes=" + maxBytes);
+                throw exhausted(Limit.MEMORY_LIMIT, "reserved_bytes=" + previous + "; requested_bytes=" + bytes +
+                        "; limit_bytes=" + maxBytes + (expansion ? "; site=cartesian_expansion" : ""),
+                        expansion ? LimitSite.LOCAL_EXPANSION : LimitSite.OTHER);
         } while (!reservedBytes.compareAndSet(previous, previous + bytes));
         if (memoryAccount != null && !memoryAccount.reserve(bytes)) {
             reservedBytes.addAndGet(-bytes);
-            throw exhausted(Limit.MEMORY_LIMIT, "global_planning_memory; requested_bytes=" + bytes);
+            throw exhausted(Limit.MEMORY_LIMIT, "global_planning_memory; requested_bytes=" + bytes +
+                    (expansion ? "; site=cartesian_expansion" : ""),
+                    expansion ? LimitSite.GLOBAL_EXPANSION : LimitSite.GLOBAL_MEMORY);
         }
         peakBytes.accumulateAndGet(previous + bytes, Math::max);
     }
@@ -480,6 +551,8 @@ public final class PlanningBudget {
 
     PlanningBudget shareMemory(PlanningBudget parent) {
         if (memoryAccount != null || reservedBytes.get() != 0) throw new IllegalStateException("Planning memory already in use");
+        acyclicUnitFlow = parent.acyclicUnitFlow;
+        compatibleUnits = parent.compatibleUnits;
         memoryAccount = parent.memoryAccount;
         return this;
     }
@@ -487,6 +560,13 @@ public final class PlanningBudget {
     /** Called after all request workers and temporary workspaces have been disposed. */
     public void closeMemory() {
         if (ownsMemoryAccount) memoryAccount.close();
+    }
+
+    /** Stop only sibling work of the outgoing mode. Public cancellation remains observable while switching. */
+    void stopAttempt() { attemptStopped = true; }
+
+    boolean requestCancelled() {
+        return Thread.currentThread().isInterrupted() || cancelRequested.get() || cancelled.getAsBoolean();
     }
 
     public void cancel() {
@@ -536,8 +616,24 @@ public final class PlanningBudget {
         return started.get() == Long.MIN_VALUE ? 0 : clock.getAsLong() - started.get();
     }
 
+    private Phase workerPhase() {
+        var scope = currentScope.get();
+        return scope == null ? phase : scope.current;
+    }
+
+    /** A limit may be recovered by another strategy. It is not a proof or a final outcome. */
+    public record LimitEvent(Limit limit, Phase phase, PlanningCostTrace.Context context, String detail) {}
+
+    /** Snapshot after a slice. First verified time is -1 until accepted, lastLimit is null until exhaustion. */
+    public record NextMetrics(PlanningCostTrace.Snapshot pipeline, long firstVerifiedElapsedNanos,
+                              long peakReservedBytes, LimitEvent lastLimit) {}
+
+    public synchronized NextMetrics nextMetrics() {
+        return new NextMetrics(pipelineMetrics(), firstVerifiedNanos, peakBytes(), lastLimit);
+    }
+
     public synchronized void enableMetrics() {
-        if (costTrace == null) costTrace = new PlanningCostTrace();
+        if (costTrace == null) costTrace = nextEnabled ? new PlanningCostTrace(this::workerPhase) : new PlanningCostTrace();
         measuring = true;
     }
 
@@ -708,6 +804,7 @@ public final class PlanningBudget {
     public static final class Exhausted extends RuntimeException {
 
         private final Limit limit;
+        private final LimitSite site;
 
         public Exhausted() {
             this(Limit.SEARCH_LIMIT);
@@ -718,8 +815,17 @@ public final class PlanningBudget {
         }
 
         public Exhausted(Limit limit, String detail) {
+            this(limit, detail, LimitSite.OTHER);
+        }
+
+        private Exhausted(Limit limit, String detail, LimitSite site) {
             super("GRAPH_" + limit + (detail.isEmpty() ? "" : " (" + detail + ")"));
             this.limit = limit;
+            this.site = site;
+        }
+
+        public LimitSite site() {
+            return site;
         }
 
         public Limit limit() {

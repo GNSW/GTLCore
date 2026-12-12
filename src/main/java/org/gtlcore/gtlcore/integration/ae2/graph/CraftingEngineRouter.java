@@ -16,6 +16,8 @@ import appeng.api.networking.crafting.CalculationStrategy;
 import appeng.api.networking.crafting.ICraftingPlan;
 import appeng.api.networking.crafting.ICraftingSimulationRequester;
 import appeng.api.networking.security.IActionSource;
+import appeng.api.stacks.AEFluidKey;
+import appeng.api.stacks.AEItemKey;
 import appeng.api.stacks.AEKey;
 import appeng.me.service.CraftingService;
 import org.cgse.core.*;
@@ -26,8 +28,12 @@ import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Set;
 import java.util.WeakHashMap;
+import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.Executor;
 import java.util.concurrent.Future;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 
 @Mod.EventBusSubscriber(modid = GTLCore.MOD_ID)
 public final class CraftingEngineRouter {
@@ -85,6 +91,44 @@ public final class CraftingEngineRouter {
         return Settings.ENGINE == AECraftingEngine.GRAPH;
     }
 
+    private static ThreadPoolExecutor templates;
+    private static long templateTick = Long.MIN_VALUE;
+    private static long submissionNanos;
+
+    /** Shared main-thread allowance for optional submissions from all CPUs.
+     * Actual dispatch and its fixed checks remain independent of this pool. */
+    static void prepareTemplate(GraphJobRuntime<AEKey> job, long tick) {
+        if (job.backend() != GraphJobRuntime.Backend.JIT_GRAPH) return;
+        if (!ConfigHolder.INSTANCE.ae.ae2JitGraphTemplates) {
+            job.disableJitTemplates();
+            return;
+        }
+        if (templateTick != tick) {
+            templateTick = tick;
+            submissionNanos = 0;
+        }
+        if (submissionNanos >= 500_000L) return;
+        long start = System.nanoTime();
+        try {
+            job.requestJitTemplate(templateExecutor());
+        } finally {
+            submissionNanos += System.nanoTime() - start;
+        }
+    }
+
+    /** Optional structural work only. A full queue must never run its task on the submitting tick. */
+    static synchronized Executor templateExecutor() {
+        if (templates == null) {
+            templates = new ThreadPoolExecutor(0, 1, 15, TimeUnit.SECONDS, new ArrayBlockingQueue<>(8, true), job -> {
+                var worker = new Thread(job, "CGSE-JIT-Template");
+                worker.setDaemon(true);
+                worker.setPriority(Thread.MIN_PRIORITY);
+                return worker;
+            });
+        }
+        return templates;
+    }
+
     private static synchronized PlanningScheduler scheduler() {
         if (scheduler == null) scheduler = new PlanningScheduler(ConfigHolder.INSTANCE.ae.ae2GraphPlannerThreads,
                 ConfigHolder.INSTANCE.ae.ae2GraphPlannerMaxRequests, ConfigHolder.INSTANCE.ae.ae2GraphSliceSteps,
@@ -101,7 +145,18 @@ public final class CraftingEngineRouter {
                 options.ae2GraphCompilerMaxSteps, parallelism, options.ae2GraphPlannerParallelWorkBudget);
         return new PlanningBudget(options.ae2GraphPlannerTimeoutMs, search, compilation,
                 options.ae2GraphCachePreparationMaxSteps, options.ae2GraphPlannerMemoryMiB * (1L << 20),
-                () -> false, System::nanoTime).memory(GLOBAL_MEMORY);
+                () -> false, System::nanoTime, options.ae2CgseNext).memory(GLOBAL_MEMORY)
+                .acyclicUnitFlow(options.ae2CgseNext && options.ae2CgseNextUnitFlow)
+                .unitCompatibility(CraftingEngineRouter::sameTransferUnit);
+    }
+
+    private static boolean sameTransferUnit(Object left, Object right) {
+        if (left instanceof AEItemKey a && right instanceof AEItemKey b) {
+            return a.getTag() == null && b.getTag() == null &&
+                    !a.getItem().canBeDepleted() && !b.getItem().canBeDepleted();
+        }
+        return left instanceof AEFluidKey a && right instanceof AEFluidKey b &&
+                a.getTag() == null && b.getTag() == null;
     }
 
     static RequestPlanningWork.FallbackLimits fallbackLimits() {
@@ -117,6 +172,10 @@ public final class CraftingEngineRouter {
 
     @SubscribeEvent
     public static synchronized void stop(ServerStoppedEvent event) {
+        if (templates != null) templates.shutdownNow();
+        templates = null;
+        templateTick = Long.MIN_VALUE;
+        submissionNanos = 0;
         if (scheduler != null) scheduler.close();
         scheduler = null;
         synchronized (PLAN_LOGS) {
@@ -197,6 +256,36 @@ public final class CraftingEngineRouter {
         if (ConfigHolder.INSTANCE.diagnostics.ae2GraphDiagnosticLogging) budget.enableMetrics();
         CompletableFuture<GtlPatternCatalog.Snapshot> snapshot = new CompletableFuture<>();
         var work = new RequestWork(grid, snapshot, target, amount, strategy, budget, checkpoint, preserve, result, reuseCandidate);
+        var server = level.getServer();
+        if (budget.nextEnabled() && server != null && checkpoint == null) {
+            work.publicationCheck = (basis, review) -> server.execute(() -> {
+                if (review.isDone() || result.isDone()) {
+                    review.cancel(false);
+                    return;
+                }
+                try {
+                    long reviewStarted = System.nanoTime();
+                    if (!basis.needsReview(grid, service, work.refreshStock)) {
+                        work.recordSnapshot(reviewStarted, System.nanoTime() - reviewStarted, GraphSnapshots.Timing.EMPTY);
+                        review.complete(basis);
+                        return;
+                    }
+                    // Never access providers from the worker. Reuse the initial owner, work account
+                    // and tick queue. A cache hit still samples real extractability for this request.
+                    PlanningBudget account = work.reviewBudget;
+                    var task = inventoryContext.callWithOwner(() -> catalog.begin(grid, service, level, source, target,
+                            Set.of(), account, true, Set.of()));
+                    long preparationNanos = System.nanoTime() - reviewStarted;
+                    GraphSnapshots.enqueue(task, account, review, timing -> {
+                        work.recordSnapshot(reviewStarted, preparationNanos, timing);
+                        account.note("snapshot_publication", "review_ticks=" + timing.tickSlices() +
+                                "; active_ns=" + timing.activeNanos());
+                    });
+                } catch (Throwable failure) {
+                    review.completeExceptionally(failure);
+                }
+            });
+        }
         // Admit before collecting world data; rejected/cancelled requests never collect a snapshot.
         var worker = planner.submit(work, budget);
         result.attach(worker);
@@ -226,11 +315,8 @@ public final class CraftingEngineRouter {
                             checkpoint == null ? Set.of() : checkpoint.forecast().keySet()));
                 }
                 long preparationNanos = System.nanoTime() - captureStarted;
-                GraphSnapshots.enqueue(task, budget, snapshot, timing -> {
-                    work.snapshotNanos = preparationNanos + timing.activeNanos();
-                    work.snapshotTiming = timing;
-                    work.snapshotElapsedNanos = System.nanoTime() - captureStarted;
-                });
+                GraphSnapshots.enqueue(task, budget, snapshot,
+                        timing -> work.recordSnapshot(captureStarted, preparationNanos, timing));
             } catch (Throwable error) {
                 snapshot.completeExceptionally(error);
             }
@@ -254,9 +340,16 @@ public final class CraftingEngineRouter {
         private final boolean preserve;
         private final GraphPlanningRequest request;
         private final boolean fallbackEnabled;
+        private final boolean useJit;
         private final RequestPlanningWork.FallbackLimits fallbackLimits;
         private final RequestPlanningWork.ReuseCandidate<AEKey> reuseCandidate;
         private GtlPatternCatalog.Snapshot snapshot;
+        private java.util.function.BiConsumer<GtlPatternCatalog.Snapshot, CompletableFuture<GtlPatternCatalog.Snapshot>> publicationCheck;
+        private PlanningBudget reviewBudget;
+        private CompletableFuture<GtlPatternCatalog.Snapshot> review;
+        private int publicationRetries;
+        private boolean refreshStock;
+        private PlanningFailure pendingProof;
         private CapturedPatternCatalog.Build preparing;
         private CapturedPatternCatalog.Prepared prepared;
         private GraphCompiler<AEKey> compiler;
@@ -264,7 +357,7 @@ public final class CraftingEngineRouter {
         private long snapshotNanos, snapshotElapsedNanos, catalogPreparationNanos;
         private long catalogPreparationStarted, catalogPreparationElapsed, catalogParallelNanos;
         private int catalogParallelBatches;
-        private GraphSnapshots.Timing snapshotTiming;
+        private GraphSnapshots.Timing snapshotTiming = GraphSnapshots.Timing.EMPTY;
         private AeGraphPlan result;
         private CatalystPolicy catalysts = CatalystPolicy.MINIMAL;
 
@@ -282,6 +375,7 @@ public final class CraftingEngineRouter {
             this.preserve = preserve;
             this.request = request;
             this.fallbackEnabled = ConfigHolder.INSTANCE.ae.ae2GraphFallback;
+            this.useJit = budget.nextEnabled() && ConfigHolder.INSTANCE.ae.ae2JitGraph;
             this.fallbackLimits = CraftingEngineRouter.fallbackLimits();
             this.reuseCandidate = reuseCandidate;
         }
@@ -289,13 +383,14 @@ public final class CraftingEngineRouter {
         @Override
         public boolean advance(PlanningScheduler.Slice slice) {
             if (!capture.isDone()) return false;
+            if (review != null) return completeReview();
             if (snapshot == null) {
                 snapshot = capture.join();
                 preparing = snapshot.structure().catalog().build(budget);
                 catalogPreparationStarted = System.nanoTime();
             }
             snapshot.structure().catalog().checkValid();
-            if (compiler == null) {
+            if (planning == null) {
                 long started = System.nanoTime();
                 boolean ready = preparing.advance(slice);
                 catalogPreparationNanos += System.nanoTime() - started;
@@ -307,31 +402,112 @@ public final class CraftingEngineRouter {
                 compiler = prepared.compiler();
                 preparing = null;
                 request.dependencies(snapshot.structure().resources());
-                planning = new RequestPlanningWork<>(compiler, target, amount, snapshot.stock(), snapshot.emitable(),
+                planning = new RequestPlanningWork<>(compiler, prepared.candidates(), target, amount, snapshot.stock(), snapshot.emitable(),
                         checkpoint, preserve, strategy == CalculationStrategy.CRAFT_LESS, strategy.toString(), catalysts,
                         fallbackEnabled, snapshot.structure().boundedAlternatives(), budget, request::isCancelled, report -> {
                             if (ConfigHolder.INSTANCE.diagnostics.ae2GraphDiagnosticLogging) GTLCore.LOGGER.info(
                                     "[Graph Crafting] fallback target={} amount={} trigger={} cycle_solving=false result={} work={} elapsed_ms={}",
                                     report.target(), report.amount(), report.trigger(), report.result(), report.nodes(), report.elapsedNanos() / 1_000_000.0);
-                        }).fallbackLimits(fallbackLimits).reuseCandidate(reuseCandidate);
-                if (prepared.candidates() != null) planning.capturedCatalog(prepared.candidates());
-                budget.note("catalog", "recipes=" + compiler.catalog().size() + "; target_sources=" + compiler.producers(target).size() +
+                        }).fallbackLimits(fallbackLimits);
+                if (publicationRetries == 0) planning.reuseCandidate(reuseCandidate);
+                budget.note("catalog", "bindings=" + prepared.bindings().size() + "; symbolic=" + (compiler == null) +
                         "; stock_keys=" + planning.availability().size() + "; target_stock=" + planning.availability().getOrDefault(target, 0L) +
                         "; external=" + snapshot.emitable().size() + "; cache_hit=" + snapshot.cacheHit() +
                         "; input_alternatives_bounded=" + snapshot.structure().boundedAlternatives());
             }
-            if (!planning.advance(slice)) return false;
+            try {
+                if (!planning.advance(slice)) return false;
+            } catch (PlanningFailure failure) {
+                if (publicationCheck == null || failure.result() != GraphPlan.Result.INFEASIBLE) throw failure;
+                pendingProof = failure;
+                return beginReview();
+            }
+            // A plan with physical inputs is checked again on submission. A negative answer
+            // must also cover sources that were absent when the planner started.
+            GraphPlan<AEKey> outcome = planning.result();
+            if (publicationCheck != null && !outcome.feasible() &&
+                    (outcome.result() == GraphPlan.Result.INFEASIBLE || !outcome.missingExact().isEmpty())) {
+                return beginReview();
+            }
             return finish();
+        }
+
+        // Each capture publishes its timing before completing its future. Sum
+        // the separate intervals so the intervening search is never snapshot wait.
+        private void recordSnapshot(long started, long preparation, GraphSnapshots.Timing timing) {
+            snapshotNanos += preparation + timing.activeNanos();
+            snapshotElapsedNanos += System.nanoTime() - started;
+            snapshotTiming = snapshotTiming.plus(timing);
+        }
+
+        private boolean beginReview() {
+            // A shortfall can benefit from one fresher sample within this request's
+            // existing budget. Never require the live network to stop changing.
+            refreshStock = publicationRetries == 0 && !planning.fallbackMode() && planning.costs().fallback() == null;
+            review = new CompletableFuture<>();
+            // Switching domains stopped the FULL workers. Continue on the same
+            // account as the result, with its remaining work and cancellation.
+            reviewBudget = planning.activeBudget();
+            publicationCheck.accept(snapshot, review);
+            return false;
+        }
+
+        private boolean completeReview() {
+            if (!review.isDone()) return false;
+            var updated = review.join();
+            if (snapshot == updated || (snapshot.sameSources(updated) &&
+                    (!refreshStock || !snapshot.affectsPreview(updated, pendingProof == null ? planning.result() : null)))) {
+                // Keep the result and its exact inventory together. Submission
+                // checks actual extraction, including locks and reservations.
+                review = null;
+                if (pendingProof != null) throw pendingProof;
+                return finish();
+            }
+            if (!refreshStock) throw new GraphSnapshotChanged("GRAPH_SOURCES_CHANGED_BEFORE_PUBLICATION");
+            pendingProof = null;
+            publicationRetries++;
+            budget.note("snapshot_publication", "inputs_changed; replan=" + publicationRetries);
+            planning.close();
+            planning = null;
+            snapshot.structure().catalog().refreshRetainedBytes();
+            snapshot = updated;
+            prepared = null;
+            compiler = null;
+            review = null;
+            preparing = updated.structure().catalog().build(budget);
+            catalogPreparationStarted = System.nanoTime();
+            return false;
         }
 
         private void logFailure(Throwable error) {
             Throwable cause = error;
             while (cause.getCause() != null && cause.getCause() != cause) cause = cause.getCause();
             if (cause instanceof java.util.concurrent.CancellationException) return;
+            if (cause instanceof GraphSnapshotChanged && !ConfigHolder.INSTANCE.diagnostics.ae2GraphDiagnosticLogging)
+                GTLCore.LOGGER.warn("[CGSE] snapshot rejected target={} amount={} reason={}", target, amount, cause.getMessage());
+            if (budget.nextEnabled() && ConfigHolder.INSTANCE.diagnostics.ae2GraphDiagnosticLogging)
+                GTLCore.LOGGER.warn("[CGSE-NEXT] target={} last_limit={} pipeline={}", target,
+                        budget.nextMetrics().lastLimit(), budget.nextMetrics().pipeline());
             if (ConfigHolder.INSTANCE.diagnostics.ae2GraphDiagnosticLogging) GTLCore.LOGGER.warn(
                     "[Graph Crafting] plan failed target={} amount={} phase={} nodes={} reserved_bytes={} elapsed_ms={} detail={} strategies={} error={}",
                     target, amount, budget.phase(), budget.nodes(), budget.peakBytes(), budget.elapsedNanos() / 1_000_000.0,
                     budget.failureDetail(), budget.diagnostics(), cause.toString(), error);
+            if (ConfigHolder.INSTANCE.diagnostics.ae2GraphDiagnosticLogging) logProgress();
+        }
+
+        private void logProgress() {
+            var costs = planning == null ? null : planning.costs();
+            var fallback = costs == null ? null : costs.fallback();
+            if (budget.nextEnabled() && planning != null) {
+                var attempts = planning.attempts();
+                GTLCore.LOGGER.info("[CGSE-NEXT] primary={} acyclic_retry={} total_ms={} total_compile={} total_search={}",
+                        attempts.primary(), attempts.fallback(), budget.elapsedNanos() / 1_000_000.0,
+                        costs.totalCompilationWork(), costs.totalSearchWork());
+            }
+            GTLCore.LOGGER.info("[Graph Crafting] target={} amount={} elapsed_ms={} primary_compile={} primary_search={} primary_peak_bytes={} primary_first_accepted_ns={} fallback_compile={} fallback_search={} fallback_peak_bytes={}",
+                    target, amount, budget.elapsedNanos() / 1_000_000.0, budget.compilationWork(), budget.searchWork(), budget.peakBytes(),
+                    budget.candidates().firstVerifiedElapsedNanos(), fallback == null ? -1L : fallback.compilationWork(),
+                    fallback == null ? -1L : fallback.searchWork(), fallback == null ? -1L : fallback.peakReservedBytes());
         }
 
         private boolean finish() {
@@ -339,7 +515,7 @@ public final class CraftingEngineRouter {
             Map<AEKey, Long> extractionStock = planning.availability();
             long assemblyStarted = System.nanoTime();
             result = new AeGraphPlan(selected, prepared.bindings(), snapshot.emitable(), extractionStock,
-                    planning.fallbackMode(), planning.reuseCandidate(), snapshot.impreciseStock());
+                    planning.fallbackMode(), planning.reuseCandidate(), snapshot.impreciseStock(), useJit);
             long assemblyNanos = System.nanoTime() - assemblyStarted;
             long skipped = ConfigHolder.INSTANCE.diagnostics.ae2GraphDiagnosticLogging ? logAllowance(grid,
                     new PlanLogKey(target, amount, strategy, selected.result(), snapshot.epoch(), selected.missingExact().hashCode())) : -1;
@@ -351,7 +527,11 @@ public final class CraftingEngineRouter {
                     (catalogPreparationNanos + catalogParallelNanos) / 1_000_000.0, snapshotTiming.idleNanos() / 1_000_000.0,
                     snapshotTiming.tickSlices(), snapshotTiming.idleSlices(), snapshotTiming.maxSliceNanos() / 1_000_000.0,
                     catalogPreparationElapsed / 1_000_000.0, catalogParallelNanos / 1_000_000.0, catalogParallelBatches,
-                    compiler.producers(target).size(), compiler.catalog().size(), selected.missingExact().entrySet().stream().limit(4).toList(), skipped);
+                    compiler == null ? "symbolic" : compiler.producers(target).size(),
+                    compiler == null ? prepared.bindings().size() : compiler.catalog().size(), selected.missingExact().entrySet().stream().limit(4).toList(), skipped);
+            if (skipped >= 0) logProgress();
+            if (skipped >= 0 && budget.nextEnabled()) GTLCore.LOGGER.info(
+                    "[CGSE-NEXT] plan={} jit={} metrics={}", result.id(), useJit, budget.nextMetrics());
             if (skipped >= 0) GTLCore.LOGGER.info("[Graph Crafting] phases={} wall_ms={} order_amount={}",
                     budget.metrics(), budget.runningWallNanos() / 1_000_000.0, selected.amount());
             return true;
@@ -360,13 +540,16 @@ public final class CraftingEngineRouter {
         @Override
         public CompletableFuture<?> waitingFor() {
             if (!capture.isDone()) return capture;
+            if (review != null) return review;
             if (preparing != null) return preparing.waitingFor();
             return planning == null ? null : planning.waitingFor();
         }
 
         @Override
         public PlanningBudget activeBudget() {
-            return planning == null ? budget : planning.activeBudget();
+            PlanningBudget account = planning == null ? budget : planning.activeBudget();
+            request.showProgressFor(account);
+            return account;
         }
 
         @Override
@@ -380,6 +563,7 @@ public final class CraftingEngineRouter {
                 if (planning != null) planning.close();
                 if (preparing != null) preparing.close();
                 if (!capture.isDone()) capture.cancel(false);
+                if (review != null) review.cancel(false);
             } finally {
                 if (snapshot != null) snapshot.structure().catalog().refreshRetainedBytes();
             }
@@ -387,7 +571,9 @@ public final class CraftingEngineRouter {
 
         @Override
         public ICraftingPlan limited(PlanningBudget.Exhausted limit) {
-            if (planning == null) throw limit;
+            // A cancelled AE future has no consumer for another attempt.
+            // Keep the scheduler's original limit at this synchronous boundary.
+            if (planning == null || review != null || request.isCancelled()) throw limit;
             planning.limited(limit);
             finish();
             return result;

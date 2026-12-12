@@ -28,14 +28,28 @@ final class CapturedFlowWitness<K> implements AutoCloseable {
     private PlanningBudget.CandidateObservation observation;
     private GraphPlan<K> result;
     private long memory;
-    private boolean done;
+    private boolean done, orderRejected, fundedPreview;
+
+    /** Hypothetical arrivals must not start the first real execution metric. */
+    CapturedFlowWitness<K> fundedPreview() { fundedPreview = true; return this; }
 
     CapturedFlowWitness(List<GraphRecipe<K>> recipes, Map<String, BigInteger> counts, K target, long amount,
                         Map<K, Long> stock, Set<K> external, Map<K, Long> seeds, boolean preserve, boolean force,
                         PlanningBudget budget) {
         this.target = target; this.amount = amount; this.stock = stock; this.external = external;
         this.seeds = seeds; this.preserve = preserve; this.force = force; this.budget = budget;
-        searchStarted = budget.searchWork(); allowance = Math.min(32768, budget.remainingWork() / 4);
+        searchStarted = budget.searchWork();
+        // A dense binding can be cheap to find but expensive to restore and replay.
+        // Scale this positive trial by the actual witness, retaining the order cap
+        // and at least three quarters of remaining search for general planning.
+        long work = 32768;
+        if (budget.nextEnabled()) {
+            for (var recipe : recipes) {
+                budget.compilationCheck();
+                work += 64L * (1L + recipe.slots().size() + recipe.outputs().size());
+            }
+        }
+        allowance = Math.min(work, budget.remainingWork() / 4);
         long bytes = 512L + 160L * (recipes.size() + seeds.size());
         if (allowance < 1024 || !budget.tryReserve(bytes)) { done = true; return; }
         memory = bytes;
@@ -66,6 +80,7 @@ final class CapturedFlowWitness<K> implements AutoCloseable {
         if (done) return true;
         budget.phase(assembly == null ? PlanningBudget.Phase.SOLVE : PlanningBudget.Phase.VERIFY);
         if (budget.searchWork() - searchStarted >= allowance) {
+            if (budget.nextEnabled()) budget.note("candidate_flow", "inconclusive; witness_work=" + allowance);
             finishObservation(PlanningBudget.CandidateOutcome.INCONCLUSIVE); done = true; return true;
         }
         if (verification != null) {
@@ -77,15 +92,16 @@ final class CapturedFlowWitness<K> implements AutoCloseable {
             }
             result = assembly.plan; done = true;
             finishObservation(PlanningBudget.CandidateOutcome.ACCEPTED);
-            budget.note("candidate_flow", "verified_execution; recipes=" + recipes.size() + "; work=" + (budget.searchWork() - searchStarted));
+            budget.note("candidate_flow", (fundedPreview ? "verified_when_supplied" : "verified_execution") +
+                    "; recipes=" + recipes.size() + "; work=" + (budget.searchWork() - searchStarted));
         } else if (assembly != null) {
             if (!assembly.step()) return false;
             if (assembly.plan == null) rejectOrder();
             else verification = new PlanVerification<>(assembly.plan, budget, assembly);
         } else if (schedule.step()) {
-            if (schedule.witness() == null) done = true;
+            if (schedule.witness() == null) orderRejected = done = true;
             else {
-                observation = budget.observeCandidate(PlanningBudget.CandidateOrigin.ALLOCATION);
+                if (!fundedPreview) observation = budget.observeCandidate(PlanningBudget.CandidateOrigin.ALLOCATION);
                 long work = budget.threadWork(), nanos = System.nanoTime();
                 try {
                     assembly = new AllocationSearch.Candidate<>(schedule.witness(), recipes, target, amount, stock,
@@ -101,8 +117,10 @@ final class CapturedFlowWitness<K> implements AutoCloseable {
         if (production != null) production.close(); production = null;
         if (verification != null) verification.close(); verification = null;
         assembly.close(); assembly = null;
-        done = !schedule.retryAfterRejectedWitness();
+        orderRejected = done = !schedule.retryAfterRejectedWitness();
     }
+
+    boolean orderRejected() { return orderRejected; }
 
     GraphPlan<K> result() { return result; }
 

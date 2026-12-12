@@ -156,7 +156,8 @@ public final class GraphCpuController {
             throw e;
         }
         try {
-            runtime = new GraphJobRuntime<>(plan, taken, waiting, deferred);
+            runtime = new GraphJobRuntime<>(plan, taken, waiting, deferred,
+                    view.useJit() ? GraphJobRuntime.Backend.JIT_GRAPH : GraphJobRuntime.Backend.GRAPH);
         } catch (RuntimeException e) {
             taken.forEach((key, count) -> host.orphanInventory().insert(key, count, Actionable.MODULATE));
             host.dirty();
@@ -184,13 +185,14 @@ public final class GraphCpuController {
         publish(true);
         notifyOwner(CraftingJobStatusPacket.Status.STARTED);
         if (ConfigHolder.INSTANCE.diagnostics.ae2GraphDiagnosticLogging) GTLCore.LOGGER.info(
-                "[Graph Crafting] submit accepted plan={} job={} cpu={} target={} amount={}",
-                view.id(), id, host.cpu().getClass().getName(), plan.target(), plan.amount());
+                "[Graph Crafting] submit accepted plan={} job={} cpu={} target={} amount={} executor={}",
+                view.id(), id, host.cpu().getClass().getName(), plan.target(), plan.amount(), runtime.backend());
         if (requester == null) return CraftingSubmitResult.successful(null);
         CraftingLink requesterLink = new CraftingLink(CraftingCpuHelper.generateLinkData(id, false, true), requester);
         CraftingService service = (CraftingService) grid.getCraftingService();
         service.addLink(cpuLink);
         service.addLink(requesterLink);
+        CraftingEngineRouter.prepareTemplate(runtime, TickHandler.instance().getCurrentTick());
         return CraftingSubmitResult.successful(requesterLink);
     }
 
@@ -205,7 +207,9 @@ public final class GraphCpuController {
         // A work budget limits calls, not material quantity. Batch size remains long.
         int budget = (int) Math.min(4096, remaining);
         if (runtime.state() == GraphJobRuntime.State.SETTLING || runtime.state() == GraphJobRuntime.State.CANCELLING) budget = 64;
-        int dispatched = runtime.tick(adapter, TickHandler.instance().getCurrentTick(), budget);
+        long tick = TickHandler.instance().getCurrentTick();
+        if (budget > 0 || !ConfigHolder.INSTANCE.ae.ae2JitGraphTemplates) CraftingEngineRouter.prepareTemplate(runtime, tick);
+        int dispatched = runtime.tick(adapter, tick, budget);
         pullDeferredStock();
         // Match the existing GTL named-book completion convention without
         // inventing the marker as physical output or dropping other returns.
@@ -322,6 +326,12 @@ public final class GraphCpuController {
         if (ConfigHolder.INSTANCE.diagnostics.ae2GraphDiagnosticLogging) GTLCore.LOGGER.info(
                 "[Graph Crafting] job={} state={} dispatches={} rejects={} checks={} tick_calls={} tick_ms={}",
                 link.getCraftingID(), runtime.state(), runtime.dispatches(), runtime.rejections(), runtime.checks(), tickCalls, tickNanos / 1_000_000.0);
+        if (ConfigHolder.INSTANCE.diagnostics.ae2GraphDiagnosticLogging && runtime.backend() == GraphJobRuntime.Backend.JIT_GRAPH) {
+            var metrics = runtime.jitTemplateMetrics();
+            GTLCore.LOGGER.info("[CGSE-JIT] job={} submitted={} installed={} applied={} regrouped={} discarded={} rejected={} failed={}",
+                    link.getCraftingID(), metrics.submitted(), metrics.installed(), metrics.applied(), metrics.regrouped(),
+                    metrics.discarded(), metrics.rejected(), metrics.failed());
+        }
         for (AEKey key : indexed) {
             host.requesting(key, false);
             host.changed(key);

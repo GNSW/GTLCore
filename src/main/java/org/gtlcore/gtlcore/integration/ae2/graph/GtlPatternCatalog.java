@@ -4,6 +4,7 @@ import org.gtlcore.gtlcore.config.ConfigHolder;
 import org.gtlcore.gtlcore.integration.ae2.InventorySnapshot;
 import org.gtlcore.gtlcore.integration.ae2.InventorySnapshotVersion;
 import org.gtlcore.gtlcore.integration.ae2.crafting.ManualCraftingInventoryLock;
+import org.gtlcore.gtlcore.integration.ae2.storage.TerminalCraftables;
 
 import com.gregtechceu.gtceu.api.item.IGTTool;
 
@@ -59,7 +60,7 @@ public final class GtlPatternCatalog {
         }
     }
 
-    private record Roots(AEKey target, Set<AEKey> recovery, boolean discoverByproducts) {}
+    private record Roots(AEKey target, Set<AEKey> recovery, boolean discoverByproducts, boolean next) {}
 
     public record Signature(PatternFingerprint.Values values, int priority) {}
 
@@ -108,11 +109,55 @@ public final class GtlPatternCatalog {
     public Capture begin(IGrid grid, CraftingService service, Level level, IActionSource source, AEKey target,
                          Set<AEKey> recovery, PlanningBudget budget, boolean refreshInventory, Set<AEKey> discoveryOnly) {
         return new Capture(grid, service, level, source,
-                new Roots(target, Set.copyOf(recovery), ConfigHolder.INSTANCE.ae.ae2GraphDiscoverByproducts), budget, refreshInventory, discoveryOnly);
+                new Roots(target, Set.copyOf(recovery), ConfigHolder.INSTANCE.ae.ae2GraphDiscoverByproducts, budget.nextEnabled()),
+                budget, refreshInventory, discoveryOnly);
     }
 
     /** World access is split between ticks; each request keeps its frontier and captured bindings. */
     public final class Capture {
+
+        private final Set<AEKey> discoveryOnly;
+        private Attempt attempt;
+        private int retries;
+
+        Capture(IGrid grid, CraftingService service, Level level, IActionSource source, Roots roots, PlanningBudget budget,
+                boolean refreshInventory, Set<AEKey> discoveryOnly) {
+            if (discoveryOnly.size() > MAX_CAPTURE_STATES)
+                throw new PlanningBudget.Exhausted(PlanningBudget.Limit.GRAPH_LIMIT, "job_discovery_keys");
+            this.discoveryOnly = Set.copyOf(discoveryOnly);
+            attempt = new Attempt(grid, service, level, source, roots, budget, refreshInventory, this.discoveryOnly);
+        }
+
+        public boolean step() {
+            return step(Long.MAX_VALUE);
+        }
+
+        public boolean step(long deadline) {
+            Attempt current = attempt;
+            return current.inventoryContext.callWithOwner(() -> {
+                try {
+                    return current.stepWithInventoryOwner(deadline);
+                } catch (GraphSnapshotChanged changed) {
+                    if (!current.roots.next() || retries >= 2)
+                        throw changed;
+                    current.budget.note("snapshot_retry", "attempt=" + ++retries + "; reason=" + changed.getMessage());
+                    attempt = new Attempt(current.grid, current.service, current.level, current.source, current.roots,
+                            current.budget, true, discoveryOnly);
+                    return false;
+                }
+            });
+        }
+
+        public Snapshot result() {
+            return attempt.result();
+        }
+
+        String progress() {
+            return attempt.progress() + "; retries=" + retries;
+        }
+    }
+
+    private final class Attempt {
 
         private final IGrid grid;
         private final CraftingService service;
@@ -124,6 +169,11 @@ public final class GtlPatternCatalog {
         private final ManualCraftingInventoryLock.AvailabilityContext inventoryContext;
         private KeyCounter available;
         private final InventorySnapshot discoveryInventory;
+        private InventorySnapshot checkedInventory;
+        private Iterator<AEKey> emitterCandidates;
+        private boolean emittersScanned;
+        private long validationRevision;
+        private int providerPasses, inventoryPasses;
         private final KeyCounter additionalDiscovery = new KeyCounter();
         private final Iterator<AEKey> discoveryKeys;
         private long revision;
@@ -144,6 +194,10 @@ public final class GtlPatternCatalog {
         private ByproductPatternIndex potentialSource;
         private Iterator<AEKey> producerCandidates;
         private InventorySnapshot.Cursor stockCandidates;
+        private InventorySnapshot.Families inventoryFamilies;
+        private final Deque<AEKey> pendingFamilies = new ArrayDeque<>();
+        private AEKey activeTemplate;
+        private Iterator<IPatternDetails> familyProducers;
         private Set<AEKey> stockCandidateKeys;
         private Iterator<? extends it.unimi.dsi.fastutil.objects.Object2LongMap.Entry<AEKey>> additionalCandidates;
         private final Map<IPatternDetails, CandidateCapture> captures = new IdentityHashMap<>();
@@ -177,7 +231,7 @@ public final class GtlPatternCatalog {
         private ByproductPatternIndex.Build indexing;
         private long indexingRevision = -1;
 
-        Capture(IGrid grid, CraftingService service, Level level, IActionSource source, Roots roots, PlanningBudget budget,
+        Attempt(IGrid grid, CraftingService service, Level level, IActionSource source, Roots roots, PlanningBudget budget,
                 boolean refreshInventory, Set<AEKey> discoveryOnly) {
             if (!level.getServer().isSameThread()) throw new IllegalStateException("Graph snapshot requires server thread");
             this.grid = grid;
@@ -188,16 +242,15 @@ public final class GtlPatternCatalog {
             this.roots = roots;
             this.budget = budget;
             this.inventoryContext = ManualCraftingInventoryLock.captureAvailabilityContext();
-            this.refreshInventory = refreshInventory;
-            if (discoveryOnly.size() > MAX_CAPTURE_STATES)
-                throw new PlanningBudget.Exhausted(PlanningBudget.Limit.GRAPH_LIMIT, "job_discovery_keys");
-            discoveryKeys = Set.copyOf(discoveryOnly).iterator();
+            this.refreshInventory = refreshInventory || roots.next();
+            discoveryKeys = discoveryOnly.iterator();
             available = source == null ? new KeyCounter() : storage.getCachedInventory();
             // AE mutates its cached counter between tick slices. Pin an immutable
             // version for discovery; physical quantities are still read in phase 3.
             discoveryInventory = source == null ? InventorySnapshot.EMPTY :
                     storage instanceof InventorySnapshotVersion version ? version.gtlcore$inventorySnapshot() :
                             InventorySnapshot.copyOf(available);
+            checkedInventory = discoveryInventory;
             revision = ((GraphRequestTracker) service).gtlcore$graphPlanningGeneration();
             dataRevision = dataGeneration;
             if (recipeManager != level.getRecipeManager() || cachedDataGeneration != dataRevision) {
@@ -206,7 +259,7 @@ public final class GtlPatternCatalog {
                 recipeManager = level.getRecipeManager();
                 cachedDataGeneration = dataRevision;
             }
-            simulate = source != null && (refreshInventory || AEConfig.instance().isCraftingSimulatedExtraction() ||
+            simulate = source != null && (this.refreshInventory || AEConfig.instance().isCraftingSimulatedExtraction() ||
                     ManualCraftingInventoryLock.hasReservations(storage.getInventory()));
             structure = cache.get(roots);
             if (structure != null) structure.catalog().touch();
@@ -219,14 +272,8 @@ public final class GtlPatternCatalog {
                     keys = structure.inputTemplates().iterator();
                 }
             } else resetBuild();
-        }
-
-        public boolean step() {
-            return step(Long.MAX_VALUE);
-        }
-
-        public boolean step(long deadline) {
-            return inventoryContext.callWithOwner(() -> stepWithInventoryOwner(deadline));
+            if (roots.next() && hit && !flexible.isEmpty() && structure.providerRevision() != revision)
+                emitterCandidates = terminalCandidates();
         }
 
         private boolean stepWithInventoryOwner(long deadline) {
@@ -238,6 +285,22 @@ public final class GtlPatternCatalog {
                 budget.reserve(96);
                 additionalDiscovery.add(discoveryKeys.next(), 1);
                 return false;
+            }
+            if (emitterCandidates != null) {
+                if (emitterCandidates.hasNext()) {
+                    AEKey candidate = emitterCandidates.next();
+                    if (service.canEmitFor(candidate)) {
+                        if (phase == 7) checkCoverage(candidate);
+                        else if (!hit) offerPotential(candidate);
+                        else {
+                            budget.reserve(96);
+                            additionalDiscovery.add(candidate, 1);
+                        }
+                    }
+                    return false;
+                }
+                emitterCandidates = null;
+                emittersScanned = true;
             }
             if (!hit && phase == 1 && !preparePotential()) return false;
             switch (phase) {
@@ -330,9 +393,14 @@ public final class GtlPatternCatalog {
                         IPatternDetails pattern = captureOrder.get(freezing++);
                         CapturedPattern captured = captures.get(pattern).result();
                         Signature signature = capturedSignatures.get(pattern);
-                        bounded |= captured.bounded();
-                        recipeCount += captured.size();
-                        if (recipeCount > 100_000) throw new PlanningBudget.Exhausted(PlanningBudget.Limit.GRAPH_LIMIT);
+                        bounded |= roots.next() ? captured.captureBounded() : captured.bounded();
+                        recipeCount = Math.addExact(recipeCount, roots.next() ? captured.structuralSize() : captured.size());
+                        if (!roots.next() && recipeCount > MAX_CAPTURE_STATES)
+                            throw budget.exhausted(PlanningBudget.Limit.GRAPH_LIMIT,
+                                    "catalog_variants=" + recipeCount + "; patterns_seen=" + freezing + "; limit=" + MAX_CAPTURE_STATES,
+                                    PlanningBudget.LimitSite.CATALOG_VARIANTS);
+                        if (roots.next() && freezing > MAX_CAPTURE_STATES)
+                            throw new PlanningBudget.Exhausted(PlanningBudget.Limit.GRAPH_LIMIT);
                         entries.add(new CapturedPatternCatalog.Entry(pattern, signature.values(), signature.priority(), captured));
                     } else {
                         phase = 2;
@@ -343,8 +411,14 @@ public final class GtlPatternCatalog {
                     if (keys.hasNext()) {
                         AEKey template = keys.next();
                         if (fuzzyPrimary.add(template.getPrimaryKey())) {
-                            includeFuzzyKeys(fuzzy, available, template);
-                            includeFuzzyKeys(fuzzy, additionalDiscovery, template);
+                            if (roots.next() && !hit) {
+                                // Only keys actually offered to slot validation prove
+                                // coverage. The mutable inventory may be newer.
+                                includeFuzzyKeys(fuzzy, potential, template);
+                            } else {
+                                includeFuzzyKeys(fuzzy, available, template);
+                                includeFuzzyKeys(fuzzy, additionalDiscovery, template);
+                            }
                         }
                     } else if (hit && !structure.coversFuzzyKeys(fuzzy)) resetBuild();
                     else {
@@ -422,10 +496,14 @@ public final class GtlPatternCatalog {
                         structure.catalog().checkValid();
                         long latest = ((GraphRequestTracker) service).gtlcore$graphPlanningGeneration();
                         if (!dependenciesValidated && revision != latest) {
-                            // Validate this request once against another immutable view.
-                            // Global provider churn must not rewind an already completed
-                            // dependency scan. Keep the original revision on the cache:
-                            // a later request will validate against its own newer view.
+                            // Legacy validates once and retains its original revision.
+                            // NEXT also checks for edits during validation, including
+                            // previously empty buckets, before publishing coverage.
+                            if (roots.next()) {
+                                providerPasses++;
+                                validationRevision = latest;
+                                if (!flexible.isEmpty()) emitterCandidates = terminalCandidates();
+                            }
                             validationIndex = ((GraphRequestTracker) service).gtlcore$patternSources();
                             if (validationIndex == null)
                                 throw new GraphSnapshotChanged("GRAPH_PATTERN_CHANGED_DURING_SNAPSHOT");
@@ -433,6 +511,20 @@ public final class GtlPatternCatalog {
                             keys = structure.dependencies().keySet().iterator();
                             patterns = null;
                             return false;
+                        }
+                        // Quantities are request-local physical samples. Only a previously
+                        // unseen input identity can make the captured recipe domain stale.
+                        if (roots.next() && inventoryPasses == 0 && source != null && !flexible.isEmpty()) {
+                            inventoryPasses++;
+                            if (uncoveredHistory()) {
+                                phase = 9;
+                                keys = structure.inputTemplates().iterator();
+                                return false;
+                            }
+                            if (checkedInventory != discoveryInventory) {
+                                phase = 10;
+                                return false;
+                            }
                         }
                         if (structure.providerRevision() != revision) structure = new Structure(structure.catalog(), structure.resources(),
                                 structure.inputTemplates(), structure.fuzzyKeys(), structure.boundedAlternatives(), structure.dependencies(), revision);
@@ -450,7 +542,13 @@ public final class GtlPatternCatalog {
                         // Phase 4 is terminal; no mutable owner escapes alongside
                         // these read-only views. Subsequent requests own new maps.
                         result = new Snapshot(structure, PlanningInventory.exactSnapshot(stock), Collections.unmodifiableSet(emitted),
-                                revision, hit, Set.copyOf(impreciseStock));
+                                revision, hit, Set.copyOf(impreciseStock), roots.next()
+                                        ? new ReadSet(dataRevision, discoveryInventory, Collections.unmodifiableSet(flexible),
+                                                source != null, source != null && ManualCraftingInventoryLock.hasReservations(storage.getInventory()))
+                                        : null);
+                        if (roots.next()) budget.note("snapshot_next", "cache_hit=" + hit + "; checked_keys=" + (source == null ? 0 : structure.resources().size()) +
+                                "; covered_variants=" + structure.fuzzyKeys().size() + "; provider_passes=" + providerPasses +
+                                "; inventory_passes=" + inventoryPasses + "; registry=" + revision);
                         phase = 4;
                     }
                 }
@@ -479,15 +577,56 @@ public final class GtlPatternCatalog {
                         if (service.canEmitFor(resource) != providerEmitted.contains(resource))
                             throw new GraphSnapshotChanged("GRAPH_EMITTER_CHANGED_DURING_SNAPSHOT: " + resource);
                     } else {
-                        dependenciesValidated = true;
+                        // Close over the view we actually checked. If a provider
+                        // changed during validation, take one closing read. A busy
+                        // unrelated bucket must not require global quiescence.
+                        // Never stamp the catalog with a newer unchecked epoch.
+                        if (roots.next()) revision = validationRevision;
+                        dependenciesValidated = !roots.next() || providerPasses > 1;
                         phase = 3;
                     }
+                }
+                case 9 -> {
+                    if (keys.hasNext()) {
+                        AEKey template = keys.next();
+                        for (var entry : available.findFuzzy(template, FuzzyMode.IGNORE_ALL))
+                            if (entry.getLongValue() > 0) checkCoverage(entry.getKey());
+                    } else phase = 10;
+                }
+                case 10 -> {
+                    // Catch small late additions even during a full family scan.
+                    // A compaction during that scan leaves the original watermark
+                    // dirty for publication, without restarting physical sampling.
+                    uncoveredHistory();
+                    phase = 3;
                 }
                 default -> {
                     return true;
                 }
             }
             return result != null;
+        }
+
+        private Iterator<AEKey> terminalCandidates() {
+            return ((TerminalCraftables) service).gtlcore$emittableSnapshot().iterator();
+        }
+
+        private void checkCoverage(AEKey candidate) {
+            if (flexible.contains(candidate.getPrimaryKey()) && !structure.fuzzyKeys().contains(candidate))
+                throw new GraphSnapshotChanged("GRAPH_NEW_INPUT_VARIANT");
+        }
+
+        /** Check short deltas directly. A compacted or long history needs one scoped family scan. */
+        private boolean uncoveredHistory() {
+            available = storage.getCachedInventory();
+            if (!(storage instanceof InventorySnapshotVersion versions)) return true;
+            InventorySnapshot previous = checkedInventory;
+            checkedInventory = versions.gtlcore$inventorySnapshot();
+            return checkedInventory.mayHaveChangesSince(previous, changed -> {
+                if (flexible.contains(changed.getPrimaryKey()) && !structure.fuzzyKeys().contains(changed) &&
+                        available.get(changed) > 0) checkCoverage(changed);
+                return false;
+            });
         }
 
         private boolean prepareSources() {
@@ -533,7 +672,43 @@ public final class GtlPatternCatalog {
             return roots.discoverByproducts() ? index.sources(resource, primary) : index.primarySources(resource, primary);
         }
 
+        /** Only flexible slots need identities from the network. Exact inputs use physical reads directly. */
+        private boolean prepareFamilies() {
+            if (potentialSource == null) {
+                potentialSource = sourceIndex;
+                additionalCandidates = additionalDiscovery.iterator();
+            }
+            if (additionalCandidates != null && additionalCandidates.hasNext()) {
+                offerPotential(additionalCandidates.next().getKey());
+                return false;
+            }
+            additionalCandidates = null;
+            if (activeTemplate == null && pendingFamilies.isEmpty()) return true;
+            if (inventoryFamilies == null) inventoryFamilies = discoveryInventory.families();
+            if (!inventoryFamilies.prepare(budget::reserve)) return false;
+            if (activeTemplate == null) {
+                activeTemplate = pendingFamilies.removeFirst();
+                inventoryFamilies.begin(activeTemplate);
+                familyProducers = sourceIndex.familyCandidates(activeTemplate, roots.discoverByproducts());
+            }
+            if (familyProducers.hasNext()) {
+                IPatternDetails pattern = familyProducers.next();
+                if (pattern.getOutputs().length > 256) throw new PlanningBudget.Exhausted(PlanningBudget.Limit.GRAPH_LIMIT);
+                if (!roots.discoverByproducts()) offerPotential(pattern.getPrimaryOutput().what());
+                else {
+                    for (var output : pattern.getOutputs())
+                        if (output.amount() > 0 && activeTemplate.getPrimaryKey().equals(output.what().getPrimaryKey()))
+                            offerPotential(output.what());
+                }
+                return false;
+            }
+            if (!inventoryFamilies.step((identity, count) -> offerPotential(identity))) return false;
+            activeTemplate = null;
+            return pendingFamilies.isEmpty();
+        }
+
         private boolean preparePotential() {
+            if (roots.next()) return prepareFamilies();
             if (potentialSource != sourceIndex) {
                 potentialSource = sourceIndex;
                 producerCandidates = sourceIndex.candidates(roots.discoverByproducts());
@@ -562,7 +737,7 @@ public final class GtlPatternCatalog {
 
         private void offerStockCandidate(AEKey key, long amount) {
             if (stockCandidateKeys.contains(key)) return;
-            if (stockCandidateKeys.size() >= MAX_CAPTURE_STATES)
+            if (!roots.next() && stockCandidateKeys.size() >= MAX_CAPTURE_STATES)
                 throw new PlanningBudget.Exhausted(PlanningBudget.Limit.GRAPH_LIMIT, "inventory_discovery_keys");
             budget.reserve(64);
             stockCandidateKeys.add(key);
@@ -571,7 +746,10 @@ public final class GtlPatternCatalog {
 
         private void offerPotential(AEKey key) {
             if (potential.get(key) > 0) return;
-            if (++potentialCount > MAX_CAPTURE_STATES) throw new PlanningBudget.Exhausted(PlanningBudget.Limit.GRAPH_LIMIT, "candidate_discovery_keys");
+            // NEXT charges all discovery identities to memory and work. Only
+            // actual slot candidates and reachable resources consume graph limits.
+            if (++potentialCount > MAX_CAPTURE_STATES && !roots.next())
+                throw new PlanningBudget.Exhausted(PlanningBudget.Limit.GRAPH_LIMIT, "candidate_discovery_keys");
             budget.reserve(96);
             potential.add(key, 1);
             for (IPatternDetails pattern : watchers.getOrDefault(key.getPrimaryKey(), List.of())) {
@@ -583,6 +761,10 @@ public final class GtlPatternCatalog {
             Object family = key.getPrimaryKey();
             templates.putIfAbsent(family, key);
             if (!flexible.add(family)) return;
+            if (roots.next()) {
+                pendingFamilies.addLast(key);
+                if (!emittersScanned && emitterCandidates == null) emitterCandidates = terminalCandidates();
+            }
             // A family first encountered as an exact root must be revisited once
             // a flexible consumer makes its other producer variants relevant.
             for (AEKey previous : searchedFamilies.getOrDefault(family, List.of())) {
@@ -629,6 +811,8 @@ public final class GtlPatternCatalog {
                 case 5 -> "freeze_patterns";
                 case 7 -> "validate_dependencies";
                 case 8 -> "validate_emitters";
+                case 9 -> "validate_families";
+                case 10 -> "validate_counts";
                 default -> "unknown";
             };
             return "target=" + roots.target() + "; stage=" + stage + "; patterns=" + captureOrder.size() +
@@ -787,6 +971,8 @@ public final class GtlPatternCatalog {
             private boolean enqueue(GenericStack stack) {
                 if (offered.contains(stack.what())) return false;
                 if (offered.size() >= MAX_CAPTURE_STATES) {
+                    if (budget.nextEnabled())
+                        throw new PlanningBudget.Exhausted(PlanningBudget.Limit.GRAPH_LIMIT, "incomplete_input_candidates");
                     bounded = true;
                     return false;
                 }
@@ -881,8 +1067,63 @@ public final class GtlPatternCatalog {
         }
     }
 
+    /** Server-side validity evidence for this request only. Never stored with a reusable structure. */
+    public record ReadSet(long data, InventorySnapshot inventory, Set<Object> families,
+                          boolean physical, boolean reserved) {}
+
     public record Snapshot(Structure structure, Map<AEKey, Long> stock, Set<AEKey> emitable, long epoch, boolean cacheHit,
-                           Set<AEKey> impreciseStock) {
+                           Set<AEKey> impreciseStock, ReadSet readSet) {
+
+        public Snapshot(Structure structure, Map<AEKey, Long> stock, Set<AEKey> emitable, long epoch, boolean cacheHit,
+                        Set<AEKey> impreciseStock) {
+            this(structure, stock, emitable, epoch, cacheHit, impreciseStock, null);
+        }
+
+        /** Only the server thread may compare world versions. New sources include formerly empty buckets. */
+        boolean needsReview(IGrid grid, CraftingService service, boolean refreshStock) {
+            if (readSet == null) return false;
+            if (readSet.data() != dataGeneration || ((GraphRequestTracker) service).gtlcore$graphPlanningGeneration() != epoch)
+                return true;
+            if (!readSet.physical() || (!refreshStock && readSet.families().isEmpty())) return false;
+            IStorageService storage = grid.getStorageService();
+            if (!(storage instanceof InventorySnapshotVersion versions)) return true;
+            if (refreshStock && (readSet.reserved() || ManualCraftingInventoryLock.hasReservations(storage.getInventory())
+                    || !impreciseStock.isEmpty())) return true;
+            return versions.gtlcore$inventorySnapshot().mayHaveChangesSince(readSet.inventory(),
+                    key -> (refreshStock && structure.resources().contains(key)) ||
+                            (readSet.families().contains(key.getPrimaryKey()) && !structure.fuzzyKeys().contains(key)));
+        }
+
+        boolean sameSources(Snapshot other) {
+            return structure.catalog() == other.structure.catalog() && emitable.equals(other.emitable) &&
+                    (readSet == null || other.readSet == null || readSet.data() == other.readSet.data());
+        }
+
+        /** Only refresh a preview for a new supply or a change to its actual shortfall. */
+        boolean affectsPreview(Snapshot other, GraphPlan<AEKey> plan) {
+            if (plan == null || plan.result() == GraphPlan.Result.INFEASIBLE) return !sameStock(other);
+            for (AEKey key : other.stock.keySet()) {
+                if (!stock.containsKey(key)) return true;
+            }
+            for (var input : plan.initialExact().entrySet()) {
+                AEKey key = input.getKey();
+                if (emitable.contains(key)) continue;
+                var need = input.getValue();
+                if (!PlanningInventory.exactAmount(stock, key).min(need)
+                        .equals(PlanningInventory.exactAmount(other.stock, key).min(need))) return true;
+            }
+            return false;
+        }
+
+        private boolean sameStock(Snapshot other) {
+            if (!impreciseStock.equals(other.impreciseStock) || !stock.equals(other.stock)) return false;
+            if (!PlanningInventory.hasWideAmounts(stock) && !PlanningInventory.hasWideAmounts(other.stock)) return true;
+            for (AEKey key : stock.keySet()) {
+                if (!PlanningInventory.exactAmount(stock, key).equals(PlanningInventory.exactAmount(other.stock, key)))
+                    return false;
+            }
+            return true;
+        }
 
         public Snapshot(Structure structure, Map<AEKey, Long> stock, Set<AEKey> emitable, long epoch, boolean cacheHit) {
             this(structure, stock, emitable, epoch, cacheHit, Set.of());

@@ -17,6 +17,9 @@ final class CapturedStateReturnClosure<K> implements AutoCloseable {
     private final Map<StateFamily<K>, List<CapturedRecipe.Candidate<K>>> states;
     private final PlanningBudget budget;
     private final Iterator<List<CapturedRecipe.Candidate<K>>> rules;
+    private Iterator<StateFamily<K>> certification;
+    private Class<?> wearType;
+    private boolean monotone;
     private Iterator<CapturedRecipe.Candidate<K>> transitions;
     private final Set<K> seen = new HashSet<>(), returned = new HashSet<>(), cyclic = new HashSet<>();
     private final Deque<K> pending = new ArrayDeque<>();
@@ -30,6 +33,7 @@ final class CapturedStateReturnClosure<K> implements AutoCloseable {
     CapturedStateReturnClosure(Map<StateFamily<K>, List<CapturedRecipe.Candidate<K>>> states,
                               PlanningBudget budget) {
         this.states = states; this.budget = budget; rules = states.values().iterator();
+        certification = states.keySet().iterator();
     }
 
     boolean step() {
@@ -37,9 +41,35 @@ final class CapturedStateReturnClosure<K> implements AutoCloseable {
         return done;
     }
 
+    /** Inspect only the immutable family contracts. If certification fails the
+     * caller may fill the existing transition lists before continuing step(). */
+    boolean inspectContracts() {
+        if (!done && certification != null) advance();
+        return done || certification == null;
+    }
+
     private void advance() {
         budget.compilationCheck();
-        if (componentRoot != null) {
+        if (certification != null) {
+            if (!certification.hasNext()) {
+                monotone = complete = done = true;
+                return;
+            }
+            var rule = certification.next();
+            var terminals = rule.monotoneWearTerminals();
+            if (terminals == null || wearType != null && wearType != rule.getClass()) {
+                // No inference from samples, IDs or decreasing capacities.
+                certification = null;
+                returned.clear();
+                return;
+            }
+            wearType = rule.getClass();
+            for (K key : terminals) {
+                budget.compilationCheck();
+                if (!returned.contains(key) && reserve(48)) returned.add(key);
+                if (done) return;
+            }
+        } else if (componentRoot != null) {
             K state = component.removeLast(); nodes.get(state).stacked = false;
             if (firstMember == null) firstMember = state;
             else {
@@ -113,7 +143,16 @@ final class CapturedStateReturnClosure<K> implements AutoCloseable {
     }
     boolean complete() { return complete; }
     Iterator<K> cycles() { return cyclic.iterator(); }
-    boolean returns(K key) { return returned.contains(key); }
+    boolean monotone() { return monotone; }
+    boolean wearState(K key) {
+        if (monotone) for (var rule : states.keySet()) {
+            budget.compilationCheck();
+            if (rule.accepts(key)) return true;
+        }
+        return false;
+    }
+    // Conservatively include every possible intermediate state, even unsampled ones.
+    boolean returns(K key) { return returned.contains(key) || wearState(key); }
     @Override public void close() {
         budget.release(memory); memory = 0;
         transitions = null; componentRoot = firstMember = null;

@@ -7,14 +7,19 @@ import appeng.api.stacks.AEKey;
 import appeng.api.stacks.KeyCounter;
 
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.LongConsumer;
 import java.util.function.ObjLongConsumer;
+import java.util.function.Predicate;
 
 /** An immutable inventory version. Only workers build or wait for its fuzzy index. */
 public final class InventorySnapshot {
@@ -71,6 +76,96 @@ public final class InventorySnapshot {
      */
     public Cursor cursor() {
         return new Cursor(state);
+    }
+
+    /**
+     * A negative result proves that all intervening changes were unrelated.
+     * Compaction, a different history or a large delta requires ordinary revalidation.
+     * Never build an index or wait for compaction on the server thread.
+     */
+    public boolean mayHaveChangesSince(InventorySnapshot previous, Predicate<AEKey> relevant) {
+        int remaining = 512;
+        for (InventorySnapshot version = this; version != previous;) {
+            State current = version.state;
+            Changes delta = current.changes;
+            if (delta == null || delta.size > remaining) return true;
+            for (int i = 0; i < delta.size; i++)
+                if (relevant.test(delta.keys.get(i / Changes.CHUNK_SIZE)[i % Changes.CHUNK_SIZE])) return true;
+            remaining -= delta.size;
+            version = current.parent;
+        }
+        return false;
+    }
+
+    /** A request visits the published deltas once and only indexes base buckets for its own templates. */
+    public Families families() {
+        return new Families(state);
+    }
+
+    public static final class Families {
+
+        private State base;
+        private int remaining;
+        private final Map<Object, Map<AEKey, Long>> overlay = new HashMap<>();
+        private Iterator<Map.Entry<AEKey, Long>> updates;
+        private Iterator<? extends it.unimi.dsi.fastutil.objects.Object2LongMap.Entry<AEKey>> indexed;
+        private Map<AEKey, Long> changed;
+
+        private Families(State start) {
+            move(start);
+        }
+
+        private void move(State state) {
+            base = state;
+            remaining = base.changes == null ? 0 : base.changes.size;
+        }
+
+        /** Newest update wins, including a removal. Never wait on an index built by a worker. */
+        public boolean prepare(LongConsumer reserve) {
+            if (base.index != null) return true;
+            if (remaining == 0) {
+                move(base.parent.state);
+                return false;
+            }
+            int offset = --remaining;
+            int chunk = offset / Changes.CHUNK_SIZE;
+            int slot = offset % Changes.CHUNK_SIZE;
+            AEKey key = base.changes.keys.get(chunk)[slot];
+            Object family = key.getPrimaryKey();
+            var bucket = overlay.get(family);
+            if (bucket == null) {
+                reserve.accept(144);
+                overlay.put(family, bucket = new LinkedHashMap<>());
+            }
+            if (!bucket.containsKey(key)) {
+                reserve.accept(96);
+                bucket.put(key, base.changes.amounts.get(chunk)[slot]);
+            }
+            return false;
+        }
+
+        public void begin(AEKey template) {
+            if (base.index == null) throw new IllegalStateException("Unprepared inventory families");
+            changed = overlay.getOrDefault(template.getPrimaryKey(), Map.of());
+            updates = changed.entrySet().iterator();
+            indexed = base.index.findFuzzy(template, FuzzyMode.IGNORE_ALL).iterator();
+        }
+
+        /** Process one identity or tombstone. All iterators belong to this frozen view. */
+        public boolean step(ObjLongConsumer<AEKey> visitor) {
+            if (updates.hasNext()) {
+                var entry = updates.next();
+                if (entry.getValue() > 0) visitor.accept(entry.getKey(), entry.getValue());
+                return false;
+            }
+            if (indexed.hasNext()) {
+                var entry = indexed.next();
+                if (entry.getLongValue() > 0 && !changed.containsKey(entry.getKey()))
+                    visitor.accept(entry.getKey(), entry.getLongValue());
+                return false;
+            }
+            return true;
+        }
     }
 
     public static final class Cursor {

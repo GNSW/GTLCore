@@ -55,6 +55,8 @@ public final class RegionSelection<K> implements AutoCloseable {
     private List<GraphRecipe<K>> preferredOrder;
     private long work, stepStarted;
     private RegionCounts<K> counts;
+    private UniqueRegionPeriod<K> period;
+    private boolean triedPeriod;
     private long countWork, countsStarted;
     private RegionSelection<K> single;
     private boolean triedSingles;
@@ -129,6 +131,18 @@ public final class RegionSelection<K> implements AutoCloseable {
         budget.check();
         budget.phase(PlanningBudget.Phase.SOLVE);
         List<GraphRecipe<K>> recipes = region.recipes();
+        if (period != null) {
+            if (!period.step()) return false;
+            var proposal = period.result();
+            period.close();
+            period = null;
+            countWork += currentWork() - countsStarted;
+            if (proposal != null) {
+                best = proposal;
+                phase = 8;
+                return true;
+            }
+        }
         // A speculative local ordering must leave budget for allocation search.
         // Keep a concrete candidate even when this local search is cut short.
         // Its deficits do not prove that stock is missing: the caller must still
@@ -150,6 +164,15 @@ public final class RegionSelection<K> implements AutoCloseable {
                     byId.put(recipe.id(), recipe);
                     produced.addAll(recipe.outputs().keySet());
                 } else {
+                    // Preserve recovery contracts and partial region scouts.
+                    if (budget.nextEnabled() && !triedPeriod && region.cyclic() && !regionScout &&
+                            seedCredits.isEmpty() && recipes.size() > 6 && recipes.size() <= 1024) {
+                        triedPeriod = true;
+                        countsStarted = currentWork();
+                        period = new UniqueRegionPeriod<>(recipes, byId, demand, stock, external, target,
+                                amount, preserve, forceTarget, budget);
+                        return false;
+                    }
                     if (region.cyclic() && recipes.size() > 6) {
                         countsStarted = currentWork();
                         counts = new RegionCounts<>(recipes, demand, stock, external, target, amount, forceTarget, preserve, budget)
@@ -584,6 +607,8 @@ public final class RegionSelection<K> implements AutoCloseable {
         computation = null;
         if (ordering != null) ordering.close();
         ordering = null;
+        if (period != null) period.close();
+        period = null;
         if (counts != null) counts.close();
         counts = null;
         if (single != null) single.close();

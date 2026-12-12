@@ -224,7 +224,7 @@ public final class ManipulatorClient {
             if (s.template() && s.hasTarget()) {
                 long arrays = (long) s.repeat[0] * s.repeat[1] * s.repeat[2];
                 for (int array = 0; array < Math.min(arrays, limit); array++) box(pose, lines, ManipulatorGeometry.target(BlockPos.ZERO, array, s).offset(ManipulatorGeometry.transformedMin(s)), ManipulatorGeometry.extent(s), 1, 0.55f, 0.1f);
-                if (volume * arrays <= limit) {
+                if (volume > 0 && volume <= limit / arrays) {
                     for (int array = 0; array < arrays; array++) for (int i = 0; i < volume; i++) {
                         BlockPos local = ManipulatorGeometry.local(i, s.size());
                         BlockPos pos = ManipulatorGeometry.target(local, array, s);
@@ -234,7 +234,7 @@ public final class ManipulatorClient {
                         box(pose, lines, pos, new BlockPos(1, 1, 1), 1, blocked ? 0.1f : source.isAir() ? 0.25f : 0.55f, 0.1f);
                     }
                 }
-            } else if (!s.template() && volume <= limit) {
+            } else if (!s.template() && volume > 0 && volume <= limit) {
                 for (int i = 0; i < volume; i++) {
                     BlockPos local = ManipulatorGeometry.local(i, s.size());
                     if (ManipulatorGeometry.material(local, s) < 0) continue;

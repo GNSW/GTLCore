@@ -383,6 +383,7 @@ public final class ManipulatorUI extends WidgetGroup {
                     tool.getOrCreateTag().putBoolean("ManipulatorBindNext", true);
                     player.closeContainer();
                 }),
+                action("mm.cancel_bind", () -> tool.removeTagKey("ManipulatorBindNext")),
                 action("mm.unbind", () -> ManipulatorNetwork.LINK.unlink(tool))), this::showModes);
     }
 
@@ -425,6 +426,10 @@ public final class ManipulatorUI extends WidgetGroup {
                     var server = (ServerPlayer) player;
                     var task = ManipulatorSavedData.get(server.server).task(server, tool);
                     if (task != null) task.cancel();
+                }),
+                action("mm.recover", () -> {
+                    var server = (ServerPlayer) player;
+                    ManipulatorSavedData.get(server.server).recoverEscrow(server, tool);
                 }),
                 new Entry("mm.clear", () -> command(MatterManipulatorBehavior.Action.CLEAR)),
                 new Entry("mm.reset", () -> command(MatterManipulatorBehavior.Action.RESET))), this::showModes);
@@ -532,7 +537,7 @@ public final class ManipulatorUI extends WidgetGroup {
         }
         panel.addWidget(new LabelWidget(8, 267, () -> {
             var electric = GTCapabilityHelper.getElectricItem(tool);
-            return electric.getCharge() + " / " + electric.getMaxCharge() + " EU / " + Component.translatable(tool.getOrCreateTag().contains("ManipulatorNetwork") ? "mm.network_linked" : "mm.network_unlinked").getString();
+            return electric.getCharge() + " / " + electric.getMaxCharge() + " EU / " + Component.translatable(tool.hasTag() && tool.getTag().contains("ManipulatorNetwork") ? "mm.network_linked" : "mm.network_unlinked").getString();
         }));
         return panel;
     }

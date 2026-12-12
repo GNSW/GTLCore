@@ -11,6 +11,7 @@ import org.gtlcore.gtlcore.common.machine.multiblock.part.ae.MEExtendedOutputPar
 import org.gtlcore.gtlcore.common.machine.multiblock.part.ae.MEMolecularAssemblerIOPartMachine;
 import org.gtlcore.gtlcore.common.machine.multiblock.part.ae.MEPatternBufferPartMachine;
 import org.gtlcore.gtlcore.common.machine.multiblock.part.ae.MEPatternBufferPartMachineBase;
+import org.gtlcore.gtlcore.integration.ae2.AEUtils;
 import org.gtlcore.gtlcore.mixin.gtm.ae.machine.MEInputBusPartMachineAccessor;
 import org.gtlcore.gtlcore.mixin.gtm.ae.machine.MEInputHatchPartMachineAccessor;
 
@@ -124,6 +125,11 @@ public final class ManipulatorMEState {
         return slot instanceof IMESlot me && me.isVirtualStock();
     }
 
+    static boolean virtualOutput(MetaMachine machine, Object trait) {
+        // These endpoints only forward inserts. Their physical contents are the persisted KeyStorage fields.
+        return machine instanceof MEOutputPartMachine output && (trait == output.getInventory() || trait == output.tank);
+    }
+
     public static CompoundTag contents(MetaMachine machine, Map<AEKey, Long> cost) {
         CompoundTag result = new CompoundTag();
         Set<Object> captured = Collections.newSetFromMap(new IdentityHashMap<>());
@@ -138,7 +144,10 @@ public final class ManipulatorMEState {
                 ListTag items = new ListTag();
                 for (int slot = 0; slot < inventory.getSlots(); slot++) {
                     var stack = inventory.getStackInSlot(slot);
-                    items.add(ManipulatorSnapshot.savePhysicalStack(stack));
+                    if (stack.isEmpty()) continue;
+                    CompoundTag entry = ManipulatorSnapshot.savePhysicalStack(stack);
+                    entry.putInt("Slot", slot);
+                    items.add(entry);
                     ManipulatorResources.add(cost, stack);
                 }
                 contents = items;
@@ -146,8 +155,11 @@ public final class ManipulatorMEState {
                 ListTag fluids = new ListTag();
                 for (int slot = 0; slot < tank.getTanks(); slot++) {
                     var fluid = tank.getFluidInTank(slot);
-                    fluids.add(fluid.saveToTag(new CompoundTag()));
-                    if (!fluid.isEmpty()) ManipulatorResources.add(cost, AEFluidKey.of(fluid.getFluid(), fluid.getTag()), fluid.getAmount());
+                    if (fluid.isEmpty()) continue;
+                    CompoundTag entry = fluid.saveToTag(new CompoundTag());
+                    entry.putInt("Slot", slot);
+                    fluids.add(entry);
+                    ManipulatorResources.add(cost, AEFluidKey.of(fluid.getFluid(), fluid.getTag()), fluid.getAmount());
                 }
                 contents = fluids;
             }
@@ -166,10 +178,9 @@ public final class ManipulatorMEState {
             // Its terminal inventory is a view of separate pattern containers, captured at their own positions.
             result.put("OutputBuffer", ManipulatorResources.save(assembler.getBuffer()));
             assembler.getBuffer().forEach((key, amount) -> ManipulatorResources.add(cost, key, amount));
-            Map<AEKey, Long> output = new java.util.LinkedHashMap<>();
-            assembler.getOutputItems().forEach((stack, amount) -> ManipulatorResources.add(output, stack.what(), Math.multiplyExact(stack.amount(), amount)));
-            result.put("AssemblerOutput", ManipulatorResources.save(output));
-            output.forEach((key, amount) -> ManipulatorResources.add(cost, key, amount));
+            // Preserve the machine's batch size and queue order. Only the bill uses individual items.
+            result.put("AssemblerBatches", AEUtils.createListTag(GenericStack::writeTag, assembler.getOutputItems()));
+            assembler.getOutputItems().forEach((stack, batches) -> ManipulatorResources.add(cost, stack.what(), Math.multiplyExact(stack.amount(), batches)));
         }
         if (machine instanceof MEOutputPartMachine output) {
             result.put("ReturnBuffer", ManipulatorResources.save(output.getReturnBuffer()));
@@ -189,9 +200,9 @@ public final class ManipulatorMEState {
                 store.storage.putAll(ManipulatorResources.read(list));
                 store.onChanged();
             } else if (!(machine instanceof MEPatternBufferPartMachine) && value instanceof IItemTransfer inventory) {
-                for (int slot = 0; slot < Math.min(list.size(), inventory.getSlots()); slot++) inventory.setStackInSlot(slot, ManipulatorSnapshot.readPhysicalStack(list.getCompound(slot)));
+                restoreSlots(list, inventory.getSlots(), (slot, entry) -> inventory.setStackInSlot(slot, entry == null ? ItemStack.EMPTY : ManipulatorSnapshot.readPhysicalStack(entry)));
             } else if (!(machine instanceof MEPatternBufferPartMachine) && value instanceof IFluidTransfer tank) {
-                for (int slot = 0; slot < Math.min(list.size(), tank.getTanks()); slot++) tank.setFluidInTank(slot, FluidStack.loadFromTag(list.getCompound(slot)));
+                restoreSlots(list, tank.getTanks(), (slot, entry) -> tank.setFluidInTank(slot, entry == null ? FluidStack.empty() : FluidStack.loadFromTag(entry)));
             }
         }
         if (machine instanceof MEExtendedOutputPartMachineBase output && contents.contains("OutputBuffer")) output.restoreManipulatorBuffer(ManipulatorResources.read(contents.getList("OutputBuffer", Tag.TAG_COMPOUND)));
@@ -203,7 +214,11 @@ public final class ManipulatorMEState {
             assembler.getBuffer().clear();
             assembler.getBuffer().putAll(ManipulatorResources.read(contents.getList("OutputBuffer", Tag.TAG_COMPOUND)));
             assembler.getOutputItems().clear();
-            ManipulatorResources.read(contents.getList("AssemblerOutput", Tag.TAG_COMPOUND)).forEach((key, amount) -> assembler.getOutputItems().put(new GenericStack(key, 1), amount.longValue()));
+            if (contents.contains("AssemblerBatches")) {
+                AEUtils.loadInventory(contents.getList("AssemblerBatches", Tag.TAG_COMPOUND), GenericStack::readTag, assembler.getOutputItems());
+            } else {
+                ManipulatorResources.read(contents.getList("AssemblerOutput", Tag.TAG_COMPOUND)).forEach((key, amount) -> assembler.getOutputItems().put(new GenericStack(key, 1), amount.longValue()));
+            }
         }
         if (machine instanceof MEOutputPartMachine output && contents.contains("ReturnBuffer")) {
             output.getReturnBuffer().clear();
@@ -211,5 +226,18 @@ public final class ManipulatorMEState {
         }
         if (machine instanceof IMEIOPartMachine part) part.getMETrait().notifySelfIO();
         machine.onChanged();
+    }
+
+    private static void restoreSlots(ListTag list, int size, java.util.function.BiConsumer<Integer, CompoundTag> restore) {
+        // Old snapshots stored every slot in order, including empty positions.
+        int next = 0;
+        for (int i = 0; i < list.size(); i++) {
+            CompoundTag entry = list.getCompound(i);
+            int slot = entry.contains("Slot") ? entry.getInt("Slot") : i;
+            if (slot < next || slot >= size) throw new IllegalArgumentException("mm.error.restore");
+            while (next < slot) restore.accept(next++, null);
+            restore.accept(next++, entry);
+        }
+        while (next < size) restore.accept(next++, null);
     }
 }

@@ -1,13 +1,19 @@
 package org.gtlcore.gtlcore.common.item.manipulator;
 
-import net.minecraft.core.BlockPos;
+import org.gtlcore.gtlcore.config.ConfigHolder;
+
+import net.minecraft.SharedConstants;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.nbt.ListTag;
 import net.minecraft.nbt.Tag;
 import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.world.entity.item.ItemEntity;
 import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.level.GameRules;
 import net.minecraftforge.fluids.FluidUtil;
 import net.minecraftforge.fluids.capability.IFluidHandler;
+import net.minecraftforge.items.ItemHandlerHelper;
+import net.minecraftforge.items.wrapper.PlayerMainInvWrapper;
 
 import appeng.api.config.Actionable;
 import appeng.api.networking.IGrid;
@@ -50,7 +56,9 @@ public final class ManipulatorResources {
         Map<AEKey, Long> result = new LinkedHashMap<>();
         for (Tag t : tag) {
             CompoundTag entry = (CompoundTag) t;
-            add(result, AEKey.fromTagGeneric(entry.getCompound("Key")), entry.getLong("Amount"));
+            AEKey key = AEKey.fromTagGeneric(entry.getCompound("Key"));
+            if (key == null) throw new IllegalArgumentException("mm.error.saved_data");
+            add(result, key, entry.getLong("Amount"));
         }
         return result;
     }
@@ -78,22 +86,52 @@ public final class ManipulatorResources {
         return got;
     }
 
+    /** All commits, undo steps and cancellation share the task's allowance for the server tick. */
+    static final class RefundBudget {
+
+        private int tick = -1;
+        private int remaining;
+        private long deadline;
+
+        void begin(int currentTick, long deadline) {
+            if (tick != currentTick) {
+                tick = currentTick;
+                remaining = Math.max(1, ConfigHolder.INSTANCE.manipulator.operationsPerSecond / SharedConstants.TICKS_PER_SECOND);
+            }
+            this.deadline = deadline;
+        }
+
+        boolean available() {
+            return remaining > 0 && System.nanoTime() < deadline;
+        }
+    }
+
     /** Returns the unaccepted amount; callers keep it in saved escrow. */
-    public static long insert(ServerPlayer player, IGrid grid, AEKey key, long amount, BlockPos dropAt) {
+    static long insert(ServerPlayer player, IGrid grid, AEKey key, long amount, RefundBudget budget) {
         if (grid != null) amount -= grid.getStorageService().getInventory().insert(key, amount, Actionable.MODULATE, IActionSource.ofPlayer(player));
+        if (amount == 0) return 0;
         if (key instanceof AEItemKey item) {
-            while (amount > 0) {
-                ItemStack stack = item.toStack((int) Math.min(amount, item.getItem().getMaxStackSize()));
+            var inventory = new PlayerMainInvWrapper(player.getInventory());
+            var level = player.serverLevel();
+            int stackSize = item.toStack().getMaxStackSize();
+            while (amount > 0 && budget.available()) {
+                budget.remaining--;
+                ItemStack stack = item.toStack((int) Math.min(amount, stackSize));
                 int count = stack.getCount();
-                player.getInventory().add(stack);
+                // Inventory.add silently deletes overflow in creative mode.
+                stack = ItemHandlerHelper.insertItemStacked(inventory, stack, false);
                 amount -= count - stack.getCount();
                 if (!stack.isEmpty()) {
-                    if (dropAt == null) return amount;
-                    net.minecraft.world.level.block.Block.popResource(player.level(), dropAt, stack);
-                    amount -= stack.getCount();
+                    if (level.restoringBlockSnapshots || !level.getGameRules().getBoolean(GameRules.RULE_DOBLOCKDROPS)) break;
+                    int dropped = stack.getCount();
+                    ItemEntity entity = new ItemEntity(level, player.getX(), player.getY(), player.getZ(), stack);
+                    entity.setDefaultPickUpDelay();
+                    if (!level.addFreshEntity(entity)) break;
+                    amount -= dropped;
                 }
             }
         } else if (key instanceof AEFluidKey fluid) {
+            budget.remaining--;
             var inventory = player.getInventory();
             for (int slot = 0; slot < inventory.getContainerSize() && amount > 0; slot++) {
                 ItemStack stack = inventory.getItem(slot);

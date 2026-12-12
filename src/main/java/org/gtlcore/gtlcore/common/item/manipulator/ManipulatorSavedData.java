@@ -3,6 +3,7 @@ package org.gtlcore.gtlcore.common.item.manipulator;
 import org.gtlcore.gtlcore.GTLCore;
 import org.gtlcore.gtlcore.common.data.GTLItems;
 import org.gtlcore.gtlcore.config.ConfigHolder;
+import org.gtlcore.gtlcore.integration.ae2.manipulator.ManipulatorNetwork;
 
 import net.minecraft.core.BlockPos;
 import net.minecraft.nbt.CompoundTag;
@@ -28,8 +29,10 @@ import appeng.api.stacks.AEKey;
 import org.jetbrains.annotations.Nullable;
 
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.function.Consumer;
 
 @Mod.EventBusSubscriber(modid = GTLCore.MOD_ID)
 public final class ManipulatorSavedData extends SavedData {
@@ -41,7 +44,10 @@ public final class ManipulatorSavedData extends SavedData {
                                       long byteSize) {}
 
     private final Map<UUID, ManipulatorTask> tasks = new LinkedHashMap<>();
+    private int firstTask;
     private final Map<UUID, PackedPatternBuffer> packedBuffers = new LinkedHashMap<>();
+    private final ListTag unreadableTasks = new ListTag();
+    private final ListTag unreadableBuffers = new ListTag();
     private long packedBufferBytes = 0L;
     private static ServerLevel captureLevel;
     private static BlockPos capturePos;
@@ -54,33 +60,46 @@ public final class ManipulatorSavedData extends SavedData {
 
     private static ManipulatorSavedData load(CompoundTag tag) {
         var data = new ManipulatorSavedData();
-        for (Tag t : tag.getList("Tasks", Tag.TAG_COMPOUND)) {
-            var task = new ManipulatorTask(data, (CompoundTag) t);
-            data.tasks.put(task.id, task);
-        }
-        for (Tag t : tag.getList("PackedBuffers", Tag.TAG_COMPOUND)) {
-            CompoundTag entry = (CompoundTag) t;
-            if (!entry.hasUUID("Id") || !entry.contains("BlockId", Tag.TAG_STRING) || !entry.contains("Snapshot", Tag.TAG_COMPOUND)) {
-                continue;
-            }
+        readEntries(tag, "Tasks", data.unreadableTasks, entry -> {
+            var task = new ManipulatorTask(data, entry);
+            if (data.tasks.putIfAbsent(task.id, task) != null) throw new IllegalArgumentException("Duplicate task id");
+        });
+        readEntries(tag, "PackedBuffers", data.unreadableBuffers, entry -> {
             ResourceLocation blockId = ResourceLocation.tryParse(entry.getString("BlockId"));
-            if (blockId == null) {
-                continue;
+            if (blockId == null || !entry.contains("BlockId", Tag.TAG_STRING) || !entry.contains("Snapshot", Tag.TAG_COMPOUND)) {
+                throw new IllegalArgumentException("Invalid packed buffer block or snapshot");
             }
             ManipulatorSnapshot snapshot = ManipulatorSnapshot.read(entry.getCompound("Snapshot"));
-            UUID wirelessFreq = entry.hasUUID("WirelessFreq") ? entry.getUUID("WirelessFreq") : null;
+            UUID wirelessFreq = entry.contains("WirelessFreq") ? entry.getUUID("WirelessFreq") : null;
             long byteSize = snapshot.save().sizeInBytes();
-            data.packedBuffers.put(entry.getUUID("Id"),
-                    new PackedPatternBuffer(blockId, snapshot, wirelessFreq, byteSize));
+            if (data.packedBuffers.putIfAbsent(entry.getUUID("Id"), new PackedPatternBuffer(blockId, snapshot, wirelessFreq, byteSize)) != null)
+                throw new IllegalArgumentException("Duplicate packed buffer id");
             data.packedBufferBytes += byteSize;
-        }
+        });
+        for (Tag t : data.unreadableBuffers) data.packedBufferBytes += ((CompoundTag) t).getCompound("Snapshot").sizeInBytes();
         return data;
+    }
+
+    // Let each record retry on the next load. A decoder failure escaping here would replace the whole SavedData.
+    private static void readEntries(CompoundTag tag, String name, ListTag unreadable, Consumer<CompoundTag> read) {
+        ListTag entries = tag.getList(name, Tag.TAG_COMPOUND);
+        for (int i = 0; i < entries.size(); i++) {
+            CompoundTag entry = entries.getCompound(i);
+            try {
+                read.accept(entry);
+            } catch (RuntimeException exception) {
+                unreadable.add(entry);
+                GTLCore.LOGGER.error("Failed to load gtlcore_manipulator {}[{}] id={}, retaining original NBT",
+                        name, i, entry.hasUUID("Id") ? entry.getUUID("Id") : entry.get("Id"), exception);
+            }
+        }
     }
 
     @Override
     public CompoundTag save(CompoundTag tag) {
         ListTag list = new ListTag();
         tasks.values().forEach(task -> list.add(task.save()));
+        list.addAll(unreadableTasks);
         tag.put("Tasks", list);
 
         ListTag packed = new ListTag();
@@ -94,6 +113,7 @@ public final class ManipulatorSavedData extends SavedData {
             }
             packed.add(entry);
         });
+        packed.addAll(unreadableBuffers);
         tag.put("PackedBuffers", packed);
         return tag;
     }
@@ -140,13 +160,43 @@ public final class ManipulatorSavedData extends SavedData {
     }
 
     public ManipulatorTask task(ServerPlayer player, ItemStack stack) {
-        CompoundTag tag = stack.getOrCreateTag();
+        CompoundTag tag = stack.getTag();
+        if (tag == null) return null;
         ManipulatorTask task = tag.hasUUID("ManipulatorTask") ? tasks.get(tag.getUUID("ManipulatorTask")) : null;
-        return task != null && task.owner.equals(player.getUUID()) && task.toolId.equals(tag.getUUID("ManipulatorId")) ? task : null;
+        return task != null && task.owner.equals(player.getUUID()) && tag.hasUUID("ManipulatorId") && task.toolId.equals(tag.getUUID("ManipulatorId")) ? task : null;
+    }
+
+    private static long deadline() {
+        return System.nanoTime() + ConfigHolder.INSTANCE.manipulator.tickBudgetMillis * 1_000_000L;
+    }
+
+    /** Claim only the owner's detached, paused jobs. Keep the original tool's plan and undo journal. */
+    void recoverEscrow(ServerPlayer player, ItemStack tool) {
+        var grid = ManipulatorNetwork.grid(player, tool);
+        long deadline = deadline();
+        boolean found = false;
+        boolean pending = false;
+        for (var task : tasks.values()) {
+            if (!task.owner.equals(player.getUUID()) || !task.paused || task.escrow.isEmpty() || !findTool(player, task.toolId).isEmpty()) continue;
+            found = true;
+            task.refund(player, grid, deadline);
+            pending |= !task.escrow.isEmpty();
+        }
+        player.displayClientMessage(Component.translatable(!found ? "mm.status.recover_empty" :
+                pending ? "mm.status.recover_pending" : "mm.status.recovered"), true);
     }
 
     public void start(ServerPlayer player, ItemStack stack, int planMode) {
         CompoundTag tag = stack.getOrCreateTag();
+        for (Tag t : unreadableTasks) {
+            CompoundTag entry = (CompoundTag) t;
+            if (tag.hasUUID("ManipulatorTask") && tag.get("ManipulatorTask").equals(entry.get("Id")) ||
+                    tag.hasUUID("ManipulatorId") && tag.get("ManipulatorId").equals(entry.get("Tool"))) {
+                tag.putString("ManipulatorStatus", "mm.error.saved_data");
+                player.displayClientMessage(Component.translatable("mm.error.saved_data"), true);
+                return;
+            }
+        }
         if (!tag.hasUUID("ManipulatorId")) tag.putUUID("ManipulatorId", UUID.randomUUID());
         ManipulatorTask previous = task(player, stack);
         ManipulatorSettings settings = ManipulatorSettings.read(stack);
@@ -161,7 +211,7 @@ public final class ManipulatorSavedData extends SavedData {
             validate(player, settings);
             if (previous != null) {
                 previous.cancel();
-                previous.refund(player, org.gtlcore.gtlcore.integration.ae2.manipulator.ManipulatorNetwork.grid(player, stack));
+                previous.refund(player, ManipulatorNetwork.grid(player, stack), deadline());
                 if (!previous.escrow.isEmpty()) {
                     player.displayClientMessage(Component.translatable("mm.error.refund"), true);
                     return;
@@ -177,10 +227,11 @@ public final class ManipulatorSavedData extends SavedData {
             setDirty();
         } catch (IllegalArgumentException | ArithmeticException exception) {
             // 拒绝启动时把原因写到工具状态里：actionbar 一闪而过，tooltip 会一直显示上一次的"已暂停"
-            tag.putString("ManipulatorStatus", exception.getMessage());
+            String error = exception instanceof ArithmeticException ? "mm.error.overflow" : exception.getMessage();
+            tag.putString("ManipulatorStatus", error);
             org.gtlcore.gtlcore.GTLCore.LOGGER.info("manipulator start rejected: {} volume={} mode={} target={}",
-                    exception.getMessage(), settings.volume(), settings.mode, settings.hasTarget());
-            player.displayClientMessage(Component.translatable(exception.getMessage()), true);
+                    error, settings.a != null && settings.b != null ? settings.volume() : 0, settings.mode, settings.hasTarget());
+            player.displayClientMessage(Component.translatable(error), true);
         }
     }
 
@@ -191,8 +242,9 @@ public final class ManipulatorSavedData extends SavedData {
                 !s.targetSize().equals(ManipulatorGeometry.extent(s)))
             throw new IllegalArgumentException("mm.error.target_size");
         long count = s.volume();
+        if (count <= 0) throw new IllegalArgumentException("mm.error.size");
         if (s.template()) for (int repeat : s.repeat) count = Math.multiplyExact(count, repeat);
-        if (count > ConfigHolder.INSTANCE.manipulator.maxBlocks || count <= 0) throw new IllegalArgumentException("mm.error.size");
+        if (count > ConfigHolder.INSTANCE.manipulator.maxBlocks) throw new IllegalArgumentException("mm.error.size");
         if (s.template()) {
             for (int axis = 0; axis < 3; axis++) if (s.repeat[axis] > 1 && s.spacing[axis] < 0) throw new IllegalArgumentException("mm.error.overlap");
         }
@@ -210,8 +262,14 @@ public final class ManipulatorSavedData extends SavedData {
         if (event.phase != TickEvent.Phase.END) return;
         MinecraftServer server = event.getServer();
         var data = get(server);
-        long deadline = System.nanoTime() + ConfigHolder.INSTANCE.manipulator.tickBudgetMillis * 1_000_000L;
-        for (var task : data.tasks.values()) {
+        if (data.tasks.isEmpty()) return;
+        // Rotate the first task so a busy builder cannot consume every tick's shared deadline.
+        var tasks = List.copyOf(data.tasks.values());
+        int first = data.firstTask % tasks.size();
+        data.firstTask = (first + 1) % tasks.size();
+        long deadline = deadline();
+        for (int i = 0; i < tasks.size(); i++) {
+            var task = tasks.get((first + i) % tasks.size());
             ServerPlayer player = server.getPlayerList().getPlayer(task.owner);
             if (player == null) {
                 task.disconnect();
@@ -219,17 +277,19 @@ public final class ManipulatorSavedData extends SavedData {
             }
             ItemStack tool = findTool(player, task.toolId);
             if (tool.isEmpty()) {
-                // 工具被放进容器/其他槽位时这里是静默暂停：tooltip 保留上一次的状态，看不出停下的原因
-                if (!task.paused) org.gtlcore.gtlcore.GTLCore.LOGGER.info("manipulator paused: tool not found id={} cursor={}/{}", task.id, task.cursor, task.operationCount());
-                task.paused = true;
+                if (!task.paused) {
+                    task.paused = true;
+                    task.status("mm.status.tool_missing");
+                }
                 task.disconnect();
                 continue;
             }
             task.tick(player, tool, deadline);
             // 扫描阶段 operations 为空，只报 completed/operationCount 就是一直停在 0/0，看不出还在推进
-            long progress = task.ready ? task.completed() : task.scan;
-            long total = task.ready ? task.operationCount() : task.scanTotal();
-            String status = task.unsupportedBlocks ?
+            boolean scanning = !task.ready && !task.cancelled;
+            long progress = scanning ? task.scan : task.completed();
+            long total = scanning ? task.scanTotal() : task.operationCount();
+            String status = task.unsupportedBlocks && (!task.paused || "mm.status.done".equals(task.message)) ?
                     "mm.error.unsupported_blocks|" + progress + "/" + total :
                     task.message + " " + progress + "/" + total;
             if (task.failure != null) status += " @ " + task.failure.toShortString();
@@ -271,8 +331,9 @@ public final class ManipulatorSavedData extends SavedData {
 
     @SubscribeEvent
     public static void drops(EntityJoinLevelEvent event) {
-        if (captured == null || event.getLevel() != captureLevel ||
-                !event.getEntity().blockPosition().equals(capturePos) && !ManipulatorUndo.capturing(captureLevel))
+        if (captured == null || event.getLevel() != captureLevel || !captureLevel.getServer().isSameThread()) return;
+        BlockPos pos = event.getEntity().blockPosition();
+        if (!pos.equals(capturePos) && !ManipulatorUndo.capturingChange(captureLevel, pos))
             return;
         if (event.getEntity() instanceof ItemEntity item) {
             boolean discard = ManipulatorUndo.capturing(captureLevel) ? ManipulatorUndo.discardDrops(captureLevel, item.blockPosition()) : discardOre;

@@ -1,6 +1,8 @@
 package org.gtlcore.gtlcore.common.item.manipulator;
 
 import org.gtlcore.gtlcore.api.pattern.PatternRetryController;
+import org.gtlcore.gtlcore.common.machine.multiblock.part.ae.MEPatternBufferPartMachineBase;
+import org.gtlcore.gtlcore.common.machine.multiblock.part.ae.MEPatternBufferProxyPartMachine;
 import org.gtlcore.gtlcore.config.ConfigHolder;
 import org.gtlcore.gtlcore.integration.ae2.manipulator.ManipulatorConnections;
 import org.gtlcore.gtlcore.integration.ae2.manipulator.ManipulatorNetwork;
@@ -53,7 +55,7 @@ public final class ManipulatorTask {
     public final List<Operation> operations = new ArrayList<>();
     public final Set<BlockPos> targets = new HashSet<>();
     public final ManipulatorUndo undo;
-    public boolean creativeBuild;
+    public final boolean creativeBuild;
     public boolean paused;
     public boolean autoOrder = true;
     public boolean cancelled;
@@ -63,9 +65,9 @@ public final class ManipulatorTask {
     public String message = "mm.status.scanning";
     public BlockPos failure;
     public boolean unsupportedBlocks;
-    private boolean operationSkipped;
-    private boolean proxyBindingsDone;
+    private final Set<BlockPos> skippedTargets = new HashSet<>();
     private final ManipulatorSavedData savedData;
+    private final ManipulatorResources.RefundBudget refundBudget = new ManipulatorResources.RefundBudget();
     private final ManipulatorNetwork network;
     public final ManipulatorPlanService plans;
     private long quota;
@@ -105,6 +107,7 @@ public final class ManipulatorTask {
             Operation operation = Operation.read((CompoundTag) t, palette);
             operations.add(operation);
             targets.add(operation.target);
+            if (operation.skipped()) skippedTargets.add(operation.target);
         }
         paused = true; // a restart never resumes world edits without a fresh use gesture.
         autoOrder = tag.getBoolean("AutoOrder");
@@ -122,7 +125,16 @@ public final class ManipulatorTask {
         CompoundTag pairs = tag.getCompound("P2PBindings");
         for (String key : pairs.getAllKeys()) p2pBindings.put(key, pairs.getCompound(key));
         message = tag.getString("Message");
+        if (message.isBlank()) message = cancelled ? "mm.status.cancelled" : "mm.status.paused";
         if (tag.contains("Failure")) failure = BlockPos.of(tag.getLong("Failure"));
+        if (!cancelled && !ManipulatorSettings.isRemovedMode(tag.getCompound("Settings"))) {
+            if (settings.a == null || settings.b == null || settings.template() && !settings.hasTarget())
+                throw new IllegalArgumentException("Missing manipulator selection");
+            if (scan < 0 || scan > scanTotal() || cursor < 0 || cursor > operations.size() ||
+                    finishCursor < 0 || finishCursor > operations.size() || finishPhase < 0 || finishPhase > 2)
+                throw new IllegalArgumentException("Invalid manipulator progress: scan=" + scan + ", cursor=" + cursor +
+                        ", finish=" + finishPhase + "/" + finishCursor + ", operations=" + operations.size());
+        }
         network = new ManipulatorNetwork(this, tag.getCompound("Network"));
         plans = new ManipulatorPlanService(this, network);
         plans.load(tag.getCompound("Plans"));
@@ -152,8 +164,12 @@ public final class ManipulatorTask {
     }
 
     public void tick(ServerPlayer player, ItemStack tool, long deadline) {
+        refundBudget.begin(player.server.getTickCount(), deadline);
         if (cancelled) {
-            refund(player, binding.equals(tool.getOrCreateTag().getCompound("ManipulatorNetwork")) ? network.connect(player) : null);
+            if (!escrow.isEmpty()) {
+                refund(player, binding.equals(tool.getOrCreateTag().getCompound("ManipulatorNetwork")) ? network.connect(player) : null, true);
+                if (escrow.isEmpty()) disconnect();
+            }
             return;
         }
         if (!binding.equals(tool.getOrCreateTag().getCompound("ManipulatorNetwork"))) {
@@ -162,10 +178,17 @@ public final class ManipulatorTask {
             network.close();
             return;
         }
+        if (!paused && player.isCreative() != creativeBuild) {
+            paused = true;
+            status("mm.error.game_mode");
+        }
         IGrid grid = network.connect(player);
         plans.tick(player, grid);
         if (!undo.active) network.tick(player, grid, !paused && ready ? remaining : Map.of());
-        if (paused) return;
+        if (paused) {
+            if (finished() && !escrow.isEmpty()) refund(player, grid, true);
+            return;
+        }
         if (!settings.dimension.equals(player.level().dimension().location().toString())) {
             status("mm.error.dimension");
             return;
@@ -184,12 +207,11 @@ public final class ManipulatorTask {
                     paused = true;
                     failure = null;
                     status("mm.status.undone");
-                    refund(player, grid);
+                    refund(player, grid, true);
                 }
                 return;
             }
-            int scanAllowance = config.operationsPerSecond;
-            while (!ready && scanAllowance-- > 0 && System.nanoTime() < deadline) {
+            while (!ready && allowance-- > 0 && System.nanoTime() < deadline) {
                 if (!scan(level, player)) break;
             }
             if (!ready) return;
@@ -204,36 +226,31 @@ public final class ManipulatorTask {
                 Operation operation = operations.get(cursor);
                 failure = operation.target;
                 if (!commit(level, player, tool, grid, operation)) return;
-                if (!operationSkipped) {
-                    for (var entry : operation.snapshot.cost().entrySet()) remaining.computeIfPresent(entry.getKey(), (k, n) -> Math.max(0, n - entry.getValue()));
-                }
-                operationSkipped = false;
+                // A skipped cell is no longer outstanding, but it must never acquire connections.
+                for (var entry : operation.snapshot.cost().entrySet()) remaining.computeIfPresent(entry.getKey(), (k, n) -> Math.max(0, n - entry.getValue()));
                 cursor++;
                 changed();
             }
             if (cursor == operations.size()) {
-                if (!proxyBindingsDone) {
-                    ManipulatorConnections.rebindProxyBuffers(this, level);
-                    proxyBindingsDone = true;
-                }
                 while (finishPhase < 2 && allowance-- > 0 && System.nanoTime() < deadline) {
                     if (finishCursor == operations.size()) {
                         finishPhase++;
                         finishCursor = 0;
                         continue;
                     }
-                    if (!finish(player, operations.get(finishCursor))) return;
+                    Operation op = operations.get(finishCursor);
+                    if (!op.skipped() && !finish(player, op)) return;
                     finishCursor++;
                     changed();
                 }
                 if (finishPhase < 2) return;
                 status("mm.status.done");
                 paused = true;
-                refund(player, grid);
+                refund(player, grid, true);
             }
         } catch (IllegalArgumentException | ArithmeticException exception) {
             paused = true;
-            status(exception.getMessage());
+            status(exception instanceof ArithmeticException ? "mm.error.overflow" : exception.getMessage());
             changed();
         } catch (IllegalStateException exception) {
             org.gtlcore.gtlcore.GTLCore.LOGGER.error("Manipulator {} stopped at {}", id, failure, exception);
@@ -406,7 +423,7 @@ public final class ManipulatorTask {
         undo.beginCapture(this, level, before);
         try {
             boolean done = ManipulatorConnections.finish(this, operation, player, finishPhase);
-            undo.record(this, level, before, Map.of(), Map.of());
+            if (done) undo.record(this, level, before, Map.of(), Map.of());
             recorded = true;
             return done;
         } finally {
@@ -484,8 +501,18 @@ public final class ManipulatorTask {
         if (controller instanceof PatternRetryController retry) retry.gtlcore$onStructureBlockChanged(false);
     }
 
+    public boolean skipped(BlockPos target) {
+        return skippedTargets.contains(target);
+    }
+
+    private boolean skipUnsupported(Operation op) {
+        markUnsupported();
+        skippedTargets.add(op.target);
+        operations.set(cursor, new Operation(op.source, op.target, op.state, op.expected, ManipulatorSnapshot.skip(op.snapshot.state())));
+        return true;
+    }
+
     private boolean commit(ServerLevel level, ServerPlayer player, ItemStack tool, IGrid grid, Operation op) {
-        operationSkipped = false;
         if (!loaded(level, op.target)) return false;
         if (!allowed(level, player, op.target)) {
             paused = true;
@@ -508,13 +535,16 @@ public final class ManipulatorTask {
             try {
                 ManipulatorSnapshot.capture(level, op.target, player, captureSettings);
             } catch (ManipulatorSnapshot.UnsupportedBlockEntityException exception) {
-                markUnsupported();
-                operationSkipped = true;
-                return true;
+                return skipUnsupported(op);
             }
         }
         if (moving) {
-            if (!loaded(level, op.source) || !allowed(level, player, op.source)) return false;
+            if (!loaded(level, op.source)) return false;
+            if (!allowed(level, player, op.source)) {
+                paused = true;
+                status("mm.error.permission");
+                return false;
+            }
             if (!sourceMatches(level, op)) {
                 paused = true;
                 status("mm.error.source_changed");
@@ -524,12 +554,21 @@ public final class ManipulatorTask {
             if (source != null) {
                 try {
                     ManipulatorSnapshot refreshed = ManipulatorSnapshot.capture(level, op.source(), player, settings);
-                    current = new Operation(op.source(), op.target(), op.state(), op.expected(), refreshed);
-                    operations.set(cursor, current);
+                    // MOVE forbids arrays. Replace the single template entry instead of retaining both versions.
+                    if (refreshed.state() != op.snapshot.state() || !refreshed.data().equals(op.snapshot.data())) {
+                        BlockPos local = op.source.subtract(settings.min());
+                        BlockPos size = settings.size();
+                        int index = local.getX() + size.getX() * (local.getY() + size.getY() * local.getZ());
+                        long bytes = snapshotBytes - template.get(index).save().sizeInBytes() + refreshed.save().sizeInBytes();
+                        if (bytes + undo.bytes > ConfigHolder.INSTANCE.manipulator.maxSnapshotBytes) throw new IllegalArgumentException("mm.error.snapshot_size");
+                        snapshotBytes = bytes;
+                        template.set(index, refreshed);
+                        current = new Operation(op.source(), op.target(), op.state(), op.expected(), refreshed);
+                        operations.set(cursor, current);
+                        changed();
+                    }
                 } catch (ManipulatorSnapshot.UnsupportedBlockEntityException exception) {
-                    markUnsupported();
-                    operationSkipped = true;
-                    return true;
+                    return skipUnsupported(op);
                 }
             }
             if (ForgeHooks.onBlockBreakEvent(level, player.gameMode.getGameModeForPlayer(), player, op.source) < 0) {
@@ -554,7 +593,7 @@ public final class ManipulatorTask {
         var undoBefore = undo.capture(this, level, current);
         if (undo.enabled && undoBefore == null) return false;
         long eu = energy(level, player, current.target(), current.expected(), current.state());
-        if (!player.isCreative() && !ManipulatorNetwork.charge(tool, grid, eu)) {
+        if (!creativeBuild && !ManipulatorNetwork.charge(tool, grid, eu)) {
             status("mm.status.energy");
             return false;
         }
@@ -585,6 +624,13 @@ public final class ManipulatorTask {
                 invalidateStructure(level, current.target());
                 // Detach the original entity before removing its block: inventories must not drop twice.
                 invalidateStructure(level, current.source());
+                if (MetaMachine.getMachine(level, current.source()) instanceof MEPatternBufferProxyPartMachine proxy &&
+                        proxy.getBufferPos() != null &&
+                        MetaMachine.getMachine(level, proxy.getBufferPos()) instanceof MEPatternBufferPartMachineBase buffer) {
+                    if (proxy.getBuffer() == buffer) proxy.onMachineRemoved();
+                    else buffer.removeProxy(proxy);
+                    buffer.onChanged();
+                }
                 level.removeBlockEntity(current.source());
                 if (!level.setBlock(current.source(), Blocks.AIR.defaultBlockState(), Block.UPDATE_ALL) && !level.getBlockState(current.source()).isAir()) throw new IllegalStateException("Move source removal failed");
             }
@@ -602,7 +648,7 @@ public final class ManipulatorTask {
                     restore(level, current.target(), current.expected(), previous);
                     if (moving) restore(level, current.source(), current.snapshot().state(), current.snapshot().data().contains("Persistent") ? current.snapshot().data().getCompound("Persistent") : null);
                 }
-                if (!player.isCreative()) ManipulatorNetwork.refund(tool, eu);
+                if (!creativeBuild) ManipulatorNetwork.refund(tool, eu);
                 paused = true;
                 changed();
             }
@@ -637,33 +683,45 @@ public final class ManipulatorTask {
     }
 
     private static void restore(ServerLevel level, BlockPos pos, BlockState state, CompoundTag tag) {
+        BlockEntity be = tag == null ? null : BlockEntity.loadStatic(pos, state, tag.copy());
+        if (tag != null && be == null) throw new IllegalStateException("Unable to restore manipulator commit at " + pos);
         level.removeBlockEntity(pos);
-        level.setBlock(pos, state, Block.UPDATE_ALL);
-        if (tag != null) {
+        if (!level.setBlock(pos, state, Block.UPDATE_ALL) && level.getBlockState(pos) != state)
+            throw new IllegalStateException("Unable to restore manipulator block at " + pos);
+        if (be != null) {
             level.removeBlockEntity(pos);
-            BlockEntity be = BlockEntity.loadStatic(pos, state, tag);
-            if (be == null) throw new IllegalStateException("Unable to restore manipulator commit at " + pos);
             level.setBlockEntity(be);
+            be.setChanged();
         }
     }
 
     void refundSurplus(ServerPlayer player, IGrid grid) {
-        for (var entry : new ArrayList<>(escrow.entrySet())) {
-            long excess = entry.getValue() - remaining.getOrDefault(entry.getKey(), 0L);
-            if (excess <= 0) continue;
-            long remainder = ManipulatorResources.insert(player, grid, entry.getKey(), excess, player.blockPosition());
-            escrow.put(entry.getKey(), entry.getValue() - excess + remainder);
-            changed();
-        }
+        refund(player, grid, false);
     }
 
-    public void refund(ServerPlayer player, IGrid grid) {
-        for (var entry : new ArrayList<>(escrow.entrySet())) {
-            long remainder = ManipulatorResources.insert(player, grid, entry.getKey(), entry.getValue(), player.blockPosition());
-            if (remainder == 0) escrow.remove(entry.getKey());
-            else escrow.put(entry.getKey(), remainder);
+    void refund(ServerPlayer player, IGrid grid, long deadline) {
+        refundBudget.begin(player.server.getTickCount(), deadline);
+        refund(player, grid, true);
+    }
+
+    private void refund(ServerPlayer player, IGrid grid, boolean all) {
+        if (escrow.isEmpty() || !refundBudget.available()) return;
+        List<AEKey> deferred = new ArrayList<>();
+        for (var it = escrow.entrySet().iterator(); it.hasNext() && refundBudget.available();) {
+            var entry = it.next();
+            long reserved = all ? 0 : Math.min(entry.getValue(), remaining.getOrDefault(entry.getKey(), 0L));
+            long excess = entry.getValue() - reserved;
+            if (excess > 0) {
+                long remainder = ManipulatorResources.insert(player, grid, entry.getKey(), excess, refundBudget);
+                if (remainder > 0) deferred.add(entry.getKey());
+                if (remainder == excess) continue;
+                entry.setValue(reserved + remainder);
+                changed();
+            }
+            if (entry.getValue() == 0) it.remove();
         }
-        changed();
+        // A blocked fluid or a large item balance should not monopolize subsequent batches.
+        for (AEKey key : deferred) escrow.put(key, escrow.remove(key));
     }
 
     public void resume() {
@@ -680,6 +738,7 @@ public final class ManipulatorTask {
         network.cancel();
         plans.clear();
         status(undo.active ? "mm.status.undo_cancelled" : "mm.status.cancelled");
+        if (escrow.isEmpty()) disconnect();
         changed();
     }
 
@@ -743,6 +802,10 @@ public final class ManipulatorTask {
 
     public record Operation(BlockPos source, BlockPos target, BlockState state, BlockState expected, ManipulatorSnapshot snapshot) {
 
+        public boolean skipped() {
+            return snapshot.data().getBoolean("Skip");
+        }
+
         public CompoundTag save(int snapshotIndex) {
             CompoundTag tag = new CompoundTag();
             tag.putLong("Source", source.asLong());
@@ -754,9 +817,11 @@ public final class ManipulatorTask {
         }
 
         public static Operation read(CompoundTag tag, List<ManipulatorSnapshot> palette) {
+            if (!tag.contains("SnapshotIndex", Tag.TAG_INT) || !tag.contains("Source", Tag.TAG_LONG) || !tag.contains("Target", Tag.TAG_LONG))
+                throw new IllegalArgumentException("mm.error.saved_data");
             return new Operation(BlockPos.of(tag.getLong("Source")), BlockPos.of(tag.getLong("Target")),
-                    NbtUtils.readBlockState(BuiltInRegistries.BLOCK.asLookup(), tag.getCompound("State")),
-                    NbtUtils.readBlockState(BuiltInRegistries.BLOCK.asLookup(), tag.getCompound("Expected")), palette.get(tag.getInt("SnapshotIndex")));
+                    ManipulatorSettings.readSavedBlock(tag.getCompound("State")),
+                    ManipulatorSettings.readSavedBlock(tag.getCompound("Expected")), palette.get(tag.getInt("SnapshotIndex")));
         }
     }
 }

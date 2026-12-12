@@ -52,7 +52,8 @@ public final class MatterManipulatorBehavior extends ComponentItem {
     }
 
     public static String statusKey(ItemStack stack) {
-        String text = stack.getOrCreateTag().getString("ManipulatorStatus");
+        if (!stack.hasTag()) return "";
+        String text = stack.getTag().getString("ManipulatorStatus");
         int end = text.indexOf(' ');
         if (end >= 0) text = text.substring(0, end);
         int detail = text.indexOf('|');
@@ -60,7 +61,8 @@ public final class MatterManipulatorBehavior extends ComponentItem {
     }
 
     public static String statusDetail(ItemStack stack) {
-        String text = stack.getOrCreateTag().getString("ManipulatorStatus");
+        if (!stack.hasTag()) return "";
+        String text = stack.getTag().getString("ManipulatorStatus");
         String key = statusKey(stack);
         return text.length() > key.length() ? text.substring(key.length()).replace('|', ' ').trim() : "";
     }
@@ -69,13 +71,13 @@ public final class MatterManipulatorBehavior extends ComponentItem {
     public InteractionResult onItemUseFirst(ItemStack stack, UseOnContext context) {
         Player player = context.getPlayer();
         if (player == null || isMarker(stack)) return InteractionResult.FAIL;
-        if (!context.getLevel().isClientSide && stack.getOrCreateTag().getBoolean("ManipulatorBindNext")) {
+        if (stack.hasTag() && stack.getTag().getBoolean("ManipulatorBindNext")) {
+            if (context.getLevel().isClientSide) return InteractionResult.SUCCESS;
             if (!(context.getLevel().getBlockEntity(context.getClickedPos()) instanceof IWirelessAccessPoint)) {
                 player.displayClientMessage(Component.translatable("mm.error.access_point"), true);
                 return InteractionResult.CONSUME;
             }
             ManipulatorNetwork.LINK.link(stack, GlobalPos.of(context.getLevel().dimension(), context.getClickedPos()));
-            stack.getOrCreateTag().remove("ManipulatorBindNext");
             player.displayClientMessage(Component.translatable("mm.status.bound"), true);
             return InteractionResult.CONSUME;
         }
@@ -206,6 +208,7 @@ public final class MatterManipulatorBehavior extends ComponentItem {
             case CLEAR -> {
                 s.a = null;
                 s.b = null;
+                s.paste = false;
                 s.clearTarget();
                 s.dimension = "";
                 feedback = Component.translatable("mm.action.clear");

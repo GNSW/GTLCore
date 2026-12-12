@@ -40,7 +40,7 @@ This pairing happens in Copy mode. If a source output has no reachable input, th
 ## **Wireless hubs**
 
 * When a hub and its members are copied together, the copied members link to the copied hub.
-* When only members are copied and the original hub is outside the selection, that external binding is not automatically retained. Bind them again.
+* When you copy only members and the original hub is outside the selection, the new members keep the original binding if the hub is still registered.
 * Moving preserves or updates the corresponding connections.
 
 [Copying](copy.md) · [Moving](move.md) · [Task controls](tasks.md) · [Contents](index.md)

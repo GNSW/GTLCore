@@ -16,7 +16,6 @@ import com.gregtechceu.gtceu.api.machine.feature.multiblock.IMultiController;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.core.GlobalPos;
-import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.nbt.ListTag;
 import net.minecraft.nbt.NbtUtils;
@@ -31,8 +30,10 @@ import net.minecraftforge.common.ForgeHooks;
 import net.minecraftforge.common.util.BlockSnapshot;
 import net.minecraftforge.event.ForgeEventFactory;
 
+import appeng.api.features.IPlayerRegistry;
 import appeng.api.networking.IGrid;
 import appeng.api.stacks.AEKey;
+import appeng.core.definitions.AEBlocks;
 
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -88,8 +89,18 @@ public final class ManipulatorUndo {
     }
 
     public static void captureBlockChange(ServerLevel level, BlockPos position) {
-        if (!capturing(level) || !level.isInWorldBounds(position) || capturingFrame.cells.containsKey(position)) return;
+        if (!capturing(level) || !level.isInWorldBounds(position)) return;
         BlockPos pos = position.immutable();
+        capturingFrame.changedPositions.add(pos);
+        captureRelatedBlock(level, pos);
+    }
+
+    public static boolean capturingChange(ServerLevel level, BlockPos pos) {
+        return capturing(level) && capturingFrame.changedPositions.contains(pos);
+    }
+
+    private static void captureRelatedBlock(ServerLevel level, BlockPos pos) {
+        if (capturingFrame.cells.containsKey(pos)) return;
         capturingTask.failure = pos;
         if (!level.hasChunkAt(pos)) throw new IllegalArgumentException("mm.status.chunks");
         Cell cell = Cell.capture(level, pos);
@@ -98,9 +109,9 @@ public final class ManipulatorUndo {
             capturingFrame.networks.putIfAbsent(core.getFrequency(), WirelessAeSavedData.get(level.getServer()).captureNetwork(core.getFrequency()));
         }
         MetaMachine machine = MetaMachine.getMachine(level, pos);
-        if (machine instanceof MEPatternBufferProxyPartMachine proxy && proxy.getBufferPos() != null) captureBlockChange(level, proxy.getBufferPos());
+        if (machine instanceof MEPatternBufferProxyPartMachine proxy && proxy.getBufferPos() != null) captureRelatedBlock(level, proxy.getBufferPos());
         if (machine instanceof MEPatternBufferPartMachineBase buffer) {
-            for (BlockPos proxy : buffer.getBoundProxyPositions()) captureBlockChange(level, proxy);
+            for (BlockPos proxy : buffer.getBoundProxyPositions()) captureRelatedBlock(level, proxy);
         }
         capturingTask.undo.checkBudget(capturingTask, capturingFrame.save().sizeInBytes());
     }
@@ -208,7 +219,7 @@ public final class ManipulatorUndo {
             task.failure = pos;
             if (!task.loaded(level, pos)) return false;
             if (!task.allowed(level, player, pos)) return stop(task, "mm.error.permission");
-            if (!edit.after.cells.get(pos).equals(Cell.capture(level, pos))) return stop(task, "mm.error.undo_conflict");
+            if (!edit.after.cells.get(pos).matchesForUndo(level, pos, task.owner)) return stop(task, "mm.error.undo_conflict");
         }
         var wireless = WirelessAeSavedData.get(player.server);
         for (UUID frequency : edit.after.networks.keySet()) {
@@ -238,13 +249,14 @@ public final class ManipulatorUndo {
                 events.put(pos, BlockSnapshot.create(level.dimension(), level, pos));
             }
         }
-        if (!player.isCreative() && !ManipulatorNetwork.charge(tool, grid, eu)) {
+        var restoredEntities = edit.before.decodeEntities();
+        if (!task.creativeBuild && !ManipulatorNetwork.charge(tool, grid, eu)) {
             task.status("mm.status.energy");
             return false;
         }
         boolean success = false;
         try {
-            edit.before.restore(level);
+            edit.before.restore(level, restoredEntities);
             for (var entry : events.entrySet()) {
                 if (!edit.before.cells.get(entry.getKey()).state.isAir() && ForgeEventFactory.onBlockPlace(player, entry.getValue(), Direction.UP)) return stop(task, "mm.error.permission");
             }
@@ -252,7 +264,7 @@ public final class ManipulatorUndo {
         } finally {
             if (!success) {
                 edit.after.restore(level);
-                if (!player.isCreative()) ManipulatorNetwork.refund(tool, eu);
+                if (!task.creativeBuild) ManipulatorNetwork.refund(tool, eu);
                 task.paused = true;
                 task.changed();
             }
@@ -302,6 +314,8 @@ public final class ManipulatorUndo {
     public static final class Frame {
 
         private final Map<BlockPos, Cell> cells = new LinkedHashMap<>();
+        // Related machines are captured for rollback, but only writes can produce collateral drops.
+        private final Set<BlockPos> changedPositions = new LinkedHashSet<>();
         private final Map<UUID, CompoundTag> networks = new LinkedHashMap<>();
 
         private static Frame capture(ServerLevel level, Set<BlockPos> positions, Set<UUID> knownNetworks) {
@@ -317,12 +331,28 @@ public final class ManipulatorUndo {
         }
 
         public void restore(ServerLevel level) {
+            restore(level, decodeEntities());
+        }
+
+        private Map<BlockPos, BlockEntity> decodeEntities() {
+            // Resolve all saved entity types before detaching anything from the live world.
+            Map<BlockPos, BlockEntity> entities = new LinkedHashMap<>();
+            cells.forEach((pos, cell) -> {
+                if (cell.entity == null) return;
+                BlockEntity restored = BlockEntity.loadStatic(pos, cell.state, cell.entity.copy());
+                if (restored == null) throw new IllegalStateException("Unable to undo manipulator entity at " + pos);
+                entities.put(pos, restored);
+            });
+            return entities;
+        }
+
+        private void restore(ServerLevel level, Map<BlockPos, BlockEntity> entities) {
             // Detach all entities before setting blocks; neither inventories nor machine removal refunds may run.
             for (BlockPos pos : cells.keySet()) {
                 if (MetaMachine.getMachine(level, pos) instanceof MEPatternBufferProxyPartMachine proxy) proxy.setBuffer(null);
                 level.removeBlockEntity(pos);
             }
-            for (var entry : cells.entrySet()) entry.getValue().restore(level, entry.getKey());
+            cells.forEach((pos, cell) -> cell.restore(level, pos, entities.get(pos)));
             var saved = WirelessAeSavedData.get(level.getServer());
             networks.forEach(saved::restoreNetwork);
             for (var entry : cells.entrySet()) {
@@ -363,7 +393,7 @@ public final class ManipulatorUndo {
             for (Tag value : tag.getList("Cells", Tag.TAG_COMPOUND)) {
                 CompoundTag entry = (CompoundTag) value;
                 frame.cells.put(BlockPos.of(entry.getLong("Pos")), new Cell(
-                        NbtUtils.readBlockState(BuiltInRegistries.BLOCK.asLookup(), entry.getCompound("State")),
+                        ManipulatorSettings.readSavedBlock(entry.getCompound("State")),
                         entry.contains("Entity") ? entry.getCompound("Entity") : null, entry.getCompound("Wireless")));
             }
             CompoundTag networks = tag.getCompound("Networks");
@@ -381,13 +411,28 @@ public final class ManipulatorUndo {
             return new Cell(level.getBlockState(pos), be == null ? null : be.saveWithFullMetadata(), wireless);
         }
 
-        void restore(ServerLevel level, BlockPos pos) {
+        boolean matchesForUndo(ServerLevel level, BlockPos pos, UUID owner) {
+            Cell current = capture(level, pos);
+            if (equals(current)) return true;
+            // AE2 initializes the interface node in onReady, so the placement snapshot can lack its owner tag.
+            if (!state.is(AEBlocks.INTERFACE.block()) || entity == null || entity.contains("proxy") || current.entity == null) return false;
+            CompoundTag proxy = current.entity.getCompound("proxy");
+            if (proxy.size() != 1 || !proxy.contains("p", Tag.TAG_INT) ||
+                    !owner.equals(IPlayerRegistry.getMapping(level).getProfileId(proxy.getInt("p"))))
+                return false;
+            current.entity.remove("proxy");
+            return equals(current);
+        }
+
+        void restore(ServerLevel level, BlockPos pos, BlockEntity restored) {
             int flags = Block.UPDATE_CLIENTS | Block.UPDATE_KNOWN_SHAPE | Block.UPDATE_SUPPRESS_DROPS;
             if (!level.setBlock(pos, state, flags) && level.getBlockState(pos) != state) throw new IllegalStateException("Unable to undo manipulator block at " + pos);
-            if (entity != null) {
+            if (restored != null) {
+                if (restored instanceof WirelessNetworkCoreBlockEntity core &&
+                        level.getBlockEntity(pos) instanceof WirelessNetworkCoreBlockEntity temporary &&
+                        !core.getFrequency().equals(temporary.getFrequency()))
+                    temporary.removeNetwork(level.getServer());
                 level.removeBlockEntity(pos);
-                BlockEntity restored = BlockEntity.loadStatic(pos, state, entity.copy());
-                if (restored == null) throw new IllegalStateException("Unable to undo manipulator entity at " + pos);
                 level.setBlockEntity(restored);
                 restored.setChanged();
                 if (restored instanceof MetaMachineBlockEntity holder &&

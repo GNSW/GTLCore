@@ -7,6 +7,8 @@ import org.gtlcore.gtlcore.common.machine.multiblock.part.ae.MEPatternBufferPart
 import org.gtlcore.gtlcore.common.machine.multiblock.part.ae.MEPatternBufferPartMachineBase;
 import org.gtlcore.gtlcore.common.machine.multiblock.part.ae.MEPatternBufferProxyPartMachine;
 import org.gtlcore.gtlcore.common.machine.multiblock.part.maintenance.IAutoConfigurationMaintenanceHatch;
+import org.gtlcore.gtlcore.integration.ae2.wireless.WirelessAeSavedData;
+import org.gtlcore.gtlcore.integration.ae2.wireless.WirelessNetworkCoreBlockEntity;
 
 import com.gregtechceu.gtceu.api.blockentity.MetaMachineBlockEntity;
 import com.gregtechceu.gtceu.api.blockentity.PipeBlockEntity;
@@ -22,6 +24,7 @@ import com.lowdragmc.lowdraglib.syncdata.accessor.IManagedAccessor;
 
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
+import net.minecraft.core.GlobalPos;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.nbt.ListTag;
@@ -45,6 +48,7 @@ import appeng.api.stacks.AEItemKey;
 import appeng.api.stacks.AEKey;
 import appeng.api.stacks.GenericStack;
 import appeng.api.upgrades.IUpgradeableObject;
+import appeng.block.crafting.PatternProviderBlock;
 import appeng.blockentity.AEBaseBlockEntity;
 import appeng.blockentity.AEBaseInvBlockEntity;
 import appeng.core.definitions.AEItems;
@@ -61,6 +65,8 @@ import java.util.Map;
 
 /** Adapters explicitly separate configuration from paid physical contents. */
 public record ManipulatorSnapshot(BlockState state, ItemStack item, CompoundTag data, Map<AEKey, Long> cost) {
+
+    private static final String MEMORY_CARD_UPGRADES = "upgrades";
 
     public static final class UnsupportedBlockEntityException extends IllegalArgumentException {
 
@@ -94,18 +100,13 @@ public record ManipulatorSnapshot(BlockState state, ItemStack item, CompoundTag 
         settings.mode = ManipulatorSettings.Mode.MOVE;
         ManipulatorSnapshot result = capture(level, pos, player, settings);
         result.data.remove("BufferProxies");
-        // Unlike Manipulator MOVE (which keeps proxy positions so ManipulatorConnections.rebindProxyBuffers
-        // can rebind proxies inside the moved selection), standalone packing detaches all proxies,
-        // so saved proxy coordinates must not carry over to the new location. Keep mainNode/nodeHolder/coords
-        // untouched to match Manipulator MOVE restore.
-        if (result.data.contains("Persistent", Tag.TAG_COMPOUND)) {
-            CompoundTag persistent = result.data.getCompound("Persistent");
-            persistent.remove("proxies");
-            if (persistent.contains("machine", Tag.TAG_COMPOUND)) {
-                persistent.getCompound("machine").remove("proxies");
-            }
-        }
+        if (result.data.contains("Persistent", Tag.TAG_COMPOUND)) clearProxyPositions(result.data.getCompound("Persistent"));
         return result;
+    }
+
+    private static void clearProxyPositions(CompoundTag persistent) {
+        persistent.remove("proxies");
+        persistent.getCompound("machine").remove("proxies");
     }
 
     public static ManipulatorSnapshot capture(ServerLevel level, BlockPos pos, ServerPlayer player, ManipulatorSettings settings) {
@@ -125,7 +126,7 @@ public record ManipulatorSnapshot(BlockState state, ItemStack item, CompoundTag 
         CompoundTag data = result.data;
         data.putLong("Origin", pos.asLong());
         org.gtlcore.gtlcore.integration.ae2.manipulator.ManipulatorConnections.captureWireless(level, pos, data);
-        if (be instanceof org.gtlcore.gtlcore.integration.ae2.wireless.WirelessNetworkCoreBlockEntity core) {
+        if (be instanceof WirelessNetworkCoreBlockEntity core) {
             data.putString("Kind", "wireless_core");
             if (settings.mode == ManipulatorSettings.Mode.MOVE) data.put("Persistent", core.saveWithFullMetadata());
             return result;
@@ -136,6 +137,9 @@ public record ManipulatorSnapshot(BlockState state, ItemStack item, CompoundTag 
             data.put("Persistent", be.saveWithFullMetadata());
             if (be instanceof MetaMachineBlockEntity holder && holder.getMetaMachine() instanceof MEPatternBufferPartMachineBase buffer) {
                 data.putLongArray("BufferProxies", buffer.getBoundProxyPositions().stream().mapToLong(BlockPos::asLong).toArray());
+            }
+            if (be instanceof MetaMachineBlockEntity holder && holder.getMetaMachine() instanceof MEPatternBufferProxyPartMachine proxy && proxy.getBufferPos() != null) {
+                data.putLong("ProxySource", proxy.getBufferPos().asLong());
             }
             result.cost.clear();
             return result;
@@ -195,6 +199,7 @@ public record ManipulatorSnapshot(BlockState state, ItemStack item, CompoundTag 
             ListTag meStocks = new ListTag();
             for (int t = 0; t < machine.getTraits().size(); t++) {
                 var trait = machine.getTraits().get(t);
+                if (ManipulatorMEState.virtualOutput(machine, trait)) continue;
                 if (trait instanceof IConfigurableSlotList list) {
                     for (int slot = 0; slot < list.getConfigurableSlots(); slot++) {
                         var meSlot = list.getConfigurableSlot(slot);
@@ -316,7 +321,10 @@ public record ManipulatorSnapshot(BlockState state, ItemStack item, CompoundTag 
     private static void captureAeInventories(Object owner, CompoundTag data, Map<AEKey, Long> cost) {
         if (owner instanceof AEBaseInvBlockEntity inv) captureInventory(inv.getInternalInventory(), data, "Contents", cost);
         if (owner instanceof PatternContainer patterns) captureInventory(patterns.getTerminalPatternInventory(), data, "Patterns", cost);
-        if (owner instanceof IUpgradeableObject upgraded) captureInventory(upgraded.getUpgrades(), data, "Upgrades", cost);
+        if (owner instanceof IUpgradeableObject upgraded) {
+            captureInventory(upgraded.getUpgrades(), data, "Upgrades", cost);
+            data.getCompound("Configuration").remove(MEMORY_CARD_UPGRADES);
+        }
     }
 
     private static void copyPatterns(Object owner, CompoundTag data, Map<AEKey, Long> cost) {
@@ -375,26 +383,26 @@ public record ManipulatorSnapshot(BlockState state, ItemStack item, CompoundTag 
     public void restore(ServerLevel level, BlockPos pos, ServerPlayer player, ManipulatorSettings settings) {
         BlockEntity be = level.getBlockEntity(pos);
         switch (data.getString("Kind")) {
-            case "wireless_core" -> {
-                if (settings.mode == ManipulatorSettings.Mode.MOVE) {
-                    CompoundTag persistent = data.getCompound("Persistent").copy();
-                    persistent.putInt("x", pos.getX());
-                    persistent.putInt("y", pos.getY());
-                    persistent.putInt("z", pos.getZ());
-                    be.load(persistent);
-                    var core = (org.gtlcore.gtlcore.integration.ae2.wireless.WirelessNetworkCoreBlockEntity) be;
-                    org.gtlcore.gtlcore.integration.ae2.wireless.WirelessAeSavedData.get(level.getServer()).setCore(core.getFrequency(), net.minecraft.core.GlobalPos.of(level.dimension(), pos));
-                }
-            }
-            case "move" -> {
+            case "wireless_core", "move" -> {
+                if (data.getString("Kind").equals("wireless_core") && settings.mode != ManipulatorSettings.Mode.MOVE) break;
                 CompoundTag persistent = data.getCompound("Persistent").copy();
+                // BufferProxies is rebound after placement. Never install the old inverse list at the destination.
+                if (data.contains("BufferProxies")) clearProxyPositions(persistent);
                 persistent.putInt("x", pos.getX());
                 persistent.putInt("y", pos.getY());
                 persistent.putInt("z", pos.getZ());
-                level.removeBlockEntity(pos);
                 BlockEntity moved = BlockEntity.loadStatic(pos, level.getBlockState(pos), persistent);
                 if (moved == null) throw new IllegalStateException("mm.error.restore");
+                // Placement may have already registered a temporary network at the destination.
+                if (be instanceof WirelessNetworkCoreBlockEntity temporary && moved instanceof WirelessNetworkCoreBlockEntity core &&
+                        !temporary.getFrequency().equals(core.getFrequency()))
+                    temporary.removeNetwork(level.getServer());
+                level.removeBlockEntity(pos);
                 level.setBlockEntity(moved);
+                if (moved instanceof WirelessNetworkCoreBlockEntity core) {
+                    // Source removal looks networks up by position, so move the registration first.
+                    WirelessAeSavedData.get(level.getServer()).setCore(core.getFrequency(), GlobalPos.of(level.dimension(), pos));
+                }
                 if (moved instanceof MetaMachineBlockEntity holder && holder.getMetaMachine() instanceof MEPatternBufferProxyPartMachine proxy && proxy.getBufferPos() != null) proxy.setBuffer(reference(proxy.getBufferPos(), settings, pos));
                 if (moved instanceof appeng.helpers.patternprovider.PatternProviderLogicHost provider) moveSharedReference(provider, settings, pos);
                 if (moved instanceof IPartHost parts) for (Direction side : Direction.values()) {
@@ -458,7 +466,13 @@ public record ManipulatorSnapshot(BlockState state, ItemStack item, CompoundTag 
                 if (data.contains("Frame")) pipe.setFrameMaterial(com.gregtechceu.gtceu.api.GTCEuAPI.materialManager.getMaterial(data.getString("Frame")));
             }
             case "ae" -> {
-                ((AEBaseBlockEntity) be).importSettings(SettingsFrom.MEMORY_CARD, data.getCompound("Configuration"), player);
+                CompoundTag configuration = restoreAeUpgrades(be, data);
+                // Placement already applied the transformed block state. Memory-card import would undo it.
+                if (state.hasProperty(PatternProviderBlock.PUSH_DIRECTION)) {
+                    configuration = configuration.copy();
+                    configuration.remove(PatternProviderBlock.PUSH_DIRECTION.getName());
+                }
+                ((AEBaseBlockEntity) be).importSettings(SettingsFrom.MEMORY_CARD, configuration, player);
                 restoreAeInventories(be, data);
                 restoreSharedPatterns(be, data);
             }
@@ -467,16 +481,20 @@ public record ManipulatorSnapshot(BlockState state, ItemStack item, CompoundTag 
                 for (Tag t : data.getList("Parts", Tag.TAG_COMPOUND)) {
                     CompoundTag entry = (CompoundTag) t;
                     Direction side = entry.getInt("Side") == Direction.values().length ? null : ManipulatorGeometry.direction(Direction.values()[entry.getInt("Side")], settings);
-                    IPart part = host.addPart((IPartItem<?>) ItemStack.of(entry.getCompound("Item")).getItem(), side, player);
+                    if (!(ItemStack.of(entry.getCompound("Item")).getItem() instanceof IPartItem<?> partItem))
+                        throw new IllegalArgumentException("mm.error.ae_part");
+                    IPart part = host.addPart(partItem, side, player);
                     if (part == null) throw new IllegalStateException("mm.error.restore");
-                    if (!(part instanceof P2PTunnelPart<?>)) part.importSettings(SettingsFrom.MEMORY_CARD, entry.getCompound("Configuration"), player);
+                    CompoundTag configuration = restoreAeUpgrades(part, entry);
+                    if (!(part instanceof P2PTunnelPart<?>)) part.importSettings(SettingsFrom.MEMORY_CARD, configuration, player);
                     restoreAeInventories(part, entry);
                     restoreSharedPatterns(part, entry);
                 }
                 for (Tag t : data.getList("Facades", Tag.TAG_COMPOUND)) {
                     CompoundTag entry = (CompoundTag) t;
                     ItemStack facade = readPhysicalStack(entry);
-                    var item = (appeng.api.implementations.items.IFacadeItem) facade.getItem();
+                    if (!(facade.getItem() instanceof appeng.api.implementations.items.IFacadeItem item))
+                        throw new IllegalArgumentException("mm.error.ae_part");
                     if (!host.getFacadeContainer().addFacade(item.createPartFromItemStack(facade, ManipulatorGeometry.direction(Direction.values()[entry.getInt("Side")], settings)))) throw new IllegalStateException("mm.error.restore");
                 }
                 host.markForSave();
@@ -495,9 +513,8 @@ public record ManipulatorSnapshot(BlockState state, ItemStack item, CompoundTag 
     }
 
     private BlockPos reference(BlockPos source, ManipulatorSettings s, BlockPos destination) {
+        if (!s.containsSource(source)) return source;
         BlockPos relative = source.subtract(s.min());
-        BlockPos size = s.size();
-        if (relative.getX() < 0 || relative.getX() >= size.getX() || relative.getY() < 0 || relative.getY() >= size.getY() || relative.getZ() < 0 || relative.getZ() >= size.getZ()) return source;
         BlockPos originalDestination = ManipulatorGeometry.target(BlockPos.of(data.getLong("Origin")).subtract(s.min()), 0, s);
         return ManipulatorGeometry.target(relative, 0, s).offset(destination.subtract(originalDestination));
     }
@@ -529,10 +546,23 @@ public record ManipulatorSnapshot(BlockState state, ItemStack item, CompoundTag 
         }
     }
 
+    private static CompoundTag restoreAeUpgrades(Object owner, CompoundTag data) {
+        CompoundTag configuration = data.getCompound("Configuration");
+        if (owner instanceof IUpgradeableObject upgraded && data.contains("Upgrades", Tag.TAG_LIST)) {
+            // Install paid cards before importing settings that depend on them.
+            restoreInventory(upgraded.getUpgrades(), data.getList("Upgrades", Tag.TAG_COMPOUND));
+            // Older snapshots also asked the memory card to take upgrades from the player.
+            if (configuration.contains(MEMORY_CARD_UPGRADES)) {
+                configuration = configuration.copy();
+                configuration.remove(MEMORY_CARD_UPGRADES);
+            }
+        }
+        return configuration;
+    }
+
     private static void restoreAeInventories(Object owner, CompoundTag data) {
         if (owner instanceof AEBaseInvBlockEntity inv) restoreInventory(inv.getInternalInventory(), data.getList("Contents", Tag.TAG_COMPOUND));
         if (owner instanceof PatternContainer patterns) restoreInventory(patterns.getTerminalPatternInventory(), data.getList("Patterns", Tag.TAG_COMPOUND));
-        if (owner instanceof IUpgradeableObject upgraded) restoreInventory(upgraded.getUpgrades(), data.getList("Upgrades", Tag.TAG_COMPOUND));
     }
 
     private static void restoreSharedPatterns(Object owner, CompoundTag data) {
@@ -568,7 +598,7 @@ public record ManipulatorSnapshot(BlockState state, ItemStack item, CompoundTag 
     }
 
     public static ManipulatorSnapshot read(CompoundTag tag) {
-        return new ManipulatorSnapshot(NbtUtils.readBlockState(BuiltInRegistries.BLOCK.asLookup(), tag.getCompound("State")),
+        return new ManipulatorSnapshot(ManipulatorSettings.readSavedBlock(tag.getCompound("State")),
                 ItemStack.of(tag.getCompound("Item")), tag.getCompound("Data"), ManipulatorResources.read(tag.getList("Cost", Tag.TAG_COMPOUND)));
     }
 }

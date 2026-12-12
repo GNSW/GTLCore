@@ -135,7 +135,10 @@ public final class ManipulatorPlanService implements ICraftingProvider {
     }
 
     public void load(CompoundTag tag) {
-        if (tag.contains("Marker")) marker = AEItemKey.fromTag(tag.getCompound("Marker"));
+        if (tag.contains("Marker")) {
+            marker = AEItemKey.fromTag(tag.getCompound("Marker"));
+            if (marker == null) throw new IllegalArgumentException("mm.error.saved_data");
+        }
         if (marker != null && tag.contains("Inputs")) pattern = new Plan(marker, ManipulatorResources.read(tag.getList("Inputs", Tag.TAG_COMPOUND)));
         pendingOutput = tag.getLong("PendingOutput");
         automatic = tag.getBoolean("Automatic");

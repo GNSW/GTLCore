@@ -7,9 +7,9 @@ import org.gtlcore.gtlcore.common.machine.multiblock.part.ae.MEPatternBufferPart
 import org.gtlcore.gtlcore.common.machine.multiblock.part.ae.MEPatternBufferProxyPartMachine;
 import org.gtlcore.gtlcore.integration.ae2.wireless.WirelessAeNetworkRuntime;
 import org.gtlcore.gtlcore.integration.ae2.wireless.WirelessAeSavedData;
+import org.gtlcore.gtlcore.integration.ae2.wireless.WirelessNetworkCoreBlock;
 import org.gtlcore.gtlcore.integration.ae2.wireless.WirelessNetworkCoreBlockEntity;
 
-import com.gregtechceu.gtceu.api.blockentity.MetaMachineBlockEntity;
 import com.gregtechceu.gtceu.api.machine.MetaMachine;
 
 import net.minecraft.core.BlockPos;
@@ -26,6 +26,8 @@ import appeng.me.service.P2PService;
 import appeng.parts.p2p.P2PTunnelPart;
 import appeng.util.SettingsFrom;
 
+import java.util.ArrayList;
+import java.util.List;
 import java.util.UUID;
 
 /** Resolves identities after all affected block entities and nodes have been created. */
@@ -36,23 +38,10 @@ public final class ManipulatorConnections {
     public static void initializeCore(ServerLevel level, BlockPos pos, ServerPlayer player) {
         if (level.getBlockEntity(pos) instanceof WirelessNetworkCoreBlockEntity core) {
             core.setOwner(player);
-            WirelessAeSavedData.get(level.getServer()).setCore(core.getFrequency(), GlobalPos.of(level.dimension(), pos));
-        }
-    }
-
-    public static void rebindProxyBuffers(ManipulatorTask task, ServerLevel level) {
-        for (ManipulatorTask.Operation op : task.operations) {
-            if (!(level.getBlockEntity(op.target()) instanceof MetaMachineBlockEntity holder)) continue;
-            if (!(holder.getMetaMachine() instanceof MEPatternBufferProxyPartMachine proxy)) continue;
-            BlockPos target = op.snapshot().proxyBufferTarget(task.settings, op.target());
-            if (target != null && MetaMachine.getMachine(level, target) instanceof MEPatternBufferPartMachineBase) {
-                proxy.setBuffer(target);
-                continue;
-            }
-            BlockPos source = op.snapshot().proxyBufferSource();
-            if (source != null && MetaMachine.getMachine(level, source) instanceof MEPatternBufferPartMachineBase) {
-                proxy.setBuffer(source);
-            }
+            UUID frequency = core.getFrequency();
+            WirelessAeSavedData.get(level.getServer()).setCore(frequency, GlobalPos.of(level.dimension(), pos));
+            // Removing the MOVE source disconnects this frequency after the target's onLoad.
+            WirelessAeNetworkRuntime.requestReconnect(frequency);
         }
     }
 
@@ -83,81 +72,120 @@ public final class ManipulatorConnections {
     /** Each call processes one operation, under the same task budget as block placement. */
     public static boolean finish(ManipulatorTask task, ManipulatorTask.Operation op, ServerPlayer player, int phase) {
         ServerLevel level = player.serverLevel();
-        if (!level.hasChunkAt(op.target())) {
-            task.status("mm.status.chunks");
-            return false;
-        }
+        if (!level.hasChunkAt(op.target())) return waitForChunk(task, op.target());
         var s = task.settings;
         var snapshot = op.snapshot().data();
-        var destination = level.getBlockEntity(op.target());
-        if (phase == 0) {
+        // Rebind within the per-operation undo frame, after all destinations have been placed.
+        if (phase == 0 && snapshot.contains("ProxySource")) {
+            if (!(MetaMachine.getMachine(level, op.target()) instanceof MEPatternBufferProxyPartMachine proxy)) return conflict(task, op.target());
+            BlockPos target = op.snapshot().proxyBufferTarget(s, op.target());
+            if (!level.hasChunkAt(target)) return waitForChunk(task, target);
+            if (task.skipped(target) || !(MetaMachine.getMachine(level, target) instanceof MEPatternBufferPartMachineBase)) {
+                target = op.snapshot().proxyBufferSource();
+                if (!level.hasChunkAt(target)) return waitForChunk(task, target);
+                if (!(MetaMachine.getMachine(level, target) instanceof MEPatternBufferPartMachineBase)) return conflict(task, target);
+            }
+            if (!target.equals(proxy.getBufferPos())) proxy.setBuffer(target);
+            return true;
+        }
+        if (phase == 0 && op.state().getBlock() instanceof WirelessNetworkCoreBlock) {
+            if (!(level.getBlockEntity(op.target()) instanceof WirelessNetworkCoreBlockEntity)) return conflict(task, op.target());
             initializeCore(level, op.target(), player);
-            if (destination instanceof IPartHost host && s.mode == ManipulatorSettings.Mode.COPY) {
-                for (Tag t : snapshot.getList("Parts", Tag.TAG_COMPOUND)) {
-                    CompoundTag part = (CompoundTag) t;
-                    if (!part.contains("InputGroup") || part.getBoolean("Output")) continue;
-                    Direction side = side(part, s);
-                    if (!(host.getPart(side) instanceof P2PTunnelPart<?> tunnel) || tunnel.getGridNode() == null) {
+            return true;
+        }
+        boolean copyParts = s.mode == ManipulatorSettings.Mode.COPY && snapshot.contains("Parts");
+        boolean wireless = phase == 1 && snapshot.contains("Wireless");
+        boolean moveBuffer = phase == 1 && s.mode == ManipulatorSettings.Mode.MOVE && snapshot.contains("BufferProxies");
+        if (!copyParts && !wireless && !moveBuffer) return true;
+        if (!level.getBlockState(op.target()).is(op.state().getBlock())) return conflict(task, op.target());
+
+        // A wait retries the whole operation. Resolve every dependency before changing any binding.
+        List<Runnable> changes = new ArrayList<>();
+        if (copyParts) {
+            if (!(level.getBlockEntity(op.target()) instanceof IPartHost host)) return conflict(task, op.target());
+            for (Tag t : snapshot.getList("Parts", Tag.TAG_COMPOUND)) {
+                CompoundTag part = (CompoundTag) t;
+                if (!part.contains("InputGroup") || part.getBoolean("Output") != (phase == 1)) continue;
+                if (!(host.getPart(side(part, s)) instanceof P2PTunnelPart<?> tunnel)) return conflict(task, op.target());
+                String key = group(op, part, task);
+                if (phase == 0) {
+                    var node = tunnel.getGridNode();
+                    if (node == null) {
                         task.status("mm.status.network");
                         return false;
                     }
-                    short frequency = P2PService.get(tunnel.getGridNode().getGrid()).newFrequency();
-                    P2PService.get(tunnel.getGridNode().getGrid()).updateFreq(tunnel, frequency);
-                    CompoundTag configuration = new CompoundTag();
-                    tunnel.exportSettings(SettingsFrom.MEMORY_CARD, configuration);
-                    task.p2pBindings.put(group(op, part, task), configuration);
-                }
-            }
-            return true;
-        }
-        if (destination instanceof IPartHost host && s.mode == ManipulatorSettings.Mode.COPY) {
-            for (Tag t : snapshot.getList("Parts", Tag.TAG_COMPOUND)) {
-                CompoundTag part = (CompoundTag) t;
-                if (!part.contains("InputGroup") || !part.getBoolean("Output")) continue;
-                if (host.getPart(side(part, s)) instanceof P2PTunnelPart<?> tunnel) {
-                    CompoundTag configuration = task.p2pBindings.getOrDefault(group(op, part, task), part.getCompound("Configuration"));
-                    tunnel.importSettings(SettingsFrom.MEMORY_CARD, configuration, player);
+                    var service = P2PService.get(node.getGrid());
+                    changes.add(() -> {
+                        service.updateFreq(tunnel, service.newFrequency());
+                        CompoundTag configuration = new CompoundTag();
+                        tunnel.exportSettings(SettingsFrom.MEMORY_CARD, configuration);
+                        task.p2pBindings.put(key, configuration);
+                    });
+                } else {
+                    CompoundTag configuration = task.p2pBindings.getOrDefault(key, part.getCompound("Configuration"));
+                    changes.add(() -> tunnel.importSettings(SettingsFrom.MEMORY_CARD, configuration, player));
                 }
             }
         }
-        var saved = WirelessAeSavedData.get(level.getServer());
-        for (Tag t : snapshot.getList("Wireless", Tag.TAG_COMPOUND)) {
-            CompoundTag binding = (CompoundTag) t;
-            UUID frequency = binding.getUUID("Frequency");
-            BlockPos sourceCore = BlockPos.of(binding.getLong("CorePos"));
-            BlockPos relative = sourceCore.subtract(s.min());
-            boolean internal = binding.getString("CoreDimension").equals(s.dimension) && inside(relative, s.size());
-            if (internal) {
-                BlockPos corePos = ManipulatorGeometry.target(relative, array(op, task), s);
-                if (!level.hasChunkAt(corePos) || !(level.getBlockEntity(corePos) instanceof WirelessNetworkCoreBlockEntity core)) {
-                    task.status("mm.status.network");
-                    return false;
-                }
-                frequency = core.getFrequency();
-            } else if (s.mode != ManipulatorSettings.Mode.MOVE) {
-                if (saved.getCore(frequency) == null) {
-                    continue;
-                }
-            }
-            Direction side = binding.contains("Side") ? ManipulatorGeometry.direction(Direction.values()[binding.getInt("Side")], s) : null;
-            var member = WirelessAeSavedData.MemberKey.of(level.dimension(), op.target(), side);
-            saved.addMember(frequency, member);
-            WirelessAeNetworkRuntime.connectMemberNow(level.getServer(), frequency, member);
-            if (s.mode == ManipulatorSettings.Mode.MOVE) saved.removeMember(binding.getUUID("Frequency"), WirelessAeSavedData.MemberKey.of(level.dimension(), op.source(), binding.contains("Side") ? Direction.values()[binding.getInt("Side")] : null));
-        }
-        if (s.mode == ManipulatorSettings.Mode.MOVE && snapshot.contains("BufferProxies")) {
+        if (wireless && !prepareWireless(task, op, level, changes)) return false;
+        if (moveBuffer) {
             for (long position : snapshot.getLongArray("BufferProxies")) {
                 BlockPos pos = BlockPos.of(position);
                 BlockPos relative = pos.subtract(s.min());
                 if (inside(relative, s.size())) pos = ManipulatorGeometry.target(relative, 0, s);
-                if (!level.hasChunkAt(pos)) {
-                    task.status("mm.status.chunks");
-                    return false;
-                }
-                if (com.gregtechceu.gtceu.api.machine.MetaMachine.getMachine(level, pos) instanceof org.gtlcore.gtlcore.common.machine.multiblock.part.ae.MEPatternBufferProxyPartMachine proxy) proxy.setBuffer(op.target());
+                if (task.skipped(pos)) continue;
+                if (!level.hasChunkAt(pos)) return waitForChunk(task, pos);
+                if (!(MetaMachine.getMachine(level, pos) instanceof MEPatternBufferProxyPartMachine proxy)) return conflict(task, pos);
+                changes.add(() -> proxy.setBuffer(op.target()));
             }
         }
+        changes.forEach(Runnable::run);
         return true;
+    }
+
+    private static boolean prepareWireless(ManipulatorTask task, ManipulatorTask.Operation op, ServerLevel level, List<Runnable> changes) {
+        var s = task.settings;
+        var saved = WirelessAeSavedData.get(level.getServer());
+        for (Tag t : op.snapshot().data().getList("Wireless", Tag.TAG_COMPOUND)) {
+            CompoundTag binding = (CompoundTag) t;
+            UUID original = binding.getUUID("Frequency");
+            BlockPos sourceCore = BlockPos.of(binding.getLong("CorePos"));
+            BlockPos relative = sourceCore.subtract(s.min());
+            boolean internal = binding.getString("CoreDimension").equals(s.dimension) && inside(relative, s.size());
+            UUID frequency;
+            if (internal) {
+                BlockPos corePos = ManipulatorGeometry.target(relative, array(op, task), s);
+                if (task.skipped(corePos)) return conflict(task, corePos);
+                if (!level.hasChunkAt(corePos)) return waitForChunk(task, corePos);
+                if (!(level.getBlockEntity(corePos) instanceof WirelessNetworkCoreBlockEntity core)) return conflict(task, corePos);
+                frequency = core.getFrequency();
+            } else {
+                if (s.mode != ManipulatorSettings.Mode.MOVE && saved.getCore(original) == null) continue;
+                frequency = original;
+            }
+            Direction sourceSide = binding.contains("Side") ? Direction.values()[binding.getInt("Side")] : null;
+            Direction side = sourceSide == null ? null : ManipulatorGeometry.direction(sourceSide, s);
+            var member = WirelessAeSavedData.MemberKey.of(level.dimension(), op.target(), side);
+            changes.add(() -> {
+                saved.addMember(frequency, member);
+                WirelessAeNetworkRuntime.connectMemberNow(level.getServer(), frequency, member);
+                if (s.mode == ManipulatorSettings.Mode.MOVE) saved.removeMember(original, WirelessAeSavedData.MemberKey.of(level.dimension(), op.source(), sourceSide));
+            });
+        }
+        return true;
+    }
+
+    private static boolean waitForChunk(ManipulatorTask task, BlockPos pos) {
+        task.failure = pos;
+        task.status("mm.status.chunks");
+        return false;
+    }
+
+    private static boolean conflict(ManipulatorTask task, BlockPos pos) {
+        task.failure = pos;
+        task.paused = true;
+        task.status("mm.error.conflict");
+        return false;
     }
 
     private static Direction side(CompoundTag tag, ManipulatorSettings settings) {

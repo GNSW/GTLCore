@@ -13,7 +13,7 @@ Open the menu and choose "**Network link → Bind**". After the menu closes, rig
 
 * A linked network supplies logistics across unlimited distances and dimensions. No additional wireless terminal is required.
 * Keep the linked access point's chunk loaded and the network available and powered.
-* "Unbind" removes the link. An existing task retains its startup binding, so cancel the old task before switching networks.
+* **Cancel binding** stops waiting for an access point and keeps your current link. **Unbind** also removes the link. Cancel the old task before switching networks.
 
 Cross-dimensional logistics only affects materials and energy. World edits must still take place in the source selection's dimension.
 
@@ -21,7 +21,7 @@ Cross-dimensional logistics only affects materials and energy. World edits must 
 
 * **Item extraction**: ME network first, then your inventory for the remainder.
 * **Fluid extraction**: ME network first, then usable fluid containers in your inventory.
-* **Item returns**: ME network → inventory → drops at the work site.
+* **Items** return to the ME network, then your inventory. Leftovers drop at your feet if possible. Undelivered items stay in escrow.
 * **Fluid returns**: ME network → suitable fluid containers in your inventory. Any remainder stays in the task's material escrow.
 
 ## **Materials screen**
@@ -38,6 +38,6 @@ Block hardness, device type, and distance from the player affect energy costs. S
 
 During construction, the tool checks remaining requirements and can automatically request missing materials when the network has the required crafting patterns, base ingredients, and an available CPU.
 
-Releasing right-click pauses world edits. AE requests already calculating or submitted may continue. Choose "**Plans and orders → Cancel auto orders**" to stop those requests. Holding right-click to resume a regular task enables automatic resupply again.
+After you pause work in **Task controls**, AE requests already calculating or submitted may continue. Choose **Plans and orders → Cancel auto orders** to stop those requests. Holding right-click to resume a regular task enables automatic resupply again.
 
 [Material plans](plans.md) · [Material settings](build.md) · [Task controls](tasks.md) · [Contents](index.md)

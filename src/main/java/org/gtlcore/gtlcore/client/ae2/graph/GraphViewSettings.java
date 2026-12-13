@@ -18,8 +18,13 @@ public final class GraphViewSettings {
     private static GraphViewSettings instance;
     public boolean compact = true;
     public boolean showAmounts = true;
+    public boolean showRecipePreview = true;
     public boolean screenshotAmounts = true;
     public boolean missingOnlyByDefault;
+
+    boolean recipePreview(boolean shiftDown) {
+        return shiftDown ? !showRecipePreview : showRecipePreview;
+    }
 
     private static Path file() {
         return FMLPaths.CONFIGDIR.get().resolve("gtlcore-crafting-view.json");

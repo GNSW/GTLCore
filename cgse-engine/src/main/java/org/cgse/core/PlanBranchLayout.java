@@ -13,10 +13,9 @@ import java.util.List;
 /** Local coordinates for the paths between forks and joins inside one cyclic component. */
 final class PlanBranchLayout {
 
-    private static final int COLUMN = 72, ROW = 56;
     private final Point[] offsets;
-    private final double width, height;
-    private Box bounds;
+    private final PlanLayerRoutes routes;
+    private double originY;
 
     static PlanBranchLayout[] prepare(PlanTopology<?> topology) {
         int groups = topology.groups().size();
@@ -73,17 +72,13 @@ final class PlanBranchLayout {
             if (index[v] < index[w]) column[w] = Math.max(column[w], column[v] + 1);
         }
         int columns = Arrays.stream(column).max().orElse(0) + 1;
-        int[] counts = new int[columns], cursor = new int[columns];
-        int rows = 0;
-        for (int c : column) rows = Math.max(rows, ++counts[c]);
-        width = (columns - 1) * (double) COLUMN + 96;
-        height = (rows - 1) * (double) ROW + 104;
+        List<List<Integer>> layers = new ArrayList<>(columns);
+        for (int c = 0; c < columns; c++) layers.add(new ArrayList<>());
+        for (int v : order) layers.get(column[v]).add(v);
+
+        routes = new PlanLayerRoutes(links, v -> local[v], column, layers, null);
         offsets = new Point[size];
-        for (int v : order) {
-            int c = column[v];
-            double y = (cursor[c]++ - (counts[c] - 1) * 0.5) * ROW;
-            offsets[v] = new Point((c - (columns - 1) * 0.5) * COLUMN, y);
-        }
+        for (int v = 0; v < size; v++) offsets[v] = routes.offset(v, column[v]);
     }
 
     private static int[] reversePostorder(int root, int[][] next) {
@@ -109,48 +104,20 @@ final class PlanBranchLayout {
         return order;
     }
 
-    double width() { return width; }
+    double width() { return routes.width; }
 
-    double height() { return height; }
+    double height() { return routes.height; }
 
     Box place(List<Integer> nodes, Point[] positions, double cx, double cy) {
         for (int i = 0; i < nodes.size(); i++) {
             Point p = offsets[i];
             positions[nodes.get(i)] = new Point(cx + p.x(), cy + p.y());
         }
-        bounds = new Box(cx - width / 2, cy - height / 2, width, height);
-        return bounds;
+        originY = cy - routes.middle;
+        return new Box(cx - width() / 2, cy - height() / 2, width(), height());
     }
 
-    void route(List<Point> path, Point from, Point to) {
-        path.add(from);
-        double dx = to.x() - from.x(), dy = to.y() - from.y();
-        if (from.equals(to)) {
-            path.add(new Point(from.x() + 28, from.y() - 8));
-            path.add(new Point(from.x() + 28, from.y() - 26));
-            path.add(new Point(from.x(), from.y() - 26));
-        } else if (dx > 0 && dx < COLUMN * 1.5) {
-            // In a tall fan, leave each column before crossing another slot.
-            boolean steep = Math.abs(dy) > 2 * ROW;
-            double bend = Math.copySign(12, dy);
-            if (steep) path.add(new Point(from.x() + 20, from.y() + bend));
-            path.add(new Point((from.x() + to.x()) / 2, (from.y() + to.y()) / 2));
-            if (steep) path.add(new Point(to.x() - 20, to.y() - bend));
-        } else {
-            // Keep vertical turns in the gutters. A shortcut across columns
-            // passes between node rows, while feedback travels on the outside.
-            double middle = (from.y() + to.y()) / 2;
-            double center = bounds.y() + height / 2;
-            double lane = to.x() <= from.x() ?
-                    (middle < center ? bounds.y() + 12 : bounds.y() + height - 12) :
-                    center + (Math.floor((middle - center) / (ROW / 2)) + 0.5) * (ROW / 2);
-            double right = from.x() + 28, left = to.x() - 28;
-            path.add(new Point(right, from.y()));
-            path.add(new Point(right, lane));
-            path.add(new Point((right + left) / 2, lane));
-            path.add(new Point(left, lane));
-            path.add(new Point(left, to.y()));
-        }
-        path.add(to);
+    void route(List<Point> path, PlanTopology.Edge edge, Point from, Point to) {
+        routes.route(path, edge, from, to, originY);
     }
 }

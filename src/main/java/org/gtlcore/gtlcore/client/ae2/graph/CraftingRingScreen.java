@@ -538,7 +538,8 @@ public final class CraftingRingScreen extends AESubScreen<CraftConfirmMenu, Craf
     }
 
     private void drawResources(GuiGraphics graphics) {
-        int initialX = imageWidth * 3 / 5, seedX = imageWidth * 4 / 5, missingX = imageWidth - 15;
+        int spacing = Math.max(44, (imageWidth - 30) / 5);
+        int missingX = imageWidth - 15, seedX = missingX - spacing, initialX = seedX - spacing;
         graphics.drawString(font, text("column_material"), 14, 31, MUTED, false);
         right(graphics, text("column_initial").getString(), initialX, 31, MUTED);
         right(graphics, text("column_seed").getString(), seedX, 31, SEED);
@@ -550,7 +551,7 @@ public final class CraftingRingScreen extends AESubScreen<CraftConfirmMenu, Craf
             int y = VIEW_Y + 4 + (i % listRows()) * 20;
             if (i % 2 == 0) graphics.fill(11, y - 2, imageWidth - 11, y + 18, 0xFFE0E0E2);
             icon(graphics, row.icon().what(), 15, y, resourceTooltip(row.icon().what()));
-            graphics.drawString(font, font.plainSubstrByWidth(row.icon().what().getDisplayName().getString(), initialX - 96), 36, y + 4, INK, false);
+            graphics.drawString(font, font.plainSubstrByWidth(row.icon().what().getDisplayName().getString(), initialX - 36 - spacing), 36, y + 4, INK, false);
             right(graphics, compact(row.count()), initialX, y + 4, INK);
             right(graphics, compact(row.seed()), seedX, y + 4, row.seed() > 0 ? SEED : MUTED);
             right(graphics, compact(row.missing()), missingX, y + 4, row.missing().signum() > 0 ? 0xFFAE3030 : MUTED);
@@ -658,8 +659,10 @@ public final class CraftingRingScreen extends AESubScreen<CraftConfirmMenu, Craf
     }
 
     private void drawGraph(GuiGraphics graphics, int mouseX, int mouseY) {
-        Component hint = text(missingOnly ? "missing_only" : folded() ? "fold_hint" : "browse_hint");
-        if (foldButton.visible) hits.add(new Hit(imageWidth - 126, 26, 44, 14, List.of(text("fold_hint"))));
+        boolean preview = GraphViewSettings.get().showRecipePreview;
+        String foldHint = preview ? "fold_hint" : "fold_hint_hidden";
+        Component hint = text(missingOnly ? "missing_only" : folded() ? foldHint : "browse_hint");
+        if (foldButton.visible) hits.add(new Hit(imageWidth - 126, 26, 44, 14, List.of(text(foldHint))));
         if (page == 1) {
             if (!searchField.isFocused()) hits.add(new Hit(10, 26, searchWidth(), 14, List.of(text("search_help"), hint,
                     text("seed_legend"), text("recipe_click_hint"), text("focus_hint"))));
@@ -708,6 +711,8 @@ public final class CraftingRingScreen extends AESubScreen<CraftConfirmMenu, Craf
         }
         if (hoveredNode >= 0) {
             var node = visibleNode(hoveredNode);
+            // Keep picking and highlighting active even while the card is hidden.
+            if (node.recipe() != null && !GraphViewSettings.get().recipePreview(hasShiftDown())) return;
             if (folded()) {
                 drawRecipePreview(graphics, model.byRecipe().get(node.recipe()), mouseX, mouseY);
                 return;
@@ -716,7 +721,7 @@ public final class CraftingRingScreen extends AESubScreen<CraftConfirmMenu, Craf
             if (hoveredEntry >= 0) {
                 var entry = tree.entries().get(hoveredEntry);
                 if (entry.kind() != PlanDependencyLayout.Kind.NORMAL) tooltip.add(text("reference_" + entry.kind().name().toLowerCase(Locale.ROOT)));
-                if (entry.edge() >= 0) tooltip.add(text("per_run", Long.toString(model.topology().edges().get(entry.edge()).perRun())));
+                if (entry.edge() >= 0) tooltip.add(text("per_run", String.format(Locale.ROOT, "%,d", model.topology().edges().get(entry.edge()).perRun())));
             }
             hits.add(new Hit(mouseX - getGuiLeft(), mouseY - getGuiTop(), 1, 1, tooltip));
         }
@@ -911,7 +916,7 @@ public final class CraftingRingScreen extends AESubScreen<CraftConfirmMenu, Craf
             var end = points.get(from.resource() != null ? 0 : points.size() - 1);
             stroke(graphics, join.x(), join.y(), end.x(), end.y(), color, viewport, half);
         }
-        RingLinkPainter.draw(link, fullLayout.points(), from.recipe() != null, color, selected, scale, half,
+        RingLinkPainter.draw(link, diagram.incoming[to.id()], from.recipe() != null, color, selected, scale, half,
                 (ax, ay, bx, by, tint, radius) -> stroke(graphics, ax, ay, bx, by, tint, viewport, radius));
         if (selected && scale >= 0.5 && !folded()) {
             var p = points.get(points.size() / 2);
@@ -989,8 +994,10 @@ public final class CraftingRingScreen extends AESubScreen<CraftConfirmMenu, Craf
             var tooltip = runs.signum() == 0 ? List.of(stack.what().getDisplayName(), perRun, text("cycle_source")) :
                     List.of(stack.what().getDisplayName(), perRun, text("total", exactAmount(stack.what(), BigInteger.valueOf(stack.amount()).multiply(runs))));
             icon(graphics, stack.what(), x, y, tooltip);
-            graphics.drawString(font, font.plainSubstrByWidth(stack.what().getDisplayName().getString(), columnWidth - 58), x + 20, y + 4, INK, false);
-            right(graphics, compact(stack.amount()), x + columnWidth, y + 4, ACCENT);
+            String count = compact(stack.amount());
+            int nameWidth = Math.max(0, columnWidth - 24 - font.width(count));
+            graphics.drawString(font, font.plainSubstrByWidth(stack.what().getDisplayName().getString(), nameWidth), x + 20, y + 4, INK, false);
+            right(graphics, count, x + columnWidth, y + 4, ACCENT);
             hits.add(new Hit(x + 20, y, columnWidth - 18, 17, tooltip));
         }
     }
@@ -1029,7 +1036,7 @@ public final class CraftingRingScreen extends AESubScreen<CraftConfirmMenu, Craf
             var stack = stacks.get(i);
             int y = top + 10 + 18 * i;
             AEKeyRendering.drawInGui(minecraft, graphics, 6, y, stack.what());
-            String count = compact(stack.amount()) + (stack.what() instanceof AEFluidKey ? " mB" : "");
+            String count = formatCount(BigInteger.valueOf(stack.amount()), 9) + (stack.what() instanceof AEFluidKey ? " mB" : "");
             int nameWidth = Math.max(0, w - 36 - font.width(count));
             graphics.drawString(font, font.plainSubstrByWidth(stack.what().getDisplayName().getString(), nameWidth), 25, y + 4, 0xFFF0EDF4, false);
             right(graphics, count, w - 6, y + 4, color);
@@ -1049,8 +1056,20 @@ public final class CraftingRingScreen extends AESubScreen<CraftConfirmMenu, Craf
     }
 
     private static String compact(BigInteger amount) {
-        return amount.compareTo(BigInteger.valueOf(10_000)) < 0 ? amount.toString() : new java.math.BigDecimal(amount)
-                .round(new java.math.MathContext(3, java.math.RoundingMode.DOWN)).stripTrailingZeros().toEngineeringString();
+        return formatCount(amount, 6);
+    }
+
+    /** Non-negative plan counts. Keep three significant digits without rounding stock up. */
+    private static String formatCount(BigInteger amount, int plainDigits) {
+        String digits = amount.toString();
+        int n = digits.length();
+        if (n <= 3) return digits;
+        if (n <= 6) return digits.substring(0, n - 3) + "," + digits.substring(n - 3);
+        if (n <= plainDigits) return digits.substring(0, n - 6) + "," + digits.substring(n - 6, n - 3) + "," + digits.substring(n - 3);
+        int end = 3;
+        while (end > 1 && digits.charAt(end - 1) == '0') end--;
+        String fraction = end == 1 ? "" : "." + digits.substring(1, end);
+        return digits.charAt(0) + fraction + "e" + (n - 1);
     }
 
     private void drawSteps(GuiGraphics graphics) {

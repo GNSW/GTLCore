@@ -11,13 +11,15 @@ final class GraphDiagramView {
     final PlanTopology<AEKey> topology;
     final PlanGraphLayout<AEKey> layout;
     final int[][] incident;
+    final int[] incoming;
     final int[] original;
     final List<PlanTopology.Node<AEKey>> searchKeys;
 
     GraphDiagramView(PlanTopology<AEKey> source, boolean folded) {
         topology = folded ? source.recipesOnly() : source;
         layout = new PlanGraphLayout<>(topology);
-        incident = incident(topology);
+        incoming = new int[topology.nodes().size()];
+        incident = incident(topology, incoming);
         if (!folded) {
             original = null;
             searchKeys = source.nodes();
@@ -60,9 +62,10 @@ final class GraphDiagramView {
         return original == null ? node : original[node];
     }
 
-    private static int[][] incident(PlanTopology<AEKey> topology) {
+    private static int[][] incident(PlanTopology<AEKey> topology, int[] incoming) {
         int[] degree = new int[topology.nodes().size()];
         for (var edge : topology.edges()) {
+            incoming[edge.to()]++;
             degree[edge.from()]++;
             if (edge.from() != edge.to()) degree[edge.to()]++;
         }

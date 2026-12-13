@@ -17,6 +17,7 @@ final class CapturedFlowWitness<K> implements AutoCloseable {
     private final Map<K, Long> stock, seeds;
     private final Set<K> external;
     private final boolean preserve, force;
+    private final GraphMode mode;
     private final PlanningBudget budget;
     private final Map<String, GraphRecipe<K>> recipes = new LinkedHashMap<>();
     private final long searchStarted, allowance;
@@ -36,6 +37,13 @@ final class CapturedFlowWitness<K> implements AutoCloseable {
     CapturedFlowWitness(List<GraphRecipe<K>> recipes, Map<String, BigInteger> counts, K target, long amount,
                         Map<K, Long> stock, Set<K> external, Map<K, Long> seeds, boolean preserve, boolean force,
                         PlanningBudget budget) {
+        this(recipes, counts, target, amount, stock, external, seeds, preserve, force, budget, GraphMode.FULL);
+    }
+
+    CapturedFlowWitness(List<GraphRecipe<K>> recipes, Map<String, BigInteger> counts, K target, long amount,
+                        Map<K, Long> stock, Set<K> external, Map<K, Long> seeds, boolean preserve, boolean force,
+                        PlanningBudget budget, GraphMode mode) {
+        this.mode = mode;
         this.target = target; this.amount = amount; this.stock = stock; this.external = external;
         this.seeds = seeds; this.preserve = preserve; this.force = force; this.budget = budget;
         searchStarted = budget.searchWork();
@@ -59,6 +67,7 @@ final class CapturedFlowWitness<K> implements AutoCloseable {
             goals.merge(target, BigInteger.valueOf(amount), BigInteger::add);
             model = RecipeCountModel.forShell(recipes, goals, stock, external, budget);
             if (model == null) { done = true; return; }
+            model.graphMode = mode;
             BigInteger[] values = new BigInteger[recipes.size()];
             for (int i = 0; i < recipes.size(); i++) {
                 budget.compilationCheck(); var recipe = recipes.get(i);
@@ -105,7 +114,7 @@ final class CapturedFlowWitness<K> implements AutoCloseable {
                 long work = budget.threadWork(), nanos = System.nanoTime();
                 try {
                     assembly = new AllocationSearch.Candidate<>(schedule.witness(), recipes, target, amount, stock,
-                            seeds, external, preserve, force, false, budget, started);
+                            seeds, external, preserve, force, false, budget, started, mode);
                 } finally { if (observation != null) observation.step(work, nanos); }
             }
         }

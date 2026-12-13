@@ -15,6 +15,7 @@ import java.util.function.ToLongFunction;
 /** Structure-only certificate for (A^a B^b ...)^n -> A^(an) B^(bn) ...
  * Guard coefficients depend on the binding, never on a particular job's inventory. */
 final class JitPeriodTemplate<K> {
+    static final int MAX_BLOCKS = 64;
     private static final BigInteger MAX = BigInteger.valueOf(Long.MAX_VALUE);
     private static final BigInteger ZERO = BigInteger.ZERO;
     private final List<Guard<K>> guards;
@@ -29,7 +30,7 @@ final class JitPeriodTemplate<K> {
 
     /** Also bounds optional worker input and the size of a rewritten suffix. */
     static <K> boolean supports(PlanStep.Sequence body, Map<String, GraphRecipe<K>> recipes) {
-        if (body.children().size() < 2 || body.children().size() > 64) return false;
+        if (body.children().size() < 2 || body.children().size() > MAX_BLOCKS) return false;
         int ports = 512;
         for (var step : body.children()) {
             if (!(step instanceof PlanStep.Batch batch) || batch.runs() == 0) return false;

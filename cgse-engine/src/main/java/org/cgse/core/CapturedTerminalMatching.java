@@ -7,192 +7,275 @@ import java.math.BigInteger;
 import java.util.*;
 
 /**
- * One firing of a terminal pattern. Each free slot takes one indivisible
- * stack of q from one exact key. No producer, return or tool participates.
- * The result is only a proposed binding for the ordinary graph solver.
+ * Exact counts on a single-source dependency DAG, with substitution at
+ * the leaves. Count every consumer before rounding a shared producer.
+ * Cycles, optional producers and stateful choices stay in ordinary search.
  */
 final class CapturedTerminalMatching<K> implements AutoCloseable {
-    private record Edge(int slot, int choice) {}
+    private final class Source {
+        final int index;
+        final CapturedRecipe<K> recipe;
+        final CapturedRecipeDomain<K> domain;
+        final CapturedRecipe.Amount<K> output;
+        final List<Row> rows = new ArrayList<>();
+        int consumers;
+        BigInteger firings;
 
-    private final List<CapturedRecipe.Input<K>> inputs;
+        Source(int index, CapturedRecipe<K> recipe, CapturedRecipeDomain<K> domain) {
+            this.index = index;
+            this.recipe = recipe;
+            this.domain = domain;
+            output = recipe.outputs().get(0);
+        }
+    }
+
+    private final class Row {
+        final List<K> choices;
+        final BigInteger size, copies;
+        final Map<K, BigInteger> assigned = new LinkedHashMap<>();
+
+        Row(List<K> choices, long unit, long multiplier, boolean mixed) {
+            this.choices = choices;
+            size = BigInteger.valueOf(mixed ? unit : unit * multiplier);
+            copies = BigInteger.valueOf(mixed ? multiplier : 1);
+        }
+    }
+
     private final Map<K, Long> stock, seeds;
     private final Map<K, List<Integer>> producers;
     private final Set<K> external;
-    private final K excluded;
+    private final K target;
+    private final long amount;
+    private final boolean force;
+    private final GraphMode mode;
     private final PlanningBudget budget;
     private final Map<K, BigInteger> left = new LinkedHashMap<>();
-    private final Map<K, Set<Integer>> owners = new HashMap<>();
-    private final List<Map<Integer, Long>> picks = new ArrayList<>();
-    private BigInteger q;
-    private int scanned, next;
-    private long reserved, allowance;
+    private final Map<K, BigInteger> missing = new LinkedHashMap<>();
+    private final Map<K, Source> byOutput = new HashMap<>();
+    private final List<Source> sources = new ArrayList<>();
+    private final ArrayDeque<Source> ready = new ArrayDeque<>();
+    private final List<CapturedFlowAllocation.Variant> variants = new ArrayList<>();
+    private final CapturedStackMatching<K> matching;
+    private final long started, allowance;
+    private int scanning, counted, restoring;
+    private boolean initialized, matched;
+    private CapturedAllocationRecovery<K> recovery;
+    private long reserved, bindingBytes, peakScratch;
     private String declined;
 
-    CapturedTerminalMatching(CapturedRecipe<K> recipe, Map<K, Long> stock, Map<K, Long> seeds,
-                             Map<K, List<Integer>> producers, Set<K> external, K target, GraphMode mode,
-                             PlanningBudget budget) {
-        this.inputs = recipe.inputs();
+    CapturedTerminalMatching(Map<K, Long> stock, Map<K, Long> seeds, Map<K, List<Integer>> producers,
+                             Set<K> external, K target, long amount, boolean force, GraphMode mode, PlanningBudget budget) {
         this.stock = stock;
         this.seeds = seeds;
         this.producers = producers;
         this.external = external;
-        // The sole output is also the sole key removed by AcyclicSlots.
-        this.excluded = mode == GraphMode.ACYCLIC ? target : null;
+        this.target = target;
+        this.amount = amount;
+        this.force = force;
+        this.mode = mode;
         this.budget = budget;
-        if (inputs.size() > 64 || seeds.size() > 64) {
-            declined = "size";
-            return;
-        }
-        // Keep FULL's smaller joint unit-flow path when it already handles
-        // this shape. Heterogeneous sizes will not qualify here either.
-        if (mode == GraphMode.FULL && seeds.isEmpty()) {
-            for (var input : inputs) {
-                budget.compilationCheck();
-                if (input.candidates().size() < 2) continue;
-                if (input.candidates().get(0).stack().amount() == 1) {
-                    declined = "unit_flow";
-                    return;
-                }
-                break;
-            }
-        }
-        int size = recipe.structuralSize();
-        if (size > 4096) {
-            declined = "size";
-            return;
-        }
+        matching = new CapturedStackMatching<>(left, budget);
+        started = budget.nodes();
         allowance = budget.remainingWork() / 8;
-        if (allowance < size) {
-            declined = "work";
+    }
+
+    void addSource(int index, CapturedRecipe<K> recipe, CapturedRecipeDomain<K> domain) {
+        if (declined != null) return;
+        if (recipe.outputs().size() != 1 || recipe.outputs().get(0).amount() <= 0) {
+            declined = "output";
             return;
         }
-        // Reserve graph scratch per distinct key as encountered. A repeated
-        // row of choices shares its keys with all the other occurrences.
-        long bytes = 1024L + 512L * inputs.size() + 448L * seeds.size();
-        if (!budget.tryReserve(bytes)) {
-            declined = "storage";
+        K key = recipe.outputs().get(0).what();
+        if (external.contains(key) || producers.getOrDefault(key, List.of()).size() != 1) {
+            declined = "non_terminal";
             return;
         }
-        reserved = bytes;
+        if (recipe.inputs().size() > 256 || sources.size() >= 512) { declined = "size"; return; }
+        int size = recipe.structuralSize();
+        if (size > allowance) { declined = "work"; return; }
+        if (!reserve(640L + 512L * recipe.inputs().size() + 8L * size)) return;
+        var source = new Source(index, recipe, domain);
+        sources.add(source);
+        byOutput.put(key, source);
     }
 
     boolean step() {
         if (declined != null) return true;
-        if (scanned == 0) {
+        if (budget.nodes() - started >= allowance) { declined = "work"; return true; }
+        if (!initialized) {
+            initialized = true;
+            if (!byOutput.containsKey(target)) { declined = "output"; return true; }
+            if (!reserve(448L * (seeds.size() + 1L))) return true;
             for (var seed : seeds.entrySet()) {
                 budget.compilationCheck();
-                left.put(seed.getKey(), PlanningInventory.exactAmount(stock, seed.getKey())
-                        .subtract(BigInteger.valueOf(seed.getValue())));
+                K key = seed.getKey();
+                var free = PlanningInventory.exactAmount(stock, key).subtract(BigInteger.valueOf(seed.getValue()));
+                if (external.contains(key) || producers.containsKey(key) && !byOutput.containsKey(key)) {
+                    declined = "non_terminal";
+                    return true;
+                }
+                left.put(key, free);
             }
+            var free = left.getOrDefault(target, PlanningInventory.exactAmount(stock, target));
+            // Stock can cover an explicit reserve, but never forced production.
+            left.put(target, (force ? free.min(BigInteger.ZERO) : free).subtract(BigInteger.valueOf(amount)));
         }
-        if (scanned < inputs.size()) {
-            scan(inputs.get(scanned++));
-            return false;
-        }
-        if (next == inputs.size()) return true;
-        if (picks.get(next) == null) augment(next);
-        next++;
+        if (scanning < sources.size()) {
+            var source = sources.get(scanning);
+            int slot = source.rows.size();
+            if (slot < source.recipe.inputs().size()) scan(source, source.recipe.inputs().get(slot));
+            else if (++scanning == sources.size()) {
+                for (var item : sources) {
+                    budget.compilationCheck();
+                    if (item.consumers == 0) ready.addLast(item);
+                }
+            }
+        } else if (counted < sources.size()) {
+            if (ready.isEmpty()) { declined = "non_terminal"; return true; }
+            count(ready.removeFirst());
+            counted++;
+        } else if (!matched) {
+            if (!matching.step()) return false;
+            if (matching.declined() != null) { declined = matching.declined(); return true; }
+            matching.finishMatching();
+            byOutput.clear();
+            for (var e : left.entrySet()) {
+                budget.compilationCheck();
+                if (e.getValue().signum() < 0) missing.put(e.getKey(), e.getValue().negate());
+            }
+            // Only deficits and assignments survive into ordinal recovery.
+            // Keep the map tables and assigned edges charged until close.
+            long released = 320L * (left.size() - missing.size());
+            left.clear();
+            budget.release(released);
+            reserved -= released;
+            matched = true;
+        } else if (restoring < sources.size()) {
+            restore(sources.get(restoring));
+        } else return true;
         return false;
     }
 
-    private void scan(CapturedRecipe.Input<K> input) {
-        boolean fixed = input.candidates().size() == 1;
-        if (input.multiplier() < 1 || !fixed && input.multiplier() != 1) {
-            declined = "multiplier";
-            return;
-        }
-        boolean allowed = false;
+    private void scan(Source source, CapturedRecipe.Input<K> input) {
+        long copies = input.multiplier();
+        if (copies <= 0) { declined = "multiplier"; return; }
+        long unit = 0;
+        Source upstream = null;
+        var choices = new ArrayList<K>(input.candidates().size());
         for (var item : input.candidates()) {
             budget.compilationCheck();
             K key = item.stack().what();
-            if (key.equals(excluded)) continue;
-            allowed = true;
+            // This is the same self-edge filter as AcyclicSlots. Recovery
+            // below uses the unfiltered candidate positions.
+            if (mode == GraphMode.ACYCLIC && key.equals(source.output.what())) continue;
+            if (external.contains(key) || item.family() != null || item.remaining() != null ||
+                    item.configuration() || item.reusable()) { declined = "non_terminal"; return; }
             long count = item.stack().amount();
-            if (producers.containsKey(key) || external.contains(key) || item.family() != null ||
-                    item.remaining() != null || item.configuration() || item.reusable()) {
-                declined = "non_terminal";
-                return;
-            }
-            if (count <= 0 || count > Long.MAX_VALUE / input.multiplier() / inputs.size()) {
+            if (count <= 0 || count > Long.MAX_VALUE / copies / source.recipe.inputs().size()) {
                 declined = "amount";
                 return;
             }
+            if (unit != 0 && unit != count) { declined = "heterogeneous"; return; }
+            unit = count;
             if (!left.containsKey(key)) {
-                if (!budget.tryReserve(448)) {
-                    declined = "storage";
-                    return;
-                }
-                reserved += 448;
+                if (!reserve(448)) return;
                 left.put(key, PlanningInventory.exactAmount(stock, key));
             }
-            if (fixed) {
-                left.put(key, left.get(key).subtract(BigInteger.valueOf(count * input.multiplier())));
-            } else if (q == null) q = BigInteger.valueOf(count);
-            else if (q.longValue() != count) {
-                declined = "heterogeneous";
+            if (producers.containsKey(key)) {
+                upstream = byOutput.get(key);
+                if (upstream == null) { declined = "non_terminal"; return; }
+            }
+            choices.add(key);
+            if (upstream != null && choices.size() > 1) { declined = "non_terminal"; return; }
+        }
+        if (choices.isEmpty()) { declined = "empty_projection"; return; }
+        if (upstream != null) upstream.consumers++;
+        source.rows.add(new Row(choices, unit, copies, source.recipe.mixed(input)));
+    }
+
+    private void count(Source source) {
+        var key = source.output.what();
+        var balance = left.get(key);
+        if (balance == null) { declined = "non_terminal"; return; }
+        var needed = balance.negate();
+        var output = BigInteger.valueOf(source.output.amount());
+        source.firings = needed.signum() <= 0 ? BigInteger.ZERO :
+                needed.subtract(BigInteger.ONE).divide(output).add(BigInteger.ONE);
+        left.put(key, source.firings.multiply(output).subtract(needed));
+        for (var row : source.rows) {
+            budget.compilationCheck();
+            var demand = row.copies.multiply(source.firings);
+            if (row.choices.size() == 1) {
+                K input = row.choices.get(0);
+                left.put(input, left.get(input).subtract(row.size.multiply(demand)));
+                row.assigned.put(input, demand);
+                var upstream = byOutput.get(input);
+                if (upstream != null && --upstream.consumers == 0) ready.addLast(upstream);
+            } else if (!matching.add(row.choices, row.size, demand, row.assigned)) {
+                declined = matching.declined();
                 return;
             }
         }
-        if (!allowed) declined = "empty_projection";
-        picks.add(fixed ? Map.of(0, input.multiplier()) : null);
     }
 
-    // Reroute earlier owners along alternating paths. Only the endpoint
-    // spends another stack. Its first extra stack can use the exact key's
-    // residue, subsequent ones cost a full q. Never pool unlike residues.
-    private void augment(int start) {
-        var incoming = new HashMap<K, Edge>();
-        var queue = new ArrayDeque<Integer>();
-        queue.add(start);
-        K end = null;
-        BigInteger best = BigInteger.valueOf(-1);
-        while (!queue.isEmpty() && best.compareTo(q) < 0) {
-            int slot = queue.removeFirst();
-            var choices = inputs.get(slot).candidates();
-            for (int i = 0; i < choices.size(); i++) {
-                if (--allowance < 0) {
-                    declined = "work";
-                    return;
+    private void restore(Source source) {
+        if (source.firings.signum() == 0) { restoring++; return; }
+        if (recovery == null) {
+            var counts = new ArrayList<Map<Integer, BigInteger>>(source.rows.size());
+            for (int slot = 0; slot < source.rows.size(); slot++) {
+                var choices = source.recipe.inputs().get(slot).candidates();
+                var selected = source.rows.get(slot).assigned;
+                var row = new LinkedHashMap<Integer, BigInteger>();
+                for (int i = 0; i < choices.size() && !selected.isEmpty(); i++) {
+                    budget.compilationCheck();
+                    var n = selected.remove(choices.get(i).stack().what());
+                    if (n != null) row.put(i, n);
                 }
-                budget.check();
-                K key = choices.get(i).stack().what();
-                if (key.equals(excluded) || incoming.containsKey(key)) continue;
-                incoming.put(key, new Edge(slot, i));
-                var available = left.get(key).max(BigInteger.ZERO);
-                if (available.compareTo(best) > 0) {
-                    best = available;
-                    end = key;
-                    if (best.compareTo(q) >= 0) break;
-                }
-                queue.addAll(owners.getOrDefault(key, Set.of()));
+                counts.add(row);
             }
-        }
-        left.put(end, left.get(end).subtract(q));
-        while (end != null) {
-            budget.check();
-            var edge = incoming.get(end);
-            var old = picks.set(edge.slot(), Map.of(edge.choice(), 1L));
-            owners.computeIfAbsent(end, k -> new LinkedHashSet<>()).add(edge.slot());
-            if (old == null) break;
-            end = inputs.get(edge.slot()).candidates().get(old.keySet().iterator().next()).stack().what();
-            owners.get(end).remove(edge.slot());
+            recovery = new CapturedAllocationRecovery<>(source.recipe, source.domain, source.firings, counts, budget);
+        } else if (recovery.step()) {
+            if (!recovery.complete()) { declined = "recovery"; return; }
+            var ordinals = recovery.results();
+            // A compact assignment can still require a large physical plan.
+            // Check all retained bindings before resolving the first one.
+            long bytes = source.domain.resolvedBytes() + 256;
+            peakScratch = Math.max(peakScratch, source.domain.resolveScratch());
+            long space = budget.availableBytes() - bindingBytes - peakScratch;
+            if (space < 0 || ordinals.size() > space / bytes) { declined = "storage"; return; }
+            bindingBytes += bytes * ordinals.size();
+            if (!reserve(160L * ordinals.size())) return;
+            var batches = recovery.batches();
+            for (var ordinal : ordinals) {
+                budget.compilationCheck();
+                variants.add(new CapturedFlowAllocation.Variant(source.index, ordinal, batches.get(ordinal)));
+            }
+            recovery.close();
+            recovery = null;
+            restoring++;
         }
     }
 
     String declined() { return declined; }
-    List<Map<Integer, Long>> picks() { return picks; }
+    List<CapturedFlowAllocation.Variant> results() { return List.copyOf(variants); }
 
-    Map<K, BigInteger> missing() {
-        var missing = new LinkedHashMap<K, BigInteger>();
-        for (var e : left.entrySet()) {
-            budget.compilationCheck();
-            if (e.getValue().signum() < 0) missing.put(e.getKey(), e.getValue().negate());
-        }
-        return missing;
+    Map<K, BigInteger> missing() { return missing; }
+
+    private boolean reserve(long bytes) {
+        if (!budget.tryReserve(bytes)) { declined = "storage"; return false; }
+        reserved += bytes;
+        return true;
     }
 
     @Override public void close() {
+        if (recovery != null) recovery.close();
+        matching.close();
         budget.release(reserved);
         reserved = 0;
+        ready.clear();
+        sources.clear();
+        byOutput.clear();
+        variants.clear();
+        left.clear();
     }
 }

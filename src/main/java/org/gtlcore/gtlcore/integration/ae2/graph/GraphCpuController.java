@@ -43,6 +43,7 @@ public final class GraphCpuController {
     private final GraphCpuHost host;
     private final long[] usedOps = new long[3];
     private GraphJobRuntime<AEKey> runtime;
+    private JitTemplateService.Order optimization;
     private CraftingLink link;
     private GtlExecutionAdapter adapter;
     private ElapsedTimeTracker tracker = new ElapsedTimeTracker();
@@ -187,17 +188,23 @@ public final class GraphCpuController {
         if (ConfigHolder.INSTANCE.diagnostics.ae2GraphDiagnosticLogging) GTLCore.LOGGER.info(
                 "[Graph Crafting] submit accepted plan={} job={} cpu={} target={} amount={} executor={}",
                 view.id(), id, host.cpu().getClass().getName(), plan.target(), plan.amount(), runtime.backend());
+        if (runtime.backend() == GraphJobRuntime.Backend.JIT_GRAPH) {
+            optimization = new JitTemplateService.Order(runtime);
+            CraftingEngineRouter.prepareTemplate(optimization);
+        }
         if (requester == null) return CraftingSubmitResult.successful(null);
         CraftingLink requesterLink = new CraftingLink(CraftingCpuHelper.generateLinkData(id, false, true), requester);
         CraftingService service = (CraftingService) grid.getCraftingService();
         service.addLink(cpuLink);
         service.addLink(requesterLink);
-        CraftingEngineRouter.prepareTemplate(runtime, TickHandler.instance().getCurrentTick());
         return CraftingSubmitResult.successful(requesterLink);
     }
 
     public void tick(IEnergyService energy, CraftingService service) {
-        if (runtime == null || !host.active()) return;
+        if (runtime == null || !host.active()) {
+            if (optimization != null) optimization.pause();
+            return;
+        }
         runtime.intelligentScheduling(ConfigHolder.INSTANCE.ae.ae2GraphIntelligentScheduling);
         long start = System.nanoTime();
         if (link.isCanceled()) runtime.cancel();
@@ -208,7 +215,7 @@ public final class GraphCpuController {
         int budget = (int) Math.min(4096, remaining);
         if (runtime.state() == GraphJobRuntime.State.SETTLING || runtime.state() == GraphJobRuntime.State.CANCELLING) budget = 64;
         long tick = TickHandler.instance().getCurrentTick();
-        if (budget > 0 || !ConfigHolder.INSTANCE.ae.ae2JitGraphTemplates) CraftingEngineRouter.prepareTemplate(runtime, tick);
+        if (optimization != null) CraftingEngineRouter.prepareTemplate(optimization);
         int dispatched = runtime.tick(adapter, tick, budget);
         pullDeferredStock();
         // Match the existing GTL named-book completion convention without
@@ -219,7 +226,9 @@ public final class GraphCpuController {
         usedOps[2] = usedOps[1];
         usedOps[1] = usedOps[0];
         usedOps[0] = dispatched;
-        tickNanos += System.nanoTime() - start;
+        long elapsed = System.nanoTime() - start;
+        tickNanos += elapsed;
+        if (optimization != null) optimization.recordTick(elapsed);
         tickCalls++;
         if (runtime.state() == GraphJobRuntime.State.NEEDS_ATTENTION && !runtime.reason().equals(lastDiagnostic)) {
             lastDiagnostic = runtime.reason();
@@ -302,6 +311,7 @@ public final class GraphCpuController {
 
     public void cancel() {
         if (runtime == null) return;
+        if (optimization != null) optimization.pause();
         clearReplan();
         link.cancel();
         runtime.cancel();
@@ -317,6 +327,26 @@ public final class GraphCpuController {
         finish();
     }
 
+    private void logJitProfile() {
+        try {
+            GTLCore.LOGGER.info("[CGSE-JIT] job={} optimization={} host={}", link.getCraftingID(),
+                    runtime.jitOptimizationMetrics(), optimization);
+        } catch (NoSuchMethodError | NoClassDefFoundError olderEngine) {
+            GTLCore.LOGGER.debug("[CGSE-JIT] Optimization metrics unavailable for this engine");
+        }
+        try {
+            var period = runtime.jitPeriodMetrics();
+            var retry = runtime.jitRetryMetrics();
+            GTLCore.LOGGER.info("[CGSE-JIT] job={} period={} groups={} first_width={} first_periods={} " +
+                    "suffix_dispatches={} early_checks={} failed_early_checks={}",
+                    link.getCraftingID(), period.reason(), period.groups(), period.firstWidth(), period.firstPeriods(),
+                    period.dispatches(), retry.early(), retry.misses());
+        } catch (NoSuchMethodError | NoClassDefFoundError olderEngine) {
+            // A separately installed 0.5 engine may predate the optional counters.
+            GTLCore.LOGGER.debug("[CGSE-JIT] Period metrics unavailable for this engine");
+        }
+    }
+
     private void finish() {
         clearReplan();
         boolean success = runtime.state() == GraphJobRuntime.State.COMPLETED;
@@ -326,7 +356,10 @@ public final class GraphCpuController {
         if (ConfigHolder.INSTANCE.diagnostics.ae2GraphDiagnosticLogging) GTLCore.LOGGER.info(
                 "[Graph Crafting] job={} state={} dispatches={} rejects={} checks={} tick_calls={} tick_ms={}",
                 link.getCraftingID(), runtime.state(), runtime.dispatches(), runtime.rejections(), runtime.checks(), tickCalls, tickNanos / 1_000_000.0);
-        if (ConfigHolder.INSTANCE.diagnostics.ae2GraphDiagnosticLogging && runtime.backend() == GraphJobRuntime.Backend.JIT_GRAPH) {
+        if (adapter != null) adapter.logBindingProfile();
+        if (runtime.backend() == GraphJobRuntime.Backend.JIT_GRAPH &&
+                (ConfigHolder.INSTANCE.diagnostics.ae2GraphDiagnosticLogging || Boolean.getBoolean("gtlcore.cgse.profileBindings"))) {
+            logJitProfile();
             var metrics = runtime.jitTemplateMetrics();
             GTLCore.LOGGER.info("[CGSE-JIT] job={} submitted={} installed={} applied={} regrouped={} discarded={} rejected={} failed={}",
                     link.getCraftingID(), metrics.submitted(), metrics.installed(), metrics.applied(), metrics.regrouped(),
@@ -337,6 +370,8 @@ public final class GraphCpuController {
             host.changed(key);
         }
         indexed = Set.of();
+        if (optimization != null) optimization.close();
+        optimization = null;
         runtime = null;
         supplyPlan = null;
         wideSupply = List.of();
@@ -371,6 +406,9 @@ public final class GraphCpuController {
 
     public void read(CompoundTag parent) {
         clearReplan();
+        if (optimization != null) optimization.close();
+        optimization = null;
+        tickNanos = tickCalls = 0;
         supplyPlan = null;
         wideSupply = List.of();
         supplyCursor = 0;
@@ -396,6 +434,7 @@ public final class GraphCpuController {
             indexed = next;
             observedVersion = -1;
             unreadable = null;
+            if (runtime.backend() == GraphJobRuntime.Backend.JIT_GRAPH) optimization = new JitTemplateService.Order(runtime);
         } catch (RuntimeException e) {
             runtime = null;
             unreadable = tag.copy(); // preserve data verbatim rather than deleting unknown/corrupt task inventory
@@ -458,6 +497,7 @@ public final class GraphCpuController {
 
     public void suspend(boolean value) {
         if (runtime != null) {
+            if (value && optimization != null) optimization.pause();
             runtime.suspend(value);
             publish(true);
         }

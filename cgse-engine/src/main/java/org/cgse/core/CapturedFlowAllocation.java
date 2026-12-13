@@ -221,7 +221,7 @@ final class CapturedFlowAllocation<K> implements AutoCloseable {
                 return;
             }
             if (!resourceRows.hasNext()) {
-                built = separated == null || separated.prepareStep();
+                built = separated == null || separated.prepareStep(this::variable);
                 if (separated != null && separated.declined()) done = true;
                 return;
             }
@@ -328,14 +328,21 @@ final class CapturedFlowAllocation<K> implements AutoCloseable {
                     return;
                 }
             }
-            // A wide matrix of one-unit choices can dwarf the recipe-count
+            // A wide matrix of equal-size choices can dwarf the recipe-count
             // model. Keep small or non-fungible decisions in the joint model.
-            if (terminalGroups != null && (choiceTerms >= 64 || terminalPreview) &&
-                    (terminalPreview || separated == null || !separated.full()) &&
-                    (terminalPreview ? CapturedSlotMatching.unitChoices(input, mixed, external, budget) :
-                            CapturedSlotMatching.ordinary(input, mixed, external, budget))) {
+            long size = 0;
+            if (terminalPreview && CapturedSlotMatching.unitChoices(input, mixed, external, budget)) {
+                size = 1;
+            } else if (input.candidates().size() > 1) {
+                // The first non-unit slot already belongs to hard matching.
+                // Skipping it here can create one count variable per key.
+                terminalPreview = false;
+                if (terminalGroups != null && choiceTerms >= 64 && (separated == null || !separated.full()))
+                    size = CapturedSlotMatching.hardSize(input, mixed, external, budget, separated);
+            }
+            if (size > 0) {
                 if (separated == null) separated = new CapturedSlotMatching<>(resources, this::available, rows, budget);
-                int id = separated.add(building.variable, input, this::require);
+                int id = separated.add(building.variable, input, this::require, size, mixed ? input.multiplier() : 1);
                 if (id < 0) { done = true; return; }
                 if (building.detached == null) building.detached = new LinkedHashMap<>();
                 building.detached.put(slot, id);
@@ -343,7 +350,6 @@ final class CapturedFlowAllocation<K> implements AutoCloseable {
                 slot++;
                 return;
             }
-            if (input.candidates().size() > 1) terminalPreview = false;
             if (terminalGroups != null && input.candidates().size() <= 64 && compact(input, mixed)) {
                 slot++;
                 return;

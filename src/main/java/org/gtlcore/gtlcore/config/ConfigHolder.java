@@ -321,6 +321,15 @@ public class ConfigHolder {
         public boolean ae2JitGraphTemplates = true;
 
         @Configurable
+        @Configurable.Comment("config.gtlcore.option.ae2JitGraphAdvanced.comment")
+        public boolean ae2JitGraphAdvanced = true;
+
+        @Configurable
+        @Configurable.Range(min = 1)
+        @Configurable.Comment("config.gtlcore.option.ae2JitGraphWorkers.comment")
+        public int ae2JitGraphWorkers = Math.max(1, Math.min(2, Runtime.getRuntime().availableProcessors() - 2));
+
+        @Configurable
         @Configurable.Comment("config.gtlcore.option.ae2GraphIntelligentScheduling.comment")
         public boolean ae2GraphIntelligentScheduling = true;
 

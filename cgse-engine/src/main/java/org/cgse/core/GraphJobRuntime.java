@@ -37,10 +37,16 @@ public final class GraphJobRuntime<K> {
         IN_DOUBT
     }
 
+    static final int PROVIDER_RETRY_TICKS = 5;
+
     public interface Adapter<K> {
 
         /** Zero means blocked; must not transfer inputs. */
         long capacity(GraphRecipe<K> recipe, long requested);
+
+        /** After a zero capacity, may a completed physical batch trigger a fresh probe?
+         * Hosts that can distinguish energy, offline or ambiguous providers should veto it. */
+        default boolean retryOnOutput() { return true; }
 
         /** Immutable mandatory return alternatives for this exact batch; no callback may sample randomness. */
         default List<OutputObligations.ReturnChoice<K>> returnChoices(GraphRecipe<K> recipe, long runs) { return List.of(); }
@@ -198,6 +204,8 @@ public final class GraphJobRuntime<K> {
     private void initializePending() {
         if (state == State.CANCELLING || finished()) return;
         Map<K, BigInteger> consumed = new LinkedHashMap<>();
+        var funding = jit != null && !serialJit && jit.hasWideRegions()
+                ? new java.util.HashMap<K, JitWideAnalysis.Funding>() : null;
         plan.patternTimesExact().forEach((id, count) -> {
             BigInteger remaining = count.subtract(acceptedRuns.getOrDefault(id, BigInteger.ZERO));
             if (remaining.signum() == 0) return;
@@ -218,12 +226,24 @@ public final class GraphJobRuntime<K> {
             // Intermediate material is drained by its consumers. Only a possible
             // final surplus needs early settlement; do not stream a repeatedly
             // returned catalyst just because its gross turnover exceeds long.
-            if (pendingOutputs.getOrDefault(key, BigInteger.ZERO).subtract(consumed.getOrDefault(key, BigInteger.ZERO))
-                    .add(BigInteger.valueOf(owned.get(key))).add(BigInteger.valueOf(expected.getOrDefault(key, 0L)))
-                    .add(deferredExternal.getOrDefault(key, BigInteger.ZERO))
-                    .compareTo(ExactAmounts.LONG_MAX) > 0)
-                streamingOutputs.add(key);
+            var made = pendingOutputs.getOrDefault(key, BigInteger.ZERO);
+            var held = BigInteger.valueOf(owned.get(key)).add(BigInteger.valueOf(expected.getOrDefault(key, 0L)));
+            var upper = held.add(made);
+            boolean streams = upper.subtract(consumed.getOrDefault(key, BigInteger.ZERO))
+                    .add(deferredExternal.getOrDefault(key, BigInteger.ZERO)).compareTo(ExactAmounts.LONG_MAX) > 0;
+            if (streams) streamingOutputs.add(key);
+            if (funding != null) {
+                jit.includeOutputCeiling(upper);
+                // The existing exact-count pass already visits each output.
+                // Only bidirectional keys can constrain an unchanged-order wave.
+                // Gross billing also covers configurations consumed per push.
+                var used = pendingInputs.get(key);
+                if (used != null) funding.put(key, streams ? new JitWideAnalysis.Funding(null, null) :
+                        new JitWideAnalysis.Funding(held.subtract(used), upper));
+            }
         });
+        if (funding != null) jit.funding(java.util.Collections.unmodifiableMap(funding));
+        if (jit != null && !serialJit) jit.seedWindows(pendingInputs, pendingOutputs, expected, owned::get);
         changedKeys.addAll(owned.snapshot().keySet());
         changedKeys.addAll(expected.keySet());
     }
@@ -263,8 +283,39 @@ public final class GraphJobRuntime<K> {
     /** Optional, one bounded structural job on a caller-supplied non-blocking background executor.
      * No physical grants or inventory cross threads. The owner never waits for a result. */
     public boolean requestJitTemplate(java.util.concurrent.Executor background) {
+        return jitAvailable() && jit.requestTemplate(java.util.Objects.requireNonNull(background));
+    }
+
+    /** Host-budgeted pump. Both installation and submission are charged to this call. */
+    public boolean requestJitTemplate(java.util.concurrent.Executor background, boolean advanced) {
+        return requestJitTemplate(background, advanced, null);
+    }
+
+    /**
+     * Workers can enqueue the next slice without waiting for the next CPU tick.
+     * The continuation runs on a worker and must enqueue asynchronously and return
+     * true, or return false without scheduling to yield to the next owner pump.
+     * It must never access the runtime, inventory or live host objects.
+     */
+    public boolean requestJitTemplate(java.util.concurrent.Executor background, boolean advanced,
+                                      java.util.function.Predicate<Runnable> continuation) {
+        return jitAvailable() && jit.requestTemplate(java.util.Objects.requireNonNull(background), advanced, continuation);
+    }
+
+    private boolean jitAvailable() {
         return jit != null && !inJitTick && state == State.RUNNING && !suspended && !replanning &&
-                !needsStateReplan && !serialJit && jit.requestTemplate(java.util.Objects.requireNonNull(background));
+                !needsStateReplan && !serialJit;
+    }
+
+    public record JitOptimizationMetrics(long generation, int regions, int conservative, int wide, long slices,
+                                         long queuedNanos, long computeNanos, long firstResultNanos, long installNanos,
+                                         long residentBytes, long guardMisses, long sequentialDispatches,
+                                         long batchedDispatches, long peakTaskBytes, long memoryBackoffs,
+                                         long cacheHits, Map<String, Integer> regionReasons) {}
+
+    public JitOptimizationMetrics jitOptimizationMetrics() {
+        return jit == null ? new JitOptimizationMetrics(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, Map.of())
+                : jit.diagnostics();
     }
 
     /** Owner-thread policy change. An accepted tail remains part of the witness. */
@@ -275,6 +326,18 @@ public final class GraphJobRuntime<K> {
     /** Counters belong to the current suffix. They are not part of the physical save. */
     public record JitTemplateMetrics(long submitted, long installed, long applied, long regrouped,
                                      long discarded, long rejected, long failed) {}
+
+    public record JitPeriodMetrics(String reason, int groups, int firstWidth, long firstPeriods, long dispatches) {}
+
+    public JitPeriodMetrics jitPeriodMetrics() {
+        return jit == null ? new JitPeriodMetrics("DISABLED", 0, 0, 0, 0) : jit.periodMetrics();
+    }
+
+    public record JitRetryMetrics(long early, long misses) {}
+
+    public JitRetryMetrics jitRetryMetrics() {
+        return jit == null ? new JitRetryMetrics(0, 0) : jit.retryMetrics();
+    }
 
     public JitTemplateMetrics jitTemplateMetrics() {
         return jit == null ? new JitTemplateMetrics(0, 0, 0, 0, 0, 0, 0) : jit.metrics();
@@ -410,7 +473,13 @@ public final class GraphJobRuntime<K> {
             if (batch == 0) {
                 reason = "WAIT_PROVIDER_OR_ENERGY";
                 adaptive.blocked(recipe.id());
-                retry(tick + 5);
+                long due = tick + PROVIDER_RETRY_TICKS;
+                if (selection == null) retry(due);
+                else {
+                    long ticket = retryTicket(recipe, adapter);
+                    if (staleGrant(selection, grantVersion, tick)) break;
+                    selection.retry(due, ticket);
+                }
                 continue;
             }
             Map<K, Long> outputs = new LinkedHashMap<>();
@@ -582,6 +651,19 @@ public final class GraphJobRuntime<K> {
         return pushed;
     }
 
+    private long retryTicket(GraphRecipe<K> recipe, Adapter<K> adapter) {
+        if (serialJit || !intelligentScheduling() || recipe.executionOutputs().size() != 1) return 0;
+        K key = recipe.executionOutputs().keySet().iterator().next();
+        long ticket = obligations.soleOutputTicket(key, recipe.id());
+        if (ticket == 0) return 0;
+        try {
+            return adapter.retryOnOutput() ? ticket : 0;
+        } catch (RuntimeException unavailable) {
+            // A missing optional hint leaves the normal timer in force.
+            return 0;
+        }
+    }
+
     private boolean staleGrant(JitGraphScheduler<K> selection, long epoch, long tick) {
         if (selection == jit && version == epoch && state == State.RUNNING && !replanning &&
                 !suspended && !needsStateReplan) return false;
@@ -614,6 +696,11 @@ public final class GraphJobRuntime<K> {
         long alreadyBuffered = synchronousReturns == null ? 0 : synchronousReturns.getOrDefault(key, 0L);
         long accepted = Math.min(Math.min(amount, requested), Long.MAX_VALUE - owned.get(key) - alreadyBuffered);
         if (accepted <= 0 || simulate) return Math.max(0, accepted);
+        // Capture the id before receive retires it. Simulations, partial
+        // results and callbacks during a provider handoff cannot wake a retry.
+        long ticket = jit != null && preparedOutputs == null && jit.watchingProvider() &&
+                state == State.RUNNING && !suspended && !replanning && !needsStateReplan &&
+                intelligentScheduling() && accepted == waiting(key) ? obligations.soleOutputTicket(key, null) : 0;
         var receipt = obligations.receive(key, accepted, preparingOwner, adaptive.observing() ? returnObserver : null);
         K predicted = receipt.predicted();
         long left = waiting(predicted) - accepted;
@@ -627,7 +714,10 @@ public final class GraphJobRuntime<K> {
             synchronousExpectedReturns.merge(predicted, accepted, CheckedAmounts::add);
             preparingReturned |= receipt.preparingAmount() > 0;
         }
-        if (jit != null && preparedOutputs == null && left == 0) jit.timing.drained(predicted);
+        if (jit != null && preparedOutputs == null && left == 0) {
+            jit.timing.drained(predicted);
+            if (ticket != 0 && !receipt.changed()) jit.providerReturned(ticket);
+        }
         if (receipt.changed()) {
             needsStateReplan = true;
             reason = "STATE_RETURN_CHANGED";

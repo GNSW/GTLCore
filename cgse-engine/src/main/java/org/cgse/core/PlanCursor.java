@@ -169,6 +169,17 @@ public final class PlanCursor {
 
     boolean hasMixedLoops() { return mixedLoops; }
 
+    // A wide certificate is tied to this exact occurrence, at the first unpaid
+    // block of a flat turn. A different path through a shared DAG never matches.
+    long wholeTurns(PlanStep.Sequence body) {
+        if (stack.size() != 3 || !(stack.get(0).step instanceof PlanStep.Repeat repeat) ||
+                repeat.body() != body || stack.get(1).step != body ||
+                stack.get(1).remaining != body.children().size() - 1L ||
+                !(stack.get(2).step instanceof PlanStep.Batch batch) ||
+                stack.get(2).remaining != batch.runs()) return 0;
+        return stack.get(0).remaining + 1;
+    }
+
     /** A boundary of one live Repeat occurrence, not merely a shared body ID.
      * Peeking only descends sequences/empty suffixes; it accepts no operation. */
     LoopBoundary loopBoundary(PlanningBudget budget) {

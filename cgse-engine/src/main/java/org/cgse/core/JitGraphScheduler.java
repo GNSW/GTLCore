@@ -7,13 +7,11 @@ import java.math.BigInteger;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
-import java.util.Comparator;
 import java.util.HashMap;
 import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.PriorityQueue;
 import java.util.function.ToLongFunction;
 
 /**
@@ -27,103 +25,112 @@ final class JitGraphScheduler<K> {
     private final Map<String, GraphRecipe<K>> recipes;
     private final List<PlanStep.Batch> leaves = new ArrayList<>();
     private final Map<K, Row> rows = new HashMap<>();
-    private final ArrayDeque<Integer> ready = new ArrayDeque<>();
+    private ArrayDeque<Integer> ready = new ArrayDeque<>();
+    private record Window(int start, ArrayDeque<Integer> queue) {}
+    private final ArrayDeque<Window> windows = new ArrayDeque<>();
+    private final Map<Integer, JitOrderedRegion<K>> ordered = new HashMap<>();
+    private final JitOptimizer<K> optimizer;
+    private long stockCeiling = Long.MAX_VALUE;
+    private boolean hasCeiling;
     private record Wait<K>(K key, boolean capacity) {}
     private final Map<Wait<K>, ArrayDeque<Integer>> waiting = new LinkedHashMap<>();
     private long lastPoll, lastProbe;
     private final ArrayDeque<ArrayDeque<Integer>> waking = new ArrayDeque<>();
-    private final PriorityQueue<Retry> retries = new PriorityQueue<>(
-            Comparator.comparingLong(Retry::tick).thenComparingInt(Retry::index));
+    private final JitRetryQueue retries = new JitRetryQueue();
     private int head, active = -1;
     private PlanStep.Batch offered;
 
     private final Map<Integer, Group> groups = new LinkedHashMap<>();
-    private PlanCursor cursor;
     final JitPoolTiming<K> timing = new JitPoolTiming<>();
-    private boolean fifoTurn, advancing;
-    // Each program covers at most two 64-block, 512-port certificates. Bound
-    // retained programs independently of the number of regions in the order.
-    private static final int MAX_RESIDENT = 8;
-    private java.util.concurrent.CompletableFuture<JitTemplateProgram<K>> pendingTemplate;
-    private int compiling = -1, resident;
-    private boolean templatesEnabled, usingProgram;
+    private boolean fifoTurn, advancing, usingProgram;
     private PlanStep.Sequence regroup;
-    private long retryAfter;
-    private long submitted, installed, applied, regrouped, discarded, rejected, failed;
-    private final ArrayDeque<Integer> optional = new ArrayDeque<>();
+    private String periodReason;
+    private int initialGroups, firstWidth;
+    private long firstPeriods, dispatches;
 
-    GraphJobRuntime.JitTemplateMetrics metrics() {
-        return new GraphJobRuntime.JitTemplateMetrics(submitted, installed, applied, regrouped, discarded, rejected, failed);
+    GraphJobRuntime.JitPeriodMetrics periodMetrics() {
+        return new GraphJobRuntime.JitPeriodMetrics(periodReason, initialGroups, firstWidth, firstPeriods, dispatches);
     }
 
-    /** Only the immutable period and its bindings reach the worker. A future is
-     * owned by this scheduler and one stable group index, never by a tick version. */
-    boolean requestTemplate(java.util.concurrent.Executor executor) {
-        templatesEnabled = true;
-        if (pendingTemplate != null || cursor != null || offered != null ||
-                resident >= MAX_RESIDENT || lastPoll < retryAfter) return false;
-        for (int work = 0; !optional.isEmpty() && work < 16; work++) {
-            int index = optional.getFirst();
+    GraphJobRuntime.JitTemplateMetrics metrics() { return optimizer.metrics(); }
+    GraphJobRuntime.JitOptimizationMetrics diagnostics() { return optimizer.diagnostics(); }
+
+    // Gross uncommitted outputs plus current ownership bound all later peaks.
+    // Called in the runtime's existing pending-output pass, never on installation.
+    boolean hasWideRegions() { return optimizer.wideCount > 0; }
+
+    void funding(Map<K, JitWideAnalysis.Funding> bounds) { optimizer.funding = bounds; }
+
+    void includeOutputCeiling(BigInteger upper) {
+        long bound = ExactAmounts.capped(upper);
+        stockCeiling = hasCeiling ? Math.max(stockCeiling, bound) : bound;
+        hasCeiling = true;
+    }
+
+    /**
+     * Reuse the runtime's exact uncommitted bill of materials. A short region
+     * can run beside an opaque one if all its bidirectional balances are private
+     * and all shared feeds and sinks are funded end to end. No walk of the
+     * opaque region, enumeration of recipes or speculative borrowing.
+     */
+    void seedWindows(Map<K, BigInteger> inputs, Map<K, BigInteger> outputs,
+                     Map<K, Long> pendingReturns, ToLongFunction<K> owned) {
+        if (windows.isEmpty() || groups.isEmpty()) return;
+        var queue = ready;
+        boolean independent = independent(queue, inputs, outputs, pendingReturns, owned);
+        int left = windows.size();
+        while (left-- > 0) {
+            var next = windows.removeFirst();
+            boolean free = independent(next.queue, inputs, outputs, pendingReturns, owned);
+            if (independent || free) {
+                queue.addAll(next.queue);
+                independent &= free;
+            } else {
+                windows.addLast(next);
+                queue = next.queue;
+                independent = free;
+            }
+        }
+    }
+
+    private boolean independent(ArrayDeque<Integer> window, Map<K, BigInteger> inputs, Map<K, BigInteger> outputs,
+                                Map<K, Long> returns, ToLongFunction<K> owned) {
+        for (int index : window) {
             var group = groups.get(index);
-            if (group == null || group.program != null || group.periods < 2) {
-                optional.removeFirst();
-                continue;
+            if (group == null || group.unpaid != null) return false;
+            var used = new HashMap<K, BigInteger>();
+            for (var step : group.body.children()) {
+                var batch = (PlanStep.Batch) step;
+                var count = BigInteger.valueOf(batch.runs()).multiply(BigInteger.valueOf(group.periods));
+                recipes.get(batch.recipe()).inputs().forEach((key, amount) ->
+                        used.merge(key, count.multiply(BigInteger.valueOf(amount)), BigInteger::add));
             }
-            var body = group.body;
-            var used = new HashMap<String, GraphRecipe<K>>();
-            for (var step : body.children()) {
-                var id = ((PlanStep.Batch) step).recipe();
-                used.put(id, recipes.get(id));
-            }
-            var bindings = Map.copyOf(used);
-            try {
-                pendingTemplate = java.util.concurrent.CompletableFuture.supplyAsync(
-                        () -> JitTemplateProgram.compile(body, bindings), executor);
-                compiling = index;
-                submitted++;
-                return true;
-            } catch (java.util.concurrent.RejectedExecutionException full) {
-                rejected++;
-                retryAfter = lastPoll + 4;
-                return false;
-            } catch (RuntimeException unavailable) {
-                // Failure to start an optional worker cannot abort a paid job.
-                optional.removeFirst();
-                failed++;
-                return false;
+            for (K key : group.keys) {
+                if (returns.containsKey(key)) return false;
+                var take = inputs.getOrDefault(key, ZERO);
+                var make = outputs.getOrDefault(key, ZERO);
+                if (take.signum() == 0) {
+                    if (make.compareTo(BigInteger.valueOf(Long.MAX_VALUE - owned.applyAsLong(key))) > 0) return false;
+                } else if (make.signum() == 0) {
+                    if (take.compareTo(BigInteger.valueOf(owned.applyAsLong(key))) > 0) return false;
+                } else if (!take.equals(used.get(key)) || !make.equals(take.add(group.remaining.delta(key)))) return false;
             }
         }
-        return false;
+        return true;
     }
 
-    void invalidateTemplate() {
-        if (pendingTemplate != null) {
-            pendingTemplate.cancel(false);
-            discarded++;
-        }
-        pendingTemplate = null;
-        compiling = -1;
+    boolean requestTemplate(java.util.concurrent.Executor executor) {
+        return offered == null && optimizer.request(executor, lastPoll, true, true, null);
     }
 
-    void disableTemplates() {
-        templatesEnabled = false;
-        invalidateTemplate();
+    boolean requestTemplate(java.util.concurrent.Executor executor, boolean advanced,
+                            java.util.function.Predicate<Runnable> continuation) {
+        return offered == null && optimizer.request(executor, lastPoll, advanced, false, continuation);
     }
 
-    private void installTemplate() {
-        if (pendingTemplate == null || !pendingTemplate.isDone()) return;
-        var group = groups.get(compiling);
-        if (pendingTemplate.isCompletedExceptionally()) failed++;
-        else if (group == null || group.periods == 0) discarded++;
-        else {
-            group.program = pendingTemplate.getNow(null);
-            installed++;
-            resident++;
-        }
-        optional.removeFirst();
-        pendingTemplate = null;
-        compiling = -1;
-    }
+    void invalidateTemplate() { optimizer.invalidate(); }
+
+    void disableTemplates() { optimizer.invalidate(); }
 
     JitGraphScheduler(GraphPlan<K> plan, PlanStep pending) {
         this(plan, pending, false);
@@ -131,90 +138,100 @@ final class JitGraphScheduler<K> {
 
     JitGraphScheduler(GraphPlan<K> plan, PlanStep pending, boolean serialOnly) {
         recipes = plan.recipes();
+        optimizer = new JitOptimizer<>(recipes);
         PlanStep root = pending == null ? plan.steps() : pending;
-        if (!serialOnly && recipes.values().stream().noneMatch(r -> !r.configurationInputs().isEmpty())) {
-            if (flatten(normalize(root))) {
-                for (int i = 0; i < leaves.size(); i++) {
-                    ready.addLast(i);
-                    var group = groups.get(i);
-                    if (group != null) {
-                        optional.addLast(i);
-                        for (K key : group.keys) rows.computeIfAbsent(key, ignored -> new Row()).add(i);
-                        continue;
-                    }
-                    var recipe = recipes.get(leaves.get(i).recipe());
-                    for (K key : recipe.inputs().keySet()) rows.computeIfAbsent(key, ignored -> new Row()).add(i);
-                    for (K key : recipe.outputs().keySet()) if (!recipe.inputs().containsKey(key))
-                        rows.computeIfAbsent(key, ignored -> new Row()).add(i);
-                }
-                rows.values().removeIf(row -> row.indices.size() == 1);
-                rows.forEach((key, row) -> row.build(key));
-                return;
+        var extractor = new JitPeriodExtractor();
+        if (serialOnly) ordered(root, "SERIAL_ONLY", false);
+        else flatten(root, extractor);
+        if (periodReason == null) periodReason = extractor.reason;
+        initialGroups = groups.size();
+        if (!groups.isEmpty()) {
+            var first = groups.values().iterator().next();
+            firstWidth = first.body.children().size();
+            firstPeriods = first.periods;
+            periodReason = ordered.isEmpty() ? "SELECTED" : "MIXED";
+        }
+
+        // A cursor owns only its original subtree. Adjacent ordinary leaves
+        // keep a sparse ready graph; unopened windows never queue callbacks.
+        var queue = ready;
+        boolean barrier = false;
+        for (int i = 0; i < leaves.size(); i++) {
+            boolean local = ordered.containsKey(i);
+            if (i > 0 && (barrier || local)) {
+                queue = new ArrayDeque<>();
+                windows.addLast(new Window(i, queue));
             }
-            leaves.clear();
-            groups.clear();
+            barrier = local;
+            queue.addLast(i);
+            if (local) continue;
+            var group = groups.get(i);
+            if (group != null) {
+                for (K key : group.keys) rows.computeIfAbsent(key, ignored -> new Row()).add(i);
+                continue;
+            }
+            var recipe = recipes.get(leaves.get(i).recipe());
+            for (K key : recipe.inputs().keySet()) rows.computeIfAbsent(key, ignored -> new Row()).add(i);
+            for (K key : recipe.outputs().keySet()) if (!recipe.inputs().containsKey(key))
+                rows.computeIfAbsent(key, ignored -> new Row()).add(i);
         }
-        cursor = new PlanCursor(root);
-        if (cursor.current() != null) ready.add(0);
+        optimizer.conservative = ordered.size();
+        optimizer.regions = ordered.size() + groups.size();
+        rows.values().removeIf(row -> row.indices.size() == 1);
+        rows.forEach((key, row) -> row.build(key));
     }
 
-    /** Normalize an exactly repeated, explicit batch vector once, outside the dispatch loop.
-     * Never count occurrences inside an opaque/shared subprogram. */
-    private PlanStep normalize(PlanStep root) {
-        if (!(root instanceof PlanStep.Sequence sequence)) return root;
-        var vector = sequence.children();
-        int size = vector.size();
-        if (size < 4 || size > 65_536 || !(vector.get(0) instanceof PlanStep.Batch)) return root;
-        // A bounded prefix function identifies the primitive word even if its first ID repeats.
-        int[] prefix = new int[size];
-        for (int i = 1; i < size; i++) {
-            if (!(vector.get(i) instanceof PlanStep.Batch batch)) return root;
-            int j = prefix[i - 1];
-            while (j > 0 && !batch.equals(vector.get(j))) j = prefix[j - 1];
-            if (batch.equals(vector.get(j))) j++;
-            prefix[i] = j;
-        }
-        int width = size - prefix[size - 1];
-        if (width < 2 || size % width != 0 || width == size || width > 64) return root;
-        var body = new PlanStep.Sequence(vector.subList(0, width));
-        return JitPeriodTemplate.supports(body, recipes) ? new PlanStep.Repeat(body, size / width) : root;
+    private void ordered(PlanStep step, String reason, boolean allowAnalysis) {
+        optimizer.reasons.merge(reason, 1, Integer::sum);
+        if (periodReason == null) periodReason = reason;
+        var region = new JitOrderedRegion<>(step, optimizer, allowAnalysis);
+        var first = region.current();
+        if (first == null) { region.close(); return; }
+        ordered.put(leaves.size(), region);
+        leaves.add(first);
     }
 
-    private boolean flatten(PlanStep root) {
+    private void flatten(PlanStep root, JitPeriodExtractor extractor) {
         // A shared subprogram may have exponentially many logical occurrences.
         var seen = Collections.newSetFromMap(new IdentityHashMap<PlanStep, Boolean>());
         var stack = new ArrayDeque<PlanStep>();
-        stack.push(root);
-        while (!stack.isEmpty()) {
+        stack.push(root instanceof PlanStep.Sequence s ? extractor.normalize(s, false) : root);
+        visit: while (!stack.isEmpty()) {
             var step = stack.pop();
             if (step instanceof PlanStep.Repeat repeat) {
                 long n = repeat.times();
                 var body = repeat.body();
-                while (body instanceof PlanStep.Repeat nested) {
-                    if (n > 0 && nested.times() > Long.MAX_VALUE / n) return false;
+                while (n > 0) {
+                    if (body instanceof PlanStep.Sequence s) body = extractor.normalize(s, n > 1);
+                    if (!(body instanceof PlanStep.Repeat nested)) break;
+                    if (nested.times() > Long.MAX_VALUE / n) {
+                        ordered(step, extractor.reason.equals("SHARED_SEQUENCE") ? extractor.reason : "COUNT_OVERFLOW", true);
+                        continue visit;
+                    }
                     n *= nested.times();
                     body = nested.body();
                 }
                 if (n == 0) continue;
                 if (n == 1) { stack.push(body); continue; }
-                if (body instanceof PlanStep.Sequence sequence && sequence.children().size() == 1)
-                    body = sequence.children().get(0);
                 if (body instanceof PlanStep.Batch batch && batch.runs() <= Long.MAX_VALUE / n)
                     step = new PlanStep.Batch(batch.recipe(), batch.runs() * n);
                 else if (body instanceof PlanStep.Sequence sequence && JitPeriodTemplate.supports(sequence, recipes)) {
                     if (separateIndependent(sequence, n, stack)) continue;
                     Group previous = groups.get(leaves.size() - 1);
-                    if (previous != null && previous.unpaid == null && previous.periods <= Long.MAX_VALUE - n &&
+                    if (previous != null && previous.periods <= Long.MAX_VALUE - n &&
                             previous.body.equals(sequence)) {
+                        // A restored partial turn still precedes BOTH fragments.
+                        // Append only the new complete turns to its existing proof.
                         previous.periods += n;
-                        previous.remaining = previous.original.repeat(previous.periods);
+                        previous.remaining = previous.remaining.then(previous.original.repeat(n));
                         leaves.set(leaves.size() - 1, previous.current());
                         continue;
                     }
                     var group = new Group(sequence, n);
                     // Reattach an exact two-block tail debt after a mid-flight snapshot.
                     int last = leaves.size() - 1;
-                    if (group.unitTail != null && last >= 0 && previous == null && leaves.get(last).recipe().equals(
+                    if (group.unitTail != null && last >= 0 && previous == null && !ordered.containsKey(last) &&
+                            leaves.get(last).recipe().equals(
                             ((PlanStep.Batch) sequence.children().get(1)).recipe())) {
                         var debt = leaves.remove(last);
                         group.unpaid = new PlanCursor(debt);
@@ -223,12 +240,31 @@ final class JitGraphScheduler<K> {
                     groups.put(leaves.size(), group);
                     leaves.add(group.current());
                     continue;
-                } else return false;
+                } else {
+                    boolean config = false;
+                    if (body instanceof PlanStep.Sequence seq) {
+                        var parts = seq.children();
+                        for (int i = 0; i < Math.min(JitPeriodTemplate.MAX_BLOCKS, parts.size()); i++) {
+                            if (parts.get(i) instanceof PlanStep.Batch b && !recipes.get(b.recipe()).configurationInputs().isEmpty()) {
+                                config = true;
+                                break;
+                            }
+                        }
+                    }
+                    String reason = config ? "CONFIGURATION" : body instanceof PlanStep.Batch ? "COUNT_OVERFLOW" :
+                            extractor.reason.equals("NO_PERIOD") ? "UNSUPPORTED_PERIOD" : extractor.reason;
+                    ordered(new PlanStep.Repeat(body, n), reason, !config);
+                    continue;
+                }
             }
             if (step instanceof PlanStep.Batch batch) {
                 if (batch.runs() == 0) continue;
                 int last = leaves.size() - 1;
-                if (last >= 0 && !groups.containsKey(last)) {
+                if (!recipes.get(batch.recipe()).configurationInputs().isEmpty()) {
+                    ordered(batch, "CONFIGURATION", false);
+                    continue;
+                }
+                if (last >= 0 && !groups.containsKey(last) && !ordered.containsKey(last)) {
                     var previous = leaves.get(last);
                     if (previous.recipe().equals(batch.recipe()) && previous.runs() <= Long.MAX_VALUE - batch.runs()) {
                         leaves.set(last, new PlanStep.Batch(batch.recipe(), previous.runs() + batch.runs()));
@@ -237,11 +273,15 @@ final class JitGraphScheduler<K> {
                 }
                 leaves.add(batch);
             } else if (step instanceof PlanStep.Sequence sequence && seen.add(step)) {
+                var shared = extractor.repeatedChild(sequence);
+                if (shared != sequence) {
+                    stack.push(shared);
+                    continue;
+                }
                 var children = sequence.children();
                 for (int i = children.size() - 1; i >= 0; i--) stack.push(children.get(i));
-            } else return false;
+            } else ordered(step, "SHARED_SEQUENCE", false);
         }
-        return true;
     }
 
     /** Split components only across monotone shared resources. A key with both
@@ -284,7 +324,7 @@ final class JitGraphScheduler<K> {
 
     PlanStep.Batch poll(long tick, ToLongFunction<K> available, ToLongFunction<K> forecast) {
         if (offered != null) return offered;
-        installTemplate();
+        optimizer.onPoll();
         lastPoll = tick;
         // Missed callbacks must not strand the serial head. Probe a single waiter
         // periodically, rotating keys rather than rescanning their entire fan-out.
@@ -296,7 +336,8 @@ final class JitGraphScheduler<K> {
             if (!group.isEmpty()) waiting.put(key, group);
         }
         // Drain a bounded share of each event source per poll, even with a busy ready queue.
-        if (!retries.isEmpty() && retries.peek().tick <= tick) ready.addLast(retries.remove().index);
+        int due = retries.due(tick);
+        if (due >= 0) ready.addLast(due);
         if (!waking.isEmpty()) {
             var group = waking.removeFirst();
             ready.addLast(group.removeFirst());
@@ -310,23 +351,24 @@ final class JitGraphScheduler<K> {
                 timing.score(recipes.get(leaves.get(ready.getFirst()).recipe()));
         fifoTurn = preferLast;
         active = preferLast ? ready.removeLast() : ready.removeFirst();
+        retries.selected(active, tick);
         Group selected = groups.get(active);
         if (selected != null && selected.unpaid == null && selected.template == null &&
-                (!templatesEnabled || selected.program == null)) {
+                selected.slot.program == null) {
             // Never wait for a worker. The ordinary certificate can be used
             // now and a later optimization can still serve subsequent periods.
             // One bounded coefficient pass (<= 64 blocks, 512 ports), once per group.
             // No permutation search, structural discovery or live stock access here.
             selected.template = JitPeriodTemplate.compile(selected.body, recipes);
         }
-        offered = cursor == null ? leaves.get(active) : cursor.current();
-        if (selected != null && atHead() && selected.unpaid == null && templatesEnabled &&
-                selected.program != null && selected.program.grouped() != null) {
-            // A merged first block may be much wider than the original. Offer
-            // the full structural range before the physical and prefix caps.
-            var merged = (PlanStep.Batch) selected.program.grouped().children().get(0);
-            long n = Math.min(selected.periods, Long.MAX_VALUE / merged.runs());
-            if (n * merged.runs() > offered.runs()) offered = new PlanStep.Batch(merged.recipe(), n * merged.runs());
+        var local = ordered.get(active);
+        offered = local == null ? leaves.get(active) : local.current();
+        if (selected != null && selected.unpaid == null && selected.slot.program != null) {
+            for (var option : selected.slot.program.alternatives()) {
+                var merged = (PlanStep.Batch) option.body().children().get(0);
+                long n = Math.min(selected.periods, Long.MAX_VALUE / merged.runs());
+                if (n * merged.runs() > offered.runs()) offered = new PlanStep.Batch(merged.recipe(), n * merged.runs());
+            }
         }
         if (selected != null && atHead() && available != null && selected.canAdvance(available, forecast)) {
             offered = new PlanStep.Batch(selected.first.recipe(), selected.periods);
@@ -340,7 +382,8 @@ final class JitGraphScheduler<K> {
     long limit(long requested, ToLongFunction<K> forecast) {
         if (offered == null || requested <= 0) return 0;
         long runs = Math.min(requested, offered.runs());
-        if (cursor != null) return runs;
+        var local = ordered.get(active);
+        if (local != null) return local.limit(runs, forecast, stockCeiling);
         Group group = groups.get(active);
         if (group != null) runs = group.limit(runs, forecast);
         if (atHead()) return runs;
@@ -375,13 +418,14 @@ final class JitGraphScheduler<K> {
         final java.util.Set<K> keys;
         SequenceSummary<K> remaining;
         JitPeriodTemplate<K> template;
-        JitTemplateProgram<K> program;
+        final JitOptimizer.Slot<K> slot;
         long periods;
         PlanCursor unpaid;
         boolean preferTail;
 
         Group(PlanStep.Sequence body, long times) {
             this.body = body;
+            slot = optimizer.register(body, 0);
             this.first = (PlanStep.Batch) body.children().get(0);
             original = SequenceSummary.of(body, recipes);
             var second = (PlanStep.Batch) body.children().get(1);
@@ -434,24 +478,40 @@ final class JitGraphScheduler<K> {
             usingProgram = false;
             if (advancing) return advanceLimit(requested, forecast);
             if (unpaid != null || requested <= first.runs()) return requested;
-            // When crossing an earlier prefix only extract from the original first block.
-            if (!atHead()) return first.runs();
+            // Transform the group where it originally occurs, after the unpaid
+            // prefix. The outer row test then proves that just the actual first
+            // payment can be moved to the front. The remainder stays in place.
+            ToLongFunction<K> start = forecast;
+            if (!atHead()) {
+                for (K key : keys) {
+                    var row = rows.get(key);
+                    if (row == null) continue;
+                    var balance = BigInteger.valueOf(forecast.applyAsLong(key)).add(row.prefix(active).delta);
+                    if (balance.signum() < 0 || balance.compareTo(MAX) > 0) return first.runs();
+                }
+                start = key -> {
+                    var row = rows.get(key);
+                    long stock = forecast.applyAsLong(key);
+                    return row == null ? stock : stock + row.prefix(active).delta.longValueExact();
+                };
+            }
             long n = Math.min(periods, 1 + (requested - 1) / first.runs());
-            if (!templatesEnabled || program == null)
-                return Math.min(requested, template.limit(n, forecast) * first.runs());
-            // Every quantity in [1, n] must be legal, including a provider's
-            // reduced grant. The original one-period witness is always available.
+            var program = slot.program;
+            if (program == null) return Math.min(requested, template.limit(n, start) * first.runs());
             usingProgram = true;
-            long ordinary = Math.max(1, program.original().limit(n, forecast));
+            long ordinary = Math.max(1, program.original().limit(n, start));
             long runs = Math.min(requested, ordinary * first.runs());
-            if (program.alternative() != null) {
-                var merged = (PlanStep.Batch) program.grouped().children().get(0);
+            int cost = body.children().size();
+            for (var option : program.alternatives()) {
+                var merged = (PlanStep.Batch) option.body().children().get(0);
                 long bound = Math.min(periods, 1 + (requested - 1) / merged.runs());
-                long count = program.alternative().limit(bound, forecast);
+                long count = option.guard().limit(bound, start);
                 long alternative = Math.min(requested, count * merged.runs());
-                if (alternative >= runs) {
-                    regroup = program.grouped();
+                int size = option.body().children().size();
+                if (alternative > runs || alternative == runs && size < cost) {
+                    regroup = option.body();
                     runs = alternative;
+                    cost = size;
                 }
             }
             return runs;
@@ -493,19 +553,29 @@ final class JitGraphScheduler<K> {
 
     void accepted(long runs) {
         if (offered == null || runs <= 0 || runs > offered.runs()) throw new IllegalArgumentException("Invalid dispatch");
+        dispatches++;
         for (K key : recipes.get(offered.recipe()).inputs().keySet()) wake(key, true);
-        if (cursor != null) {
-            cursor.dispatched(runs);
-            if (!finished()) ready.addLast(0);
+        var local = ordered.get(active);
+        if (local != null) {
+            local.accepted(runs);
+            var next = local.current();
+            if (next != null) {
+                leaves.set(active, next);
+                ready.addLast(active);
+            } else {
+                local.close();
+                ordered.remove(active);
+                leaves.set(active, new PlanStep.Batch(offered.recipe(), 0));
+            }
         } else {
             var group = groups.get(active);
             if (group != null) {
+                if (group.unpaid == null && runs > group.first.runs()) optimizer.batchedDispatches++;
                 group.commit(runs);
-                if (usingProgram) applied++;
-                if (regroup != null) regrouped++;
-                if (group.periods == 0 && active == compiling) invalidateTemplate();
+                if (usingProgram) optimizer.applied++;
+                if (regroup != null) optimizer.regrouped++;
+                if (group.periods == 0) optimizer.retire(group.slot);
                 if (group.periods == 0 && group.unpaid == null) {
-                    if (group.program != null) resident--;
                     leaves.set(active, new PlanStep.Batch(offered.recipe(), 0));
                     groups.remove(active);
                 } else leaves.set(active, group.current());
@@ -517,9 +587,10 @@ final class JitGraphScheduler<K> {
                 for (K key : recipe.outputs().keySet()) if (!recipe.inputs().containsKey(key)) update(key);
             }
             if (leaves.get(active).runs() > 0) ready.addLast(active);
-            while (head < leaves.size() && leaves.get(head).runs() == 0) head++;
         }
-        clear();
+        while (head < leaves.size() && leaves.get(head).runs() == 0) head++;
+        if (!windows.isEmpty() && windows.getFirst().start == head) ready = windows.removeFirst().queue;
+        clear(true);
     }
 
     private void update(K key) {
@@ -527,7 +598,10 @@ final class JitGraphScheduler<K> {
         if (row != null) row.update(key, active);
     }
 
-    private void clear() {
+    private void clear() { clear(false); }
+
+    private void clear(boolean accepted) {
+        retries.clear(active, accepted);
         active = -1;
         advancing = false;
         regroup = null;
@@ -544,12 +618,22 @@ final class JitGraphScheduler<K> {
         return true;
     }
 
-    void retry(long tick) {
-        if (active < 0) return;
-        if (declineAdvance()) return;
-        retries.add(new Retry(tick, active));
+    void retry(long tick) { retry(tick, 0); }
+
+    void retry(long tick, long ticket) {
+        if (active < 0 || declineAdvance()) return;
+        retries.schedule(active, lastPoll, tick, ticket);
         clear();
     }
+
+    boolean watchingProvider() { return retries.watching(); }
+
+    void providerReturned(long ticket) {
+        int node = retries.returned(ticket);
+        if (node >= 0) ready.addLast(node);
+    }
+
+    GraphJobRuntime.JitRetryMetrics retryMetrics() { return retries.metrics(); }
 
     void blocked(K missing) { waitFor(missing, false); }
     void capacityBlocked(K full) { waitFor(full, true); }
@@ -571,20 +655,18 @@ final class JitGraphScheduler<K> {
     }
 
     boolean finished() {
-        return cursor == null ? head == leaves.size() : cursor.current() == null;
+        return head == leaves.size();
     }
 
     PlanStep snapshot() {
-        if (cursor != null) return cursor.remainingSteps();
         var result = new ArrayList<PlanStep>();
         for (int i = head; i < leaves.size(); i++) if (leaves.get(i).runs() > 0) {
             Group group = groups.get(i);
-            result.add(group == null ? leaves.get(i) : group.snapshot());
+            var local = ordered.get(i);
+            result.add(local != null ? local.snapshot() : group == null ? leaves.get(i) : group.snapshot());
         }
         return result.size() == 1 ? result.get(0) : new PlanStep.Sequence(result);
     }
-
-    private record Retry(long tick, int index) {}
 
     private record Summary(BigInteger need, BigInteger delta, BigInteger peak) {
         static final Summary EMPTY = new Summary(ZERO, ZERO, ZERO);

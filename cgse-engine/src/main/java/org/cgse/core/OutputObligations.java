@@ -259,6 +259,16 @@ public final class OutputObligations<K> {
         return external.getOrDefault(key, 0L);
     }
 
+    // A hint must refer to one confirmed physical dispatch. FIFO accounting
+    // alone cannot attribute a shared output pool to a particular machine.
+    long soleOutputTicket(K key, String recipe) {
+        var queue = byKey.get(key);
+        if (queue == null || queue.size() != 1 || external.containsKey(key)) return 0;
+        var ticket = queue.getFirst();
+        if (ticket.ambiguous || !ticket.choices.isEmpty() || recipe != null && !recipe.equals(ticket.recipe)) return 0;
+        return ticket.id;
+    }
+
     public long inFlight(K key) {
         long count = 0;
         var tickets = byKey.get(key);

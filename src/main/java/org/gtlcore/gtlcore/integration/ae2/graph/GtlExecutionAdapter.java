@@ -1,5 +1,8 @@
 package org.gtlcore.gtlcore.integration.ae2.graph;
 
+import org.gtlcore.gtlcore.GTLCore;
+import org.gtlcore.gtlcore.integration.ae2.patternrelay.PatternRelayPart;
+
 import appeng.api.config.Actionable;
 import appeng.api.config.PowerMultiplier;
 import appeng.api.crafting.IPatternDetails;
@@ -29,6 +32,10 @@ public final class GtlExecutionAdapter implements GraphJobRuntime.Adapter<AEKey>
     private final CraftingLink link;
     private final Map<String, IPatternDetails> bindings = new HashMap<>();
     private final Map<String, Integer> rotations = new HashMap<>();
+    private final Map<String, ICraftingProvider> lastAccepted = new HashMap<>();
+    private final BindingProfile profile = Boolean.getBoolean("gtlcore.cgse.profileBindings") ? new BindingProfile() : null;
+    private boolean retryOnOutput;
+    private boolean singleProvider;
     /** Bindings already searched in this provider generation; the registry scan is a last resort. */
     private final Set<String> scannedBindings = new HashSet<>();
     private long epoch = Long.MIN_VALUE;
@@ -54,7 +61,9 @@ public final class GtlExecutionAdapter implements GraphJobRuntime.Adapter<AEKey>
         this.energy = energy;
         long version = ((GraphRequestTracker) service).gtlcore$graphProviderGeneration();
         if (version != epoch) {
+            if (profile != null) profile.evicted += bindings.size();
             bindings.clear();
+            lastAccepted.clear();
             rotations.clear();
             scannedBindings.clear();
             epoch = version;
@@ -63,6 +72,15 @@ public final class GtlExecutionAdapter implements GraphJobRuntime.Adapter<AEKey>
 
     public String reason() {
         return reason;
+    }
+
+    void logBindingProfile() {
+        if (profile != null) GTLCore.LOGGER.info("[CGSE-BINDING] job={} {}", link.getCraftingID(), profile);
+    }
+
+    @Override
+    public boolean retryOnOutput() {
+        return retryOnOutput;
     }
 
     public String bindingFailure() {
@@ -115,6 +133,10 @@ public final class GtlExecutionAdapter implements GraphJobRuntime.Adapter<AEKey>
         bindingDetail = "";
         IPatternDetails existing = bindings.get(recipe.binding());
         if (existing != null && matches(existing, recipe, true)) return existing;
+        if (existing != null) {
+            lastAccepted.remove(recipe.binding());
+            if (profile != null) profile.invalidate(bindingFailure);
+        }
         bindings.remove(recipe.binding());
         List<IPatternDetails> candidates = new ArrayList<>();
         var seen = java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<IPatternDetails, Boolean>());
@@ -161,7 +183,7 @@ public final class GtlExecutionAdapter implements GraphJobRuntime.Adapter<AEKey>
                 if (pattern == null) continue;
                 var primary = pattern.getPrimaryOutput();
                 if (primary == null || !recipe.executionOutputs().containsKey(primary.what())) continue;
-                if (!PatternFingerprint.of(pattern).equals(recipe.binding())) continue;
+                if (!fingerprint(pattern).equals(recipe.binding())) continue;
                 if (matches(pattern, recipe, false)) {
                     bindings.put(recipe.binding(), pattern);
                     return pattern;
@@ -171,8 +193,13 @@ public final class GtlExecutionAdapter implements GraphJobRuntime.Adapter<AEKey>
         return null;
     }
 
+    private String fingerprint(IPatternDetails pattern) {
+        if (profile != null) profile.fingerprints++;
+        return PatternFingerprint.of(pattern);
+    }
+
     private boolean matches(IPatternDetails pattern, GraphRecipe<AEKey> recipe, boolean equivalentProcessing) {
-        String fingerprint = PatternFingerprint.of(pattern);
+        String fingerprint = fingerprint(pattern);
         if (!fingerprint.equals(recipe.binding())) {
             if (bindingFailure.equals("NO_REGISTERED_PATTERN")) mismatch("PATTERN_FINGERPRINT_CHANGED",
                     "current=" + fingerprint + " pattern=" + pattern.getClass().getName() + " outputs=" + java.util.Arrays.toString(pattern.getOutputs()));
@@ -215,15 +242,20 @@ public final class GtlExecutionAdapter implements GraphJobRuntime.Adapter<AEKey>
 
     @Override
     public long capacity(GraphRecipe<AEKey> recipe, long requested) {
+        retryOnOutput = false;
         selectedProvider = null;
         selectedReturns = List.of();
+        if (profile != null) profile.begin();
         selectedPattern = resolve(recipe);
+        if (profile != null) profile.end();
         if (selectedPattern == null) {
             reason = "PLAN_STALE_OR_PROVIDER_OFFLINE";
             return 0;
         }
         List<ICraftingProvider> providers = new ArrayList<>();
         service.getProviders(selectedPattern).forEach(providers::add);
+        singleProvider = providers.size() == 1 && !(providers.get(0) instanceof PatternRelayPart);
+        if (!singleProvider) lastAccepted.remove(recipe.binding());
         if (providers.isEmpty()) {
             reason = "PROVIDER_OFFLINE";
             return 0;
@@ -234,6 +266,9 @@ public final class GtlExecutionAdapter implements GraphJobRuntime.Adapter<AEKey>
             ICraftingProvider provider = providers.get(index);
             rotations.put(recipe.binding(), index + 1);
             if (provider.isBusy()) {
+                // A zero capacity alone can mean invalid inputs. Only explicit busy
+                // on the same direct provider makes a return worth rechecking.
+                retryOnOutput = singleProvider && lastAccepted.get(recipe.binding()) == provider;
                 reason = "PROVIDERS_BUSY";
                 continue;
             }
@@ -366,6 +401,8 @@ public final class GtlExecutionAdapter implements GraphJobRuntime.Adapter<AEKey>
         }
         double extracted = energy.extractAEPower(selectedPower, Actionable.MODULATE, PowerMultiplier.CONFIG);
         if (extracted < selectedPower - 0.01) return GraphJobRuntime.Outcome.IN_DOUBT;
+        if (singleProvider) lastAccepted.put(recipe.binding(), selectedProvider);
+        if (profile != null) profile.accepted();
         return GraphJobRuntime.Outcome.ACCEPTED;
     }
 

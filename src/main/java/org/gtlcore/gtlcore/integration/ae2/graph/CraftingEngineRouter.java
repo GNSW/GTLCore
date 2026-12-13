@@ -7,6 +7,7 @@ import org.gtlcore.gtlcore.config.ConfigHolder;
 import org.gtlcore.gtlcore.integration.ae2.crafting.ManualCraftingInventoryLock;
 
 import net.minecraft.world.level.Level;
+import net.minecraftforge.event.TickEvent;
 import net.minecraftforge.event.server.ServerStoppedEvent;
 import net.minecraftforge.eventbus.api.SubscribeEvent;
 import net.minecraftforge.fml.common.Mod;
@@ -28,12 +29,8 @@ import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Set;
 import java.util.WeakHashMap;
-import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.Executor;
 import java.util.concurrent.Future;
-import java.util.concurrent.ThreadPoolExecutor;
-import java.util.concurrent.TimeUnit;
 
 @Mod.EventBusSubscriber(modid = GTLCore.MOD_ID)
 public final class CraftingEngineRouter {
@@ -91,42 +88,24 @@ public final class CraftingEngineRouter {
         return Settings.ENGINE == AECraftingEngine.GRAPH;
     }
 
-    private static ThreadPoolExecutor templates;
-    private static long templateTick = Long.MIN_VALUE;
-    private static long submissionNanos;
+    private static JitTemplateService templates;
 
-    /** Shared main-thread allowance for optional submissions from all CPUs.
-     * Actual dispatch and its fixed checks remain independent of this pool. */
-    static void prepareTemplate(GraphJobRuntime<AEKey> job, long tick) {
-        if (job.backend() != GraphJobRuntime.Backend.JIT_GRAPH) return;
-        if (!ConfigHolder.INSTANCE.ae.ae2JitGraphTemplates) {
-            job.disableJitTemplates();
-            return;
-        }
-        if (templateTick != tick) {
-            templateTick = tick;
-            submissionNanos = 0;
-        }
-        if (submissionNanos >= 500_000L) return;
-        long start = System.nanoTime();
-        try {
-            job.requestJitTemplate(templateExecutor());
-        } finally {
-            submissionNanos += System.nanoTime() - start;
-        }
+    static void prepareTemplate(JitTemplateService.Order order) {
+        var options = ConfigHolder.INSTANCE.ae;
+        if (templates == null) templates = new JitTemplateService(JitTemplateService.workerCount(
+                options.ae2JitGraphWorkers, Runtime.getRuntime().availableProcessors()));
+        templates.touch(order, options.ae2JitGraphTemplates, options.ae2JitGraphAdvanced);
     }
 
-    /** Optional structural work only. A full queue must never run its task on the submitting tick. */
-    static synchronized Executor templateExecutor() {
-        if (templates == null) {
-            templates = new ThreadPoolExecutor(0, 1, 15, TimeUnit.SECONDS, new ArrayBlockingQueue<>(8, true), job -> {
-                var worker = new Thread(job, "CGSE-JIT-Template");
-                worker.setDaemon(true);
-                worker.setPriority(Thread.MIN_PRIORITY);
-                return worker;
-            });
-        }
-        return templates;
+    @SubscribeEvent
+    public static void optimize(TickEvent.ServerTickEvent event) {
+        if (event.phase != TickEvent.Phase.END || templates == null || templates.idle()) return;
+        var heap = Runtime.getRuntime();
+        long headroom = heap.maxMemory() - heap.totalMemory() + heap.freeMemory();
+        long reserve = Math.min(128L << 20, heap.maxMemory() / 8);
+        long plannerReserve = Math.min(64L << 20, ConfigHolder.INSTANCE.ae.ae2GraphGlobalMemoryMiB * (1L << 18));
+        templates.drain(headroom < reserve || GLOBAL_MEMORY.available() < plannerReserve,
+                scheduler != null && scheduler.pendingRequests() > 0);
     }
 
     private static synchronized PlanningScheduler scheduler() {
@@ -172,10 +151,8 @@ public final class CraftingEngineRouter {
 
     @SubscribeEvent
     public static synchronized void stop(ServerStoppedEvent event) {
-        if (templates != null) templates.shutdownNow();
+        if (templates != null) templates.stop();
         templates = null;
-        templateTick = Long.MIN_VALUE;
-        submissionNanos = 0;
         if (scheduler != null) scheduler.close();
         scheduler = null;
         synchronized (PLAN_LOGS) {

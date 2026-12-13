@@ -258,18 +258,26 @@ public final class CapturedRecipeDomain<K> implements AutoCloseable {
         if (closed) throw new IllegalStateException("Closed candidate domain");
         if (ordinal.signum() < 0 || ordinal.compareTo(size) >= 0) throw new IndexOutOfBoundsException(ordinal.toString());
         budget.compilationCheck();
-        long scratch = compositionScratch + 6L * integerBytes(size.bitLength() + 64L) + 64L * choices.length;
+        long scratch = resolveScratch();
         reserve(scratch);
         try {
             return resolveReserved(ordinal);
         } finally { release(scratch); }
     }
 
-    private CapturedRecipe.Resolved<K> resolveReserved(BigInteger ordinal) {
+    long resolveScratch() {
+        return compositionScratch + 6L * integerBytes(size.bitLength() + 64L) + 64L * choices.length;
+    }
+
+    long resolvedBytes() {
         long maxSlots = 0;
         for (var input : recipe.inputs()) maxSlots += mixed(input) ? Math.min(input.multiplier(), input.candidates().size()) : 1;
         // Includes resolved slots/returns, GraphRecipe's aggregate maps, and index references.
-        long bytes = 512L + 256L * (maxSlots + recipe.outputs().size()) + 16L * choices.length;
+        return 512L + 256L * (maxSlots + recipe.outputs().size()) + 16L * choices.length;
+    }
+
+    private CapturedRecipe.Resolved<K> resolveReserved(BigInteger ordinal) {
+        long bytes = resolvedBytes();
         reserve(bytes);
         try {
             BigInteger[] selected = new BigInteger[choices.length];

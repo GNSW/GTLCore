@@ -9,7 +9,7 @@ import java.util.*;
 /** Search in one proposed Boolean face. Neither its fixed exterior nor its
  * distance row is an original-model fact; local failures and clauses stay here. */
 final class CountPackingNeighborhood implements AutoCloseable {
-    enum Mode { PROPAGATION, LEARNING, EXCHANGE, EXCHANGE_FOUR, EXCHANGE_ASYMMETRIC, EXCHANGE_ROUNDING, EXCHANGE_ROUNDING_TAIL, EXCHANGE_ROUNDING_WIDE, RELAXATION }
+    enum Mode { PROPAGATION, LEARNING, EXCHANGE, EXCHANGE_FOUR, EXCHANGE_ASYMMETRIC, EXCHANGE_ROUNDING, EXCHANGE_ROUNDING_TAIL, EXCHANGE_ROUNDING_WIDE, EXCHANGE_ROUNDING_TRANSFER, RELAXATION }
 
     private final PlanningBudget budget;
     private final long[][] sourceRows;
@@ -36,8 +36,9 @@ final class CountPackingNeighborhood implements AutoCloseable {
             complete = relaxation == null;
             return;
         }
-        if (mode == Mode.EXCHANGE_ROUNDING_WIDE) {
-            exchange = new CountPackingExchange(coefficients, bounds, seed, budget, 2, flexible, 2);
+        if (mode == Mode.EXCHANGE_ROUNDING_WIDE || mode == Mode.EXCHANGE_ROUNDING_TRANSFER) {
+            exchange = new CountPackingExchange(coefficients, bounds, seed, budget, 2, flexible, 2,
+                    mode == Mode.EXCHANGE_ROUNDING_TRANSFER);
             return;
         }
         if (mode == Mode.EXCHANGE_ROUNDING || mode == Mode.EXCHANGE_ROUNDING_TAIL) {

@@ -7,27 +7,67 @@ import java.math.BigInteger;
 import java.util.*;
 
 /**
- * Sum-product messages order a private finite equality search. Floating values
- * are hints only: exact supports prune domains and original integer rows accept
+ * Sum-product messages order a private finite integer search. Floating values
+ * are hints only: exact paths prune domains and original integer rows accept
  * witnesses. Failure, numerical degeneracy and local limits export no proof.
  */
 final class CountMessageSearch implements CountContinuation {
     static final long LIMIT = 40_000_000;
-    private static final int MAX_WIDTH = 15, MAX_TERMS = 12, MAX_RANGE = 2048;
+    static final int MAX_WIDTH = 15;
+    private static final int MAX_TERMS = 12, MAX_RANGE = 2048;
     private static final int PROPAGATE = 0, COLLECT = 1, FACTOR = 2, BELIEF = 3,
-            SELECT = 4, VERIFY = 5;
+            SELECT = 4, VERIFY = 5, ROUND = 6;
+    private static final int ROOT_SWEEPS = 8;
 
-    private static final class Factor {
-        final int row, rhs, range;
+    static final class Factor {
+        final int minimum, rhs, range, warmup;
+        final CountMessagePaths paths;
         final int[] ids, coefficient;
-        final double[][] messages;
-        Factor(int row, int rhs, int range, int[] ids, int[] coefficient, int[] widths) {
-            this.row = row; this.rhs = rhs; this.range = range;
-            this.ids = ids; this.coefficient = coefficient;
+        final double[][] messages, logMessages;
+        Factor(int minimum, int rhs, int span, int[] variables, int[] weights, int[] widths, PlanningBudget budget) {
+            this.minimum = minimum;
+            this.rhs = rhs;
+            range = span;
+            warmup = minimum == rhs ? 0 : (minimum == 0 || rhs == range ? 2 : 1) * ROOT_SWEEPS;
+            ids = new int[variables.length];
+            coefficient = new int[variables.length];
+            orderTerms(variables, weights, budget);
+            paths = new CountMessagePaths(ids, coefficient, widths, minimum, rhs);
             messages = new double[ids.length][];
+            logMessages = new double[ids.length][];
             for (int k = 0; k < ids.length; k++) {
                 messages[k] = new double[widths[ids[k]] + 1];
+                logMessages[k] = new double[messages[k].length];
                 Arrays.fill(messages[k], 1.0 / messages[k].length);
+            }
+        }
+
+        // Equal-magnitude terms advance by a common stride. Until a different
+        // weight is mixed in, an end with total width W has at most W+1 sums.
+        // Put the largest groups on the shorter end of the two-sided pass.
+        private void orderTerms(int[] variables, int[] weights, PlanningBudget budget) {
+            int n = ids.length;
+            budget.charge(3L * n * n);
+            int[] frequency = new int[n];
+            for (int i = 0; i < n; i++)
+                for (int weight : weights) if (Math.abs(weight) == Math.abs(weights[i])) frequency[i]++;
+            int left = 0, right = n;
+            while (left < right) {
+                int best = 0, key = Integer.MAX_VALUE;
+                for (int i = 0; i < n; i++) {
+                    int magnitude = Math.abs(weights[i]);
+                    if (frequency[i] > best || frequency[i] == best && magnitude < key) {
+                        best = frequency[i];
+                        key = magnitude;
+                    }
+                }
+                boolean forward = left <= n - right;
+                for (int i = 0; i < n; i++) if (Math.abs(weights[i]) == key) {
+                    int at = forward ? left++ : --right;
+                    ids[at] = variables[i];
+                    coefficient[at] = weights[i];
+                    frequency[i] = 0;
+                }
             }
         }
     }
@@ -37,13 +77,16 @@ final class CountMessageSearch implements CountContinuation {
     private final List<ExactLinearProgram.Constraint> original;
     private final BigInteger[] lower, upper;
     private final PlanningBudget budget;
-    private CountEqualitySupport support;
+    private final long[] scratch = new long[(MAX_RANGE >>> 6) + 1];
     private Factor[] factors;
+    private CountMessageRounding rounding;
+    private final double[] previous = new double[MAX_WIDTH + 1];
+    private double movement, correction, feedback;
+    private int feedbackAt, attempts;
     private int[] widths, masks, values;
-    private BigInteger[] low, high, proposal, counts;
+    private BigInteger[] proposal, counts;
     private double[][] belief, logs, incoming, prefix;
     private double[] adjoint, nextAdjoint, message;
-    private int[] spans;
     private List<Frame> stack;
     private long memory, work, allowance, sweeps, branches, failures;
     private int phase, cursor, collectPart, factorPart, term, value, sweepsLeft;
@@ -55,6 +98,32 @@ final class CountMessageSearch implements CountContinuation {
         original = rows; lower = low.clone(); upper = high.clone(); this.budget = budget;
     }
 
+    // Prefer sum propagation after the first support scout if a majority
+    // of rows has more value combinations than a full portfolio slice.
+    // Creation still checks the equality core and every numerical bound.
+    static boolean wideEqualities(CountModelViews.View view, PlanningBudget budget) {
+        int needed = view.rows().size() / 2 + 1, left = view.rows().size();
+        for (var row : view.rows()) {
+            budget.check();
+            if (left-- < needed || row.terms().isEmpty() || row.terms().size() > MAX_TERMS) return false;
+            if (row.terms().size() == 1) {
+                if (!budget.nextEnabled()) return false;
+                continue;
+            }
+            long combinations = 1;
+            for (int i : row.terms().keySet()) {
+                budget.check();
+                if (view.upper()[i] == null || view.lower()[i] == null) return false;
+                BigInteger width = view.upper()[i].subtract(view.lower()[i]);
+                if (width.signum() < 0 || width.compareTo(BigInteger.valueOf(MAX_WIDTH)) > 0) return false;
+                combinations *= 1 + width.intValue();
+                if (combinations > CountPortfolioPolicy.MAX_QUANTUM) break;
+            }
+            if (combinations > CountPortfolioPolicy.MAX_QUANTUM && --needed == 0) return true;
+        }
+        return false;
+    }
+
     /** Admission never depends on case identity, solution values or row names. */
     static CountMessageSearch create(List<ExactLinearProgram.Constraint> rows, BigInteger[] lower,
                                      BigInteger[] upper, PlanningBudget budget, long quantum) {
@@ -63,9 +132,10 @@ final class CountMessageSearch implements CountContinuation {
         long terms = 0;
         for (var row : rows) { budget.check(); terms += row.terms().size(); }
         if (terms > 16384) return null;
-        // Includes pairing maps, support-independent factor arrays, 1024-bit
-        // bound/validation arithmetic, every possible DFS frame, and the peak
-        // reusable convolution/adjoint workspace. Support reserves separately.
+        // Includes pairing maps, 1024-bit validation arithmetic, every DFS
+        // frame and convolution scratch. Each term contributes at most 33
+        // words and each factor has one additional bitset layer. A one-sided
+        // row may own its whole factor, including both numerical message arrays.
         long bytes = 1_048_576L + 4096L * lower.length + 1024L * terms +
                 512L * rows.size() + 8L * lower.length * lower.length;
         if (!budget.tryReserve(bytes)) return null;
@@ -98,54 +168,116 @@ final class CountMessageSearch implements CountContinuation {
             belief[i] = new double[widths[i] + 1]; logs[i] = new double[widths[i] + 1];
             Arrays.fill(belief[i], 1.0 / belief[i].length);
         }
-        var known = new HashSet<>(original);
-        var used = new HashSet<ExactLinearProgram.Constraint>();
-        var fs = new ArrayList<Factor>();
-        for (int r = 0; r < original.size(); r++) {
-            budget.check();
-            var row = original.get(r);
-            if (used.contains(row)) continue;
-            if (row.terms().size() < 2 || row.terms().size() > MAX_TERMS || row.upper().bitLength() > 1024) return false;
-            var opposite = new LinkedHashMap<Integer, BigInteger>();
-            BigInteger divisor = BigInteger.ZERO;
-            for (var t : row.terms().entrySet()) {
-                budget.check();
-                if (t.getKey() < 0 || t.getKey() >= n || t.getValue().signum() == 0 || t.getValue().bitLength() > 1024) return false;
-                opposite.put(t.getKey(), t.getValue().negate()); divisor = divisor.gcd(t.getValue());
-            }
-            var reverse = new ExactLinearProgram.Constraint(opposite, row.upper().negate());
-            if (!known.contains(reverse) || row.upper().remainder(divisor).signum() != 0) return false;
-            used.add(row); used.add(reverse);
-            int[] ids = new int[row.terms().size()], coefficients = new int[ids.length];
-            BigInteger rhs = row.upper().divide(divisor);
-            int k = 0, range = 0;
-            for (var t : row.terms().entrySet()) {
-                budget.charge(4);
-                int i = t.getKey(); BigInteger a = t.getValue().divide(divisor);
-                if (a.abs().compareTo(BigInteger.valueOf(MAX_RANGE)) > 0) return false;
-                ids[k] = i; coefficients[k++] = a.intValue();
-                range += a.abs().intValue() * widths[i];
-                if (range > MAX_RANGE) return false;
-                rhs = rhs.subtract(a.multiply(a.signum() > 0 ? lower[i] : upper[i]));
-            }
-            // Outside the exact bounded sum is a refusal of this optional arm,
-            // never an exported infeasibility result.
-            if (rhs.signum() < 0 || rhs.compareTo(BigInteger.valueOf(range)) > 0) return false;
-            fs.add(new Factor(r, rhs.intValue(), range, ids, coefficients, widths));
-        }
-        if (fs.isEmpty()) return false;
-        factors = fs.toArray(Factor[]::new);
-        support = CountEqualitySupport.create(original, lower, upper, budget);
-        if (support == null) return false;
-        support.expandDomains(ignored -> {});
+        if (!compileFactors()) return false;
         incoming = new double[MAX_TERMS][MAX_WIDTH + 1];
         prefix = new double[MAX_TERMS + 1][MAX_RANGE + 1];
         adjoint = new double[MAX_RANGE + 1]; nextAdjoint = new double[MAX_RANGE + 1];
-        message = new double[MAX_WIDTH + 1]; spans = new int[MAX_TERMS + 1];
-        low = lower.clone(); high = upper.clone(); stack = new ArrayList<>(n);
-        sweepsLeft = 8;
+        message = new double[MAX_WIDTH + 1]; stack = new ArrayList<>(n);
+        if (budget.nextEnabled()) {
+            long bytes = 8192L + 64L * n + 16L * factors.length;
+            int coupled = 0, otherTerms = 0;
+            budget.charge(factors.length);
+            for (var factor : factors) {
+                bytes += 4L * factor.ids.length;
+                if (factor.ids.length > 1) coupled++;
+                otherTerms += factor.ids.length - 1;
+            }
+            if (budget.tryReserve(bytes)) {
+                memory += bytes;
+                feedback = coupled == 0 ? 0 : (double) coupled / otherTerms;
+                rounding = new CountMessageRounding(factors, n, MAX_TERMS, scratch.length, budget);
+            }
+        }
+        sweepsLeft = ROOT_SWEEPS;
         budget.note("count_equality_messages", "variables=" + n + "; factors=" + factors.length + "; proposal_only");
         return true;
+    }
+
+    // Tighten parallel integer half-spaces before pairing opposite directions.
+    // The first occurrence fixes row and term order. No slack coordinates are
+    // introduced, so domain masks and returned counts stay in the input box.
+    private boolean compileFactors() {
+        boolean intervals = budget.nextEnabled();
+        var known = intervals ? null : new HashSet<>(original);
+        var bounds = new LinkedHashMap<Map<Integer, BigInteger>, BigInteger>();
+        boolean weighted = false, equality = false;
+        for (var row : original) {
+            budget.check();
+            if (row.terms().size() < (intervals ? 1 : 2) || row.terms().size() > MAX_TERMS ||
+                    row.upper().bitLength() > 1024) return false;
+            BigInteger divisor = BigInteger.ZERO;
+            for (var t : row.terms().entrySet()) {
+                budget.check();
+                if (t.getKey() < 0 || t.getKey() >= lower.length || t.getValue().signum() == 0 || t.getValue().bitLength() > 1024) return false;
+                weighted |= t.getValue().abs().compareTo(BigInteger.ONE) > 0;
+                divisor = divisor.gcd(t.getValue());
+            }
+            budget.charge(row.terms().size());
+            if (!intervals && !known.contains(new ExactLinearProgram.Constraint(opposite(row.terms()), row.upper().negate())))
+                return false;
+            var terms = row.terms();
+            var limit = row.upper();
+            if (!divisor.equals(BigInteger.ONE)) {
+                var reduced = new LinkedHashMap<Integer, BigInteger>();
+                for (var t : terms.entrySet()) reduced.put(t.getKey(), t.getValue().divide(divisor));
+                terms = reduced;
+                // BigInteger.divide truncates towards zero, not downwards.
+                limit = limit.subtract(limit.mod(divisor)).divide(divisor);
+            }
+            bounds.merge(terms, limit, BigInteger::min);
+            // Decline a pure inequality view before allocating any bitsets.
+            if (!equality && terms.size() >= 2)
+                equality = limit.negate().equals(bounds.get(opposite(terms)));
+        }
+        if (!weighted || !equality) return false;
+        var fs = new ArrayList<Factor>();
+        for (var row : bounds.entrySet()) {
+            if (row.getValue() == null) continue;
+            var terms = row.getKey();
+            budget.charge(terms.size());
+            // Mark the reverse face consumed without changing iteration order.
+            BigInteger reverse = bounds.replace(opposite(terms), null);
+            var limit = row.getValue();
+            var minimum = reverse == null ? null : reverse.negate();
+            if (append(fs, terms, minimum, limit)) continue;
+            if (!intervals || !limit.equals(minimum)) return false;
+            var split = CountMessageSplit.find(terms, limit, lower, upper, MAX_RANGE, budget);
+            if (split == null || !appendEquality(fs, split.quotient()) || !appendEquality(fs, split.remainder()))
+                return false;
+        }
+        factors = fs.toArray(Factor[]::new);
+        return true;
+    }
+
+    private boolean appendEquality(List<Factor> fs, ExactLinearProgram.Constraint row) {
+        return append(fs, row.terms(), row.upper(), row.upper());
+    }
+
+    private boolean append(List<Factor> fs, Map<Integer, BigInteger> terms, BigInteger minimum, BigInteger limit) {
+        int[] ids = new int[terms.size()], coefficients = new int[ids.length];
+        BigInteger offset = BigInteger.ZERO;
+        int k = 0, range = 0;
+        for (var t : terms.entrySet()) {
+            budget.charge(4);
+            int i = t.getKey(); BigInteger a = t.getValue();
+            if (a.abs().compareTo(BigInteger.valueOf(MAX_RANGE)) > 0) return false;
+            ids[k] = i; coefficients[k++] = a.intValue();
+            range += a.abs().intValue() * widths[i];
+            if (range > MAX_RANGE) return false;
+            offset = offset.add(a.multiply(a.signum() > 0 ? lower[i] : upper[i]));
+        }
+        var hi = limit.subtract(offset).min(BigInteger.valueOf(range));
+        var lo = minimum == null ? BigInteger.ZERO : minimum.subtract(offset).max(BigInteger.ZERO);
+        if (lo.compareTo(hi) > 0) return false;
+        if (!limit.equals(minimum) && lo.signum() == 0 && hi.intValue() == range) return true;
+        fs.add(new Factor(lo.intValue(), hi.intValue(), range, ids, coefficients, widths, budget));
+        return true;
+    }
+
+    private static Map<Integer, BigInteger> opposite(Map<Integer, BigInteger> terms) {
+        var result = new HashMap<Integer, BigInteger>();
+        terms.forEach((i, a) -> result.put(i, a.negate()));
+        return result;
     }
 
     @Override public boolean step() {
@@ -162,6 +294,7 @@ final class CountMessageSearch implements CountContinuation {
                 case BELIEF -> belief();
                 case SELECT -> select();
                 case VERIFY -> verify();
+                case ROUND -> round();
                 default -> throw new IllegalStateException("Unknown equality message phase");
             }
             return complete;
@@ -174,16 +307,10 @@ final class CountMessageSearch implements CountContinuation {
             if (changed) { changed = false; return; }
             beginCollect(false); return;
         }
-        var result = support.propagate(factors[cursor++].row, low, high, masks);
-        if (result == null) return;
-        if (result.empty()) { reject(); return; }
-        for (int k = 0; k < result.variables().length; k++) {
-            budget.check(); int i = result.variables()[k], next = masks[i] & result.supports()[k];
-            if (next == 0) { reject(); return; }
-            if (next != masks[i]) {
-                changed = true; masks[i] = next; low[i] = result.lower()[k]; high[i] = result.upper()[k];
-            }
-        }
+        Factor f = factors[cursor++];
+        int result = f.paths.filter(masks, scratch, budget);
+        if (result < 0) reject();
+        else if (result > 0) changed = true;
     }
 
     private void beginCollect(boolean after) {
@@ -203,73 +330,79 @@ final class CountMessageSearch implements CountContinuation {
             Factor f = factors[cursor++];
             for (int k = 0; k < f.ids.length; k++) {
                 budget.charge(f.messages[k].length);
-                for (int v = 0; v < f.messages[k].length; v++) logs[f.ids[k]][v] += StrictMath.log(Math.max(1e-100, f.messages[k][v]));
+                for (int v = 0; v < f.messages[k].length; v++) {
+                    if (rounding == null)
+                        f.logMessages[k][v] = StrictMath.log(Math.max(1e-100, f.messages[k][v]));
+                    logs[f.ids[k]][v] += f.logMessages[k][v];
+                }
             }
         }
     }
 
-    /** One slice handles at most one 2049-cell convolution, not an entire sweep. */
+    /** A single convolution slice still visits at most 2049 live cells. */
     private void factor() {
         if (cursor == factors.length) { beginCollect(true); return; }
         Factor f = factors[cursor];
+        // First let the equality core settle. Then introduce bands and
+        // finally one-sided capacities. All rows already constrain exact
+        // supports, joint rounding and verification from the first step.
+        if (rounding != null && branches == 0 && sweeps < f.warmup) {
+            budget.check();
+            cursor++;
+            return;
+        }
         if (factorPart == 0) {
-            term = value = 0; spans[0] = 0; prefix[0][0] = 1; factorPart = 1;
+            // Root sweeps reuse the same exact supports. Branch-local
+            // domain changes release their affected edge lists in filter().
+            if (rounding != null && branches == 0 && sweeps == f.warmup) f.paths.cache(budget);
+            term = value = 0; prefix[0][0] = 1; factorPart = 1;
         }
         if (factorPart == 1) {
             if (term == f.ids.length) {
-                budget.charge(f.range + 1L); Arrays.fill(adjoint, 0, f.range + 1, 0);
-                adjoint[f.rhs] = 1; term--; value = 0; factorPart = 3; return;
+                budget.charge(f.rhs - f.minimum + 1L);
+                Arrays.fill(adjoint, f.minimum, f.rhs + 1, 1);
+                term--; value = 0; factorPart = 3; return;
             }
-            int i = f.ids[term], a = Math.abs(f.coefficient[term]); double maximum = -1e100;
+            int i = f.ids[term]; double maximum = -1e100;
             budget.charge(4L * (widths[i] + 1)); Arrays.fill(incoming[term], 0);
             for (int v = 0; v <= widths[i]; v++) if ((masks[i] & (1 << v)) != 0)
-                maximum = Math.max(maximum, logs[i][v] - StrictMath.log(Math.max(1e-100, f.messages[term][v])));
+                maximum = Math.max(maximum, (1 + correction) * logs[i][v] - f.logMessages[term][v]);
             for (int v = 0; v <= widths[i]; v++) if ((masks[i] & (1 << v)) != 0)
-                incoming[term][v] = StrictMath.exp(Math.max(-700, logs[i][v] - StrictMath.log(Math.max(1e-100, f.messages[term][v])) - maximum));
+                incoming[term][v] = StrictMath.exp(Math.max(-700, (1 + correction) * logs[i][v] -
+                        f.logMessages[term][v] - maximum));
             normalize(incoming[term], widths[i] + 1);
-            spans[term + 1] = spans[term] + a * widths[i];
-            budget.charge(spans[term + 1] + 1L); Arrays.fill(prefix[term + 1], 0, spans[term + 1] + 1, 0);
+            if (term + 1 < f.ids.length) f.paths.clear(term + 1, prefix[term + 1], budget);
             value = 0; factorPart = 2; return;
         }
         if (factorPart == 2) {
             int i = f.ids[term];
-            if (value > widths[i]) { term++; factorPart = 1; return; }
-            int v = value++; budget.check();
-            if ((masks[i] & (1 << v)) == 0) return;
-            int shift = Math.abs(f.coefficient[term]) * (f.coefficient[term] > 0 ? v : widths[i] - v);
-            // Nonnegative contribution coordinates can reach the target only
-            // when this prefix and its destination leave enough suffix range.
-            // The same window bounds the reverse derivative below. Discarded
-            // states contribute exactly zero to every factor message.
-            int first = Math.max(Math.max(0, f.rhs - (f.range - spans[term])),
-                    Math.max(0, f.rhs - (f.range - spans[term + 1])) - shift);
-            int last = Math.min(Math.min(spans[term], f.rhs), Math.min(spans[term + 1], f.rhs) - shift);
-            budget.charge(8L + Math.max(0, last - first + 1));
-            double probability = incoming[term][v];
-            for (int s = first; s <= last; s++) prefix[term + 1][s + shift] += prefix[term][s] * probability;
+            // The reverse pass consumes the last input distribution and the
+            // terminal interval directly. It never reads the final prefix.
+            if (term + 1 == f.ids.length || value > widths[i]) { term++; factorPart = 1; return; }
+            value = f.paths.advance(term, value, incoming[term], prefix[term], prefix[term + 1], null, null, budget);
             return;
         }
         if (factorPart == 3) {
-            budget.charge(spans[term] + 1L + MAX_WIDTH + 1);
-            Arrays.fill(nextAdjoint, 0, spans[term] + 1, 0); Arrays.fill(message, 0);
+            budget.charge(MAX_WIDTH + 1);
+            f.paths.clear(term, nextAdjoint, budget); Arrays.fill(message, 0);
             value = 0; factorPart = 4; return;
         }
         int i = f.ids[term];
         if (value <= widths[i]) {
-            int v = value++; budget.check(); if ((masks[i] & (1 << v)) == 0) return;
-            int shift = Math.abs(f.coefficient[term]) * (f.coefficient[term] > 0 ? v : widths[i] - v);
-            int first = Math.max(Math.max(0, f.rhs - (f.range - spans[term])),
-                    Math.max(0, f.rhs - (f.range - spans[term + 1])) - shift);
-            int last = Math.min(Math.min(spans[term], f.rhs), Math.min(spans[term + 1], f.rhs) - shift);
-            budget.charge(8L + 2L * Math.max(0, last - first + 1));
-            double probability = incoming[term][v], sum = 0;
-            for (int s = first; s <= last; s++) {
-                sum += prefix[term][s] * adjoint[s + shift]; nextAdjoint[s] += probability * adjoint[s + shift];
-            }
-            message[v] = sum; return;
+            value = f.paths.advance(term, value, incoming[term], prefix[term], nextAdjoint, adjoint, message, budget);
+            return;
         }
         normalize(message, widths[i] + 1); budget.charge(widths[i] + 1L);
-        for (int v = 0; v <= widths[i]; v++) f.messages[term][v] = .35 * f.messages[term][v] + .65 * message[v];
+        if (rounding != null) {
+            // Geometric damping in log coordinates. Per-edge normalizers
+            // cancel in both cavity and marginal normalization.
+            budget.charge(widths[i] + 1L);
+            double[] log = f.logMessages[term];
+            for (int v = 0; v <= widths[i]; v++)
+                log[v] = .35 * log[v] + .65 * StrictMath.log(Math.max(1e-100, message[v]));
+        } else {
+            for (int v = 0; v <= widths[i]; v++) f.messages[term][v] = .35 * f.messages[term][v] + .65 * message[v];
+        }
         double[] swap = adjoint; adjoint = nextAdjoint; nextAdjoint = swap;
         if (--term < 0) { cursor++; factorPart = 0; } else factorPart = 3;
     }
@@ -284,26 +417,91 @@ final class CountMessageSearch implements CountContinuation {
     private void belief() {
         if (cursor < lower.length) {
             int i = cursor++; budget.charge(3L * belief[i].length); double max = -Double.MAX_VALUE;
+            if (rounding != null && branches == 0) {
+                if (i == 0) movement = 0;
+                budget.charge(2L * belief[i].length);
+                System.arraycopy(belief[i], 0, previous, 0, belief[i].length);
+            }
             for (double log : logs[i]) max = Math.max(max, log);
             for (int v = 0; v < belief[i].length; v++) belief[i][v] = (masks[i] & (1 << v)) == 0 ? 0 : StrictMath.exp(Math.max(-700, logs[i][v] - max));
             normalize(belief[i], belief[i].length); values[i] = 0;
+            if (rounding != null && branches == 0)
+                for (int v = 0; v < belief[i].length; v++) movement += .5 * Math.abs(previous[v] - belief[i][v]);
             for (int v = 1; v < belief[i].length; v++) if (belief[i][v] > belief[i][values[i]]) values[i] = v;
             return;
         }
         // Rounded independent marginals need not agree. They are candidates
         // only; even their exact factor score does not bypass original rows.
         int bad = 0;
+        double alternatives = 0;
         for (Factor f : factors) {
             int sum = 0; budget.charge(f.ids.length);
-            for (int k = 0; k < f.ids.length; k++) { int i = f.ids[k]; sum += Math.abs(f.coefficient[k]) * (f.coefficient[k] > 0 ? values[i] : widths[i] - values[i]); }
-            if (sum != f.rhs) bad++;
+            for (int k = 0; k < f.ids.length; k++) sum += f.paths.shift(k, values[f.ids[k]]);
+            if (sum < f.minimum || sum > f.rhs) {
+                bad++;
+                if (rounding != null && branches == 0) {
+                    budget.charge(f.ids.length);
+                    for (int i : f.ids) alternatives += 1 - belief[i][values[i]];
+                }
+            }
         }
         sweeps++; bestUnsatisfied = Math.min(bestUnsatisfied, bad); sweepsLeft--;
-        if (bad == 0) {
-            budget.charge(lower.length); proposal = new BigInteger[lower.length];
-            for (int i = 0; i < lower.length; i++) proposal[i] = lower[i].add(BigInteger.valueOf(values[i]));
-            phase = VERIFY; verifyCursor = 0;
-        } else if (sweepsLeft > 0) beginCollect(false);
+        if (bad == 0) { propose(false); return; }
+        if (rounding != null && branches == 0) {
+            // Each violated row requires at least one changed value. If the
+            // expected number of changes cannot even meet that bound, the
+            // marginals are overconfident. Move on to ordinary branching.
+            if (sweeps >= ROOT_SWEEPS && alternatives >= bad) {
+                if (movement < 1 && feedbackAt == 0) {
+                    // Total variation across all coordinates is below one
+                    // variable. Share one extra marginal across the average
+                    // number of other terms, then reassess after a warmup.
+                    feedbackAt = (int) sweeps;
+                    correction = feedback;
+                }
+                if (movement >= 1 || sweeps - feedbackAt < ROOT_SWEEPS) sweepsLeft = 1;
+            }
+            if (sweeps % (ROOT_SWEEPS / 2) == 0 || sweepsLeft == 0) {
+                rounding.begin(masks);
+                attempts++;
+                phase = ROUND;
+                return;
+            }
+        }
+        afterSweep();
+    }
+
+    private void round() {
+        int status = rounding.step(belief, scratch);
+        if (status > 0) propose(true);
+        else if (status < 0) afterSweep();
+    }
+
+    private void propose(boolean rounded) {
+        budget.charge(lower.length);
+        proposal = new BigInteger[lower.length];
+        for (int i = 0; i < lower.length; i++)
+            proposal[i] = lower[i].add(BigInteger.valueOf(rounded ? rounding.value(i) : values[i]));
+        phase = VERIFY;
+        verifyCursor = 0;
+    }
+
+    private void afterSweep() {
+        if (sweepsLeft > 0) {
+            // Belief scoring reads the previous collection without changing
+            // its domains or messages. A new branch still collects afresh.
+            cursor = factorPart = 0;
+            phase = FACTOR;
+        }
+        else if (correction != 0) {
+            // Reinforcement is useful for rounding but would bias the DFS.
+            // Recollect the untouched uniform priors on the same exact root
+            // domains. An unreinforced sweep can feed branching directly.
+            rounding = null;
+            correction = 0;
+            sweepsLeft = ROOT_SWEEPS;
+            beginCollect(false);
+        }
         else phase = SELECT;
     }
 
@@ -332,11 +530,7 @@ final class CountMessageSearch implements CountContinuation {
             budget.check(); int last = stack.size() - 1; Frame f = stack.get(last);
             if (f.next == f.values.length) { stack.remove(last); continue; }
             stack.set(last, new Frame(f.masks, f.variable, f.values, f.next + 1));
-            budget.charge(3L * lower.length); masks = f.masks.clone(); masks[f.variable] = 1 << f.values[f.next];
-            for (int i = 0; i < masks.length; i++) {
-                low[i] = lower[i].add(BigInteger.valueOf(Integer.numberOfTrailingZeros(masks[i])));
-                high[i] = lower[i].add(BigInteger.valueOf(31 - Integer.numberOfLeadingZeros(masks[i])));
-            }
+            budget.charge(lower.length); masks = f.masks.clone(); masks[f.variable] = 1 << f.values[f.next];
             branches++; phase = PROPAGATE; cursor = 0; changed = false; sweepsLeft = 2; return;
         }
         close();
@@ -349,7 +543,10 @@ final class CountMessageSearch implements CountContinuation {
             return;
         }
         int r = verifyCursor++ - lower.length;
-        if (r == original.size()) { counts = proposal; proposal = null; close(); return; }
+        if (r == original.size()) {
+            bestUnsatisfied = 0;
+            counts = proposal; proposal = null; close(); return;
+        }
         var row = original.get(r); BigInteger sum = BigInteger.ZERO;
         for (var t : row.terms().entrySet()) { budget.charge(2); sum = sum.add(t.getValue().multiply(proposal[t.getKey()])); }
         budget.check();
@@ -370,11 +567,12 @@ final class CountMessageSearch implements CountContinuation {
     @Override public long progress() { return sweeps; }
     @Override public void close() {
         complete = true; paused = false;
-        if (support != null) { support.close(); support = null; }
         if (memory == 0) return;
         budget.note("count_equality_messages", "sweeps=" + sweeps + "; branches=" + branches + "; failures=" + failures +
-                "; best_unsatisfied=" + bestUnsatisfied + "; witness=" + (counts != null));
-        factors = null; widths = masks = values = spans = null; low = high = proposal = null;
+                "; best_unsatisfied=" + bestUnsatisfied + "; witness=" + (counts != null) +
+                "; rounding_attempts=" + attempts + "; feedback_sweep=" + feedbackAt);
+        if (factors != null) for (Factor f : factors) f.paths.release(budget);
+        factors = null; rounding = null; widths = masks = values = null; proposal = null;
         belief = logs = incoming = prefix = null; adjoint = nextAdjoint = message = null; stack = null;
         budget.release(memory); memory = 0;
     }

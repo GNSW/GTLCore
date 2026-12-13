@@ -466,7 +466,7 @@ final class CountPackingCore implements CountContinuation {
         // masks, suffix maxima and retained activity stack together. PB owns
         // its separate, optional reconstruction and conflict-learning storage.
         var mode = expandedScout ? switch (expandedStage) {
-            case 0 -> CountPackingNeighborhood.Mode.EXCHANGE_ROUNDING_WIDE;
+            case 0 -> CountPackingNeighborhood.Mode.EXCHANGE_ROUNDING_TRANSFER;
             case 1 -> CountPackingNeighborhood.Mode.EXCHANGE_ROUNDING;
             default -> CountPackingNeighborhood.Mode.EXCHANGE_ROUNDING_TAIL;
         } : lpScout ? CountPackingNeighborhood.Mode.RELAXATION :
@@ -515,7 +515,11 @@ final class CountPackingCore implements CountContinuation {
         for (int r = 0; r < m; r++) { full.add(matrix[r]); bounds.add(rhs[r]); }
         var demand = new long[n]; for (int i = 0; i < n; i++) demand[i] = -profit[i];
         full.add(demand); bounds.add(-target);
-        if (aggregate != null) { full.add(aggregate); bounds.add(aggregateBound); }
+        // Each expanded exchange already checks every capacity and the demand.
+        // Their nonnegative combination, rounded down on integer points, adds
+        // no restriction. Keep its certificate for propagation and learning,
+        // but avoid indexing that extra axis in the large rounding tables.
+        if (!expandedScout && aggregate != null) { full.add(aggregate); bounds.add(aggregateBound); }
         var coefficients = new long[full.size()][coreSize];
         var residual = new long[full.size()];
         boolean[] released = new boolean[n]; for (int id : free) released[id] = true;

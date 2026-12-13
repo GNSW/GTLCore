@@ -14,6 +14,7 @@ final class RingLinkPainter {
 
     @FunctionalInterface
     interface Stroke {
+
         void draw(double ax, double ay, double bx, double by, int color, double half);
     }
 

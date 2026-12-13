@@ -135,9 +135,13 @@ public abstract class CraftConfirmScreenMixin extends AEBaseScreen<CraftConfirmM
     @Unique
     private int gtlcore$titleWidth = Integer.MAX_VALUE;
 
-    @ModifyArg(method = "updateBeforeRender", at = @At(value = "INVOKE", ordinal = 0,
-               target = "Lappeng/client/gui/me/crafting/CraftConfirmScreen;setTextContent(Ljava/lang/String;Lnet/minecraft/network/chat/Component;)V"),
-               index = 1, require = 0, remap = false)
+    @ModifyArg(method = "updateBeforeRender",
+               at = @At(value = "INVOKE",
+                        ordinal = 0,
+                        target = "Lappeng/client/gui/me/crafting/CraftConfirmScreen;setTextContent(Ljava/lang/String;Lnet/minecraft/network/chat/Component;)V"),
+               index = 1,
+               require = 0,
+               remap = false)
     private Component gtlcore$measureTitle(Component title) {
         gtlcore$titleWidth = font.width(title);
         return title;

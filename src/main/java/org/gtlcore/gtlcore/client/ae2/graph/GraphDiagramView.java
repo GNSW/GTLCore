@@ -8,6 +8,7 @@ import java.util.*;
 
 /** Display geometry and indices. All selection and filtering still use the original plan. */
 final class GraphDiagramView {
+
     final PlanTopology<AEKey> topology;
     final PlanGraphLayout<AEKey> layout;
     final int[][] incident;

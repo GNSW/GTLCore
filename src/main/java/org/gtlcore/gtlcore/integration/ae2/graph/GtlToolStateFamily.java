@@ -1,12 +1,13 @@
 package org.gtlcore.gtlcore.integration.ae2.graph;
 
+import com.gregtechceu.gtceu.api.item.IGTTool;
+
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.nbt.Tag;
 import net.minecraft.world.item.Item;
 
 import appeng.api.stacks.AEItemKey;
 import appeng.api.stacks.AEKey;
-import com.gregtechceu.gtceu.api.item.IGTTool;
 import org.cgse.core.StateFamily;
 
 import java.util.Objects;

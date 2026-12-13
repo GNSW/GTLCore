@@ -564,10 +564,8 @@ public final class GtlPatternCatalog {
                         // Phase 4 is terminal; no mutable owner escapes alongside
                         // these read-only views. Subsequent requests own new maps.
                         result = new Snapshot(structure, PlanningInventory.exactSnapshot(stock), Collections.unmodifiableSet(emitted),
-                                revision, hit, Set.copyOf(impreciseStock), roots.next()
-                                        ? new ReadSet(dataRevision, discoveryInventory, Collections.unmodifiableSet(flexible),
-                                                source != null, source != null && ManualCraftingInventoryLock.hasReservations(storage.getInventory()))
-                                        : null);
+                                revision, hit, Set.copyOf(impreciseStock), roots.next() ? new ReadSet(dataRevision, discoveryInventory, Collections.unmodifiableSet(flexible),
+                                        source != null, source != null && ManualCraftingInventoryLock.hasReservations(storage.getInventory())) : null);
                         if (roots.next()) budget.note("snapshot_next", "cache_hit=" + hit + "; checked_keys=" + (source == null ? 0 : structure.resources().size()) +
                                 "; covered_variants=" + structure.fuzzyKeys().size() + "; provider_passes=" + providerPasses +
                                 "; inventory_passes=" + inventoryPasses + "; registry=" + revision);
@@ -658,7 +656,8 @@ public final class GtlPatternCatalog {
             checkedInventory = versions.gtlcore$inventorySnapshot();
             return checkedInventory.mayHaveChangesSince(previous, changed -> {
                 if (flexible.contains(changed.getPrimaryKey()) && !structure.fuzzyKeys().contains(changed) &&
-                        available.get(changed) > 0) checkCoverage(changed);
+                        available.get(changed) > 0)
+                    checkCoverage(changed);
                 return false;
             });
         }
@@ -1172,8 +1171,7 @@ public final class GtlPatternCatalog {
             if (!readSet.physical() || (!refreshStock && readSet.families().isEmpty())) return false;
             IStorageService storage = grid.getStorageService();
             if (!(storage instanceof InventorySnapshotVersion versions)) return true;
-            if (refreshStock && (readSet.reserved() || ManualCraftingInventoryLock.hasReservations(storage.getInventory())
-                    || !impreciseStock.isEmpty())) return true;
+            if (refreshStock && (readSet.reserved() || ManualCraftingInventoryLock.hasReservations(storage.getInventory()) || !impreciseStock.isEmpty())) return true;
             return versions.gtlcore$inventorySnapshot().mayHaveChangesSince(readSet.inventory(),
                     key -> (refreshStock && structure.resources().contains(key)) ||
                             (readSet.families().contains(key.getPrimaryKey()) && !structure.fuzzyKeys().contains(key)));
@@ -1196,14 +1194,16 @@ public final class GtlPatternCatalog {
                 if (!structure.resources().contains(key) || emitable.contains(key)) continue;
                 // Equal saturated long views can still hide a real quantity increase.
                 if (after > before || PlanningInventory.exactAmount(other.stock, key)
-                        .compareTo(PlanningInventory.exactAmount(stock, key)) > 0) return true;
+                        .compareTo(PlanningInventory.exactAmount(stock, key)) > 0)
+                    return true;
             }
             for (var input : plan.initialExact().entrySet()) {
                 AEKey key = input.getKey();
                 if (emitable.contains(key)) continue;
                 var need = input.getValue();
                 if (!PlanningInventory.exactAmount(stock, key).min(need)
-                        .equals(PlanningInventory.exactAmount(other.stock, key).min(need))) return true;
+                        .equals(PlanningInventory.exactAmount(other.stock, key).min(need)))
+                    return true;
             }
             return false;
         }

@@ -240,7 +240,7 @@ final class RefillPlanningSearch<K> implements AutoCloseable {
                                 // Disable recursive source/boundary portfolios.
                                 canonical = MissingMaterialExpansion.fromRequest(compiler, original.target(), original.amount(),
                                         stock, external, original.seeds(), excluded, original.preserveSeeds(), force, budget)
-                                        .refineSources(false).refineCycles(true);
+                                        .refineSources(false).refineCycles(true).deferDiagnostics();
                                 return false;
                             }
                         }

@@ -72,6 +72,8 @@ final class MissingMaterialExpansion<K> implements AutoCloseable {
     private Map<K, String> preferredSources = Map.of();
     private Set<K> usedSourcePreferences = Set.of();
     private RefillBoundaryDiagnostics<K> diagnostics;
+    private boolean deferDiagnostics;
+    private RefillProducerOrder<K> deferredOrder;
     private RefillPlanningSearch<K> boundarySearch;
     private boolean boundarySearchDone, boundarySearchEnabled = true;
     private boolean cycleSearchEnabled, cycleSearchTried;
@@ -126,6 +128,14 @@ final class MissingMaterialExpansion<K> implements AutoCloseable {
     MissingMaterialExpansion<K> refineCycles(boolean enabled) { cycleSearchEnabled = enabled; return this; }
     /** Bootstrap subrequests still owe their owner later search opportunities. */
     MissingMaterialExpansion<K> refineSources(boolean enabled) { sourceSearchEnabled = enabled; return this; }
+    /** Leave path extraction and the alternative archive to the final selection. */
+    MissingMaterialExpansion<K> deferDiagnostics() { deferDiagnostics = true; return this; }
+    RefillBoundaryDiagnostics.Pending<K> takeDiagnostics() {
+        if (deferredOrder == null) return null;
+        var pending = new RefillBoundaryDiagnostics.Pending<>(compiler, deferredOrder, budget);
+        deferredOrder = null;
+        return pending;
+    }
     /** A replacement word owes request seeds, not the old word's optional
      * parallelism reserve. Refinements of that old word still retain its seeds. */
     MissingMaterialExpansion<K> requestedSeeds(Map<K, Long> seeds) { requestedSeeds = seeds; return this; }
@@ -755,12 +765,13 @@ final class MissingMaterialExpansion<K> implements AutoCloseable {
                     .requestedSeeds(requestedSeeds);
             return false;
         }
-        if (diagnosticOrder != null) {
-            diagnostics = new RefillBoundaryDiagnostics<>(result, compiler, diagnosticOrder, budget);
-            return false;
+        if (diagnosticOrder == null) diagnosticOrder = order;
+        if (diagnosticOrder == null) { result = terminalResult(result); return true; }
+        diagnostics = new RefillBoundaryDiagnostics<>(result, compiler, diagnosticOrder, budget);
+        if (deferDiagnostics) {
+            deferredOrder = diagnosticOrder;
+            diagnostics.classifyOnly();
         }
-        if (order == null) { result = terminalResult(result); return true; }
-        diagnostics = new RefillBoundaryDiagnostics<>(result, compiler, order, budget);
         return false;
     }
     private long pruningAllowance() {

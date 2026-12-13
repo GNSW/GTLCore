@@ -6,7 +6,7 @@ package org.cgse.core;
 import java.util.*;
 import java.util.function.IntPredicate;
 
-/** Immutable display geometry. Lay out the condensation DAG, then expand each SCC into a ring. */
+/** Immutable display geometry. Lay out the condensation DAG, then each component's loops and branches. */
 public final class PlanGraphLayout<K> {
 
     public record Point(double x, double y) {}
@@ -55,13 +55,16 @@ public final class PlanGraphLayout<K> {
                 if (--indegree[to] == 0) ready.addLast(to);
             }
         }
+        PlanBranchLayout[] branches = PlanBranchLayout.prepare(topology);
         double[] widths = new double[maxRank + 1], heights = new double[maxRank + 1];
         double[] radii = new double[count];
         for (var group : topology.groups()) {
             double radius = group.cyclic() ? Math.max(46, group.nodes().size() * 34.0 / (2 * Math.PI)) : 0;
             radii[group.id()] = radius;
-            widths[rank[group.id()]] = Math.max(widths[rank[group.id()]], radius * 2 + 56);
-            heights[rank[group.id()]] += radius * 2 + 64;
+            var branch = branches[group.id()];
+            int column = rank[group.id()];
+            widths[column] = Math.max(widths[column], branch == null ? radius * 2 + 56 : branch.width() + 12);
+            heights[column] += branch == null ? radius * 2 + 64 : branch.height() + 20;
         }
         double maxHeight = Arrays.stream(heights).max().orElse(0);
         double[] columnX = new double[widths.length], cursorY = new double[widths.length];
@@ -74,6 +77,13 @@ public final class PlanGraphLayout<K> {
         for (var group : topology.groups()) {
             int column = rank[group.id()];
             double radius = radii[group.id()], cx = columnX[column] + widths[column] / 2;
+            var branch = branches[group.id()];
+            if (branch != null) {
+                double cy = cursorY[column] + branch.height() / 2 + 10;
+                loops.add(new Ring(group.id(), branch.place(group.nodes(), positions, cx, cy)));
+                cursorY[column] += branch.height() + 20;
+                continue;
+            }
             double cy = cursorY[column] + radius + 32;
             cursorY[column] += radius * 2 + 64;
             // Resource and recipe vertices remain distinct even for self-replication.
@@ -89,7 +99,10 @@ public final class PlanGraphLayout<K> {
             Point from = points.get(edge.from()), to = points.get(edge.to());
             boolean cycle = topology.groupOf(edge.from()) == topology.groupOf(edge.to());
             List<Point> path = new ArrayList<>();
-            if (cycle) {
+            var branch = branches[topology.groupOf(edge.from())];
+            if (cycle && branch != null) {
+                branch.route(path, from, to);
+            } else if (cycle) {
                 double dx = to.x - from.x, dy = to.y - from.y, length = Math.hypot(dx, dy);
                 // Directed quadratic arcs separate A->recipe and recipe->A instead of
                 // drawing two arrows on the same segment. The direction determines the side.
@@ -122,7 +135,7 @@ public final class PlanGraphLayout<K> {
         nodeIndex = new Index(points.stream().map(p -> new Box(p.x - 24, p.y - 16, 48, 40)).toList());
         linkIndex = new Index(links.stream().map(Link::bounds).toList());
         ringIndex = new Index(rings.stream().map(Ring::bounds).toList());
-        bounds = nodeIndex.bounds();
+        bounds = rings.isEmpty() ? nodeIndex.bounds() : nodeIndex.bounds().union(ringIndex.bounds());
     }
 
     private static double distance(Point a, Point b) {

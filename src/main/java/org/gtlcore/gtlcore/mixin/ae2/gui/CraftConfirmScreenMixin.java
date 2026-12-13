@@ -11,6 +11,7 @@ import org.gtlcore.gtlcore.integration.jei.JeiMissingIngredientBookmarks;
 import com.lowdragmc.lowdraglib.LDLib;
 
 import net.minecraft.client.Minecraft;
+import net.minecraft.client.gui.Font;
 import net.minecraft.client.gui.GuiGraphics;
 import net.minecraft.client.gui.components.Button;
 import net.minecraft.network.chat.Component;
@@ -126,6 +127,8 @@ public abstract class CraftConfirmScreenMixin extends AEBaseScreen<CraftConfirmM
     }
 
     @Unique
+    private static final float GTLCORE_PROGRESS_SCALE = 0.75f;
+    @Unique
     private String gtlcore$lastStatus = "";
     @Unique
     private Component gtlcore$statusText;
@@ -155,17 +158,15 @@ public abstract class CraftConfirmScreenMixin extends AEBaseScreen<CraftConfirmM
         int room = right - 14 - gtlcore$titleWidth;
         String label = "CGSE " + version;
         if (room > 0) {
-            // Keep both counters together. Only compress the right-hand part of the title.
-            String text = gtlcore$compactProgress(label, version, room + room / 3);
+            // Fit fields to the available space without changing the font scale or baseline between samples.
+            String text = gtlcore$compactProgress(font, gtlcore$statusText, label, version, (int) (room / GTLCORE_PROGRESS_SCALE));
             int pixels = font.width(text);
-            if (pixels > room) {
+            if (pixels > 0) {
                 graphics.pose().pushPose();
                 graphics.pose().translate(right, 8, 0);
-                graphics.pose().scale(0.75f, 0.75f, 1);
+                graphics.pose().scale(GTLCORE_PROGRESS_SCALE, GTLCORE_PROGRESS_SCALE, 1);
                 graphics.drawString(font, text, -pixels, 0, 0x404040, false);
                 graphics.pose().popPose();
-            } else if (pixels > 0) {
-                graphics.drawString(font, text, right - pixels, 7, 0x404040, false);
             }
         }
         if (mouseY >= offsetY + 4 && mouseY < offsetY + 18 && mouseX >= offsetX + 6 && mouseX < offsetX + imageWidth - 6) {
@@ -176,18 +177,19 @@ public abstract class CraftConfirmScreenMixin extends AEBaseScreen<CraftConfirmM
     }
 
     @Unique
-    private String gtlcore$compactProgress(String label, String version, int room) {
-        if (gtlcore$statusText != null && gtlcore$statusText.getContents() instanceof TranslatableContents rates &&
+    private static String gtlcore$compactProgress(Font font, Component status, String label, String version, int room) {
+        if (status != null && status.getContents() instanceof TranslatableContents rates &&
                 "gtlcore.ae.graph.planning_rate".equals(rates.getKey()) && rates.getArgs().length == 7) {
             Object[] args = rates.getArgs();
-            String elapsed = " " + gtlcore$argument(args[2]) + "s";
+            String elapsed = gtlcore$argument(args[2]) + "s";
             String counters = Component.translatable("gtlcore.ae.graph.planning_rates_short", args[3], args[4]).getString();
-            String values = elapsed + " " + counters;
-            String full = label + values + " " + gtlcore$argument(args[5]) + "MiB";
+            String ratesWithTime = elapsed + " " + counters;
+            String metrics = ratesWithTime + " " + gtlcore$argument(args[5]) + "MiB";
+            String full = label + " " + metrics;
             if (font.width(full) <= room) return full;
-            if (font.width(label + values) <= room) return label + values;
-            if (font.width(version + values) <= room) return version + values;
-            if (font.width(counters) <= room) return counters;
+            if (font.width(metrics) <= room) return metrics;
+            if (font.width(ratesWithTime) <= room) return ratesWithTime;
+            return font.width(counters) <= room ? counters : "";
         }
         if (font.width(label) <= room) return label;
         return font.width(version) <= room ? version : "";

@@ -73,7 +73,12 @@ final class CapturedStartupVerification<K> implements AutoCloseable {
         this.entries = entries; this.producers = producers; this.plan = plan;
         this.stock = stock; this.external = external; this.budget = budget;
         this.stateFamilies = stateFamilies;
-        started = budget.nodes(); allowance = Math.min(131072, budget.remainingWork() / 2);
+        started = budget.nodes();
+        // A single verified tool chain can expose hundreds of exact wear
+        // states across many substitutes. Let NEXT finish checking those
+        // states on the order's account, keeping half for further search.
+        long remaining = budget.remainingWork() / 2;
+        allowance = budget.nextEnabled() && stateFamilies ? remaining : Math.min(131072, remaining);
         computation = new SummaryComputation<>(plan.steps(), plan.recipes(), budget);
         if (stateFamilies) { stockKeys = stock.keySet().iterator(); wordRecipes = plan.recipes().values().iterator(); phase = -2; }
         if (!plan.preserveSeeds()) { accepted = done = true; reason = "ordinary_order"; }
@@ -315,7 +320,14 @@ final class CapturedStartupVerification<K> implements AutoCloseable {
             int index = sources.get(source++);
             if (!selected.add(index)) return;
             if (!reserve(96)) return;
-            if (selected.size() > MAX_SOURCES) { decline("source_limit"); return; }
+            // The actual variants, ports, retained bytes and work remain
+            // bounded. A long chain of single-variant providers can fit all
+            // four limits despite exceeding the older source count cutoff.
+            // This applies to the projected catalog as well as the restored
+            // word. The projection has no state families of its own.
+            if (selected.size() > (budget.nextEnabled() ? MAX_VARIANTS : MAX_SOURCES)) {
+                decline("source_limit"); return;
+            }
             entry = entries.get(index);
             var captured = entry.recipe();
             if (stateChoices.containsKey(index)) {

@@ -37,7 +37,7 @@ final class RefillSourceSearch<K> implements AutoCloseable {
     private GraphRecipe<K> recipe;
     private K key;
     private boolean outputs, multihop;
-    private boolean scanComplete, boundChoicesSeen, declined;
+    private boolean scanComplete, boundChoicesSeen, declined, singleSourceReplacement;
     private int boundSources;
     private int jointSources, pairFirst, pairSecond = 1;
     private boolean jointChoicesSeen, reversePair;
@@ -301,6 +301,11 @@ final class RefillSourceSearch<K> implements AutoCloseable {
             result = candidate; accepted++;
             // The retained word still owns its builders after the child closes.
             memory += expansion.takeResultCharge();
+            if (!joint && !reallocate && scanComplete && !boundChoicesSeen) {
+                // An interruption while checking must leave eligibility open.
+                singleSourceReplacement = false;
+                if (ordinaryWord) singleSourceReplacement = hasDistinctOutputs();
+            }
         }
         if (tryCompleteTarget) {
             // The ordinary stock mixture remains the incumbent. Only an
@@ -371,10 +376,29 @@ final class RefillSourceSearch<K> implements AutoCloseable {
         return true;
     }
     GraphPlan<K> result() { return result; }
-    /** Discovery describes the old word. An accepted replacement may bind a
-     * second producer, so its existing reallocation pass must recheck that
-     * derived eligibility. A truncated scan also remains inconclusive. */
-    boolean mayReallocate() { return !declined && (!scanComplete || boundChoicesSeen || accepted > 0); }
+    /** A replacement retains the old recipe bindings, including unused ones.
+     * Check short, flat words directly. Larger words, coproducts and any
+     * ambiguous overlap still get the ordinary reallocation pass. */
+    private boolean hasDistinctOutputs() {
+        if (!(result.steps() instanceof PlanStep.Sequence word) || word.children().size() > MAX_CHOICES + 1)
+            return false;
+        // Discovery is finished. Its scratch keys no longer carry evidence.
+        seen.clear();
+        for (var step : word.children()) {
+            budget.check();
+            if (step instanceof PlanStep.Sequence empty && empty.children().isEmpty()) continue;
+            if (!(step instanceof PlanStep.Batch batch)) return false;
+            var source = result.recipes().get(batch.recipe());
+            if (source == null || source.inputs().size() != 1 || source.outputs().size() != 1 ||
+                    !source.configurationInputs().isEmpty() || !seen.add(source.outputs().keySet().iterator().next()))
+                return false;
+        }
+        return true;
+    }
+
+    boolean mayReallocate() {
+        return !declined && (!scanComplete || boundChoicesSeen || accepted > 0 && !singleSourceReplacement);
+    }
     boolean mayJoint() { return !declined && jointChoicesSeen; }
     RefillProducerOrder<K> completedOrder() { return ranked ? order : null; }
     private void reserve(long bytes) { budget.reserve(bytes); memory += bytes; }

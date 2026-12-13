@@ -26,6 +26,35 @@ final class CountDiophantine implements CountContinuation {
     private CountEquationSlices slices;
     private List<Integer> freeVariables;
 
+    /** After substitution, a single wide balance can be cheaper to solve by residue than by enumeration.
+     * Try one small quantum. Even an exhausted three-variable slice leaves the normal portfolio intact. */
+    static CountDiophantine wideBalanceScout(CountReduction reduction, PlanningBudget budget) {
+        int n = reduction.variables();
+        if (!budget.nextEnabled() || n < 2 || n > 3 || reduction.rows().size() > 2 * n + 2 ||
+                budget.remainingWork() < CountPortfolioPolicy.MAX_QUANTUM) return null;
+        var low = reduction.lower();
+        var high = reduction.upper();
+        for (int i = 0; i < n; i++) {
+            budget.check();
+            if (high[i] == null || high[i].subtract(low[i]).compareTo(BigInteger.valueOf(CountGroupedPartition.MAX_CAPACITY)) <= 0)
+                return null;
+        }
+        ExactLinearProgram.Constraint first = null, second = null;
+        for (var row : reduction.rows()) {
+            budget.check();
+            if (row.terms().size() <= 1) continue;
+            if (row.terms().size() != n || second != null) return null;
+            if (first == null) first = row;
+            else second = row;
+        }
+        if (second == null || !first.upper().equals(second.upper().negate())) return null;
+        for (var term : second.terms().entrySet()) {
+            budget.check();
+            if (!term.getValue().negate().equals(first.terms().get(term.getKey()))) return null;
+        }
+        return new CountDiophantine(reduction.rows(), low, high, budget, CountPortfolioPolicy.MIN_QUANTUM);
+    }
+
     CountDiophantine(List<ExactLinearProgram.Constraint> rows, BigInteger[] lower,
                      BigInteger[] upper, PlanningBudget budget) {
         this(rows, lower, upper, budget, 131_072);

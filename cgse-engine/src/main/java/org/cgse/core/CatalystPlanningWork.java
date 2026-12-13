@@ -18,6 +18,8 @@ public final class CatalystPlanningWork<K> implements PlanningScheduler.Work<Gra
     private GraphPlan<K> best, result, preview, pending;
     private RefillPreviewSelection<K> previewSelection;
     private RefillPublication<K> publication;
+    private RefillBoundaryDiagnostics.Pending<K> previewView;
+    private RefillBoundaryDiagnostics<K> display;
     private int extra, low, high, attempts = 1;
     private boolean first = true, baseline, minimum, inventoryProof;
 
@@ -26,15 +28,22 @@ public final class CatalystPlanningWork<K> implements PlanningScheduler.Work<Gra
         this.budget = budget;
         this.factory = factory;
         extra = policy.maxExtraCopies();
-        current = factory.apply(policy);
+        current = trial(policy);
+    }
+
+    private GraphPlanningWork<K> trial(CatalystPolicy selected) {
+        var work = factory.apply(selected);
+        return policy.parallelism() == 1 ? work : work.deferRefillView();
     }
 
     @Override
     public boolean advance(PlanningScheduler.Slice slice) {
+        if (display != null) return stepDisplay();
         return result != null || (pending != null || current.advance(slice)) && consume();
     }
 
     public boolean step() {
+        if (display != null) return stepDisplay();
         return result != null || (pending != null || current.step()) && consume();
     }
 
@@ -65,6 +74,12 @@ public final class CatalystPlanningWork<K> implements PlanningScheduler.Work<Gra
         }
         GraphPlan<K> candidate = pending;
         pending = null;
+        // Publication may copy a bill to attach alternatives. Its immutable
+        // execution word still identifies the trial whose sources it uses.
+        if (preview != null && preview.steps() == candidate.steps()) {
+            if (previewView != null) previewView.close();
+            previewView = current.takeRefillView();
+        }
         if (switch (candidate.result()) {
             case TIMEOUT, SEARCH_LIMIT, MEMORY_LIMIT, GRAPH_LIMIT, QUEUE_LIMIT -> true;
             default -> false;
@@ -118,21 +133,39 @@ public final class CatalystPlanningWork<K> implements PlanningScheduler.Work<Gra
         current.close();
         extra = limit;
         attempts++;
-        current = factory.apply(new CatalystPolicy(policy.parallelism(), limit));
+        current = trial(new CatalystPolicy(policy.parallelism(), limit));
     }
 
     private void minimum() {
         current.close();
         minimum = true;
         attempts++;
-        current = factory.apply(CatalystPolicy.MINIMAL);
+        current = trial(CatalystPolicy.MINIMAL);
     }
 
     private boolean finish(GraphPlan<K> plan) {
+        publish(plan);
+        if (previewView == null || !completedPreview(plan)) return true;
+        display = previewView.select(result);
+        return false;
+    }
+
+    private boolean stepDisplay() {
+        if (!display.step()) return false;
+        result = display.result();
+        closeDisplay();
+        return true;
+    }
+
+    private void closeDisplay() {
+        if (display != null) { display.close(); display = null; }
+        if (previewView != null) { previewView.close(); previewView = null; }
+    }
+
+    private void publish(GraphPlan<K> plan) {
         result = attempts == 1 ? plan : new GraphPlan<>(plan.target(), plan.amount(), plan.preserveSeeds(), plan.steps(),
                 plan.recipes(), plan.initialExact(), plan.seeds(), plan.missingExact(), plan.result(), budget.nodes(), System.nanoTime() - started)
                 .withSeedOptimality(plan.seedOptimality()).withAlternatives(plan.alternatives()).withMissingSourcesFrom(plan);
-        return true;
     }
 
     private GraphPlan<K> unproven(GraphPlan<K> plan) {
@@ -142,15 +175,16 @@ public final class CatalystPlanningWork<K> implements PlanningScheduler.Work<Gra
 
     @Override
     public GraphPlan<K> limited(PlanningBudget.Exhausted limit) {
+        closeDisplay();
         if (result != null) return result;
-        if (best != null) { finish(unproven(best)); return result; }
+        if (best != null) { publish(unproven(best)); return result; }
         // A later optional acceleration trial must not erase an earlier
         // verified refill when it runs out of work, time or memory. Harvest a
         // completed feasible result first; interrupted comparisons keep the
         // already published preview unchanged.
         var candidate = pending == null ? current.limited(limit) : pending;
         inventoryProof |= current.originalProofComplete();
-        finish(withPreview(candidate));
+        publish(withPreview(candidate));
         return result;
     }
 
@@ -161,6 +195,7 @@ public final class CatalystPlanningWork<K> implements PlanningScheduler.Work<Gra
 
     @Override
     public void close() {
+        closeDisplay();
         current.close();
         pending = null;
         previewSelection = null;
@@ -171,7 +206,7 @@ public final class CatalystPlanningWork<K> implements PlanningScheduler.Work<Gra
 
     @Override
     public GraphPlan<K> result() {
-        if (result == null) throw new IllegalStateException("Catalyst search is incomplete");
+        if (result == null || display != null) throw new IllegalStateException("Catalyst search is incomplete");
         return result;
     }
 }

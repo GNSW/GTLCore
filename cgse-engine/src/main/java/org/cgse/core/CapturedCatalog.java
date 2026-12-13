@@ -50,6 +50,7 @@ public final class CapturedCatalog<K> {
     private final List<Entry<K>> entries;
     private final boolean captureComplete;
     private final boolean stateFamilies;
+    private final boolean fixedToolChoices;
     private static final long MAX_PRODUCER_CACHE_BYTES = 8L << 20;
     /** Storage is transferred only after its final insertion; published lists are read-only. */
     private record Producers<K>(Map<K, List<Integer>> storage, Map<K, List<Integer>> view,
@@ -121,15 +122,18 @@ public final class CapturedCatalog<K> {
     public CapturedCatalog(List<Entry<K>> entries, boolean complete) {
         this.entries = List.copyOf(entries);
         Set<String> ids = new HashSet<>();
-        boolean families = false;
+        boolean families = false, fixedTools = false;
         for (var entry : entries) {
             if (!ids.add(entry.id())) throw new IllegalArgumentException("Duplicate captured recipe id: " + entry.id());
             complete &= !entry.recipe().captureBounded();
-            for (var input : entry.recipe().inputs()) for (var candidate : input.candidates())
+            for (var input : entry.recipe().inputs()) for (var candidate : input.candidates()) {
                 families |= candidate.family() != null;
+                fixedTools |= CapturedFixedTools.possible(input, candidate);
+            }
         }
         captureComplete = complete;
         stateFamilies = families;
+        fixedToolChoices = fixedTools;
         stateSupports = families && entries.size() > 128 ? new CapturedSupportCache<>() : null;
         stateProducers = stateSupports == null ? null : new CapturedStateProducers<>();
         stateSourceHints = stateSupports == null ? null : new CapturedStateSources<>();
@@ -206,6 +210,9 @@ public final class CapturedCatalog<K> {
         private CapturedFlowWitness<K> flowWitness;
         private CapturedReachableWitness<K> reachable;
         private CapturedStatePlanning<K> statePlanning;
+        private CapturedFixedTools<K> fixedTools;
+        private List<K> savedStockKeys;
+        private boolean fixedToolsTried;
         private CapturedRefillRecovery<K> refillRecovery;
         private GraphPlan<K> refillCandidate;
         private SmallerLoan smallerLoan;
@@ -238,6 +245,9 @@ public final class CapturedCatalog<K> {
         private List<GraphRecipe<K>> concrete = new ArrayList<>();
         private List<GraphRecipe<K>> allocationRecipes = new ArrayList<>();
         private boolean allocationView;
+        private boolean terminalTried;
+        private CapturedTerminalMatching<K> terminal;
+        private Map<K, BigInteger> terminalBill;
         private CatalogIndex<K> indexing;
         private GraphPlanningWork<K> solving;
         private boolean inventoryProof;
@@ -371,6 +381,18 @@ public final class CapturedCatalog<K> {
             } else if (phase == 7) {
                 recoverReachable();
             } else if (phase == 8) {
+                if (fixedTools != null && statePlanning == null) {
+                    if (fixedTools.step()) {
+                        var view = fixedTools.result();
+                        if (view == null) resumeStateSources();
+                        else {
+                            budget.note("candidate_fixed_tools", "stocked; negative_proofs=false");
+                            statePlanning = new CapturedStatePlanning<>(view, target, amount, stock, external, requiredSeeds,
+                                    preserve, forceCraft, budget, fixedTools.remaining(), catalystPolicy);
+                        }
+                    }
+                    return false;
+                }
                 if (stateStock != null && budget.nodes() - stockTrialStarted >= stockTrialAllowance) {
                     retryFullStock(); return false;
                 }
@@ -387,7 +409,8 @@ public final class CapturedCatalog<K> {
                         closeStateStock();
                         allocationView = true;
                         finish(plan, GraphPlan.Result.FEASIBLE_NOT_PROVEN_OPTIMAL);
-                    } else if (stateStock != null) retryFullStock();
+                    } else if (fixedTools != null) resumeStateSources();
+                    else if (stateStock != null) retryFullStock();
                     else if (beginStateRecovery()) { /* Continue the same arm with additional source support. */ }
                     else if (!fullStateTried) beginStatePlanning(entries);
                     else phase = 1;
@@ -533,6 +556,28 @@ public final class CapturedCatalog<K> {
             long remaining = stateRemaining();
             if (fullStateTried && phase == 8) budget.note("candidate_state_support", "retry_full_state; remaining=" + remaining +
                     "; shared_allowance=" + stateAllowance + "; negative_transfer=false");
+            // Check live captured stock before replaying a previous order's key subset.
+            // A new fixed point may have arrived since that order consumed a finite tool.
+            if (fixedToolChoices && budget.nextEnabled() && !fixedToolsTried && !stateHintTrial && remaining >= 4096) {
+                fixedToolsTried = true;
+                fixedTools = new CapturedFixedTools<>(sources, stock, external, budget, remaining / 4);
+                savedStockKeys = stockKeys;
+                phase = 8;
+                return;
+            }
+            beginStateStock(stockKeys);
+        }
+
+        private void resumeStateSources() {
+            fixedTools.close();
+            fixedTools = null;
+            allocationView = false;
+            beginStateStock(savedStockKeys);
+            savedStockKeys = null;
+        }
+
+        private void beginStateStock(List<K> stockKeys) {
+            long remaining = stateRemaining();
             if (remaining >= 2048) stateStock = CapturedStockProjection.create(stockKeys, stock, budget);
             if (stateStock != null) {
                 stockTrialStarted = budget.nodes(); stockTrialAllowance = remaining / 2;
@@ -592,7 +637,13 @@ public final class CapturedCatalog<K> {
 
         private void expandOrDiscover() {
             budget.compilationCheck();
-            if (expanding != null) {
+            if (terminal != null) {
+                if (terminal.step()) {
+                    proposeTerminal();
+                    terminal.close();
+                    terminal = null;
+                }
+            } else if (expanding != null) {
                 if (expanding.position().compareTo(expanding.through) < 0) {
                     BigInteger ordinal = expanding.nextOrdinal();
                     boolean prefix = ordinal.equals(expanding.domain.coveredPrefix());
@@ -640,13 +691,50 @@ public final class CapturedCatalog<K> {
                 flattenSources = null; flattenState = null; flattenVariant = 0;
                 // NEXT proposes a joint slot allocation before the first restricted solve.
                 // A failed projection leaves the concrete search and its proof scope intact.
-                if (budget.nextEnabled() && remaining && !flowTried && graphMode == GraphMode.FULL && !stateFamilies) {
+                if (terminalBill != null) {
+                    phase = 2;
+                } else if (budget.nextEnabled() && wide && remaining && !terminalTried && captureComplete &&
+                        !stateFamilies && active.size() == 1 && producers.getOrDefault(target, List.of()).size() == 1 &&
+                        !requiredSeeds.containsKey(target) && (forceCraft || PlanningInventory.exactAmount(stock, target).signum() == 0)) {
+                    terminalTried = true;
+                    var recipe = entries.get(active.values().iterator().next().index).recipe();
+                    if (recipe.outputs().size() == 1 && target.equals(recipe.outputs().get(0).what()) &&
+                            recipe.outputs().get(0).amount() >= amount)
+                        terminal = new CapturedTerminalMatching<>(recipe, stock, requiredSeeds, producers, external,
+                                target, graphMode, budget);
+                    else budget.note("candidate_terminal", "declined=output; added=0");
+                } else if (budget.nextEnabled() && remaining && !flowTried && graphMode == GraphMode.FULL && !stateFamilies) {
                     flowTried = true;
                     flow = new CapturedFlowAllocation<>(entries, producers, target, amount, stock, external, requiredSeeds, forceCraft, budget);
                     if (wide && conditionalPreviews && captureComplete) flow.allowTerminalPreview();
                     phase = 5;
                 } else phase = 2;
             }
+        }
+
+        private void proposeTerminal() {
+            if (terminal.declined() != null) {
+                budget.note("candidate_terminal", "declined=" + terminal.declined() + "; added=0");
+                return;
+            }
+            var bill = terminal.missing();
+            if (!bill.isEmpty() && !conditionalPreviews) {
+                budget.note("candidate_terminal", "declined=preview_disabled; added=0");
+                return;
+            }
+            var state = active.values().iterator().next();
+            var source = entries.get(state.index);
+            // Call the original resolver even for ACYCLIC. The picks still
+            // refer to original candidate positions, never projected digits.
+            var ordinal = state.domain.ordinal(terminal.picks());
+            var value = state.domain.resolve(ordinal);
+            reserve(256L + ordinal.bitLength() / 8 + 128L * bill.size());
+            var recipe = new GraphRecipe<>(source.id() + "#" + ordinal, source.binding(), value.slots(), value.outputs());
+            boolean added = ordinal.compareTo(state.domain.coveredPrefix()) >= 0 && state.additional.add(ordinal);
+            if (added) state.recipes.add(0, recipe);
+            allocationRecipes.add(recipe);
+            terminalBill = bill;
+            budget.note("candidate_terminal", "added=" + (added ? 1 : 0) + "; refill_keys=" + bill.size());
         }
 
         private void freeze() {
@@ -688,7 +776,8 @@ public final class CapturedCatalog<K> {
                 // restricted negative clauses, closures or sessions into the next one.
                 solving = new GraphPlanningWork<>(indexing.result(), target, amount, stock, external, requiredSeeds,
                         preserve, forceCraft, budget, graphMode).catalysts(catalystPolicy)
-                        .missingPreview(!allocationView && (coverage.complete() || conditionalPreviews && !remaining));
+                        .missingPreview(terminalBill != null ? conditionalPreviews :
+                                !allocationView && (coverage.complete() || conditionalPreviews && !remaining));
                 indexing = null;
                 solveStarted = budget.searchWork();
                 solveAllowance = Math.max(256, Math.min(32768, budget.remainingWork() / 4));
@@ -702,11 +791,12 @@ public final class CapturedCatalog<K> {
             solving = null;
             if (plan.feasible()) {
                 finish(plan, coverage.complete() && !allocationView ? plan.result() : GraphPlan.Result.FEASIBLE_NOT_PROVEN_OPTIMAL);
+            } else if (terminalPreview(plan)) {
+                finish(plan, GraphPlan.Result.INCOMPLETE_MODEL);
             } else if (allocationView) {
                 // No negative conclusion, source learning or count session is
                 // imported from the reduced support into the canonical view.
-                allocationView = false;
-                phase = 2;
+                resumeAfterTrial();
             } else if (graphMode == GraphMode.ACYCLIC && remaining && budget.remainingWork() > 0) {
                 // Expand the original captured domains, then call the same primary solver again.
                 // Direct captured state/flow/reachable engines do not own this mode.
@@ -722,13 +812,27 @@ public final class CapturedCatalog<K> {
                 var reason = plan.result();
                 if (!coverage.complete() && negative(reason)) reason = conditionalPreviews && !plan.missingExact().isEmpty() ?
                         GraphPlan.Result.INCOMPLETE_MODEL : GraphPlan.Result.UNKNOWN;
-                if (graphMode == GraphMode.FULL && reason == GraphPlan.Result.INCOMPLETE_MODEL && stateFamilies && budget.remainingWork() >= 4096) {
+                if (graphMode == GraphMode.FULL && conditionalPreviews && reason == GraphPlan.Result.INCOMPLETE_MODEL &&
+                        stateFamilies && !plan.missingExact().isEmpty() && budget.remainingWork() >= 4096) {
                     refillCandidate = plan;
                     refillRecovery = new CapturedRefillRecovery<>(CapturedCatalog.this, entries, plan, stock, external,
                             requiredSeeds, forceCraft, catalystPolicy, budget);
                     phase = 11;
                 } else if (!trySmallerLoan(plan)) finish(plan, reason);
             }
+        }
+
+        private boolean terminalPreview(GraphPlan<K> plan) {
+            return terminalBill != null && conditionalPreviews && !terminalBill.isEmpty() &&
+                    terminalBill.equals(plan.missingExact()) && (plan.conditionalPreview() ||
+                    plan.result() == GraphPlan.Result.MISSING_INPUT || plan.result() == GraphPlan.Result.MISSING_SEED);
+        }
+
+        private void resumeAfterTrial() {
+            allocationView = false;
+            phase = terminalBill == null ? 2 : 1;
+            if (terminalBill != null) budget.note("candidate_terminal", "declined=verification; negative_transfer=false");
+            terminalBill = null;
         }
 
         /**
@@ -1134,12 +1238,16 @@ public final class CapturedCatalog<K> {
             startupVerification.close(); startupVerification = null;
             if (!accepted && startupAlternative < 0) {
                 budget.note("candidate_startup", "proposal_declined; reason=" + why + "; negative_proof=false");
+                boolean rejectedRetry = phase == 11 && refillCandidate != null && startupPlan != refillCandidate;
                 startupPlan = null; startupAlternatives.clear();
-                if (phase == 6 || phase == 3 && allocationView) { allocationView = false; phase = 2; }
+                if (rejectedRetry) finish(refillCandidate, GraphPlan.Result.INCOMPLETE_MODEL);
+                else if (phase == 6 || phase == 3 && allocationView) resumeAfterTrial();
                 else if (phase == 7) {
                     if (reachable != null) reachable.close(); reachable = null;
                     reachablePlan = null; reachableVariants = List.of(); reachableVariant = 0;
                     beginInputAllocation();
+                } else if (phase == 8 && fixedTools != null) {
+                    resumeStateSources();
                 } else if (phase == 8) {
                     if (!beginStateRecovery()) {
                         if (!fullStateTried) beginStatePlanning(entries);
@@ -1226,6 +1334,7 @@ public final class CapturedCatalog<K> {
             recordInventoryProof();
             checkHandoffCancellation();
             if (retained != null && retained.feasible()) finish(retained, GraphPlan.Result.FEASIBLE_NOT_PROVEN_OPTIMAL);
+            else if (retained != null && terminalPreview(retained)) finish(retained, GraphPlan.Result.INCOMPLETE_MODEL);
             else if (retained != null && !retained.missingExact().isEmpty() && !allocationView &&
                     (coverage.complete() || conditionalPreviews && !remaining) &&
                     (retained.result() == GraphPlan.Result.MISSING_INPUT || retained.result() == GraphPlan.Result.MISSING_SEED ||
@@ -1281,6 +1390,7 @@ public final class CapturedCatalog<K> {
             if (allocation != null) allocation.close();
             allocation = null;
             if (flow != null) flow.close();
+            if (terminal != null) terminal.close();
             flow = null;
             flowVariants = List.of(); firstPairing = List.of(); originalSupport = null;
             if (flowWitness != null) flowWitness.close();
@@ -1289,6 +1399,8 @@ public final class CapturedCatalog<K> {
             reachable = null;
             if (statePlanning != null) statePlanning.close();
             statePlanning = null;
+            if (fixedTools != null) fixedTools.close();
+            fixedTools = null; savedStockKeys = null;
             if (smallerLoan != null) smallerLoan.close();
             smallerLoan = null;
             if (refillRecovery != null) refillRecovery.close();

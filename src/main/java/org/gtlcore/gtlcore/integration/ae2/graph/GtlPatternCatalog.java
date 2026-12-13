@@ -137,9 +137,10 @@ public final class GtlPatternCatalog {
             return current.inventoryContext.callWithOwner(() -> {
                 try {
                     return current.stepWithInventoryOwner(deadline);
-                } catch (GraphSnapshotChanged changed) {
-                    if (!current.roots.next() || retries >= 2)
-                        throw changed;
+                } catch (RuntimeException | Error failure) {
+                    current.releaseFamilyScans();
+                    if (!(failure instanceof GraphSnapshotChanged changed) || !current.roots.next() || retries >= 2)
+                        throw failure;
                     current.budget.note("snapshot_retry", "attempt=" + ++retries + "; reason=" + changed.getMessage());
                     attempt = new Attempt(current.grid, current.service, current.level, current.source, current.roots,
                             current.budget, true, discoveryOnly);
@@ -195,6 +196,7 @@ public final class GtlPatternCatalog {
         private Iterator<AEKey> producerCandidates;
         private InventorySnapshot.Cursor stockCandidates;
         private InventorySnapshot.Families inventoryFamilies;
+        private FuzzyScan fuzzyScan;
         private final Deque<AEKey> pendingFamilies = new ArrayDeque<>();
         private AEKey activeTemplate;
         private Iterator<IPatternDetails> familyProducers;
@@ -375,6 +377,9 @@ public final class GtlPatternCatalog {
                         patterns = null;
                     }
                     if (pending.isEmpty()) {
+                        // The last consumer has finished discovery. Its candidates
+                        // are owned by potential; no later phase reads this overlay.
+                        releaseFamilyScans();
                         phase = 5;
                         return false;
                     }
@@ -408,35 +413,49 @@ public final class GtlPatternCatalog {
                     }
                 }
                 case 2 -> {
-                    if (keys.hasNext()) {
+                    if (roots.next()) {
+                        // Cold coverage describes exactly the identities offered to slot
+                        // validation. A cache hit checks its frozen stock and extra keys
+                        // directly, without collecting and comparing another whole set.
+                        if (fuzzyScan == null) fuzzyScan = new FuzzyScan(keys, hit ? discoveryInventory : null,
+                                hit ? additionalDiscovery : potential, flexible, budget);
+                        if (!fuzzyScan.step()) {
+                            AEKey variant = fuzzyScan.key;
+                            if (variant != null) {
+                                if (!hit) fuzzy.add(variant);
+                                else if (!structure.fuzzyKeys().contains(variant)) {
+                                    releaseFamilyScans();
+                                    resetBuild();
+                                }
+                            }
+                            return false;
+                        }
+                        releaseFamilyScans();
+                    } else if (keys.hasNext()) {
                         AEKey template = keys.next();
                         if (fuzzyPrimary.add(template.getPrimaryKey())) {
-                            if (roots.next() && !hit) {
-                                // Only keys actually offered to slot validation prove
-                                // coverage. The mutable inventory may be newer.
-                                includeFuzzyKeys(fuzzy, potential, template);
-                            } else {
-                                includeFuzzyKeys(fuzzy, available, template);
-                                includeFuzzyKeys(fuzzy, additionalDiscovery, template);
-                            }
+                            includeFuzzyKeys(fuzzy, available, template);
+                            includeFuzzyKeys(fuzzy, additionalDiscovery, template);
                         }
-                    } else if (hit && !structure.coversFuzzyKeys(fuzzy)) resetBuild();
-                    else {
-                        if (!hit) {
-                            // Ownership transfers here. This Capture never mutates
-                            // these collections after graph discovery; later phases
-                            // only validate their contents. Avoid rebuilding a large
-                            // hash table in one unsliceable server-thread operation.
-                            structure = new Structure(new CapturedPatternCatalog(entries, recipeCount), Collections.unmodifiableSet(seen),
-                                    Set.copyOf(templates.values()), Collections.unmodifiableSet(fuzzy), bounded,
-                                    Collections.unmodifiableMap(dependencies), revision);
-                        } else if (structure.providerRevision() != revision) structure = new Structure(structure.catalog(),
-                                structure.resources(), structure.inputTemplates(), structure.fuzzyKeys(), structure.boundedAlternatives(),
-                                structure.dependencies(), revision);
-                        keys = structure.resources().iterator();
-                        phase = 3;
-                        if (source != null) available = storage.getCachedInventory();
+                        return false;
+                    } else if (hit && !structure.coversFuzzyKeys(fuzzy)) {
+                        resetBuild();
+                        return false;
                     }
+                    if (!hit) {
+                        // Ownership transfers here. This Capture never mutates
+                        // these collections after graph discovery; later phases
+                        // only validate their contents. Avoid rebuilding a large
+                        // hash table in one unsliceable server-thread operation.
+                        structure = new Structure(new CapturedPatternCatalog(entries, recipeCount), Collections.unmodifiableSet(seen),
+                                Set.copyOf(templates.values()), Collections.unmodifiableSet(fuzzy), bounded,
+                                Collections.unmodifiableMap(dependencies), revision);
+                    } else if (structure.providerRevision() != revision) structure = new Structure(structure.catalog(),
+                            structure.resources(), structure.inputTemplates(), structure.fuzzyKeys(), structure.boundedAlternatives(),
+                            structure.dependencies(), revision);
+                    keys = structure.resources().iterator();
+                    phase = 3;
+                    if (source != null) available = storage.getCachedInventory();
                 }
                 case 3 -> {
                     if (exactInventory != null) {
@@ -518,7 +537,10 @@ public final class GtlPatternCatalog {
                             inventoryPasses++;
                             if (uncoveredHistory()) {
                                 phase = 9;
-                                keys = structure.inputTemplates().iterator();
+                                // Never keep the mutable AE counter's iterator across ticks.
+                                InventorySnapshot pinned = storage instanceof InventorySnapshotVersion ? checkedInventory :
+                                        InventorySnapshot.copyOf(available);
+                                fuzzyScan = new FuzzyScan(structure.inputTemplates().iterator(), pinned, null, flexible, budget);
                                 return false;
                             }
                             if (checkedInventory != discoveryInventory) {
@@ -587,11 +609,12 @@ public final class GtlPatternCatalog {
                     }
                 }
                 case 9 -> {
-                    if (keys.hasNext()) {
-                        AEKey template = keys.next();
-                        for (var entry : available.findFuzzy(template, FuzzyMode.IGNORE_ALL))
-                            if (entry.getLongValue() > 0) checkCoverage(entry.getKey());
-                    } else phase = 10;
+                    if (!fuzzyScan.step()) {
+                        if (fuzzyScan.key != null) checkCoverage(fuzzyScan.key);
+                        return false;
+                    }
+                    releaseFamilyScans();
+                    phase = 10;
                 }
                 case 10 -> {
                     // Catch small late additions even during a full family scan.
@@ -609,6 +632,17 @@ public final class GtlPatternCatalog {
 
         private Iterator<AEKey> terminalCandidates() {
             return ((TerminalCraftables) service).gtlcore$emittableSnapshot().iterator();
+        }
+
+        private void releaseFamilyScans() {
+            if (inventoryFamilies != null) {
+                inventoryFamilies.release(budget::release);
+                inventoryFamilies = null;
+            }
+            if (fuzzyScan != null) {
+                fuzzyScan.close();
+                fuzzyScan = null;
+            }
         }
 
         private void checkCoverage(AEKey candidate) {
@@ -819,6 +853,57 @@ public final class GtlPatternCatalog {
                     "; dependencies=" + (structure == null ? dependencies.size() : structure.dependencies().size()) +
                     "; stock_keys=" + stock.size() + "; candidates=" + potentialCount +
                     "; registry=" + revision + "; current_registry=" + ((GraphRequestTracker) service).gtlcore$graphPlanningGeneration();
+        }
+    }
+
+    /**
+     * One representative per primary key. Both the inventory and the private
+     * discovery counter (if any) are frozen for the duration of this scan.
+     */
+    static final class FuzzyScan implements AutoCloseable {
+
+        private final Iterator<AEKey> templates;
+        private final InventorySnapshot.Families families;
+        private final KeyCounter candidates;
+        private final PlanningBudget budget;
+        private Iterator<? extends it.unimi.dsi.fastutil.objects.Object2LongMap.Entry<AEKey>> entries;
+        private boolean readingStock;
+        AEKey key;
+
+        FuzzyScan(Iterator<AEKey> templates, InventorySnapshot inventory, KeyCounter candidates,
+                  Set<Object> flexible, PlanningBudget budget) {
+            this.templates = templates;
+            this.families = inventory == null ? null : inventory.families(flexible::contains);
+            this.candidates = candidates;
+            this.budget = budget;
+        }
+
+        @Override
+        public void close() {
+            if (families != null) families.release(budget::release);
+        }
+
+        /** At most one update, identity or bucket transition per capture step. */
+        boolean step() {
+            key = null;
+            if (readingStock) {
+                if (families.step((identity, count) -> key = identity)) readingStock = false;
+                return false;
+            }
+            if (entries != null && entries.hasNext()) {
+                var entry = entries.next();
+                if (entry.getLongValue() > 0) key = entry.getKey();
+                return false;
+            }
+            if (!templates.hasNext()) return true;
+            if (families != null && !families.prepare(budget::reserve)) return false;
+            AEKey template = templates.next();
+            if (families != null) {
+                families.begin(template);
+                readingStock = true;
+            }
+            if (candidates != null) entries = candidates.findFuzzy(template, FuzzyMode.IGNORE_ALL).iterator();
+            return false;
         }
     }
 
@@ -1099,11 +1184,19 @@ public final class GtlPatternCatalog {
                     (readSet == null || other.readSet == null || readSet.data() == other.readSet.data());
         }
 
-        /** Only refresh a preview for a new supply or a change to its actual shortfall. */
+        /** A previously unfunded alternative can become usable even if its key was already present. */
         boolean affectsPreview(Snapshot other, GraphPlan<AEKey> plan) {
             if (plan == null || plan.result() == GraphPlan.Result.INFEASIBLE) return !sameStock(other);
-            for (AEKey key : other.stock.keySet()) {
-                if (!stock.containsKey(key)) return true;
+            for (var entry : other.stock.entrySet()) {
+                AEKey key = entry.getKey();
+                long before = stock.getOrDefault(key, 0L), after = entry.getValue();
+                if (after < before || (after == before && after != Long.MAX_VALUE)) continue;
+                // Two routes may share a material but require different amounts.
+                // Even a fully funded slot in this bill can unlock the other route.
+                if (!structure.resources().contains(key) || emitable.contains(key)) continue;
+                // Equal saturated long views can still hide a real quantity increase.
+                if (after > before || PlanningInventory.exactAmount(other.stock, key)
+                        .compareTo(PlanningInventory.exactAmount(stock, key)) > 0) return true;
             }
             for (var input : plan.initialExact().entrySet()) {
                 AEKey key = input.getKey();

@@ -581,6 +581,16 @@ public final class GraphCpuController {
             case IDLE -> {}
         }
         if (runtime.stateReplanReady()) {
+            boolean local = runtime.backend() == GraphJobRuntime.Backend.JIT_GRAPH;
+            if (local && runtime.suspended()) return;
+            if (local && runtime.resumeStateChain(recipe -> adapter.resolve(recipe) != null)) {
+                clearReplan();
+                if (ConfigHolder.INSTANCE.diagnostics.ae2GraphDiagnosticLogging)
+                    GTLCore.LOGGER.info("[Graph Crafting] job={} state_chain=continued remaining_recipes={}",
+                            link.getCraftingID(), runtime.pendingRuns().size());
+                return;
+            }
+            if (!runtime.stateReplanReady()) return;
             replanOrigin = "actual_return_state_changed";
             startReplan(service);
             return;

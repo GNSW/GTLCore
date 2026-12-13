@@ -107,6 +107,8 @@ public final class GraphPlanningWork<K> implements PlanningScheduler.Work<GraphP
     private MissingMaterialExpansion<K> missingExpansion;
     private boolean refillBoundaryPending, missingExpansionRequiresDeficits;
     private MissingMaterialExpansion<K> missingExpansionRetained;
+    private boolean deferRefillView;
+    private RefillBoundaryDiagnostics.Pending<K> refillView;
     private RefillDeficitNormalization<K> missingDeficits, positiveRefillDeficits;
     private long refillDeficitMemory;
     private MissingMaterialExpansion<K> positiveRefill, positiveRefillRetained;
@@ -170,6 +172,17 @@ public final class GraphPlanningWork<K> implements PlanningScheduler.Work<GraphP
         if (startedWork) throw new IllegalStateException("Planning already started");
         missingPreview = enabled;
         return this;
+    }
+
+    GraphPlanningWork<K> deferRefillView() {
+        deferRefillView = graphMode == GraphMode.FULL;
+        return this;
+    }
+
+    RefillBoundaryDiagnostics.Pending<K> takeRefillView() {
+        var pending = refillView;
+        refillView = null;
+        return pending;
     }
 
     /** Positive witness search for a proposed refill boundary; no recursive previews. */
@@ -997,6 +1010,7 @@ public final class GraphPlanningWork<K> implements PlanningScheduler.Work<GraphP
 
     private boolean stepMissingExpansion() {
         if (missingDeficits == null) {
+            if (deferRefillView) missingExpansion.deferDiagnostics();
             if (!missingExpansion.step()) return false;
             var completed = missingExpansion.result();
             if (missingExpansionRequiresDeficits && targetStockRebaseRequired(completed))
@@ -1013,6 +1027,10 @@ public final class GraphPlanningWork<K> implements PlanningScheduler.Work<GraphP
         }
         if (result != null) refillBoundaryPending = false;
         if (missingExpansion.productionVerifiedResult(result)) productionVerified = result;
+        if (deferRefillView && result != null && !result.missingExact().isEmpty()) {
+            if (refillView != null) refillView.close();
+            refillView = missingExpansion.takeDiagnostics();
+        }
         if (missingExpansion != missingExpansionRetained) missingExpansion.close();
         missingExpansion = null;
         discardQuantityAnalysis();
@@ -2154,6 +2172,7 @@ public final class GraphPlanningWork<K> implements PlanningScheduler.Work<GraphP
     }
 
     private void closeMeasured() {
+        if (refillView != null) { refillView.close(); refillView = null; }
         discardFlowReplay();
         closeRefillPublication();
         previewSelection = null;

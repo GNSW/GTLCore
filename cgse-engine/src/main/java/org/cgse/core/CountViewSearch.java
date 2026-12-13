@@ -30,6 +30,7 @@ final class CountViewSearch implements AutoCloseable {
     private boolean relaxationNeighborhoodAttempted;
     private boolean packingCoreAttempted;
     private boolean equalitySupportAttempted, equalityDomainsAttempted, equalityMessageAttempted;
+    private boolean earlyEqualityMessage;
     private final Set<CountModelViews.View> partitionViews = Collections.newSetFromMap(new IdentityHashMap<>());
     private final Set<CountModelViews.View> wideAllocationViews = Collections.newSetFromMap(new IdentityHashMap<>());
     private long commonWork, reportedCommonWork, restorationWork;
@@ -718,24 +719,30 @@ final class CountViewSearch implements AutoCloseable {
             Engine engine = discrete ? Engine.EQUALITY_DOMAINS : Engine.EQUALITY_SUPPORT;
             Search arm = new Search(view, policy.add(view.shape().cost(), engine), engine);
             arm.scope = domains; arm.specialist = search; searches.add(arm);
+            if (!discrete) earlyEqualityMessage = true;
             return true;
         }
         return false;
     }
 
     private boolean addEqualityMessage() {
-        if (equalityMessageAttempted || !models.compiledAlternatives() || budget.nodes() < 16_777_216 ||
+        if (equalityMessageAttempted || !models.compiledAlternatives() ||
                 policy.mode() == CountPortfolioPolicy.Mode.PROOF || budget.proofJournal() != null) return false;
-        equalityMessageAttempted = true;
+        boolean early = budget.nodes() < 16_777_216;
+        if (early && !earlyEqualityMessage) return false;
+        earlyEqualityMessage = false;
+        if (!early) equalityMessageAttempted = true;
         // Preserve the cheap exact and supported paths before trying a different
         // value ordering. Declared bounds keep this private candidate independent
         // of arrival timing of shared facts; every result still passes restoration.
         for (var view : models.available()) {
             if (view.shape().variables() <= 128 || view.shape().variables() > 512 ||
                     view.shape().terms() > 12L * view.shape().variables() || view.shape().vectorAllocation()) continue;
+            if (early && !CountMessageSearch.wideEqualities(view, budget)) continue;
             var candidate = CountMessageSearch.create(view.rows(), view.lower(), view.upper(), budget,
                     CountPortfolioPolicy.MIN_QUANTUM);
             if (candidate == null) continue;
+            equalityMessageAttempted = true;
             Search arm = new Search(view, policy.add(view.shape().cost(), Engine.EQUALITY_MESSAGE), Engine.EQUALITY_MESSAGE);
             arm.scope = new CountModelViews.Domains(view.lower(), view.upper(), 0);
             arm.specialist = candidate;

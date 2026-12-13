@@ -16,6 +16,8 @@ final class RefillPublication<K> implements AutoCloseable {
     private RefillFrontier<K> frontier;
     private RefillWitnessCheck<K> check;
     private boolean comparing;
+    private boolean distinctBill, directDone;
+    private RefillDirectCover<K> direct;
     private GraphPlan<K> preferred;
 
     RefillPublication(GraphPlan<K> retained, GraphPlan<K> proposed, PlanningBudget budget) {
@@ -47,12 +49,21 @@ final class RefillPublication<K> implements AutoCloseable {
     }
 
     boolean step() {
+        if (direct != null && !directDone) {
+            if (!direct.step()) return false;
+            directDone = true;
+            // The new word must pass the same binding, inventory and
+            // manufacturing checks as every other competing publication.
+            if (direct.result() == null) return true;
+            pending.add(direct.result());
+            return false;
+        }
         if (comparing) {
             if (!frontier.step()) return false;
             comparing = false;
-            return pending.isEmpty();
+            return finishIfEmpty();
         }
-        if (pending.isEmpty()) return true;
+        if (pending.isEmpty()) return finishIfEmpty();
         var next = pending.getFirst();
         if (!retained.target().equals(next.target()) || retained.amount() != next.amount()
                 || retained.preserveSeeds() != next.preserveSeeds()
@@ -69,15 +80,31 @@ final class RefillPublication<K> implements AutoCloseable {
                 pending.removeFirst();
                 return false;
             }
+            if (retained.missingExact().size() == 1 && !next.feasible() &&
+                    !next.missingExact().containsKey(retained.missingExact().keySet().iterator().next()))
+                distinctBill = true;
         }
         frontier.offer(pending.removeFirst(), next == preferred);
         comparing = true;
         return false;
     }
 
+    private boolean finishIfEmpty() {
+        if (!pending.isEmpty()) return false;
+        // A source search can optimize a different material from the retained
+        // bill. Keep the existing priority, then try the winning key once.
+        if (distinctBill && direct == null && frontier.primary().steps() == retained.steps()) {
+            distinctBill = false;
+            direct = check.directCover(frontier.primary());
+            if (direct != null) return false;
+        }
+        return true;
+    }
+
     GraphPlan<K> result() { return frontier.result(); }
 
     @Override public void close() {
+        if (direct != null) { direct.close(); direct = null; }
         if (check != null) check.reset();
         pending.clear();
         frontier = null;

@@ -49,6 +49,7 @@ final class IntegerCountSearch<K> implements AutoCloseable {
     private boolean portfolioScheduled;
     private CountShellCompilation<K> shell;
     private CountShellSearch<K> shellSearch;
+    private CountShellCompilation.Proposal shellProposal;
     private boolean shellPrepared;
     private IntegerCountBranch<K> shellProbe;
     private long shellWork, shellAllowance;
@@ -736,7 +737,8 @@ final class IntegerCountSearch<K> implements AutoCloseable {
         try {
             shell = CountShellCompilation.create(model, target);
             if (shell == null) return;
-            if (!shell.targetPeeled() || shell.peeled() < 8 || shell.peeled() * 4L < model.recipes.size()) {
+            boolean small = shell.peeled() < 8 || shell.peeled() * 4L < model.recipes.size();
+            if (!shell.targetPeeled() || small && !shell.possibleForkJoin() && !shell.possibleRendezvous()) {
                 closeShell();
                 return;
             }
@@ -745,7 +747,11 @@ final class IntegerCountSearch<K> implements AutoCloseable {
                 closeShell();
                 return;
             }
-            shellSearch = new CountShellSearch<>(model, shell);
+            if (small) {
+                shellProposal = CountForkJoin.create(model, shell);
+                if (shellProposal == null) shellProposal = CountRendezvous.create(model, shell);
+                if (shellProposal == null) closeShell();
+            } else shellSearch = new CountShellSearch<>(model, shell);
         } finally {
             work += budget.threadWork() - before;
         }
@@ -755,16 +761,21 @@ final class IntegerCountSearch<K> implements AutoCloseable {
         long before = budget.threadWork();
         try {
             if (shellProbe == null) {
-                if (shellSearch.step()) {
-                    if (shellSearch.witness() == null) {
+                if (shellProposal != null ? shellProposal.step(shellAllowance - shellWork) : shellSearch.step()) {
+                    PlanStep witness = shellProposal != null ? shellProposal.witness() : shellSearch.witness();
+                    if (witness == null) {
+                        if (shellProposal instanceof CountForkJoin<?> && shell.possibleRendezvous()) {
+                            closeShellSearch();
+                            shellProposal = CountRendezvous.create(model, shell);
+                            if (shellProposal != null) return false;
+                        }
                         closeShell();
                         return false;
                     }
                     shellProbe = new IntegerCountBranch<>(model, execution, target, amount, stock, seeds, external,
                             preserve, force, budget, started, List.of());
-                    shellProbe.compiledCandidate(shellSearch.counts(), shellSearch.witness());
-                    shellSearch.close();
-                    shellSearch = null;
+                    shellProbe.compiledCandidate(shellProposal != null ? shellProposal.counts() : shellSearch.counts(), witness);
+                    closeShellSearch();
                     // Verification scales with the original program, not the
                     // small residual solver. It has its own bounded allowance.
                     shellAllowance = shellWork + Math.min(1_000_000, budget.remainingWork() / 8);
@@ -788,11 +799,17 @@ final class IntegerCountSearch<K> implements AutoCloseable {
         return false;
     }
 
+    private void closeShellSearch() {
+        if (shellProposal != null) shellProposal.close();
+        shellProposal = null;
+        if (shellSearch != null) shellSearch.close();
+        shellSearch = null;
+    }
+
     private void closeShell() {
         if (shellProbe != null) shellProbe.close();
         shellProbe = null;
-        if (shellSearch != null) shellSearch.close();
-        shellSearch = null;
+        closeShellSearch();
         if (shell != null) shell.close();
         shell = null;
     }

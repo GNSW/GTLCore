@@ -170,7 +170,7 @@ public final class RegionSelection<K> implements AutoCloseable {
                         triedPeriod = true;
                         countsStarted = currentWork();
                         period = new UniqueRegionPeriod<>(recipes, byId, demand, stock, external, target,
-                                amount, preserve, forceTarget, budget);
+                                amount, preserve, forceTarget, budget).cyclicComponent();
                         return false;
                     }
                     if (region.cyclic() && recipes.size() > 6) {

@@ -11,7 +11,7 @@ import java.util.function.Function;
  * admit exact residue counts; other pairs use positive-only corner hints. A
  * declined pair or unsuccessful finite hint search proves no full-model fact.
  */
-final class RefillPairCounts<K> implements AutoCloseable {
+final class RefillPairCounts<K> extends RefillCover<K> {
     record Choice<K>(K key, GraphRecipe<K> first, GraphRecipe<K> second) {}
     private record Row(BigInteger a, BigInteger b, BigInteger need) {}
     private static final int MAX_PORTS = 32, MAX_ROWS = 16, MAX_BITS = 4096;
@@ -138,6 +138,7 @@ final class RefillPairCounts<K> implements AutoCloseable {
         return BigInteger.valueOf(recipe.outputs().getOrDefault(key, 0L)).subtract(BigInteger.valueOf(recipe.inputs().getOrDefault(key, 0L)));
     }
     Choice<K> choice() { return choice; }
+    List<GraphRecipe<K>> bindings() { return List.of(choice.first(), choice.second()); }
     PlanStep word() { return word; }
     BigInteger firstCount() { return bestX; }
     SequenceSummary<K> summary() { return computation == null || !done ? null : computation.result(); }

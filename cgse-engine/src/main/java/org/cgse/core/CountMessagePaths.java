@@ -1,0 +1,262 @@
+// Copyright (c) 2026 autumn
+// SPDX-License-Identifier: MPL-2.0
+
+package org.cgse.core;
+
+import java.util.Arrays;
+
+/**
+ * Exact supports of a bounded sum, in nonnegative contribution coordinates.
+ * A bit in layer k represents a sum of terms [0,k) on a path to an accepted sum.
+ * The two numerical passes read the same paths, including holes in the domains.
+ */
+final class CountMessagePaths {
+    private static final int VALUES = CountMessageSearch.MAX_WIDTH + 1;
+    private final int[] ids, coefficients, widths, domain;
+    private final long[][] live;
+    private final int[] first, end;
+    private final int minimum, target, words;
+    private boolean valid;
+    private int edges, used;
+    private short[] sources;
+    private int[] start, finish;
+    private long retained;
+
+    // The owning factor fixes the term order and widths before construction.
+    CountMessagePaths(int[] ids, int[] coefficients, int[] widths, int minimum, int target) {
+        this.ids = ids;
+        this.coefficients = coefficients;
+        this.widths = widths;
+        int terms = ids.length;
+        this.minimum = minimum;
+        this.target = target;
+        words = (target >>> 6) + 1;
+        domain = new int[terms];
+        live = new long[terms + 1][words];
+        live[0][0] = 1;
+        first = new int[terms + 1];
+        end = new int[terms + 1];
+        end[0] = 1;
+        first[terms] = minimum;
+        end[terms] = target + 1;
+    }
+
+    int shift(int k, int v) {
+        int a = coefficients[k];
+        return a > 0 ? a * v : -a * (widths[ids[k]] - v);
+    }
+
+    // A supported (term, value) has at least one edge. Each edge needs
+    // just its source sum, since the shift fixes its destination. Store
+    // them lazily on the first numerical pass, in ascending sum order.
+    void cache(PlanningBudget budget) {
+        if (!valid || edges == 0 || sources != null) return;
+        int slots = ids.length * VALUES;
+        long bytes = 96L + 8L * slots + 2L * edges;
+        budget.charge(2L * slots);
+        if (!budget.tryReserve(bytes)) return;
+        retained = bytes;
+        sources = new short[edges];
+        start = new int[slots];
+        finish = new int[slots];
+    }
+
+    void release(PlanningBudget budget) {
+        if (retained == 0) return;
+        sources = null;
+        start = finish = null;
+        used = 0;
+        budget.release(retained);
+        retained = 0;
+    }
+
+    // Read 64 consecutive bits beginning at an arbitrary offset. The source
+    // word must exist. A missing upper word contributes zeros.
+    private long read(long[] bits, int offset) {
+        int word = offset >>> 6, tail = offset & 63;
+        long result = bits[word] >>> tail;
+        // Trial scratch may also hold words from a previous, wider row.
+        if (tail != 0 && word + 1 < words) result |= bits[word + 1] << (64 - tail);
+        return result;
+    }
+
+    /** Returns -1 for an empty row, 0 at a fixed point and 1 for a domain reduction. */
+    int filter(int[] masks, long[] scratch, PlanningBudget budget) {
+        int n = ids.length;
+        budget.charge(n);
+        if (valid) {
+            int k = 0;
+            while (k < n && masks[ids[k]] == domain[k]) k++;
+            if (k == n) return 0;
+        }
+        release(budget);
+        valid = false;
+        edges = 0;
+        int result = project(masks, scratch, live, budget);
+        valid = result >= 0;
+        return result;
+    }
+
+    // A rounding attempt borrows one set of layers for all rows. It must
+    // never change the cached domains or layers of the current DFS frame.
+    int trial(int[] masks, long[] scratch, long[][] layers, PlanningBudget budget) {
+        budget.charge(2L * words);
+        Arrays.fill(layers[0], 0, words, 0L);
+        layers[0][0] = 1;
+        Arrays.fill(layers[ids.length], 0, words, 0L);
+        return project(masks, scratch, layers, budget);
+    }
+
+    private int project(int[] masks, long[] scratch, long[][] layers, PlanningBudget budget) {
+        int n = ids.length;
+        // The last layer accepts a whole interval. The backward pass checks
+        // reachability while filtering the last term, including holes.
+        for (int k = 0; k < n - 1; k++) {
+            int i = ids[k];
+            long[] prev = layers[k], next = layers[k + 1];
+            budget.charge((1L + Integer.bitCount(masks[i])) * words);
+            Arrays.fill(next, 0, words, 0L);
+            for (int values = masks[i]; values != 0; values &= values - 1) {
+                int d = shift(k, Integer.numberOfTrailingZeros(values));
+                int whole = d >>> 6, tail = d & 63;
+                for (int w = whole; w < words; w++) {
+                    long bits = prev[w - whole] << tail;
+                    if (tail != 0 && w > whole) bits |= prev[w - whole - 1] >>> (64 - tail);
+                    next[w] |= bits;
+                }
+            }
+        }
+        int loWord = minimum >>> 6, hiWord = target >>> 6;
+        if (minimum == target) layers[n][hiWord] = 1L << (target & 63);
+        else {
+            budget.charge(hiWord - loWord + 1L);
+            Arrays.fill(layers[n], loWord, hiWord + 1, -1L);
+            layers[n][loWord] &= -1L << (minimum & 63);
+            layers[n][hiWord] &= -1L >>> (63 - (target & 63));
+        }
+        int changed = 0;
+        boolean index = layers == live && budget.nextEnabled();
+        for (int k = n - 1; k >= 0; k--) {
+            int i = ids[k], supported = 0;
+            long[] prev = layers[k], next = layers[k + 1];
+            budget.charge((3L + (index ? 2 : 1) * Integer.bitCount(masks[i])) * words);
+            Arrays.fill(scratch, 0, words, 0L);
+            for (int values = masks[i]; values != 0; values &= values - 1) {
+                int v = Integer.numberOfTrailingZeros(values);
+                int d = shift(k, v);
+                long viable = 0;
+                for (int w = 0; w < words - (d >>> 6); w++) {
+                    long bits = prev[w] & read(next, (w << 6) + d);
+                    scratch[w] |= bits;
+                    if (index) edges += Long.bitCount(bits);
+                    viable |= bits;
+                }
+                if (viable != 0) supported |= 1 << v;
+            }
+            if (supported == 0) return -1;
+            if (supported != masks[i]) changed = 1;
+            masks[i] = supported;
+            if (layers != live) {
+                if (k > 0) System.arraycopy(scratch, 0, prev, 0, words);
+                continue;
+            }
+            domain[k] = supported;
+            int lo = words, hi = -1;
+            for (int w = 0; w < words; w++) if ((prev[w] = scratch[w]) != 0) {
+                lo = Math.min(lo, w);
+                hi = w;
+            }
+            first[k] = (lo << 6) + Long.numberOfTrailingZeros(prev[lo]);
+            end[k] = ((hi + 1) << 6) - Long.numberOfLeadingZeros(prev[hi]);
+        }
+        // Every retained edge has a complete path, hence pruning all
+        // unsupported values at once cannot invalidate a retained edge.
+        return changed;
+    }
+
+    void clear(int layer, double[] array, PlanningBudget budget) {
+        budget.charge(end[layer] - first[layer]);
+        Arrays.fill(array, first[layer], end[layer], 0);
+    }
+
+    /** Process adjacent values up to the original one-convolution span.
+     * A null adjoint selects the forward pass. Keep the input value order
+     * and ascending sum order for the reverse dot products. */
+    int advance(int k, int value, double[] probabilities,
+                double[] prefix, double[] next, double[] adjoint, double[] message, PlanningBudget budget) {
+        int span = Math.min(end[k] - first[k], end[k + 1] - first[k + 1]);
+        int stop = Math.min(widths[ids[k]] + 1, value + prefix.length / span);
+        int cost = 0;
+        while (value < stop) {
+            int v = value++;
+            cost++;
+            if ((domain[k] & (1 << v)) == 0) continue;
+            int d = shift(k, v);
+            if (sources == null) cost += accumulate(k, v, d, probabilities[v], prefix, next, adjoint, message);
+            else cost += cached(k, v, d, probabilities[v], prefix, next, adjoint, message);
+        }
+        budget.charge(cost);
+        return value;
+    }
+
+    private int cached(int k, int v, int d, double probability, double[] prefix, double[] next,
+                       double[] adjoint, double[] message) {
+        int slot = k * VALUES + v;
+        int cost = 2;
+        if (finish[slot] == 0) {
+            long[] from = live[k], to = live[k + 1];
+            start[slot] = used;
+            for (int w = 0; w < words - (d >>> 6); w++) {
+                int base = w << 6;
+                for (long bits = from[w] & read(to, base + d); bits != 0; bits &= bits - 1)
+                    sources[used++] = (short) (base + Long.numberOfTrailingZeros(bits));
+            }
+            finish[slot] = used;
+            cost += words + used - start[slot];
+        }
+        int a = start[slot], b = finish[slot];
+        if (adjoint == null) {
+            for (int n = a; n < b; n++) {
+                int s = sources[n];
+                next[s + d] += prefix[s] * probability;
+            }
+        } else {
+            double sum = 0;
+            for (int n = a; n < b; n++) {
+                int s = sources[n];
+                sum += prefix[s] * adjoint[s + d];
+                next[s] += probability * adjoint[s + d];
+            }
+            message[v] = sum;
+        }
+        return cost + (adjoint == null ? 1 : 2) * (b - a);
+    }
+
+    private int accumulate(int k, int v, int d, double probability, double[] prefix, double[] next,
+                           double[] adjoint, double[] message) {
+        long[] from = live[k], to = live[k + 1];
+        int start = Math.max(first[k], first[k + 1] - d) >>> 6;
+        int last = (Math.min(end[k], end[k + 1] - d) - 1) >> 6;
+        int count = 0;
+        double sum = 0;
+        for (int w = start; w <= last; w++) {
+            int base = w << 6;
+            long bits = from[w] & read(to, base + d);
+            count += Long.bitCount(bits);
+            if (adjoint == null) {
+                for (; bits != 0; bits &= bits - 1) {
+                    int s = base + Long.numberOfTrailingZeros(bits);
+                    next[s + d] += prefix[s] * probability;
+                }
+            } else {
+                for (; bits != 0; bits &= bits - 1) {
+                    int s = base + Long.numberOfTrailingZeros(bits);
+                    sum += prefix[s] * adjoint[s + d];
+                    next[s] += probability * adjoint[s + d];
+                }
+            }
+        }
+        if (adjoint != null) message[v] = sum;
+        return 5 + Math.max(0, last - start + 1) + (adjoint == null ? count : 2 * count);
+    }
+}

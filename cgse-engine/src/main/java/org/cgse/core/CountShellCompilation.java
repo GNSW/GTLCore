@@ -13,6 +13,15 @@ import java.util.*;
  */
 final class CountShellCompilation<K> implements AutoCloseable {
 
+    static final int MAX_BITS = 1024;
+
+    interface Proposal extends AutoCloseable {
+        boolean step(long remainingWork);
+        BigInteger[] counts();
+        PlanStep witness();
+        @Override void close();
+    }
+
     private static final class Stop extends RuntimeException {
 
         Stop() {
@@ -21,16 +30,17 @@ final class CountShellCompilation<K> implements AutoCloseable {
     }
 
     private final PlanningBudget budget;
-    private final long started, allowance;
+    private final long started, allowance, entries;
     private final BigInteger[] fixed;
     private final List<Integer> suffix = new ArrayList<>();
     private Map<K, BigInteger> remainingGoals;
-    private boolean targetPeeled;
+    private boolean targetPeeled, hasFork, hasJoin, hasExchange, expanding;
     private long memory;
     private int peeled;
 
-    private CountShellCompilation(RecipeCountModel<K> model, long bytes) {
+    private CountShellCompilation(RecipeCountModel<K> model, long bytes, long entries) {
         budget = model.budget;
+        this.entries = entries;
         started = budget.threadWork();
         allowance = Math.min(131072, budget.remainingWork() / 32);
         fixed = new BigInteger[model.recipes.size()];
@@ -47,7 +57,7 @@ final class CountShellCompilation<K> implements AutoCloseable {
         if (!budget.tryReserve(bytes)) return null;
         CountShellCompilation<K> result = null;
         try {
-            result = new CountShellCompilation<>(model, bytes);
+            result = new CountShellCompilation<>(model, bytes, entries);
             result.compile(model, target);
             return result;
         } catch (Stop stopped) {
@@ -64,16 +74,28 @@ final class CountShellCompilation<K> implements AutoCloseable {
     private void compile(RecipeCountModel<K> model, K target) {
         Map<K, Integer> producer = new HashMap<>(), consumers = new HashMap<>();
         Map<K, BigInteger> demand = new HashMap<>(model.goals);
+        boolean cycles = model.graphMode == GraphMode.FULL && budget.nextEnabled();
         for (int i = 0; i < model.recipes.size(); i++) {
             var recipe = model.recipes.get(i);
+            if (cycles) {
+                expanding |= recipe.outputs().size() > recipe.inputs().size();
+                hasExchange |= recipe.outputs().size() >= 2 && recipe.hasInputReturns();
+            }
+            boolean inspect = cycles && recipe.outputs().size() >= 2 && !(hasFork && hasJoin);
+            boolean returnsStock = false;
             for (K key : recipe.outputs().keySet()) {
                 check();
                 producer.merge(key, i, (first, second) -> -1);
+                if (inspect && model.stock.getOrDefault(key, 0L) > 0) returnsStock = true;
             }
+            int unfunded = 0;
             for (K key : recipe.inputs().keySet()) {
                 check();
                 consumers.merge(key, 1, Integer::sum);
+                if (inspect && model.stock.getOrDefault(key, 0L) < recipe.inputs().get(key)) unfunded++;
             }
+            hasFork |= inspect && !returnsStock && unfunded == 0 && recipe.outputs().size() == 2;
+            hasJoin |= returnsStock && unfunded >= 2;
         }
         Deque<Integer> pending = new ArrayDeque<>();
         for (int i = 0; i < model.recipes.size(); i++) {
@@ -132,7 +154,7 @@ final class CountShellCompilation<K> implements AutoCloseable {
     }
 
     private void bounded(BigInteger value) {
-        if (value.bitLength() > 1024) throw new Stop();
+        if (value.bitLength() > MAX_BITS) throw new Stop();
         budget.operation(PlanningBudget.Operation.INTEGER, value.bitLength());
     }
 
@@ -142,6 +164,22 @@ final class CountShellCompilation<K> implements AutoCloseable {
 
     boolean targetPeeled() {
         return targetPeeled;
+    }
+
+    boolean possibleForkJoin() {
+        return hasFork && hasJoin;
+    }
+
+    boolean possibleRendezvous() {
+        return hasExchange && !expanding;
+    }
+
+    long entries() {
+        return entries;
+    }
+
+    Map<K, BigInteger> remainingGoals() {
+        return remainingGoals;
     }
 
     RecipeCountModel<K> residual(RecipeCountModel<K> source) {
@@ -157,6 +195,17 @@ final class CountShellCompilation<K> implements AutoCloseable {
             model.verificationExcluded = source.verificationExcluded;
         }
         return model;
+    }
+
+    /** Prefix proposals count original recipe IDs, with null for unused columns. */
+    BigInteger[] restorePrefixAndCheck(RecipeCountModel<K> source, BigInteger[] prefix) {
+        BigInteger[] residual = new BigInteger[fixed.length - peeled];
+        int next = 0;
+        for (int i = 0; i < fixed.length; i++) {
+            budget.check();
+            if (fixed[i] == null) residual[next++] = prefix[i] == null ? BigInteger.ZERO : prefix[i];
+        }
+        return restoreAndCheck(source, residual);
     }
 
     BigInteger[] restoreAndCheck(RecipeCountModel<K> source, BigInteger[] candidate) {

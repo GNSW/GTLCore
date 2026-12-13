@@ -18,12 +18,14 @@ public final class PlanTopology<K> {
     private final List<Edge> edges;
     private final List<Group> groups;
     private final int[] groupOf;
+    private final boolean recipeProjection;
 
     public PlanTopology(List<GraphRecipe<K>> selected) {
         this(selected, List.of());
     }
 
     public PlanTopology(List<GraphRecipe<K>> selected, Collection<K> standalone) {
+        recipeProjection = false;
         List<Node<K>> vertices = new ArrayList<>();
         List<Edge> links = new ArrayList<>();
         Map<K, Integer> resources = new LinkedHashMap<>();
@@ -98,6 +100,66 @@ public final class PlanTopology<K> {
                 }
             }
             components.add(new Group(id, List.copyOf(members), members.size() > 1));
+        }
+        groups = List.copyOf(components);
+    }
+
+    /**
+     * Display-only contraction of producer -> material -> consumer paths.
+     * A link denotes a dependency, not a transfer quantity (perRun is zero).
+     * Shared high-degree materials become routing junctions instead of a
+     * quadratic number of links. A recipe can have a link to itself.
+     */
+    public PlanTopology<K> recipesOnly() {
+        if (recipeProjection) return this;
+        List<Node<K>> vertices = new ArrayList<>();
+        int[] projected = new int[nodes.size()];
+        Arrays.fill(projected, -1);
+        Map<Integer, List<Integer>> producers = new LinkedHashMap<>(), consumers = new LinkedHashMap<>();
+        for (var node : nodes) if (node.recipe != null) {
+            projected[node.id] = vertices.size();
+            vertices.add(new Node<>(vertices.size(), null, node.recipe));
+        }
+        for (var edge : edges) {
+            if (nodes.get(edge.from).recipe != null) {
+                producers.computeIfAbsent(edge.to, k -> new ArrayList<>()).add(projected[edge.from]);
+            } else consumers.computeIfAbsent(edge.from, k -> new ArrayList<>()).add(projected[edge.to]);
+        }
+        Set<Edge> links = new LinkedHashSet<>();
+        for (var item : producers.entrySet()) {
+            int resource = item.getKey();
+            var from = item.getValue();
+            var to = consumers.get(resource);
+            if (to == null) continue;
+            // Bound expansion by the number of ports in the original graph.
+            if ((long) from.size() * to.size() > 4L * (from.size() + (long) to.size())) {
+                int junction = vertices.size();
+                projected[resource] = junction;
+                vertices.add(new Node<>(junction, nodes.get(resource).resource, null));
+                for (int source : from) links.add(new Edge(source, junction, 0));
+                for (int sink : to) links.add(new Edge(junction, sink, 0));
+            } else {
+                for (int source : from) for (int sink : to) links.add(new Edge(source, sink, 0));
+            }
+        }
+        // Contraction preserves reachability between recipes, including a
+        // one-recipe cycle. Keep the original SCC order for page navigation.
+        return new PlanTopology<>(vertices, links, groups, projected);
+    }
+
+    private PlanTopology(List<Node<K>> vertices, Set<Edge> links, List<Group> original, int[] projected) {
+        recipeProjection = true;
+        nodes = List.copyOf(vertices);
+        edges = List.copyOf(links);
+        groupOf = new int[nodes.size()];
+        List<Group> components = new ArrayList<>();
+        for (var group : original) {
+            List<Integer> members = new ArrayList<>();
+            for (int id : group.nodes) if (projected[id] >= 0) {
+                groupOf[projected[id]] = components.size();
+                members.add(projected[id]);
+            }
+            if (!members.isEmpty()) components.add(new Group(components.size(), List.copyOf(members), group.cyclic));
         }
         groups = List.copyOf(components);
     }

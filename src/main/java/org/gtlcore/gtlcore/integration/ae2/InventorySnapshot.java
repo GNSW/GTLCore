@@ -99,19 +99,27 @@ public final class InventorySnapshot {
 
     /** A request visits the published deltas once and only indexes base buckets for its own templates. */
     public Families families() {
-        return new Families(state);
+        return families(family -> true);
+    }
+
+    /** Only use a filter when the full set of requested families is already known. */
+    public Families families(Predicate<Object> include) {
+        return new Families(state, include);
     }
 
     public static final class Families {
 
         private State base;
         private int remaining;
-        private final Map<Object, Map<AEKey, Long>> overlay = new HashMap<>();
+        private final Predicate<Object> include;
+        private Map<Object, Map<AEKey, Long>> overlay = new HashMap<>();
+        private long reserved;
         private Iterator<Map.Entry<AEKey, Long>> updates;
         private Iterator<? extends it.unimi.dsi.fastutil.objects.Object2LongMap.Entry<AEKey>> indexed;
         private Map<AEKey, Long> changed;
 
-        private Families(State start) {
+        private Families(State start, Predicate<Object> include) {
+            this.include = include;
             move(start);
         }
 
@@ -132,13 +140,14 @@ public final class InventorySnapshot {
             int slot = offset % Changes.CHUNK_SIZE;
             AEKey key = base.changes.keys.get(chunk)[slot];
             Object family = key.getPrimaryKey();
+            if (!include.test(family)) return false;
             var bucket = overlay.get(family);
             if (bucket == null) {
-                reserve.accept(144);
+                charge(reserve, 144);
                 overlay.put(family, bucket = new LinkedHashMap<>());
             }
             if (!bucket.containsKey(key)) {
-                reserve.accept(96);
+                charge(reserve, 96);
                 bucket.put(key, base.changes.amounts.get(chunk)[slot]);
             }
             return false;
@@ -146,6 +155,7 @@ public final class InventorySnapshot {
 
         public void begin(AEKey template) {
             if (base.index == null) throw new IllegalStateException("Unprepared inventory families");
+            if (!include.test(template.getPrimaryKey())) throw new IllegalArgumentException("Excluded inventory family");
             changed = overlay.getOrDefault(template.getPrimaryKey(), Map.of());
             updates = changed.entrySet().iterator();
             indexed = base.index.findFuzzy(template, FuzzyMode.IGNORE_ALL).iterator();
@@ -165,6 +175,22 @@ public final class InventorySnapshot {
                 return false;
             }
             return true;
+        }
+
+        private void charge(LongConsumer reserve, long bytes) {
+            reserve.accept(bytes);
+            reserved += bytes;
+        }
+
+        /** Drop the temporary overlay in constant time, including partially prepared buckets. */
+        public void release(LongConsumer release) {
+            if (reserved != 0) release.accept(reserved);
+            reserved = 0;
+            base = null;
+            overlay = null;
+            changed = null;
+            updates = null;
+            indexed = null;
         }
     }
 

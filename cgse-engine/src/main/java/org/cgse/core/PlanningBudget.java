@@ -93,8 +93,8 @@ public final class PlanningBudget {
     // consume search/compilation slices or abort an order when this cap is full.
     static final long CACHE_PREPARATION_WORK = 8192;
     private long cachePreparationTicks;
-    private final AtomicLong refillDiagnosticWork = new AtomicLong();
-    private final AtomicLong refillCycleViewWork = new AtomicLong();
+    private final RefillAllowance refillAllowance = new RefillAllowance();
+    private final AtomicLong refillVisits = new AtomicLong();
     // Keep one ThreadLocal key, but never carry a previous order's fractional
     // ticks into this one's slice boundaries. The request owns the worker clocks;
     // the last-clock fast path must not retain a completed request on idle pools.
@@ -264,15 +264,18 @@ public final class PlanningBudget {
     /** Independent retention work; excluded from search, compilation and continuation quotas. */
     public synchronized long cachePreparationWork() { return units(cachePreparationTicks); }
 
-    /** Optional refill explanations have their own request-wide allowance. */
-    boolean tryRefillDiagnostic() {
-        return tryRefillAnnotation(refillDiagnosticWork, 2048);
+    /** A selected bill gets a fresh view allowance. Retain the request's
+     * cancellation, memory, deadline and cumulative accounting across views. */
+    final class RefillAllowance {
+        private final AtomicLong boundaries = new AtomicLong(), paths = new AtomicLong();
+
+        boolean boundary() { return tryRefillAnnotation(boundaries, 2048); }
+        boolean path() { return tryRefillAnnotation(paths, 16_384); }
     }
 
-    /** Source edges need their own allowance so tracing cannot displace boundary classifications. */
-    boolean tryRefillCycleView() {
-        return tryRefillAnnotation(refillCycleViewWork, 16_384);
-    }
+    RefillAllowance refillAllowance() { return refillAllowance; }
+    boolean tryRefillDiagnostic() { return refillAllowance.boundary(); }
+    boolean tryRefillCycleView() { return refillAllowance.path(); }
 
     private boolean tryRefillAnnotation(AtomicLong counter, long limit) {
         checkpoint();
@@ -281,6 +284,7 @@ public final class PlanningBudget {
             previous = counter.get();
             if (previous >= limit) return false;
         } while (!counter.compareAndSet(previous, previous + 1));
+        refillVisits.incrementAndGet();
         // Yield to queued requests without spending solver, compiler or cache
         // preparation quotas. Metadata cannot displace a later solving view.
         if (countThreadWork) workerWork().total++;
@@ -288,7 +292,7 @@ public final class PlanningBudget {
     }
 
     /** Completed diagnostic visits, separate from search, compilation and cache preparation. */
-    public long refillDiagnosticWork() { return refillDiagnosticWork.get() + refillCycleViewWork.get(); }
+    public long refillDiagnosticWork() { return refillVisits.get(); }
 
     /** Whole work units still admissible; fractional retention and all workers share this balance. */
     synchronized long remainingCachePreparationWork() {

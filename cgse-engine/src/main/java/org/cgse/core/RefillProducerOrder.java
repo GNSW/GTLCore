@@ -244,5 +244,7 @@ final class RefillProducerOrder<K> implements AutoCloseable {
         vertex.index = vertex.low = serial++; vertex.onStack = true; dfs.push(vertex); component.push(vertex);
     }
     private void reserve(long bytes) { budget.reserve(bytes); memory += bytes; }
+    /** Transfer only a completed index to the retained preview. */
+    long takeCharge() { long bytes = memory; memory = 0; return bytes; }
     @Override public void close() { budget.release(memory); memory = 0; }
 }

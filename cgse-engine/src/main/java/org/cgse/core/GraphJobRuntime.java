@@ -57,6 +57,7 @@ public final class GraphJobRuntime<K> {
     private final ResourceLedger<K> owned;
     private final Backend backend;
     private JitGraphScheduler<K> jit;
+    private JitStateChain<K> stateChain;
     private boolean serialJit, inJitTick;
     private DagScheduler<K> dag;
     private DependencyScheduler<K> pipeline;
@@ -888,9 +889,53 @@ public final class GraphJobRuntime<K> {
         pipeline = newPipeline;
         jit = newJit;
         serialJit = newJit != null && obligations.hasChoices();
+        stateChain = null;
         adaptive.reset();
         initializePending();
         replanning = false;
+        needsStateReplan = false;
+        reason = "";
+        changed();
+        return true;
+    }
+
+    /**
+     * Reuse only a proved single-binding chain, after all variable returns have
+     * settled. The host checks the next live binding; ordinary dispatch still
+     * requires a fresh grant and exact physical payment for every firing.
+     */
+    public boolean resumeStateChain(java.util.function.Predicate<GraphRecipe<K>> live) {
+        if (jit == null || suspended || inJitTick || !stateReplanReady() || obligations.ambiguous() ||
+                !deferredExternal.isEmpty() || !obligations.external().isEmpty() ||
+                remainingDelivery != plan.amount() || !plan.seeds().isEmpty() ||
+                !expected.isEmpty() && (expected.size() != 1 || !expected.containsKey(plan.target()))) return false;
+        // No operation can consume the changed key after the last firing.
+        // Keep actual ownership, including any undelivered fixed target.
+        if (pendingRuns.isEmpty()) {
+            if (forecast(plan.target()) < remainingDelivery) return false;
+            needsStateReplan = false;
+            reason = "";
+            changed();
+            return true;
+        }
+        if (stateChain == null) stateChain = JitStateChain.capture(plan);
+        if (stateChain == null) return false;
+        var replacement = stateChain.resume(plan, forecastInventory(), pendingOutputs.getOrDefault(plan.target(), BigInteger.ZERO));
+        // The immutable candidate includes the full forecast. Independently
+        // replay every concrete batch before touching any live account.
+        if (replacement == null || !PlanVerifier.fundedBatches(replacement)) return false;
+        var steps = ((PlanStep.Sequence) replacement.steps()).children();
+        long epoch = version;
+        if (steps.isEmpty() || !live.test(plan.recipes().get(((PlanStep.Batch) steps.get(0)).recipe()))) return false;
+        if (version != epoch || !stateReplanReady() || suspended) return false;
+        var next = new JitGraphScheduler<>(replacement, replacement.steps(), true);
+        jit.invalidateTemplate();
+        acceptedRuns.forEach((id, count) -> committedHistory.merge(id, count, BigInteger::add));
+        acceptedRuns.clear();
+        stateChain.reconcile(plan.target(), steps, pendingRuns, pendingInputs, pendingOutputs, changedKeys);
+        plan = replacement;
+        jit = next;
+        serialJit = true;
         needsStateReplan = false;
         reason = "";
         changed();

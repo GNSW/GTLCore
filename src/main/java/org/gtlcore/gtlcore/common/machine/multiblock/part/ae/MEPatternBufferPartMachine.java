@@ -64,6 +64,7 @@ import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
 import java.util.*;
+import java.util.function.UnaryOperator;
 import java.util.stream.Stream;
 
 import static org.gtlcore.gtlcore.api.pattern.AdvancedBlockPattern.foundItem;
@@ -826,25 +827,21 @@ public class MEPatternBufferPartMachine extends MEPatternBufferPartMachineBase {
 
     private void removeAllPatternCircuits(ClickData clickData) {
         if (clickData.isRemote) return;
-        for (int i = 0; i < internalPatternInventory.size(); i++) {
-            ItemStack stack = internalPatternInventory.getStackInSlot(i);
-            if (stack.isEmpty()) continue;
-
-            ItemStack after = realPatternHelper.removeCircuitFromPattern(stack, getLevel());
-            if (!after.isEmpty() && !ItemStack.matches(stack, after)) {
-                internalPatternInventory.setItemDirect(i, after);
-            }
-        }
+        editPatternCircuits(stack -> realPatternHelper.removeCircuitFromPattern(stack, getLevel()));
     }
 
     private void embedCircuitToPatterns(int circuitConfig, boolean replaceExisting) {
         int safeCircuitConfig = Math.max(1, Math.min(IntCircuitBehaviour.CIRCUIT_MAX, circuitConfig));
+        editPatternCircuits(stack -> realPatternHelper.createPatternWithCircuit(stack, safeCircuitConfig, replaceExisting, getLevel()));
+    }
+
+    private void editPatternCircuits(UnaryOperator<ItemStack> edit) {
         for (int i = 0; i < internalPatternInventory.size(); i++) {
             ItemStack stack = internalPatternInventory.getStackInSlot(i);
             if (stack.isEmpty()) continue;
 
-            ItemStack after = realPatternHelper.createPatternWithCircuit(stack, safeCircuitConfig, replaceExisting, getLevel());
-            if (!after.isEmpty() && !ItemStack.matches(stack, after)) {
+            ItemStack after = edit.apply(stack);
+            if (after != stack && !after.isEmpty() && !ItemStack.matches(stack, after)) {
                 internalPatternInventory.setItemDirect(i, after);
             }
         }

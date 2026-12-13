@@ -3,16 +3,15 @@ package org.gtlcore.gtlcore.mixin.ae2.gui;
 import org.gtlcore.gtlcore.integration.ae2.common.IConfirmStartMenu;
 import org.gtlcore.gtlcore.integration.ae2.crafting.ICraftingPlanSummaryEntry;
 import org.gtlcore.gtlcore.integration.ae2.graph.GraphMissingStatus;
-import org.gtlcore.gtlcore.integration.ae2.graph.GraphPlanSummaryView;
 import org.gtlcore.gtlcore.integration.ae2.graph.GraphSeedStatus;
 
 import net.minecraft.ChatFormatting;
 import net.minecraft.network.chat.Component;
 
+import appeng.api.stacks.AEFluidKey;
 import appeng.client.gui.AEBaseScreen;
 import appeng.client.gui.me.crafting.AbstractTableRenderer;
 import appeng.client.gui.me.crafting.CraftConfirmTableRenderer;
-import appeng.menu.me.crafting.CraftConfirmMenu;
 import appeng.menu.me.crafting.CraftingPlanSummaryEntry;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Unique;
@@ -74,20 +73,16 @@ public abstract class CraftConfirmTableRendererMixin extends AbstractTableRender
         // Recovery details belong in the unconstrained tooltip, not in another cell row.
         var graphEntry = (ICraftingPlanSummaryEntry) entry;
         boolean grouped = graphEntry.gtlcore$getGroupedToolStates() > 1;
-        if (graphEntry.gtlcore$getGraphSeed() <= 0 && !graphEntry.gtlcore$isMissingGraphSeed() && !grouped &&
-                graphEntry.gtlcore$getMissingSourceMask() == 0)
-            return;
+        long retained = graphEntry.gtlcore$getGraphSeed();
+        boolean needsRefill = entry.getMissingAmount() > 0;
+        int sources = needsRefill ? graphEntry.gtlcore$getMissingSourceMask() : 0;
+        if (retained <= 0 && !grouped && sources == 0) return;
         var lines = new ArrayList<>(cir.getReturnValue());
-        lines.addAll(GraphMissingStatus.tooltip(graphEntry.gtlcore$getMissingSourceMask()));
+        lines.addAll(GraphMissingStatus.tooltip(sources));
         if (grouped) lines.add(Component.translatable("gtlcore.ae.graph.grouped_tool_states", graphEntry.gtlcore$getGroupedToolStates())
                 .withStyle(ChatFormatting.GRAY));
-        if (graphEntry.gtlcore$getGraphSeed() > 0)
-            lines.add(Component.translatable("gtlcore.ae.graph.preserved_seed", graphEntry.gtlcore$getGraphSeed()).withStyle(ChatFormatting.AQUA));
-        if (graphEntry.gtlcore$isMissingGraphSeed())
-            lines.add(Component.translatable("gtlcore.ae.graph.missing_seed").withStyle(ChatFormatting.RED));
-        if ((graphEntry.gtlcore$getGraphSeed() > 0 || graphEntry.gtlcore$isMissingGraphSeed()) &&
-                screen.getMenu() instanceof CraftConfirmMenu menu && menu.getPlan() instanceof GraphPlanSummaryView view)
-            lines.addAll(GraphSeedStatus.tooltip(view.gtlcore$seedOptimality()));
+        // The legacy missing-seed bit only records that a retained key also has a refill bill.
+        lines.addAll(GraphSeedStatus.retentionTooltip(retained, entry.getWhat() instanceof AEFluidKey, needsRefill));
         cir.setReturnValue(lines);
     }
 

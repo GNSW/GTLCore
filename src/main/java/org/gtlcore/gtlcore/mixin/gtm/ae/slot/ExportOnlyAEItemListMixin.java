@@ -88,6 +88,7 @@ public abstract class ExportOnlyAEItemListMixin extends NotifiableItemStackHandl
                     listIterator.remove();
                 } else {
                     long amount = ingredient instanceof LongIngredient li ? li.getActualAmount() : ingredient instanceof SizedIngredient si ? si.getAmount() : 1;
+                    long originalAmount = amount;
 
                     if (amount <= 0) listIterator.remove();
                     else {
@@ -105,6 +106,13 @@ public abstract class ExportOnlyAEItemListMixin extends NotifiableItemStackHandl
                                         }
                                     }
                                 }
+                            }
+                        }
+                        if (amount > 0 && amount < originalAmount) {
+                            if (ingredient instanceof LongIngredient li) {
+                                li.setActualAmount(amount);
+                            } else if (ingredient instanceof SizedIngredient si) {
+                                listIterator.set(LongIngredient.create(si.getInner(), amount));
                             }
                         }
                     }

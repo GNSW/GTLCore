@@ -135,6 +135,9 @@ public abstract class ExportOnlyAEStockingFluidListMixin extends ExportOnlyAEFlu
                             break;
                         }
                     }
+                    if (amount > 0 && amount < ingredient.getAmount()) {
+                        ingredient.setAmount(amount);
+                    }
                 }
             }
         }

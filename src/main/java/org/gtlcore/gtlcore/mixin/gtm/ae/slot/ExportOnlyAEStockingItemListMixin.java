@@ -108,6 +108,7 @@ public abstract class ExportOnlyAEStockingItemListMixin extends ExportOnlyAEItem
                 if (ingredient instanceof LongIngredient li) amount = li.getActualAmount();
                 else if (ingredient instanceof SizedIngredient si) amount = si.getAmount();
                 else amount = 1;
+                long originalAmount = amount;
                 if (amount < 1) listIterator.remove();
                 else {
                     for (int i = 0, configListSize = gTLCore$configList.size(); i < configListSize; i++) {
@@ -136,6 +137,13 @@ public abstract class ExportOnlyAEStockingItemListMixin extends ExportOnlyAEItem
                         if (amount <= 0L) {
                             listIterator.remove();
                             break;
+                        }
+                    }
+                    if (amount > 0 && amount < originalAmount) {
+                        if (ingredient instanceof LongIngredient li) {
+                            li.setActualAmount(amount);
+                        } else if (ingredient instanceof SizedIngredient si) {
+                            listIterator.set(LongIngredient.create(si.getInner(), amount));
                         }
                     }
                 }

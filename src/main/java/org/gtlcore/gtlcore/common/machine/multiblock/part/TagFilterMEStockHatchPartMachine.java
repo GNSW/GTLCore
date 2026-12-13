@@ -349,6 +349,9 @@ public class TagFilterMEStockHatchPartMachine extends MEInputHatchPartMachine im
                                 break;
                             }
                         }
+                        if (amount > 0 && amount < ingredient.getAmount()) {
+                            ingredient.setAmount(amount);
+                        }
                     }
                 }
             }

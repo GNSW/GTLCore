@@ -5,15 +5,17 @@ package org.cgse.core;
 
 import java.math.BigInteger;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 /** Integral slot marginals to canonical firings, without enumerating the firing count. */
 final class CapturedAllocationRecovery<K> implements AutoCloseable {
 
     private final CapturedRecipe<K> recipe;
-    private final CapturedRecipeDomain<K> domain;
+    private final CapturedRecipeDomain<K>.Encoder domain;
     private final PlanningBudget budget;
     private final BigInteger firings;
     private final List<List<Integer>> candidates = new ArrayList<>();
@@ -28,6 +30,11 @@ final class CapturedAllocationRecovery<K> implements AutoCloseable {
 
     /** For mixed slots amounts are copies; for indivisible slots they are whole firings. */
     CapturedAllocationRecovery(CapturedRecipe<K> recipe, CapturedRecipeDomain<K> domain,
+                               BigInteger firings, List<Map<Integer, BigInteger>> allocation, PlanningBudget budget) {
+        this(recipe, domain.encoder(), firings, allocation, budget);
+    }
+
+    CapturedAllocationRecovery(CapturedRecipe<K> recipe, CapturedRecipeDomain<K>.Encoder domain,
                                BigInteger firings, List<Map<Integer, BigInteger>> allocation, PlanningBudget budget) {
         if (firings.signum() <= 0 || allocation.size() != recipe.inputs().size())
             throw new IllegalArgumentException("Invalid integral allocation shape");
@@ -57,6 +64,61 @@ final class CapturedAllocationRecovery<K> implements AutoCloseable {
                 candidates.add(ids); counts.add(amounts); groups.add(Map.of()); remaining[slot] = BigInteger.ZERO;
             }
         } catch (RuntimeException | Error failure) { close(); throw failure; }
+    }
+
+    /**
+     * Prefer a first firing payable out of this snapshot. Work on the positive
+     * marginals only. Charge repeated keys against one purse, without crediting
+     * outputs until the ordinary schedule has actually run. A failed greedy
+     * choice says nothing about startup. A later trial rotates one of the
+     * remaining slot runs against the first variable slot, preserving counts.
+     */
+    int prioritize(Map<K, Long> stock, Set<K> external, Map<K, BigInteger> credit, int retry) {
+        if (done) return 0;
+        long bytes = 192L * candidates.size();
+        if (!budget.tryReserve(bytes)) return 0;
+        try {
+            int alternatives = 0;
+            boolean anchored = false;
+            var paid = new LinkedHashMap<K, BigInteger>();
+            for (int slot = 0; slot < candidates.size(); slot++) {
+                budget.compilationCheck();
+                var input = recipe.inputs().get(slot);
+                var ids = candidates.get(slot);
+                var amounts = counts.get(slot);
+                int selected = 0;
+                for (int i = 0; i < ids.size(); i++) {
+                    budget.compilationCheck();
+                    var stack = input.candidates().get(ids.get(i)).stack();
+                    var key = stack.what();
+                    if (mixed(slot) && amounts.get(i).compareTo(BigInteger.valueOf(input.multiplier())) < 0)
+                        continue;
+                    if (external.contains(key)) { selected = i; break; }
+                    var cost = BigInteger.valueOf(stack.amount()).multiply(BigInteger.valueOf(input.multiplier()));
+                    var next = paid.getOrDefault(key, BigInteger.ZERO).add(cost);
+                    if (next.compareTo(PlanningInventory.exactAmount(stock, key)
+                            .add(credit.getOrDefault(key, BigInteger.ZERO))) <= 0) {
+                        paid.put(key, next);
+                        selected = i;
+                        break;
+                    }
+                }
+                Collections.swap(ids, 0, selected);
+                Collections.swap(amounts, 0, selected);
+                if (ids.size() > 1) {
+                    if (anchored) {
+                        int other = retry - alternatives;
+                        if (other > 0 && other < ids.size()) {
+                            Collections.swap(ids, 0, other);
+                            Collections.swap(amounts, 0, other);
+                        }
+                        alternatives += ids.size() - 1;
+                    }
+                    anchored = true;
+                }
+            }
+            return alternatives;
+        } finally { budget.release(bytes); }
     }
 
     boolean step() {

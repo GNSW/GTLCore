@@ -15,16 +15,17 @@ final class CapturedTerminalMatching<K> implements AutoCloseable {
     private final class Source {
         final int index;
         final CapturedRecipe<K> recipe;
-        final CapturedRecipeDomain<K> domain;
+        final CapturedRecipeDomain<K>.Encoder domain;
         final CapturedRecipe.Amount<K> output;
         final List<Row> rows = new ArrayList<>();
         int consumers;
+        boolean active;
         BigInteger firings;
 
         Source(int index, CapturedRecipe<K> recipe, CapturedRecipeDomain<K> domain) {
             this.index = index;
             this.recipe = recipe;
-            this.domain = domain;
+            this.domain = domain.encoder();
             output = recipe.outputs().get(0);
         }
     }
@@ -32,9 +33,11 @@ final class CapturedTerminalMatching<K> implements AutoCloseable {
     private final class Row {
         final List<K> choices;
         final BigInteger size, copies;
+        final Map<K, BigInteger> quantities;
         final Map<K, BigInteger> assigned = new LinkedHashMap<>();
 
-        Row(List<K> choices, long unit, long multiplier, boolean mixed) {
+        Row(List<K> choices, long unit, long multiplier, boolean mixed, Map<K, BigInteger> quantities) {
+            this.quantities = quantities;
             this.choices = choices;
             size = BigInteger.valueOf(mixed ? unit : unit * multiplier);
             copies = BigInteger.valueOf(mixed ? multiplier : 1);
@@ -74,29 +77,30 @@ final class CapturedTerminalMatching<K> implements AutoCloseable {
         this.force = force;
         this.mode = mode;
         this.budget = budget;
-        matching = new CapturedStackMatching<>(left, budget);
         started = budget.nodes();
         allowance = budget.remainingWork() / 8;
+        matching = new CapturedStackMatching<>(left, budget, started, allowance);
     }
 
     void addSource(int index, CapturedRecipe<K> recipe, CapturedRecipeDomain<K> domain) {
         if (declined != null) return;
-        if (recipe.outputs().size() != 1 || recipe.outputs().get(0).amount() <= 0) {
-            declined = "output";
-            return;
-        }
+        // The discovery frontier can contain alternatives that are not part
+        // of this DAG. Decline an unsupported producer only if it is needed.
+        if (recipe.outputs().size() != 1 || recipe.outputs().get(0).amount() <= 0) return;
         K key = recipe.outputs().get(0).what();
-        if (external.contains(key) || producers.getOrDefault(key, List.of()).size() != 1) {
-            declined = "non_terminal";
-            return;
-        }
-        if (recipe.inputs().size() > 256 || sources.size() >= 512) { declined = "size"; return; }
+        if (external.contains(key) || producers.getOrDefault(key, List.of()).size() != 1) return;
+        if (reserve(224)) byOutput.put(key, new Source(index, recipe, domain));
+    }
+
+    private boolean activate(Source source) {
+        if (source.active) return true;
+        var recipe = source.recipe;
         int size = recipe.structuralSize();
-        if (size > allowance) { declined = "work"; return; }
-        if (!reserve(640L + 512L * recipe.inputs().size() + 8L * size)) return;
-        var source = new Source(index, recipe, domain);
+        if (size > allowance) { declined = "work"; return false; }
+        if (!reserve(416L + 512L * recipe.inputs().size() + 8L * size)) return false;
+        source.active = true;
         sources.add(source);
-        byOutput.put(key, source);
+        return true;
     }
 
     boolean step() {
@@ -105,15 +109,16 @@ final class CapturedTerminalMatching<K> implements AutoCloseable {
         if (!initialized) {
             initialized = true;
             if (!byOutput.containsKey(target)) { declined = "output"; return true; }
-            if (!reserve(448L * (seeds.size() + 1L))) return true;
+            if (!activate(byOutput.get(target)) || !reserve(448L * (seeds.size() + 1L))) return true;
             for (var seed : seeds.entrySet()) {
                 budget.compilationCheck();
                 K key = seed.getKey();
                 var free = PlanningInventory.exactAmount(stock, key).subtract(BigInteger.valueOf(seed.getValue()));
-                if (external.contains(key) || producers.containsKey(key) && !byOutput.containsKey(key)) {
+                if (external.contains(key) || free.signum() < 0 && producers.containsKey(key) && !byOutput.containsKey(key)) {
                     declined = "non_terminal";
                     return true;
                 }
+                if (free.signum() < 0 && byOutput.containsKey(key) && !activate(byOutput.get(key))) return true;
                 left.put(key, free);
             }
             var free = left.getOrDefault(target, PlanningInventory.exactAmount(stock, target));
@@ -160,6 +165,8 @@ final class CapturedTerminalMatching<K> implements AutoCloseable {
         long copies = input.multiplier();
         if (copies <= 0) { declined = "multiplier"; return; }
         long unit = 0;
+        boolean mixed = source.recipe.mixed(input);
+        Map<K, BigInteger> quantities = null;
         Source upstream = null;
         var choices = new ArrayList<K>(input.candidates().size());
         for (var item : input.candidates()) {
@@ -175,8 +182,21 @@ final class CapturedTerminalMatching<K> implements AutoCloseable {
                 declined = "amount";
                 return;
             }
-            if (unit != 0 && unit != count) { declined = "heterogeneous"; return; }
-            unit = count;
+            if (unit == 0) unit = count;
+            if (unit != count && quantities == null) {
+                if (!reserve(128L + 192L * input.candidates().size())) return;
+                quantities = new LinkedHashMap<>();
+                var first = BigInteger.valueOf(mixed ? unit : unit * copies);
+                for (K earlier : choices) {
+                    budget.compilationCheck();
+                    quantities.put(earlier, first);
+                }
+            }
+            // No returns, configuration, state or producer alternatives here.
+            // For repeated exact keys the cheaper edge dominates. Recovery
+            // must still select its original candidate position.
+            if (quantities != null)
+                quantities.merge(key, BigInteger.valueOf(mixed ? count : count * copies), BigInteger::min);
             if (!left.containsKey(key)) {
                 if (!reserve(448)) return;
                 left.put(key, PlanningInventory.exactAmount(stock, key));
@@ -189,8 +209,11 @@ final class CapturedTerminalMatching<K> implements AutoCloseable {
             if (upstream != null && choices.size() > 1) { declined = "non_terminal"; return; }
         }
         if (choices.isEmpty()) { declined = "empty_projection"; return; }
-        if (upstream != null) upstream.consumers++;
-        source.rows.add(new Row(choices, unit, copies, source.recipe.mixed(input)));
+        if (upstream != null) {
+            if (!activate(upstream)) return;
+            upstream.consumers++;
+        }
+        source.rows.add(new Row(choices, unit, copies, mixed, quantities));
     }
 
     private void count(Source source) {
@@ -211,7 +234,7 @@ final class CapturedTerminalMatching<K> implements AutoCloseable {
                 row.assigned.put(input, demand);
                 var upstream = byOutput.get(input);
                 if (upstream != null && --upstream.consumers == 0) ready.addLast(upstream);
-            } else if (!matching.add(row.choices, row.size, demand, row.assigned)) {
+            } else if (!matching.add(row.choices, row.size, demand, row.assigned, row.quantities)) {
                 declined = matching.declined();
                 return;
             }
@@ -223,12 +246,19 @@ final class CapturedTerminalMatching<K> implements AutoCloseable {
         if (recovery == null) {
             var counts = new ArrayList<Map<Integer, BigInteger>>(source.rows.size());
             for (int slot = 0; slot < source.rows.size(); slot++) {
-                var choices = source.recipe.inputs().get(slot).candidates();
-                var selected = source.rows.get(slot).assigned;
+                var input = source.recipe.inputs().get(slot);
+                var choices = input.candidates();
+                var demand = source.rows.get(slot);
+                var selected = demand.assigned;
                 var row = new LinkedHashMap<Integer, BigInteger>();
                 for (int i = 0; i < choices.size() && !selected.isEmpty(); i++) {
                     budget.compilationCheck();
-                    var n = selected.remove(choices.get(i).stack().what());
+                    var item = choices.get(i).stack();
+                    if (demand.quantities != null && selected.containsKey(item.what())) {
+                        long size = source.recipe.mixed(input) ? item.amount() : item.amount() * input.multiplier();
+                        if (size != demand.quantities.get(item.what()).longValueExact()) continue;
+                    }
+                    var n = selected.remove(item.what());
                     if (n != null) row.put(i, n);
                 }
                 counts.add(row);

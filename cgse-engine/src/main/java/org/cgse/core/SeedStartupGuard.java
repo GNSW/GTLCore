@@ -53,6 +53,7 @@ final class SeedStartupGuard<K> implements AutoCloseable {
     private long minimum, memory;
     private int phase, visitedCapacity;
     private boolean targetChecked;
+    private CapturedStateReturnClosure<K> wear;
 
     SeedStartupGuard(Collection<GraphRecipe<K>> available, SequenceSummary<K> summary,
                      Map<K, Long> stock, Map<K, Long> retained, Set<K> external,
@@ -78,6 +79,8 @@ final class SeedStartupGuard<K> implements AutoCloseable {
         for (int work = 0; work < 24; work++) if (advance()) return true;
         return false;
     }
+
+    void isolatedWear(CapturedStateReturnClosure<K> certificate) { wear = certificate; }
 
     private boolean advance() {
         budget.check();
@@ -153,7 +156,8 @@ final class SeedStartupGuard<K> implements AutoCloseable {
                 K key;
                 if (keys.hasNext()) key = keys.next();
                 else { key = target; targetChecked = true; }
-                if (!external.contains(key) && spendsAfterDelivery(summary, key, target, amount) && producers.containsKey(key)) {
+                if (!external.contains(key) && spendsAfterDelivery(summary, key, target, amount) && producers.containsKey(key) &&
+                        (wear == null || !wear.isolatedWear(key))) {
                     if (unresolvedRoots.add(key)) reserve(48);
                     enqueueScan(key);
                 }
@@ -197,8 +201,7 @@ final class SeedStartupGuard<K> implements AutoCloseable {
         } else if (phase == 2) {
             if (keys.hasNext()) {
                 K key = keys.next();
-                if (!external.contains(key) && spendsAfterDelivery(summary, key, target, amount) &&
-                        !unlimited.contains(key) && producers.containsKey(key)) {
+                if (unresolvedRoots.contains(key)) {
                     // Only still-closed inputs need a cycle walk. Ordinary
                     // stocked or terminal-fed materials stop at the closure.
                     current = key; minimum = 0; visited.clear(); enqueue(key); phase = 3;

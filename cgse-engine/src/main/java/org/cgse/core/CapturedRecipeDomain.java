@@ -11,6 +11,7 @@ import java.util.List;
 import java.util.NoSuchElementException;
 import java.util.Map;
 import java.util.TreeMap;
+import java.util.function.Function;
 
 /**
  * Exact lazy Cartesian domain. Ordinals are stable within one immutable capture.
@@ -69,6 +70,22 @@ public final class CapturedRecipeDomain<K> implements AutoCloseable {
         }
     }
 
+    // Search gets a one-way encoding view. Only capture owners and physical
+    // verification have a cursor or can resolve an arbitrary ordinal.
+    final class Encoder implements AutoCloseable {
+        BigInteger ordinal(List<Map<Integer, Long>> allocation) {
+            return CapturedRecipeDomain.this.ordinal(allocation);
+        }
+        BigInteger payable(Function<K, BigInteger> capacity) {
+            return CapturedRecipeDomain.this.payable(capacity);
+        }
+        long resolvedBytes() { return CapturedRecipeDomain.this.resolvedBytes(); }
+        long resolveScratch() { return CapturedRecipeDomain.this.resolveScratch(); }
+        @Override public void close() { CapturedRecipeDomain.this.close(); }
+    }
+
+    Encoder encoder() { return new Encoder(); }
+
     public BigInteger size() { return size; }
 
     /** Captured alternatives may themselves have been cut off by the host. */
@@ -83,6 +100,45 @@ public final class CapturedRecipeDomain<K> implements AutoCloseable {
         var result = resolve(next);
         next = next.add(ONE);
         return result;
+    }
+
+    /**
+     * Select one firing against a private inventory. Null capacity denotes
+     * unlimited supply. Failure of this greedy probe is inconclusive. In
+     * particular no return, including a reusable read, funds a sibling slot.
+     * The original slot coordinates are retained even for mixed stacks.
+     */
+    BigInteger payable(Function<K, BigInteger> capacity) {
+        if (closed) throw new IllegalStateException("Closed candidate domain");
+        long scratch = 256L + 192L * choices.length;
+        reserve(scratch);
+        try {
+            var left = new LinkedHashMap<K, BigInteger>();
+            var allocation = new ArrayList<Map<Integer, Long>>(choices.length);
+            for (var input : recipe.inputs()) {
+                budget.check();
+                long need = input.multiplier();
+                var selected = new LinkedHashMap<Integer, Long>();
+                for (int i = 0; i < input.candidates().size() && need > 0; i++) {
+                    budget.check();
+                    var stack = input.candidates().get(i).stack();
+                    if (stack.amount() <= 0) return null;
+                    K key = stack.what();
+                    var have = left.containsKey(key) ? left.get(key) : capacity.apply(key);
+                    var unit = BigInteger.valueOf(stack.amount());
+                    long take = have == null ? need : have.divide(unit).min(BigInteger.valueOf(need)).longValueExact();
+                    if (take <= 0 || take < need && !mixed(input)) continue;
+                    reserve(256);
+                    scratch += 256;
+                    selected.put(i, take);
+                    if (have != null) left.put(key, have.subtract(unit.multiply(BigInteger.valueOf(take))));
+                    need -= take;
+                }
+                if (need != 0) return null;
+                allocation.add(selected);
+            }
+            return ordinal(allocation);
+        } finally { release(scratch); }
     }
 
     /** Restore an independently solved slot allocation to its canonical variant. */
@@ -267,6 +323,23 @@ public final class CapturedRecipeDomain<K> implements AutoCloseable {
 
     long resolveScratch() {
         return compositionScratch + 6L * integerBytes(size.bitLength() + 64L) + 64L * choices.length;
+    }
+
+    /** Stack-scoped resolution only. No other retained domain allocation may
+     * intervene before the caller takes ownership of the reservation. */
+    long markResolved() {
+        if (closed) throw new IllegalStateException("Closed candidate domain");
+        return memory;
+    }
+
+    /** Transfer without temporarily releasing the shared planning account.
+     * The recipient releases exactly the returned bytes at end of use. */
+    long transferResolved(long mark) {
+        if (closed) throw new IllegalStateException("Closed candidate domain");
+        if (mark <= 0 || mark > memory) throw new IllegalArgumentException("Invalid resolution mark");
+        long bytes = memory - mark;
+        memory = mark;
+        return bytes;
     }
 
     long resolvedBytes() {

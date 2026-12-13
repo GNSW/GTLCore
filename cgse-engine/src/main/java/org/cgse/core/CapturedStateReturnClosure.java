@@ -20,6 +20,8 @@ final class CapturedStateReturnClosure<K> implements AutoCloseable {
     private Iterator<StateFamily<K>> certification;
     private Class<?> wearType;
     private boolean monotone;
+    private Iterator<K> checkingProducts;
+    private boolean isolationChecked, isolated;
     private Iterator<CapturedRecipe.Candidate<K>> transitions;
     private final Set<K> seen = new HashSet<>(), returned = new HashSet<>(), cyclic = new HashSet<>();
     private final Deque<K> pending = new ArrayDeque<>();
@@ -144,6 +146,21 @@ final class CapturedStateReturnClosure<K> implements AutoCloseable {
     boolean complete() { return complete; }
     Iterator<K> cycles() { return cyclic.iterator(); }
     boolean monotone() { return monotone; }
+
+    /** A manufacturing edge or ordinary return into any wear state invalidates
+     * isolation. Inspect only after the common monotonicity certificate. */
+    boolean inspectIsolation(Set<K> ordinaryProducts) {
+        if (isolationChecked) return true;
+        if (!monotone) { isolationChecked = true; return true; }
+        if (checkingProducts == null) checkingProducts = ordinaryProducts.iterator();
+        if (!checkingProducts.hasNext()) isolated = true;
+        else if (!wearState(checkingProducts.next())) return false;
+        checkingProducts = null;
+        isolationChecked = true;
+        return true;
+    }
+
+    boolean isolatedWear(K key) { return isolated && wearState(key); }
     boolean wearState(K key) {
         if (monotone) for (var rule : states.keySet()) {
             budget.compilationCheck();
@@ -155,7 +172,7 @@ final class CapturedStateReturnClosure<K> implements AutoCloseable {
     boolean returns(K key) { return returned.contains(key) || wearState(key); }
     @Override public void close() {
         budget.release(memory); memory = 0;
-        transitions = null; componentRoot = firstMember = null;
+        transitions = null; checkingProducts = null; componentRoot = firstMember = null;
         seen.clear(); returned.clear(); cyclic.clear(); pending.clear(); nodes.clear(); frames.clear(); component.clear();
     }
 }

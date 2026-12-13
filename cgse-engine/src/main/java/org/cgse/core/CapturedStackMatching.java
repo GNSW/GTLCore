@@ -7,24 +7,46 @@ import java.math.BigInteger;
 import java.util.*;
 
 /**
- * Match a fixed number of whole stacks to exact keys. Overlapping rows must
- * agree on stack size. Amounts in stock are items, amounts on edges are stacks.
- * Only the final key of an alternating path spends more stock.
+ * Match a fixed number of whole stacks to exact keys. Amounts in stock
+ * are items, amounts on edges are stacks. Components with a common size
+ * admit alternating paths. All other components use integer edge counts.
  */
 final class CapturedStackMatching<K> implements AutoCloseable {
-    private static final class Row<K> {
+    static final class Row<K> {
         final Collection<K> choices;
         final Iterator<K> direct;
         final Map<K, BigInteger> assigned;
         final BigInteger size;
+        final Map<K, BigInteger> quantities;
         BigInteger need;
+        private Row<K> parent = this;
+        private int rank;
+        private boolean mixedSizes;
 
-        Row(Collection<K> choices, BigInteger size, BigInteger need, Map<K, BigInteger> assigned) {
+        Row(Collection<K> choices, BigInteger size, BigInteger need, Map<K, BigInteger> assigned,
+            Map<K, BigInteger> quantities) {
+            this.quantities = quantities;
+            mixedSizes = quantities != null;
             this.choices = choices;
             this.direct = choices.iterator();
             this.size = size;
             this.need = need;
             this.assigned = assigned;
+        }
+
+        private Row<K> root() {
+            if (parent != this) parent = parent.root();
+            return parent;
+        }
+
+        private void join(Row<K> other) {
+            var a = root();
+            var b = other.root();
+            if (a == b) return;
+            if (a.rank < b.rank) { var tmp = a; a = b; b = tmp; }
+            b.parent = a;
+            if (a.rank == b.rank) a.rank++;
+            a.mixedSizes |= b.mixedSizes || !a.size.equals(b.size);
         }
     }
 
@@ -32,45 +54,90 @@ final class CapturedStackMatching<K> implements AutoCloseable {
     private final Map<K, BigInteger> left;
     private final List<Row<K>> rows = new ArrayList<>();
     private final Map<K, Set<Row<K>>> owners = new HashMap<>();
-    private Map<K, BigInteger> sizes;
+    private Map<K, Row<K>> byKey;
+    private final ArrayDeque<List<Row<K>>> components = new ArrayDeque<>();
+    private CapturedEdgeCounts<K> counts;
+    private final long started, work;
     private int next;
-    private long allowance, memory;
+    private long allowance, memory, indexBytes;
     private String declined;
 
     CapturedStackMatching(Map<K, BigInteger> left, PlanningBudget budget) {
+        this(left, budget, budget.nodes(), budget.remainingWork() / 8);
+    }
+
+    CapturedStackMatching(Map<K, BigInteger> left, PlanningBudget budget, long started, long work) {
         this.left = left;
         this.budget = budget;
-        allowance = budget.remainingWork() / 8;
+        this.started = started;
+        this.work = allowance = work;
     }
 
     boolean add(Collection<K> choices, BigInteger size, BigInteger need, Map<K, BigInteger> assigned) {
-        if (need.signum() == 0) return true;
-        if (choices.isEmpty() || size.signum() <= 0 || need.signum() < 0) throw new IllegalArgumentException("Invalid stack row");
-        // Equal sizes need no per-edge compatibility index. Only build
-        // one if different sizes might overlap in the same component.
-        if (sizes == null && !rows.isEmpty() && !rows.get(0).size.equals(size)) {
-            sizes = new HashMap<>();
-            for (var row : rows) if (!index(row.choices, row.size)) return false;
-        }
-        if (sizes != null && !index(choices, size)) return false;
-        rows.add(new Row<>(choices, size, need, assigned));
-        return true;
+        return add(choices, size, need, assigned, null);
     }
 
-    private boolean index(Collection<K> choices, BigInteger size) {
-        for (K key : choices) {
+    boolean add(Collection<K> choices, BigInteger size, BigInteger need, Map<K, BigInteger> assigned,
+                Map<K, BigInteger> quantities) {
+        if (need.signum() == 0) return true;
+        if (choices.isEmpty() || size.signum() <= 0 || need.signum() < 0) throw new IllegalArgumentException("Invalid stack row");
+        if (byKey == null && (quantities != null || !rows.isEmpty() && !rows.get(0).size.equals(size))) {
+            byKey = new HashMap<>();
+            for (var row : rows) if (!index(row)) return false;
+        }
+        var row = new Row<>(quantities == null ? choices : quantities.keySet(), size, need, assigned, quantities);
+        rows.add(row);
+        return byKey == null || index(row);
+    }
+
+    private boolean index(Row<K> row) {
+        for (K key : row.choices) {
             budget.compilationCheck();
-            var other = sizes.putIfAbsent(key, size);
-            if (other != null && !size.equals(other)) {
-                declined = "heterogeneous";
-                return false;
+            var other = byKey.get(key);
+            if (other != null) row.join(other);
+            else {
+                if (!budget.tryReserve(80)) { declined = "storage"; return false; }
+                indexBytes += 80;
+                byKey.put(key, row);
             }
         }
         return true;
     }
 
+    private void partition() {
+        var groups = new LinkedHashMap<Row<K>, List<Row<K>>>();
+        rows.removeIf(row -> {
+            budget.compilationCheck();
+            if (!row.root().mixedSizes) return false;
+            groups.computeIfAbsent(row.root(), k -> new ArrayList<>()).add(row);
+            return true;
+        });
+        components.addAll(groups.values());
+        clearIndex();
+    }
+
+    private void clearIndex() {
+        byKey = null;
+        budget.release(indexBytes);
+        indexBytes = 0;
+    }
+
     boolean step() {
-        if (declined != null || next == rows.size()) return true;
+        if (declined != null) return true;
+        if (byKey != null) partition();
+        if (counts == null && !components.isEmpty()) {
+            long remaining = work - (budget.nodes() - started);
+            counts = new CapturedEdgeCounts<>(components.removeFirst(), left, budget, remaining / 2);
+        }
+        if (counts != null) {
+            if (!counts.step()) return false;
+            declined = counts.declined();
+            memory += counts.transferAssignments();
+            counts.close();
+            counts = null;
+            return declined != null;
+        }
+        if (next == rows.size()) return true;
         var start = rows.get(next);
         // Capacities only decrease. A row can exhaust its direct choices
         // with one scan, even for billions of firings split across many keys.
@@ -205,7 +272,9 @@ final class CapturedStackMatching<K> implements AutoCloseable {
     void finishMatching() {
         rows.clear();
         owners.clear();
-        sizes = null;
+        clearIndex();
+        components.clear();
+        if (counts != null) { counts.close(); counts = null; }
     }
 
     @Override public void close() {

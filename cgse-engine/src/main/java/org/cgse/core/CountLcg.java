@@ -253,7 +253,7 @@ final class CountLcg implements AutoCloseable {
     private CountProof.Certificate certificate;
     private CountProof.Certificate differenceProof;
     private boolean lockBranching;
-    private int lowFirstColumns;
+    private int lowFirstStart, lowFirstColumns;
     private CountLockBranch.Session lockScores;
     private boolean lockVisited;
     private BigInteger[] savedValues;
@@ -374,9 +374,16 @@ final class CountLcg implements AutoCloseable {
 
     /** Search finite prefix domains from below before applying activity or rounding hints. */
     CountLcg lowFirstColumns(int count) {
+        return lowFirstRange(0, count);
+    }
+
+    /** Prefer the specified half-open column range, leaving earlier recipe
+     * counts free to increase when that reduces a bounded supply credit. */
+    CountLcg lowFirstRange(int start, int end) {
         if (complete) return this; // Workspace refusal retains no variable arrays.
-        if (count < 0 || count > low.length) throw new IllegalArgumentException("Invalid priority column count");
-        lowFirstColumns = count;
+        if (start < 0 || end < start || end > low.length) throw new IllegalArgumentException("Invalid priority column range");
+        lowFirstStart = start;
+        lowFirstColumns = end;
         return this;
     }
 
@@ -531,7 +538,7 @@ final class CountLcg implements AutoCloseable {
                 counts = low.clone();
                 return finish("verified_witness");
             }
-            for (int i = 0; i < lowFirstColumns; i++) {
+            for (int i = lowFirstStart; i < lowFirstColumns; i++) {
                 charge();
                 if (high[i] == null || low[i].equals(high[i])) continue;
                 level++;

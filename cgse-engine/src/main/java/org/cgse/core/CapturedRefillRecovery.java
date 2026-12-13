@@ -29,9 +29,12 @@ final class CapturedRefillRecovery<K> implements AutoCloseable {
     private final Map<K, BigInteger> supplied = new LinkedHashMap<>();
     private final Map<K, StateFamily<K>> toolChoices = new LinkedHashMap<>();
     private final Map<String, K> fullest = new LinkedHashMap<>();
+    private final Map<String, BigInteger> ceilings = new LinkedHashMap<>();
     private final List<K> tools = new ArrayList<>();
+    private Map<String, BigInteger> counts = Map.of();
+    private Iterator<Map.Entry<String, BigInteger>> firings;
     private Iterator<Map.Entry<K, Long>> toolStock;
-    private BigInteger uncovered;
+    private BigInteger uncovered, simultaneous, opportunities;
     private int tool;
     private enum Trial { MATERIALS, CAPACITY, ORIGINAL }
     private Trial trial = Trial.MATERIALS;
@@ -43,7 +46,6 @@ final class CapturedRefillRecovery<K> implements AutoCloseable {
     private long memory;
     private CapturedCatalog<K>.Work work;
     private PlanCountComputation previewCounts;
-    private int countSteps;
     private Iterator<String> previewRecipes;
     private Set<String> bindings;
     private List<CapturedCatalog.Entry<K>> support;
@@ -62,13 +64,7 @@ final class CapturedRefillRecovery<K> implements AutoCloseable {
         // Wide state families can exceed the generic selector's rule limit.
         // The concrete bill already names a small positive support. Retain
         // original entries, including every alternative of each tool slot.
-        if (budget.nextEnabled() && entries.size() > 128) {
-            long bytes = 131072;
-            if (budget.tryReserve(bytes)) {
-                memory += bytes;
-                previewCounts = new PlanCountComputation(preview.steps());
-            }
-        }
+        if (budget.nextEnabled()) previewCounts = new PlanCountComputation(preview.steps());
     }
 
     boolean step() {
@@ -82,14 +78,20 @@ final class CapturedRefillRecovery<K> implements AutoCloseable {
         budget.checkpoint();
         if (budget.nodes() - started >= allowance) { done = true; return true; }
         if (previewCounts != null) {
+            // Charge each block of 32 program operations. Long or fragmented
+            // plans must not lose simultaneous tool demand at a fixed step.
+            long bytes = 32L * 256;
+            if (!budget.tryReserve(bytes)) { previewCounts = null; return false; }
+            memory += bytes;
             if (previewCounts.step(budget)) {
-                if (previewCounts.result().size() <= 128) {
-                    previewRecipes = previewCounts.result().keySet().iterator();
+                counts = previewCounts.result();
+                if (entries.size() > 128 && counts.size() <= 128) {
+                    previewRecipes = counts.keySet().iterator();
                     bindings = new LinkedHashSet<>();
                     support = new ArrayList<>();
                 }
                 previewCounts = null;
-            } else if (++countSteps == 16) previewCounts = null;
+            }
         } else if (previewRecipes != null && previewRecipes.hasNext()) {
             budget.compilationCheck();
             bindings.add(preview.recipes().get(previewRecipes.next()).binding());
@@ -110,11 +112,12 @@ final class CapturedRefillRecovery<K> implements AutoCloseable {
                         if (!external.contains(key) && rule.accepts(key)) {
                             K best = fullest.get(rule.id());
                             if (best == null) reserve(96);
-                            if (best == null || !best.equals(key) && rule.capacity(key) > rule.capacity(best))
+                            if (best == null || !best.equals(key) && rule.accepts(best) && rule.capacity(key) > rule.capacity(best))
                                 fullest.put(rule.id(), key);
                             if (preview.missingExact().containsKey(key) && !toolChoices.containsKey(key)) {
-                                reserve(256);
+                                reserve(448);
                                 toolChoices.put(key, rule);
+                                ceilings.merge(rule.id(), preview.missingExact().get(key), BigInteger::add);
                                 tools.add(key);
                             }
                         }
@@ -179,7 +182,8 @@ final class CapturedRefillRecovery<K> implements AutoCloseable {
             // previews or recursive refill. Spare parallel tools must not raise
             // the number of objects we ask the player to supply.
             work = catalog.begin(preview.target(), preview.amount(), PlanningInventory.exactSnapshot(supplied), external, seeds,
-                    preview.preserveSeeds(), force, budget).catalysts(trial == Trial.MATERIALS ? catalysts : CatalystPolicy.MINIMAL);
+                    preview.preserveSeeds(), force, budget).catalysts(trial == Trial.MATERIALS ? catalysts : CatalystPolicy.MINIMAL)
+                    .conditionalPreviews(false);
         } else if (trial == Trial.MATERIALS && !tools.isEmpty() && budget.nodes() - started >= allowance / 2) {
             advanceTrial();
         } else if (work.step()) {
@@ -216,7 +220,7 @@ final class CapturedRefillRecovery<K> implements AutoCloseable {
     /**
      * The finite preview may have charged one fresh key per firing. Use the
      * guaranteed remaining uses of compatible stock to propose a smaller loan.
-     * This is only a hint. Overlapping rules, simultaneous slots, reserves and
+     * This is only a hint. Overlapping rules, alternate routes, reserves and
      * non-tool uses of the same key still require physical restoration. If the
      * hint is too small, try the original ceiling and bill only actual inputs.
      */
@@ -230,22 +234,54 @@ final class CapturedRefillRecovery<K> implements AutoCloseable {
         BigInteger extra = preview.missingExact().get(original);
         if (trial == Trial.CAPACITY) {
             if (toolStock == null) {
+                // One loan per family, even if different damage values appear
+                // in the same word. Never spend its held entities twice.
+                if (!ceilings.containsKey(rule.id()) || !rule.accepts(key)) { tool++; return; }
                 toolStock = stock.entrySet().iterator();
-                uncovered = preview.initialExact().get(original);
+                uncovered = simultaneous = opportunities = BigInteger.ZERO;
+                firings = counts.entrySet().iterator();
             }
-            if (toolStock.hasNext() && uncovered.signum() > 0) {
+            if (firings != null) {
+                if (firings.hasNext()) {
+                    var batch = firings.next();
+                    BigInteger width = BigInteger.ZERO;
+                    for (var port : preview.recipes().get(batch.getKey()).inputs().entrySet()) {
+                        budget.compilationCheck();
+                        if (!external.contains(port.getKey()) && rule.accepts(port.getKey()))
+                            width = width.add(BigInteger.valueOf(port.getValue()));
+                    }
+                    if (width.signum() > 0) {
+                        uncovered = uncovered.add(width.multiply(batch.getValue()));
+                        simultaneous = simultaneous.max(width);
+                        opportunities = opportunities.add(batch.getValue());
+                    }
+                    return;
+                }
+                firings = null;
+                if (uncovered.signum() == 0) {
+                    // Keep the original capacity hint when the bounded word
+                    // counter could not finish or the tool is only a seed.
+                    uncovered = preview.initialExact().get(original);
+                    opportunities = uncovered;
+                }
+            }
+            if (toolStock.hasNext() && (uncovered.signum() > 0 || simultaneous.signum() > 0)) {
                 K held = toolStock.next().getKey();
                 if (!external.contains(held) && rule.accepts(held)) {
                     include(held);
                     long uses = rule.capacity(held);
-                    if (uses > 0) uncovered = uncovered.subtract(PlanningInventory.exactAmount(stock, held)
-                            .multiply(BigInteger.valueOf(uses)));
+                    if (uses > 0) {
+                        var entities = PlanningInventory.exactAmount(stock, held);
+                        simultaneous = simultaneous.subtract(entities);
+                        uncovered = uncovered.subtract(entities.multiply(BigInteger.valueOf(uses).min(opportunities)));
+                    }
                 }
                 return;
             }
-            var uses = BigInteger.valueOf(Math.max(1, rule.capacity(key)));
+            // One entity can pay at most one slot of any given firing.
+            var uses = BigInteger.valueOf(Math.max(1, rule.capacity(key))).min(opportunities).max(BigInteger.ONE);
             var copies = uncovered.max(BigInteger.ZERO).add(uses).subtract(BigInteger.ONE).divide(uses);
-            extra = extra.min(copies);
+            extra = ceilings.remove(rule.id()).min(copies.max(simultaneous));
             toolStock = null;
         } else if (!key.equals(original)) {
             // Undo this trial's substitution before retrying the original

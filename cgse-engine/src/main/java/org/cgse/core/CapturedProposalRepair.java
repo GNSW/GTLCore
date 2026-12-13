@@ -5,6 +5,7 @@ package org.cgse.core;
 
 import java.math.BigInteger;
 import java.util.ArrayList;
+import java.util.ArrayDeque;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -24,6 +25,8 @@ final class CapturedProposalRepair<K> implements AutoCloseable {
     private final List<GraphRecipe<K>> recipes = new ArrayList<>();
     private final Map<String, BigInteger> counts = new LinkedHashMap<>();
     private CapturedRecipeDomain<K> domain;
+    private final Map<String, ArrayDeque<BigInteger>> hints = new LinkedHashMap<>();
+    private ArrayDeque<BigInteger> selected;
     private RecipeCountModel<K> model;
     private CountLcg search;
     private CapturedFlowWitness<K> witness;
@@ -57,6 +60,21 @@ final class CapturedProposalRepair<K> implements AutoCloseable {
             }
             if (!budget.tryReserve(bytes)) return null;
             repair.memory = bytes;
+            if (budget.nextEnabled()) {
+                for (var id : previous.keySet()) {
+                    budget.check();
+                    int split = id.lastIndexOf('#');
+                    if (split < 0) return null;
+                    long extra = 192L + 4L * id.length();
+                    if (!budget.tryReserve(extra)) return null;
+                    repair.memory += extra;
+                    try {
+                        var ordinal = new BigInteger(id.substring(split + 1));
+                        if (ordinal.signum() < 0) return null;
+                        repair.hints.computeIfAbsent(id.substring(0, split), ignored -> new ArrayDeque<>()).add(ordinal);
+                    } catch (NumberFormatException invalid) { return null; }
+                }
+            }
             retained = true;
             return repair;
         } finally { if (!retained) repair.close(); }
@@ -94,11 +112,26 @@ final class CapturedProposalRepair<K> implements AutoCloseable {
                 var source = entries.get(entry);
                 if (domain == null) {
                     domain = source.recipe().domain(budget);
-                    if (domain.size().compareTo(BigInteger.valueOf(128 - recipes.size())) > 0) return finish("domain_limit");
+                    if (budget.nextEnabled()) {
+                        selected = hints.remove(source.id());
+                        if (selected == null) selected = new ArrayDeque<>();
+                        // State support repairs are FULL-only hints. Reuse the
+                        // previously selected support and at most one current
+                        // inventory choice, independent of domain cardinality.
+                        if (domain.size().signum() > 0) {
+                            var choice = domain.size().equals(BigInteger.ONE) ? BigInteger.ZERO :
+                                    CapturedBindingChoice.select(source.recipe(), domain, stock, external, GraphMode.FULL, budget);
+                            if (choice != null && !selected.contains(choice)) selected.add(choice);
+                        }
+                        if (selected.size() > 128 - recipes.size()) return finish("support_limit");
+                    } else if (domain.size().compareTo(BigInteger.valueOf(128 - recipes.size())) > 0) return finish("domain_limit");
                 }
-                if (!domain.hasNext()) { domain.close(); domain = null; entry++; return false; }
-                BigInteger ordinal = domain.coveredPrefix();
-                var value = domain.next();
+                if (budget.nextEnabled() ? selected.isEmpty() : !domain.hasNext()) {
+                    domain.close(); domain = null; selected = null; entry++; return false;
+                }
+                BigInteger ordinal = budget.nextEnabled() ? selected.removeFirst() : domain.coveredPrefix();
+                if (ordinal.compareTo(domain.size()) >= 0) return finish("changed_domain");
+                var value = budget.nextEnabled() ? domain.resolve(ordinal) : domain.next();
                 ports += value.slots().size() + value.outputs().size();
                 if (ports > 2048) return finish("port_limit");
                 long bytes = 384L + 256L * (value.slots().size() + value.outputs().size());
@@ -146,6 +179,7 @@ final class CapturedProposalRepair<K> implements AutoCloseable {
         if (search != null) search.close(); search = null;
         if (model != null) model.close(); model = null;
         if (witness != null) witness.close(); witness = null;
+        hints.clear(); selected = null;
         recipes.clear(); counts.clear(); budget.release(memory); memory = 0; done = true;
     }
 }

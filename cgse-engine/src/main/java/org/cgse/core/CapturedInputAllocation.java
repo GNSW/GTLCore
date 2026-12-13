@@ -21,7 +21,7 @@ final class CapturedInputAllocation<K> implements AutoCloseable {
     private record Variable(int slot, int candidate) {}
 
     private final CapturedRecipe<K> recipe;
-    private final CapturedRecipeDomain<K> domain;
+    private final CapturedRecipeDomain<K>.Encoder domain;
     private final Map<K, Long> stock;
     private final Set<K> external;
     private final PlanningBudget budget;
@@ -47,7 +47,7 @@ final class CapturedInputAllocation<K> implements AutoCloseable {
                            Set<K> external, long firings, PlanningBudget budget) {
         if (firings <= 0) throw new IllegalArgumentException("Non-positive firing count");
         this.recipe = recipe;
-        this.domain = domain;
+        this.domain = domain.encoder();
         this.stock = stock;
         this.external = external;
         this.budget = budget;

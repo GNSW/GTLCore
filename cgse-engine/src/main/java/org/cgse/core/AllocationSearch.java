@@ -534,6 +534,7 @@ final class AllocationSearch<K> {
         PlanVerification<K> verifying;
         ForceCraftProof<K> productionProof;
         SeedStartupGuard<K> startupGuard;
+        CapturedStateReturnClosure<K> isolatedWear;
         Collection<GraphRecipe<K>> startupRecipes;
         Set<String> startupExcluded = Set.of();
         Map<K, Long> startupLoans = Map.of();
@@ -684,6 +685,7 @@ final class AllocationSearch<K> {
                     }
                 } else {
                     startupGuard = new SeedStartupGuard<>(startupRecipes, startupExcluded, summary, stock, seeds, external, target, amount, budget);
+                    startupGuard.isolatedWear(isolatedWear);
                     stage = 7;
                 }
             } else if (stage == 3) {

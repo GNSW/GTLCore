@@ -6,6 +6,7 @@ package org.cgse.core;
 import java.math.BigInteger;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.BitSet;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -32,8 +33,8 @@ final class CapturedReachableWitness<K> implements AutoCloseable {
     private final long workStarted, allowance;
     private final BigInteger targetGoal;
     private final ArrayDeque<K> keys = new ArrayDeque<>();
-    private final ArrayDeque<Integer> pending = new ArrayDeque<>();
-    private final Set<K> discovered = new HashSet<>();
+    private final Map<K, List<Integer>> consumers = new LinkedHashMap<>();
+    private final BitSet blocked = new BitSet();
     private final Set<Integer> relevant = new HashSet<>(), declined = new HashSet<>();
     private final List<Integer> order = new ArrayList<>();
     private final Map<Integer, CapturedRecipeDomain<K>> domains = new LinkedHashMap<>();
@@ -47,10 +48,11 @@ final class CapturedReachableWitness<K> implements AutoCloseable {
     private long span = 1;
     private boolean disabled, capacityChecked;
     private List<Integer> providers = List.of();
-    private int provider, discovering = -1, discoverSlot, discoverCandidate;
+    private int provider, discovering = -1, position = -1, discoverSlot, discoverCandidate;
     private int cursor, slot, candidate;
-    private boolean indexed, done;
+    private boolean indexed, done, repairable;
     private long memory;
+    private CapturedInputAllocation<K> repair;
     private AllocationSearch.Candidate<K> assembly;
     private PlanVerification<K> verification;
     private ForceCraftProof<K> production;
@@ -114,9 +116,9 @@ final class CapturedReachableWitness<K> implements AutoCloseable {
     }
 
     private void discover(K key) {
-        if (!discovered.contains(key)) {
-            if (!reserve(128)) return;
-            discovered.add(key); keys.addLast(key);
+        if (!consumers.containsKey(key)) {
+            if (!reserve(160)) return;
+            consumers.put(key, new ArrayList<>()); keys.addLast(key);
         }
     }
 
@@ -130,17 +132,24 @@ final class CapturedReachableWitness<K> implements AutoCloseable {
             var value = input.candidates().get(discoverCandidate++);
             if (value.configuration() || value.reusable()) declined.add(discovering);
             discover(value.stack().what());
+            if (budget.nextEnabled() && !done) {
+                var readers = consumers.get(value.stack().what());
+                if (readers.isEmpty() || readers.get(readers.size() - 1) != position) {
+                    if (!reserve(48)) return;
+                    readers.add(position);
+                }
+            }
         } else if (provider < providers.size()) {
             int entry = providers.get(provider++);
             if (relevant.add(entry)) {
                 var recipe = entries.get(entry).recipe();
                 if (!reserve(256L + 256L * recipe.inputs().size())) return;
-                pending.addLast(entry); order.add(entry);
+                order.add(entry);
             }
         } else if (!keys.isEmpty()) {
             providers = producers.getOrDefault(keys.removeFirst(), List.of()); provider = 0;
-        } else if (!pending.isEmpty()) {
-            discovering = pending.removeFirst(); discoverSlot = discoverCandidate = 0;
+        } else if (position + 1 < order.size()) {
+            discovering = order.get(++position); discoverSlot = discoverCandidate = 0;
         } else {
             indexed = true;
             if (order.isEmpty()) stop("no_relevant_producers");
@@ -174,34 +183,66 @@ final class CapturedReachableWitness<K> implements AutoCloseable {
         int entry = order.get(cursor);
         var recipe = entries.get(entry).recipe();
         if (declined.contains(entry)) { next(); return; }
-        if (slot == recipe.inputs().size()) { fire(entry); return; }
+        if (slot == recipe.inputs().size()) { fire(entry, domain(entry).ordinal(choices)); return; }
         var input = recipe.inputs().get(slot);
-        if (candidate == input.candidates().size()) { next(); return; }
+        if (candidate == input.candidates().size()) {
+            if (!repairable) { next(); return; }
+            if (repair == null) repair = domain(entry).rematch(this::balance);
+            if (!repair.step()) return;
+            var ordinal = repair.result();
+            repair.close(); repair = null;
+            if (ordinal == null) next();
+            else fire(entry, ordinal);
+            return;
+        }
         int at = candidate++;
         var value = input.candidates().get(at).stack();
         BigInteger quantity = BigInteger.valueOf(value.amount()).multiply(BigInteger.valueOf(input.multiplier()));
         if (quantity.signum() <= 0) { declined.add(entry); next(); return; }
         BigInteger total = needed.getOrDefault(value.what(), BigInteger.ZERO).add(quantity);
-        if (!supplied(value.what()) && !funded(value.what(), total, true)) return;
+        if (!supplied(value.what()) && !funded(value.what(), total, true)) {
+            boolean split = input.multiplier() > 1 && recipe.mixed(input) && input.candidates().size() > 1;
+            if (budget.nextEnabled() && !repairable && (split || needed.containsKey(value.what())) &&
+                    funded(value.what(), split ? BigInteger.valueOf(value.amount()) : quantity, true))
+                repairable = true;
+            return;
+        }
         needed.put(value.what(), total);
         choices.add(Map.of(at, input.multiplier()));
-        slot++; candidate = 0;
+        slot++; candidate = 0; repairable = false;
+    }
+
+    private BigInteger balance(K key, BigInteger maximum) {
+        if (supplied(key)) return null;
+        var value = have(key);
+        // Above saturation the exact balance cannot change the match.
+        // Below it guard both directions before repeating a firing word.
+        if (prefix >= 0 && !funded(key, maximum, true)) {
+            funded(key, value, true);
+            funded(key, value.add(BigInteger.ONE), true);
+        }
+        return value;
     }
 
     private void next() {
-        cursor++; slot = candidate = 0; needed.clear(); choices.clear();
+        if (budget.nextEnabled() && prefix < 0) blocked.set(cursor);
+        cursor = blocked.nextClearBit(cursor + 1);
+        slot = candidate = 0; repairable = false; needed.clear(); choices.clear();
     }
 
-    private void fire(int entry) {
-        var source = entries.get(entry);
+    private CapturedRecipeDomain<K> domain(int entry) {
         var domain = domains.get(entry);
-        if (domain == null) { domain = source.recipe().domain(budget); domains.put(entry, domain); }
-        BigInteger ordinal = domain.ordinal(choices);
+        if (domain == null) { domain = entries.get(entry).recipe().domain(budget); domains.put(entry, domain); }
+        return domain;
+    }
+
+    private void fire(int entry, BigInteger ordinal) {
+        var source = entries.get(entry);
         String id = source.id() + "#" + ordinal;
         var recipe = recipes.get(id);
         boolean repeated = recipe != null;
         if (recipe == null) {
-            var resolved = domain.resolve(ordinal);
+            var resolved = domain(entry).resolve(ordinal);
             if (!reserve(512L + 192L * (resolved.slots().size() + resolved.outputs().size()))) return;
             recipe = new GraphRecipe<>(id, source.binding(), resolved.slots(), resolved.outputs());
             recipes.put(id, recipe); variants.put(id, new Variant<>(entry, ordinal, recipe));
@@ -233,7 +274,7 @@ final class CapturedReachableWitness<K> implements AutoCloseable {
         }
         if (!reserve(64)) return;
         steps.add(PlanStep.batch(id, runs));
-        cursor = slot = candidate = 0; needed.clear(); choices.clear();
+        slot = candidate = 0; repairable = false; needed.clear(); choices.clear();
         if (budget.nextEnabled() && repeated && !capacityChecked && !done && !supplied(target) &&
                 have(target).compareTo(targetGoal) < 0) {
             capacityChecked = true;
@@ -243,6 +284,9 @@ final class CapturedReachableWitness<K> implements AutoCloseable {
         // observing only after binding reuse outside a variable target batch.
         if (budget.nextEnabled() && !done && !disabled &&
                 (prefix >= 0 || repeated && !targetBatch)) progress(targetBatch);
+        // A periodic trace must observe the rejected candidates too.
+        if (prefix >= 0) blocked.clear();
+        cursor = blocked.nextClearBit(0);
     }
 
     /**
@@ -253,7 +297,7 @@ final class CapturedReachableWitness<K> implements AutoCloseable {
      * discard a stalled attempt, never prove the original order impossible.
      */
     private boolean belowGoal() {
-        long scratch = 256L + 256L * discovered.size() + 96L * order.size();
+        long scratch = 256L + 256L * consumers.size() + 96L * order.size();
         if (!budget.tryReserve(scratch)) return false;
         try {
             var targets = new HashSet<Integer>();
@@ -334,6 +378,14 @@ final class CapturedReachableWitness<K> implements AutoCloseable {
 
     private void put(K key, BigInteger value) {
         if (!inventory.containsKey(key) && !reserve(160)) return;
+        // Reconsider every failed consumer of a changed input, even on
+        // withdrawal: less stock can change which substitute is tried.
+        if (!blocked.isEmpty()) {
+            for (int index : consumers.getOrDefault(key, List.of())) {
+                budget.check();
+                blocked.clear(index);
+            }
+        }
         if (prefix >= 0) {
             var guard = guard(key, have(key));
             if (guard != null) changed += guard.update(value);
@@ -518,6 +570,7 @@ final class CapturedReachableWitness<K> implements AutoCloseable {
 
     @Override public void close() {
         finishObservation(PlanningBudget.CandidateOutcome.ABANDONED);
+        if (repair != null) repair.close(); repair = null;
         if (production != null) production.close(); production = null;
         if (verification != null) verification.close(); verification = null;
         if (assembly != null) assembly.close(); assembly = null;

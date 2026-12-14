@@ -40,12 +40,14 @@ final class CapturedFiringMatch<K> {
         final Slot slot;
         final Stock stock;
         final int column;
+        final BigInteger price;
         BigInteger limit;
         BigInteger used = ZERO;
-        Edge(Slot slot, Stock stock, int column, BigInteger limit) {
+        Edge(Slot slot, Stock stock, int column, BigInteger price, BigInteger limit) {
             this.slot = slot;
             this.stock = stock;
             this.column = column;
+            this.price = price;
             this.limit = limit;
         }
     }
@@ -60,6 +62,90 @@ final class CapturedFiringMatch<K> {
 
     CapturedFiringMatch(PlanningBudget budget) { this.budget = budget; }
 
+    /**
+     * One physical firing with no prescribed marginals. A null balance
+     * covers all candidate debits for that key. Keep candidate indices
+     * local to their slot, including equal keys with different returns.
+     * No cut from this probe is exported to the integer model.
+     */
+    List<Map<Integer, Long>> binding(CapturedRecipe<K> recipe, Map<CapturedRecipe.Input<K>, List<Integer>> groups,
+                                    Map<K, BigInteger> balances) {
+        var capacity = new LinkedHashMap<K, BigInteger>();
+        for (var group : groups.entrySet()) {
+            budget.check();
+            var input = group.getKey();
+            boolean mixed = recipe.mixed(input);
+            var copies = BigInteger.valueOf(input.multiplier());
+            var demand = BigInteger.valueOf(group.getValue().size());
+            if (mixed) demand = demand.multiply(copies);
+            slot(demand);
+            for (int i = 0; i < input.candidates().size(); i++) {
+                budget.check();
+                var stack = input.candidates().get(i).stack();
+                K key = stack.what();
+                var balance = balances.get(key);
+                var unit = BigInteger.valueOf(stack.amount());
+                if (!mixed) unit = unit.multiply(copies);
+                if (unit.bitLength() > 63) continue;
+                if (balance == null) {
+                    capacity.merge(key, demand, BigInteger::add);
+                    edge(key, BigInteger.ONE, i, demand);
+                } else {
+                    if (balance.compareTo(unit) < 0) continue;
+                    capacity.put(key, balance);
+                    edge(key, unit, i, demand.min(balance.divide(unit)));
+                }
+            }
+            if (slots.get(slots.size() - 1).edges.isEmpty()) return null;
+        }
+        if (match(capacity::get) != null) return null;
+        // The flow is exact for equal prices on each key. Otherwise it
+        // may spend the price of a single item on an indivisible stack.
+        if (!uniform && !paid(capacity)) return null;
+        // Split the integral flow back into physical slots. Consume whole
+        // intervals, including groups whose total copies exceed long.
+        var allocation = new ArrayList<Map<Integer, Long>>(Collections.nCopies(recipe.inputs().size(), null));
+        int index = 0;
+        for (var group : groups.entrySet()) {
+            var input = group.getKey();
+            boolean mixed = recipe.mixed(input);
+            var edges = slots.get(index++).edges;
+            int next = 0;
+            for (int position : group.getValue()) {
+                budget.check();
+                var picks = new LinkedHashMap<Integer, Long>();
+                var need = mixed ? BigInteger.valueOf(input.multiplier()) : BigInteger.ONE;
+                while (need.signum() > 0) {
+                    budget.check();
+                    var edge = edges.get(next);
+                    if (edge.used.signum() == 0) { next++; continue; }
+                    var take = need.min(edge.used);
+                    picks.put(edge.column, mixed ? take.longValueExact() : input.multiplier());
+                    edge.used = edge.used.subtract(take);
+                    need = need.subtract(take);
+                }
+                allocation.set(position, picks);
+            }
+        }
+        return allocation;
+    }
+
+    private boolean paid(Map<K, BigInteger> capacity) {
+        for (var entry : stocks.entrySet()) {
+            var left = capacity.get(entry.getKey());
+            for (var edge : entry.getValue().edges) {
+                budget.check();
+                left = left.subtract(edge.price.multiply(edge.used));
+                if (left.signum() < 0) return false;
+            }
+        }
+        return true;
+    }
+
+    // On a null binding, distinguish an overdrawn but full relaxed match
+    // from a failed flow. An incomplete flow cannot improve at real prices.
+    boolean needsPrices() { return complete && !uniform; }
+
     void slot(BigInteger demand) {
         slots.add(new Slot(demand));
     }
@@ -71,7 +157,7 @@ final class CapturedFiringMatch<K> {
         // bound on copies. Only use this relaxation for negative separation.
         if (stock.unit != null && !stock.unit.equals(price)) uniform = false;
         stock.unit = stock.unit == null ? price : stock.unit.min(price);
-        var edge = new Edge(slot, stock, column, limit);
+        var edge = new Edge(slot, stock, column, price, limit);
         slot.edges.add(edge);
         stock.edges.add(edge);
     }

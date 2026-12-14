@@ -139,15 +139,13 @@ public abstract class RecipeLogicMixin implements ILockRecipe, IRecipeStatus {
         if (!(this.machine.hasProxies() && io != IO.BOTH)) return false;
         if (io == IO.IN) {
             if (!BatchProcessing.applyInPlace(this.machine.self(), this.lastOriginRecipe, recipe)) return false;
-            // 批处理只会在配方已匹配之后把输入放大，而真实抽取不是事务性的：库存若在这期间被别的网络
-            // （存储总线正对未配置的 ME 接口时即可抽取整张网络）或终端拿走，必须在这里的模拟阶段就
-            // 失败，而不是先扣走一部分输入、再让配方启动失败——那部分物品会被直接吞掉。
-            // 失败时顺手作废库存快照，让下一次尝试用实时模拟重算批处理/并行数量，而不是抱着同一份
-            // 过期快照连续失败到 AE2 缓存刷新（默认 8 tick）为止。
-            if (!matchConsumedRecipeInput(this.machine, recipe)) {
+            // 批处理放大输入后重新预检。实扣失败时作废旧快照，避免用缺少模具等约束的扣料清单换仓重试。
+            var input = prepareRecipeInput(this.machine, recipe);
+            if (input == null || !input.consume(recipe)) {
                 gtlcore$invalidateStockSnapshots(this.machine);
                 return false;
             }
+            return true;
         }
         return handleRecipeInput(this.machine, recipe);
     }

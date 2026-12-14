@@ -76,6 +76,18 @@ public class MEPatternRecipeHandlePart extends MEIORecipeHandlePart<IMEPatternTr
         return this.<I, S>getMECapability(cap).getStackMapFromFirstAvailableSlot(recipes2SlotsMap.getValues(recipe));
     }
 
+    /** Consume only the slot selected by the complete input check. */
+    public boolean consumeSlot(GTRecipe recipe, Reference2ObjectMap<RecipeCapability<?>, List<Object>> contents, int slot) {
+        if (slot < 0) return false;
+        var items = contents.get(ItemRecipeCapability.CAP);
+        var fluids = contents.get(FluidRecipeCapability.CAP);
+        if (contents.size() != (items == null ? 0 : 1) + (fluids == null ? 0 : 1)) return false;
+        if (items != null) itemHandler.initMEHandleContents(recipe, items, false);
+        if (fluids != null) fluidHandler.initMEHandleContents(recipe, fluids, false);
+        return (items == null || itemHandler.meHandleRecipe(recipe, false, slot)) &&
+                (fluids == null || fluidHandler.meHandleRecipe(recipe, false, slot));
+    }
+
     /**
      * List<Object> won't be empty
      * 

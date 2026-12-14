@@ -15,6 +15,7 @@ import it.unimi.dsi.fastutil.objects.Object2IntMap;
 
 import java.util.*;
 
+import javax.annotation.Nullable;
 import javax.annotation.ParametersAreNonnullByDefault;
 
 @ParametersAreNonnullByDefault
@@ -43,6 +44,18 @@ public class RecipeRunnerHelper {
         return handleRecipe(IO.OUT, holder, recipe.outputs, Collections.emptyMap(), false, recipe, true).isSuccess();
     }
 
+    static boolean usesNativeIO(IRecipeCapabilityHolder holder) {
+        return holder instanceof PrimitiveWorkableMachine || holder instanceof SteamWorkableMachine ||
+                holder instanceof WorkableTieredMachine || holder instanceof ResearchStationMachine;
+    }
+
+    /** A successful check is valid only for this immediate input attempt. */
+    public static @Nullable RecipeRunner.InputMatch prepareRecipeInput(IRecipeLogicMachine holder, GTRecipe recipe) {
+        var match = new RecipeRunner.InputMatch(holder, recipe);
+        boolean ok = usesNativeIO(holder) ? matchRecipeInputNoMEInnerCache(holder, recipe) : match.check(recipe);
+        return ok ? match : null;
+    }
+
     public static boolean handleRecipeInput(IRecipeLogicMachine holder, GTRecipe recipe) {
         return handleRecipe(IO.IN, holder, recipe.inputs, holder.getRecipeLogic().getChanceCaches(), true, recipe, false).isSuccess();
     }
@@ -58,8 +71,7 @@ public class RecipeRunnerHelper {
 
     public static RecipeResult handleRecipe(IO io, IRecipeCapabilityHolder holder, Map<RecipeCapability<?>, List<Content>> contents,
                                             Map<RecipeCapability<?>, Object2IntMap<?>> chanceCaches, boolean isTick, GTRecipe recipe, boolean isSimulate, RecipeCacheStrategy cacheStrategy) {
-        if (holder instanceof PrimitiveWorkableMachine || holder instanceof SteamWorkableMachine ||
-                holder instanceof WorkableTieredMachine || holder instanceof ResearchStationMachine) {
+        if (usesNativeIO(holder)) {
             if (isSimulate) {
                 var result = recipe.matchRecipeContents(io, holder, io == IO.IN ? recipe.inputs : recipe.outputs, isTick);
                 if (result.isSuccess()) {

@@ -17,6 +17,7 @@ final class WirelessAeStyle {
     static final int MUTED_TEXT = 0xFF5A5A5A;
     static final int TEXT_FIELD_TEXT = 0xFFFFFFFF;
     static final int TEXT_FIELD_UNEDITABLE = 0xFFAAAAAA;
+    static final int TEXT_FIELD_HEIGHT = 20;
     static final int WARNING_TEXT = 0xFFA33A2A;
     static final int ONLINE_TEXT = 0xFF245F68;
     static final int AE2_SCROLLBAR_WIDTH = Scrollbar.SMALL.handleWidth();
@@ -85,7 +86,7 @@ final class WirelessAeStyle {
     }
 
     static void drawTextField(GuiGraphics graphics, int x, int y, int width) {
-        drawNineSlice(graphics, TEXT_FIELD, x, y, width, 20, 120, 20, 3);
+        drawNineSlice(graphics, TEXT_FIELD, x, y, width, TEXT_FIELD_HEIGHT, 120, 20, 3);
     }
 
     static void drawAe2TextField(GuiGraphics graphics, int x, int y, int width) {

@@ -2,6 +2,7 @@ package org.gtlcore.gtlcore.mixin.extendedae;
 
 import org.gtlcore.gtlcore.client.ae2.JeiTerminalSearchTarget;
 import org.gtlcore.gtlcore.client.ae2.PatternSearchHighlight;
+import org.gtlcore.gtlcore.client.ae2.TerminalSearch;
 import org.gtlcore.gtlcore.client.ae2.wireless.UniversalSearch;
 import org.gtlcore.gtlcore.integration.ae2.pattern.PatternEncoderMetadata;
 
@@ -19,10 +20,12 @@ import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.injection.At;
+import org.spongepowered.asm.mixin.injection.Coerce;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
+import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 
@@ -42,9 +45,14 @@ public abstract class GuiExPatternTerminalMixin implements JeiTerminalSearchTarg
     private AETextField searchInField;
 
     @Override
+    public List<SearchField> gtlcore$jeiSearchFields() {
+        return List.of(new SearchField(searchOutField), new SearchField(searchInField));
+    }
+
+    @Override
     public void gtlcore$setJeiSearchText(String searchText) {
         AETextField targetField = this.searchInField.isFocused() ? this.searchInField : this.searchOutField;
-        targetField.setValue(searchText);
+        TerminalSearch.setQuery(targetField, searchText);
     }
 
     @Inject(method = "<init>", at = @At("RETURN"))
@@ -52,11 +60,29 @@ public abstract class GuiExPatternTerminalMixin implements JeiTerminalSearchTarg
                                                    Component title, ScreenStyle style, CallbackInfo ci) {
         this.searchOutField.setTooltipMessage(List.of(Component.translatable(
                 "tooltip.gtlcore.ex_pattern_terminal.output_search")));
+        TerminalSearch.configure(searchOutField);
+        TerminalSearch.configure(searchInField);
+    }
+
+    @Inject(method = "getCacheForSearchTerm", at = @At("HEAD"), cancellable = true)
+    private void gtlcore$exactSearchCache(String term, CallbackInfoReturnable<Set<Object>> cir) {
+        if (TerminalSearch.parse(searchOutField.getValue()).exact() || TerminalSearch.parse(searchInField.getValue()).exact()) {
+            cir.setReturnValue(new HashSet<>());
+        }
     }
 
     @Inject(method = "itemStackMatchesSearchTerm", at = @At("HEAD"), cancellable = true)
-    private void gtlcore$matchPatternEncoder(ItemStack stack, List<String> searchTokens, boolean outputSearch,
-                                             CallbackInfoReturnable<Boolean> cir) {
+    private void gtlcore$matchPattern(ItemStack stack, @Coerce Object searchTokens, boolean outputSearch,
+                                      CallbackInfoReturnable<Boolean> cir) {
+        // Use the original field value before ExtendedAE splits multi-word names into tokens.
+        TerminalSearch search = TerminalSearch.parse((outputSearch ? searchOutField : searchInField).getValue());
+        if (search.exact()) {
+            boolean matches = search.matchesPattern(stack, outputSearch);
+            if (matches && (!outputSearch || searchInField.getValue().isEmpty())) matchedStack.add(stack);
+            if (!matches && !outputSearch) matchedStack.remove(stack);
+            cir.setReturnValue(matches);
+            return;
+        }
         if (!outputSearch || stack.isEmpty()) {
             return;
         }
@@ -65,7 +91,9 @@ public abstract class GuiExPatternTerminalMixin implements JeiTerminalSearchTarg
             return;
         }
         String encoderName = encoder.get().displayName();
-        if (searchTokens.stream().allMatch(searchToken -> UniversalSearch.contains(encoderName, searchToken))) {
+        if (searchTokens instanceof List<?> tokens ?
+                tokens.stream().allMatch(token -> UniversalSearch.contains(encoderName, token.toString())) :
+                UniversalSearch.contains(encoderName, searchTokens.toString())) {
             this.matchedStack.add(stack);
             cir.setReturnValue(true);
         }

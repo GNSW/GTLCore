@@ -1,6 +1,7 @@
 package org.gtlcore.gtlcore.client.ae2.wireless;
 
 import org.gtlcore.gtlcore.client.ae2.JeiTerminalSearchTarget;
+import org.gtlcore.gtlcore.client.ae2.TerminalSearch;
 import org.gtlcore.gtlcore.client.renderer.BlockHighlightHandler;
 import org.gtlcore.gtlcore.integration.ae2.emitter.EmitterManagerTerminalLayout;
 import org.gtlcore.gtlcore.integration.ae2.emitter.EmitterManagerTerminalMenu;
@@ -10,11 +11,13 @@ import net.minecraft.client.gui.GuiGraphics;
 import net.minecraft.client.gui.components.Button;
 import net.minecraft.client.gui.components.EditBox;
 import net.minecraft.client.gui.components.Tooltip;
+import net.minecraft.client.renderer.Rect2i;
 import net.minecraft.core.registries.Registries;
 import net.minecraft.network.chat.Component;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.world.entity.player.Inventory;
 import net.minecraft.world.item.Item;
+import net.minecraft.world.item.Items;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.phys.AABB;
 
@@ -47,7 +50,6 @@ import java.util.OptionalLong;
 public final class EmitterManagerTerminalScreen extends AEBaseScreen<EmitterManagerTerminalMenu>
                                                 implements IUniversalTerminalCapable, JeiTerminalSearchTarget {
 
-    private static final int SEARCH_MAX_LENGTH = 80;
     private static final int VALUE_MAX_LENGTH = Long.toString(Long.MAX_VALUE).length() + 1;
     private static final int ROW_ICON_X = EmitterManagerTerminalLayout.LIST_X + 2;
     private static final int ROW_TEXT_X = EmitterManagerTerminalLayout.LIST_X + 21;
@@ -78,7 +80,15 @@ public final class EmitterManagerTerminalScreen extends AEBaseScreen<EmitterMana
 
     @Override
     public void gtlcore$setJeiSearchText(String searchText) {
-        this.searchField.setValue(searchText);
+        TerminalSearch.setQuery(this.searchField, searchText);
+    }
+
+    @Override
+    public List<SearchField> gtlcore$jeiSearchFields() {
+        Rect2i area = new Rect2i(leftPos + EmitterManagerTerminalLayout.SEARCH_PANEL_X,
+                topPos + EmitterManagerTerminalLayout.SEARCH_PANEL_Y,
+                EmitterManagerTerminalLayout.SEARCH_PANEL_WIDTH, WirelessAeStyle.AE2_TEXT_FIELD_HEIGHT);
+        return List.of(new SearchField(searchField, area, this::gtlcore$setJeiSearchText));
     }
 
     @Override
@@ -89,7 +99,8 @@ public final class EmitterManagerTerminalScreen extends AEBaseScreen<EmitterMana
                 EmitterManagerTerminalLayout.SEARCH_Y,
                 EmitterManagerTerminalLayout.SEARCH_PANEL_WIDTH,
                 Component.translatable("field.gtlcore.emitter_manager_terminal.search_hint"));
-        this.searchField.setMaxLength(SEARCH_MAX_LENGTH);
+        TerminalSearch.configure(this.searchField, Component.translatable("tooltip.gtlcore.emitter_manager_terminal.search"),
+                Items.IRON_INGOT.getDescription());
         this.searchField.setResponder(ignored -> this.scrollOffset = 0);
         this.searchField.setValue(rememberedSearch);
 
@@ -808,10 +819,16 @@ public final class EmitterManagerTerminalScreen extends AEBaseScreen<EmitterMana
         if (query.isEmpty()) {
             return this.menu.getEntries();
         }
-        return this.menu.getEntries().stream().filter(entry -> matches(entry, query)).toList();
+        TerminalSearch filter = TerminalSearch.parse(query);
+        return this.menu.getEntries().stream().filter(entry -> matches(entry, filter)).toList();
     }
 
-    private static boolean matches(EmitterManagerTerminalMenu.Entry entry, String query) {
+    private static boolean matches(EmitterManagerTerminalMenu.Entry entry, TerminalSearch filter) {
+        if (filter.exact()) {
+            return filter.sameName(entry.name().getString()) || (entry.configuredKey() != null &&
+                    filter.sameName(entry.configuredKey().getDisplayName().getString()));
+        }
+        String query = filter.text();
         if (UniversalSearch.contains(entry.name().getString(), query) ||
                 UniversalSearch.contains(entry.function().name(), query) ||
                 UniversalSearch.contains(entry.address().dimension().toString(), query)) {

@@ -2,6 +2,7 @@ package org.gtlcore.gtlcore.client.forge;
 
 import org.gtlcore.gtlcore.GTLCore;
 import org.gtlcore.gtlcore.client.ae2.JeiTerminalSearchTarget;
+import org.gtlcore.gtlcore.client.ae2.TerminalSearch;
 import org.gtlcore.gtlcore.client.gui.IPatternModifierScreen;
 import org.gtlcore.gtlcore.client.gui.SetReplaceAmountScreen;
 import org.gtlcore.gtlcore.client.socketpreview.PartItems;
@@ -102,7 +103,7 @@ public class ForgeClientEventListener {
             return;
         }
         JeiMeInventoryTooltip.getHoveredIngredientName().ifPresent(searchText -> {
-            terminalSearchTarget.gtlcore$setJeiSearchText(searchText);
+            terminalSearchTarget.gtlcore$setJeiSearchText(TerminalSearch.exactQuery(searchText));
             pendingJeiTerminalSearchCharacterScreen = event.getScreen();
             event.setCanceled(true);
         });

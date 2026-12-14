@@ -1,6 +1,7 @@
 package org.gtlcore.gtlcore.client.ae2.wireless;
 
 import org.gtlcore.gtlcore.client.ae2.JeiTerminalSearchTarget;
+import org.gtlcore.gtlcore.client.ae2.TerminalSearch;
 import org.gtlcore.gtlcore.client.renderer.BlockHighlightHandler;
 import org.gtlcore.gtlcore.integration.ae2.throughput.METhroughputMonitorPart;
 import org.gtlcore.gtlcore.integration.ae2.throughput.ThroughputMonitorTerminalLayout;
@@ -13,12 +14,14 @@ import net.minecraft.client.gui.GuiGraphics;
 import net.minecraft.client.gui.components.Button;
 import net.minecraft.client.gui.components.EditBox;
 import net.minecraft.client.gui.components.Tooltip;
+import net.minecraft.client.renderer.Rect2i;
 import net.minecraft.core.Direction;
 import net.minecraft.core.registries.Registries;
 import net.minecraft.network.chat.Component;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.world.entity.player.Inventory;
 import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.item.Items;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.phys.AABB;
 
@@ -54,7 +57,6 @@ import java.util.Set;
 public class ThroughputMonitorTerminalScreen extends AEBaseScreen<ThroughputMonitorTerminalMenu>
                                              implements IUniversalTerminalCapable, JeiTerminalSearchTarget {
 
-    private static final int SEARCH_MAX_LENGTH = 80;
     private static final int GROUP_ICON_X = ThroughputMonitorTerminalLayout.LIST_X + 19;
     private static final int GROUP_NAME_X = ThroughputMonitorTerminalLayout.LIST_X + 38;
     private static final int SOURCE_POSITION_X = ThroughputMonitorTerminalLayout.LIST_X + 22;
@@ -127,7 +129,15 @@ public class ThroughputMonitorTerminalScreen extends AEBaseScreen<ThroughputMoni
 
     @Override
     public void gtlcore$setJeiSearchText(String searchText) {
-        this.searchField.setValue(searchText);
+        TerminalSearch.setQuery(this.searchField, searchText);
+    }
+
+    @Override
+    public List<SearchField> gtlcore$jeiSearchFields() {
+        Rect2i area = new Rect2i(leftPos + ThroughputMonitorTerminalLayout.SEARCH_PANEL_X,
+                topPos + ThroughputMonitorTerminalLayout.SEARCH_PANEL_Y,
+                ThroughputMonitorTerminalLayout.SEARCH_PANEL_WIDTH, WirelessAeStyle.TEXT_FIELD_HEIGHT);
+        return List.of(new SearchField(searchField, area, this::gtlcore$setJeiSearchText));
     }
 
     @Override
@@ -140,7 +150,8 @@ public class ThroughputMonitorTerminalScreen extends AEBaseScreen<ThroughputMoni
                 ThroughputMonitorTerminalLayout.SEARCH_WIDTH,
                 ThroughputMonitorTerminalLayout.SEARCH_HEIGHT,
                 Component.translatable("field.gtlcore.throughput_monitor_terminal.search"));
-        this.searchField.setMaxLength(SEARCH_MAX_LENGTH);
+        TerminalSearch.configure(this.searchField, Component.translatable("tooltip.gtlcore.throughput_monitor_terminal.search"),
+                Items.IRON_INGOT.getDescription());
         this.searchField.setBordered(false);
         this.searchField.setTextColor(WirelessAeStyle.TEXT_FIELD_TEXT);
         this.searchField.setTextColorUneditable(WirelessAeStyle.TEXT_FIELD_UNEDITABLE);
@@ -610,17 +621,18 @@ public class ThroughputMonitorTerminalScreen extends AEBaseScreen<ThroughputMoni
     }
 
     private List<DisplayRow> getDisplayRows() {
-        String query = normalizedQuery(this.searchField);
+        TerminalSearch query = TerminalSearch.parse(WirelessTerminalScreenSupport.normalizedQuery(this.searchField));
         List<DisplayRow> rows = new ArrayList<>();
         for (ThroughputMonitorTerminalMenu.Entry entry : getSortedVisibleEntries()) {
             if (this.viewCellFilter != null && !this.viewCellFilter.isListed(entry.key())) {
                 continue;
             }
             boolean resourceMatches = resourceMatches(entry.key(), query);
+            if (query.exact() && !resourceMatches) continue;
             List<ThroughputMonitorTerminalMenu.SourceEntry> sources = getVisibleSources(entry.key());
-            if (!query.isEmpty() && !resourceMatches) {
+            if (!resourceMatches) {
                 sources = sources.stream()
-                        .filter(source -> sourceSearchText(source).contains(query))
+                        .filter(source -> sourceSearchText(source).contains(query.text()))
                         .toList();
             }
             if (!resourceMatches && sources.isEmpty()) {
@@ -717,9 +729,9 @@ public class ThroughputMonitorTerminalScreen extends AEBaseScreen<ThroughputMoni
                 "-" + METhroughputMonitorPart.formatThroughputAmount(key, Math.abs(extractedPerSecond)));
     }
 
-    private static boolean resourceMatches(AEKey key, String query) {
-        return query.isEmpty() || UniversalSearch.contains(key.getDisplayName().getString(), query) ||
-                UniversalSearch.contains(key.getId().toString(), query);
+    private static boolean resourceMatches(AEKey key, TerminalSearch query) {
+        return (!query.exact() && query.text().isEmpty()) || query.matchesName(key.getDisplayName().getString()) ||
+                (!query.exact() && UniversalSearch.contains(key.getId().toString(), query.text()));
     }
 
     private static String sourceSearchText(ThroughputMonitorTerminalMenu.SourceEntry source) {
@@ -732,10 +744,6 @@ public class ThroughputMonitorTerminalScreen extends AEBaseScreen<ThroughputMoni
         return side == null ?
                 Component.translatable("tooltip.gtlcore.throughput_monitor_terminal.unknown_side") :
                 Component.translatable("tooltip.gtlcore.throughput_monitor_terminal.direction." + side.getName());
-    }
-
-    private static String normalizedQuery(@Nullable EditBox field) {
-        return field == null ? "" : field.getValue().trim().toLowerCase(Locale.ROOT);
     }
 
     private void freezeSnapshot() {

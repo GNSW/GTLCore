@@ -57,6 +57,18 @@ import java.util.Set;
 @JeiPlugin
 public class GTLJEIPlugin implements IModPlugin {
 
+    static final IGhostIngredientHandler<MEChamberManagerTerminalScreen> CHAMBER_GHOST_HANDLER = new IGhostIngredientHandler<>() {
+
+        @Override
+        public <I> List<Target<I>> getTargetsTyped(MEChamberManagerTerminalScreen screen,
+                                                   ITypedIngredient<I> ingredient, boolean doStart) {
+            return screen.getJeiGhostIngredientTargets(ingredient);
+        }
+
+        @Override
+        public void onComplete() {}
+    };
+
     @Override
     public @NotNull ResourceLocation getPluginUid() {
         return GTLCore.id("jei_plugin");
@@ -120,19 +132,7 @@ public class GTLJEIPlugin implements IModPlugin {
                         return screen.getJeiClickableIngredientUnderMouse(mouseX, mouseY);
                     }
                 });
-        registration.addGhostIngredientHandler(
-                MEChamberManagerTerminalScreen.class,
-                new IGhostIngredientHandler<>() {
-
-                    @Override
-                    public <I> List<Target<I>> getTargetsTyped(MEChamberManagerTerminalScreen screen,
-                                                               ITypedIngredient<I> ingredient, boolean doStart) {
-                        return screen.getJeiGhostIngredientTargets(ingredient);
-                    }
-
-                    @Override
-                    public void onComplete() {}
-                });
+        registration.addGhostIngredientHandler(MEChamberManagerTerminalScreen.class, CHAMBER_GHOST_HANDLER);
     }
 
     @Override

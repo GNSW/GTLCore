@@ -3,6 +3,7 @@ package org.gtlcore.gtlcore.client.ae2.wireless;
 import org.gtlcore.gtlcore.api.gui.AdvancedMEConfigurator;
 import org.gtlcore.gtlcore.api.gui.TagFilterConfigurator;
 import org.gtlcore.gtlcore.client.ae2.JeiTerminalSearchTarget;
+import org.gtlcore.gtlcore.client.ae2.TerminalSearch;
 import org.gtlcore.gtlcore.client.renderer.BlockHighlightHandler;
 import org.gtlcore.gtlcore.integration.ae2.chamber.MEChamberConfigurator;
 import org.gtlcore.gtlcore.integration.ae2.chamber.MEChamberManagerTerminalLayout;
@@ -44,6 +45,8 @@ import appeng.client.gui.AEBaseScreen;
 import appeng.client.gui.Icon;
 import appeng.client.gui.style.BackgroundGenerator;
 import appeng.client.gui.style.ScreenStyle;
+import appeng.client.gui.widgets.ToggleButton;
+import com.hepdd.gtmthings.data.CustomMachines;
 import de.mari_023.ae2wtlib.wut.CycleTerminalButton;
 import de.mari_023.ae2wtlib.wut.IUniversalTerminalCapable;
 import mezz.jei.api.gui.handlers.IGhostIngredientHandler;
@@ -54,14 +57,12 @@ import org.jetbrains.annotations.Nullable;
 import org.lwjgl.glfw.GLFW;
 
 import java.util.ArrayList;
-import java.util.Comparator;
 import java.util.List;
 import java.util.Optional;
 
 public final class MEChamberManagerTerminalScreen extends AEBaseScreen<MEChamberManagerTerminalMenu>
                                                   implements IUniversalTerminalCapable, JeiTerminalSearchTarget {
 
-    private static final int SEARCH_MAX_LENGTH = 80;
     private static final int SLOT_BACKGROUND_OFFSET = 1;
     private static final int ICON_Y_OFFSET = 3;
     private static final int TITLE_Y_OFFSET = 3;
@@ -71,17 +72,10 @@ public final class MEChamberManagerTerminalScreen extends AEBaseScreen<MEChamber
     private static final int HIGHLIGHT_DURATION_MILLIS = 15_000;
     private static final TextTexture TAG_SORT_NAME_TEXTURE = new TextTexture("A-Z");
     private static final TextTexture TAG_SORT_AMOUNT_TEXTURE = new TextTexture("gui.gtlcore.sort_by_amount");
-    private static final Comparator<MEChamberManagerTerminalMenu.Entry> ENTRY_ORDER = Comparator
-            .comparing((MEChamberManagerTerminalMenu.Entry entry) -> entry.name().getString(),
-                    String.CASE_INSENSITIVE_ORDER)
-            .thenComparing(entry -> entry.address().dimension().toString())
-            .thenComparingInt(entry -> entry.address().pos().getX())
-            .thenComparingInt(entry -> entry.address().pos().getY())
-            .thenComparingInt(entry -> entry.address().pos().getZ());
+    private static final int GROUP_INDENT = Icon.ARROW_RIGHT.width / 2;
 
-    private List<MEChamberManagerTerminalMenu.Entry> cachedEntrySource;
-    private String cachedSearch;
-    private List<MEChamberManagerTerminalMenu.Entry> cachedVisibleEntries = List.of();
+    private final MEChamberList chamberList = new MEChamberList();
+    private final ToggleButton groupingButton;
     private List<MEChamberManagerTerminalMenu.SlotContent> cachedContentSource;
     private MEChamberManagerTerminalMenu.ChamberDetails cachedPageDetails;
     private List<ContentPage> cachedContentPages = List.of();
@@ -115,17 +109,28 @@ public final class MEChamberManagerTerminalScreen extends AEBaseScreen<MEChamber
         if (menu.isUniversalTerminal()) {
             addToLeftToolbar(new CycleTerminalButton(ignored -> cycleTerminal()));
         }
+        groupingButton = new ToggleButton(Icon.INSCRIBER_COMBINED_SIDES, Icon.INSCRIBER_SEPARATE_SIDES,
+                this::setGrouped);
+        groupingButton.setTooltipOn(List.of(Component.translatable("tooltip.gtlcore.me_chamber_manager_terminal.flat")));
+        groupingButton.setTooltipOff(List.of(Component.translatable("tooltip.gtlcore.me_chamber_manager_terminal.group")));
+        groupingButton.setState(chamberList.isGrouped());
+        addToLeftToolbar(groupingButton);
         this.configuratorOverlay = new MEChamberConfiguratorOverlay(menu);
+    }
+
+    private void setGrouped(boolean grouped) {
+        chamberList.setGrouped(grouped);
+        groupingButton.setState(grouped);
+        listScrollOffset = 0;
     }
 
     @Override
     public void gtlcore$setJeiSearchText(String searchText) {
-        this.searchField.setValue(searchText);
+        TerminalSearch.setQuery(this.searchField, searchText);
     }
 
     @Override
     protected void init() {
-        cachedEntrySource = null;
         cachedContentSource = null;
         configuratorOverlay.close();
         super.init();
@@ -136,11 +141,12 @@ public final class MEChamberManagerTerminalScreen extends AEBaseScreen<MEChamber
                 MEChamberManagerTerminalLayout.SEARCH_WIDTH,
                 MEChamberManagerTerminalLayout.SEARCH_HEIGHT,
                 Component.translatable("field.gtlcore.me_chamber_manager_terminal.search"));
-        searchField.setMaxLength(SEARCH_MAX_LENGTH);
         searchField.setBordered(false);
         searchField.setTextColor(WirelessAeStyle.TEXT_FIELD_TEXT);
         searchField.setTextColorUneditable(WirelessAeStyle.TEXT_FIELD_UNEDITABLE);
         searchField.setHint(Component.translatable("field.gtlcore.me_chamber_manager_terminal.search_hint"));
+        TerminalSearch.configure(searchField, Component.translatable("tooltip.gtlcore.me_chamber_manager_terminal.search"),
+                CustomMachines.ME_EXPORT_BUFFER.asStack().getHoverName());
         searchField.setResponder(ignored -> listScrollOffset = 0);
         addRenderableWidget(searchField);
         amountField = new EditBox(
@@ -298,17 +304,17 @@ public final class MEChamberManagerTerminalScreen extends AEBaseScreen<MEChamber
         }
         drawPlayerInventorySlotBackgrounds(graphics);
 
-        List<MEChamberManagerTerminalMenu.Entry> entries = visibleEntries();
+        int rowCount = visibleRows().size();
         listScrollOffset = WirelessAeStyle.clampScrollOffset(
                 listScrollOffset,
-                entries.size(),
+                rowCount,
                 MEChamberManagerTerminalLayout.VISIBLE_ROWS);
         WirelessAeStyle.drawAe2Scrollbar(
                 graphics,
                 leftPos + MEChamberManagerTerminalLayout.SCROLLBAR_X,
                 topPos + MEChamberManagerTerminalLayout.SCROLLBAR_Y,
                 MEChamberManagerTerminalLayout.SCROLLBAR_HEIGHT,
-                entries.size(),
+                rowCount,
                 MEChamberManagerTerminalLayout.VISIBLE_ROWS,
                 listScrollOffset);
     }
@@ -326,17 +332,23 @@ public final class MEChamberManagerTerminalScreen extends AEBaseScreen<MEChamber
                 WirelessAeStyle.TEXT,
                 false);
 
-        List<MEChamberManagerTerminalMenu.Entry> entries = visibleEntries();
-        int rows = Math.min(MEChamberManagerTerminalLayout.VISIBLE_ROWS, Math.max(0, entries.size() - listScrollOffset));
-        for (int row = 0; row < rows; row++) {
-            drawEntry(graphics, entries.get(listScrollOffset + row),
-                    MEChamberManagerTerminalLayout.LIST_Y + row * MEChamberManagerTerminalLayout.LIST_ROW_HEIGHT);
+        List<MEChamberList.Row> rows = visibleRows();
+        int visible = Math.min(MEChamberManagerTerminalLayout.VISIBLE_ROWS, rows.size() - listScrollOffset);
+        for (int row = 0; row < visible; row++) {
+            int y = MEChamberManagerTerminalLayout.LIST_Y + row * MEChamberManagerTerminalLayout.LIST_ROW_HEIGHT;
+            MEChamberList.Row current = rows.get(listScrollOffset + row);
+            if (current instanceof MEChamberList.GroupRow group) {
+                drawGroup(graphics, group, y);
+            } else if (current instanceof MEChamberList.ChamberRow chamber) {
+                drawEntry(graphics, chamber.entry(), y);
+            }
         }
-        if (entries.isEmpty()) {
+        if (rows.isEmpty()) {
             WirelessAeStyle.drawTrimmedString(
                     graphics,
                     font,
-                    Component.translatable("label.gtlcore.me_chamber_manager_terminal.empty"),
+                    Component.translatable(menu.getEntries().isEmpty() ? "label.gtlcore.me_chamber_manager_terminal.empty" :
+                            "label.gtlcore.me_chamber_manager_terminal.no_matches"),
                     MEChamberManagerTerminalLayout.LIST_X + 2,
                     MEChamberManagerTerminalLayout.LIST_Y + TITLE_Y_OFFSET,
                     MEChamberManagerTerminalLayout.LIST_CONTENT_WIDTH - 4,
@@ -384,6 +396,7 @@ public final class MEChamberManagerTerminalScreen extends AEBaseScreen<MEChamber
         if (configuratorOverlay.isOpen()) {
             configuratorOverlay.render(graphics, width, height, mouseX, mouseY, partialTick);
         } else {
+            renderRowTooltip(graphics, mouseX, mouseY);
             renderContentTooltip(graphics, mouseX, mouseY);
         }
     }
@@ -509,30 +522,48 @@ public final class MEChamberManagerTerminalScreen extends AEBaseScreen<MEChamber
                 MEChamberManagerTerminalLayout.LIST_PANEL_HEIGHT)) {
             listScrollOffset = WirelessAeStyle.clampScrollOffset(
                     listScrollOffset - (int) Math.signum(delta),
-                    visibleEntries().size(),
+                    visibleRows().size(),
                     MEChamberManagerTerminalLayout.VISIBLE_ROWS);
             return true;
         }
         return super.mouseScrolled(mouseX, mouseY, delta);
     }
 
+    private void drawGroup(GuiGraphics graphics, MEChamberList.GroupRow group, int rowY) {
+        Icon arrow = chamberList.isExpanded(group) ? Icon.ARROW_DOWN : Icon.ARROW_RIGHT;
+        int x = MEChamberManagerTerminalLayout.LIST_X + (group.isController() ? 0 : GROUP_INDENT);
+        int centerY = rowY + MEChamberManagerTerminalLayout.LIST_ROW_HEIGHT / 2;
+        arrow.getBlitter().copy().dest(x, centerY - arrow.height / 2).blit(graphics);
+        x += arrow.width;
+        int textY = centerY - font.lineHeight / 2;
+        int color = group.isController() ? WirelessAeStyle.ONLINE_TEXT : WirelessAeStyle.TEXT;
+        Component count = Component.translatable(group.isUnformed() ?
+                "label.gtlcore.me_chamber_manager_terminal.unformed_count" :
+                "label.gtlcore.me_chamber_manager_terminal.count", group.count());
+        int countX = MEChamberManagerTerminalLayout.LIST_X + MEChamberManagerTerminalLayout.LIST_CONTENT_WIDTH -
+                font.width(count);
+        WirelessAeStyle.drawTrimmedString(graphics, font, group.name(), x, textY, countX - x - font.width(" "), color);
+        graphics.drawString(font, count, countX, textY, color, false);
+    }
+
     private void drawEntry(GuiGraphics graphics, MEChamberManagerTerminalMenu.Entry entry, int rowY) {
-        graphics.renderItem(entry.icon(), MEChamberManagerTerminalLayout.LIST_X, rowY + ICON_Y_OFFSET);
+        int indent = chamberList.isGrouped() ? GROUP_INDENT * 2 : 0;
+        graphics.renderItem(entry.icon(), MEChamberManagerTerminalLayout.LIST_X + indent, rowY + ICON_Y_OFFSET);
         WirelessAeStyle.drawTrimmedString(
                 graphics,
                 font,
                 entry.name(),
-                NAME_X,
+                NAME_X + indent,
                 rowY + TITLE_Y_OFFSET,
-                TEXT_WIDTH,
+                TEXT_WIDTH - indent,
                 WirelessAeStyle.TEXT);
         WirelessAeStyle.drawTrimmedString(
                 graphics,
                 font,
-                controllerText(entry),
-                NAME_X,
+                chamberList.isGrouped() ? Component.literal(entry.address().pos().toShortString()) : controllerText(entry),
+                NAME_X + indent,
                 rowY + CONTROLLER_Y_OFFSET,
-                TEXT_WIDTH,
+                TEXT_WIDTH - indent,
                 WirelessAeStyle.MUTED_TEXT);
     }
 
@@ -733,10 +764,19 @@ public final class MEChamberManagerTerminalScreen extends AEBaseScreen<MEChamber
     }
 
     private boolean handleListClick(double mouseX, double mouseY, int button) {
-        MEChamberManagerTerminalMenu.Entry entry = entryAt(mouseX, mouseY);
-        if (entry == null) {
-            return false;
+        MEChamberList.Row row = rowAt(mouseX, mouseY);
+        if (row instanceof MEChamberList.GroupRow group && button == 0) {
+            chamberList.toggle(group);
+            if (chamberList.isExpanded(group) && mouseY >= topPos + MEChamberManagerTerminalLayout.LIST_Y +
+                    (MEChamberManagerTerminalLayout.VISIBLE_ROWS - 1) * MEChamberManagerTerminalLayout.LIST_ROW_HEIGHT) {
+                listScrollOffset++;
+            }
+            listScrollOffset = WirelessAeStyle.clampScrollOffset(listScrollOffset, visibleRows().size(),
+                    MEChamberManagerTerminalLayout.VISIBLE_ROWS);
+            return true;
         }
+        if (!(row instanceof MEChamberList.ChamberRow chamber)) return false;
+        MEChamberManagerTerminalMenu.Entry entry = chamber.entry();
         if (button == 1) {
             highlight(entry);
             return true;
@@ -774,9 +814,7 @@ public final class MEChamberManagerTerminalScreen extends AEBaseScreen<MEChamber
             selectedStorage = content.storage();
             selectedSlot = content.slot();
             amountField.setFocused(false);
-            if (content.mode() == MEChamberManagerTerminalMenu.SlotMode.CONFIGURABLE ||
-                    content.mode() == MEChamberManagerTerminalMenu.SlotMode.STOCKING ||
-                    content.mode() == MEChamberManagerTerminalMenu.SlotMode.FILTER) {
+            if (isMarkable(content)) {
                 if (button == 1) {
                     sendSlotConfig(content, null);
                 } else {
@@ -807,24 +845,12 @@ public final class MEChamberManagerTerminalScreen extends AEBaseScreen<MEChamber
                 mouseY,
                 topPos + MEChamberManagerTerminalLayout.SCROLLBAR_Y,
                 MEChamberManagerTerminalLayout.SCROLLBAR_HEIGHT,
-                visibleEntries().size(),
+                visibleRows().size(),
                 MEChamberManagerTerminalLayout.VISIBLE_ROWS);
     }
 
-    private List<MEChamberManagerTerminalMenu.Entry> visibleEntries() {
-        String search = searchField == null ? "" : searchField.getValue().trim();
-        if (cachedEntrySource == menu.getEntries() && search.equals(cachedSearch)) return cachedVisibleEntries;
-        cachedEntrySource = menu.getEntries();
-        cachedSearch = search;
-        List<MEChamberManagerTerminalMenu.Entry> entries = new ArrayList<>();
-        for (MEChamberManagerTerminalMenu.Entry entry : menu.getEntries()) {
-            if (search.isEmpty() || matches(entry, search)) {
-                entries.add(entry);
-            }
-        }
-        entries.sort(ENTRY_ORDER);
-        cachedVisibleEntries = List.copyOf(entries);
-        return cachedVisibleEntries;
+    private List<MEChamberList.Row> visibleRows() {
+        return chamberList.rows(menu.getEntries(), searchField.getValue().trim());
     }
 
     private List<ContentPage> contentPages() {
@@ -941,14 +967,7 @@ public final class MEChamberManagerTerminalScreen extends AEBaseScreen<MEChamber
         return "label.gtlcore.me_chamber_manager_terminal.page." + mode + "." + storage;
     }
 
-    private static boolean matches(MEChamberManagerTerminalMenu.Entry entry, String search) {
-        return UniversalSearch.contains(entry.name().getString(), search) ||
-                UniversalSearch.contains(entry.address().pos().toShortString(), search) ||
-                (entry.controllerName() != null &&
-                        UniversalSearch.contains(entry.controllerName().getString(), search));
-    }
-
-    private @Nullable MEChamberManagerTerminalMenu.Entry entryAt(double mouseX, double mouseY) {
+    private @Nullable MEChamberList.Row rowAt(double mouseX, double mouseY) {
         if (!WirelessTerminalScreenSupport.isInside(mouseX, mouseY, leftPos + MEChamberManagerTerminalLayout.LIST_X,
                 topPos + MEChamberManagerTerminalLayout.LIST_Y, MEChamberManagerTerminalLayout.LIST_CONTENT_WIDTH,
                 MEChamberManagerTerminalLayout.VISIBLE_ROWS * MEChamberManagerTerminalLayout.LIST_ROW_HEIGHT)) {
@@ -956,9 +975,22 @@ public final class MEChamberManagerTerminalScreen extends AEBaseScreen<MEChamber
         }
         int row = (int) (mouseY - topPos - MEChamberManagerTerminalLayout.LIST_Y) /
                 MEChamberManagerTerminalLayout.LIST_ROW_HEIGHT;
-        List<MEChamberManagerTerminalMenu.Entry> entries = visibleEntries();
+        List<MEChamberList.Row> rows = visibleRows();
         int index = listScrollOffset + row;
-        return index >= 0 && index < entries.size() ? entries.get(index) : null;
+        return index >= 0 && index < rows.size() ? rows.get(index) : null;
+    }
+
+    private void renderRowTooltip(GuiGraphics graphics, int mouseX, int mouseY) {
+        MEChamberList.Row row = rowAt(mouseX, mouseY);
+        if (row instanceof MEChamberList.GroupRow group) {
+            graphics.renderTooltip(font, group.name(), mouseX, mouseY);
+        } else if (row instanceof MEChamberList.ChamberRow chamber) {
+            var entry = chamber.entry();
+            Component location = Component.translatable("label.gtlcore.me_chamber_manager_terminal.location",
+                    entry.address().dimension().toString(), entry.address().pos().toShortString());
+            graphics.renderTooltip(font, List.of(entry.name().getVisualOrderText(), location.getVisualOrderText(),
+                    controllerText(entry).getVisualOrderText()), mouseX, mouseY);
+        }
     }
 
     private void renderContentTooltip(GuiGraphics graphics, int mouseX, int mouseY) {
@@ -1268,8 +1300,19 @@ public final class MEChamberManagerTerminalScreen extends AEBaseScreen<MEChamber
                 content.key(), contentArea(page, index));
     }
 
+    @Override
+    public List<SearchField> gtlcore$jeiSearchFields() {
+        if (configuratorOverlay.isOpen()) return List.of();
+        Rect2i area = new Rect2i(leftPos + MEChamberManagerTerminalLayout.SEARCH_PANEL_X,
+                topPos + MEChamberManagerTerminalLayout.SEARCH_PANEL_Y,
+                MEChamberManagerTerminalLayout.SEARCH_PANEL_WIDTH, WirelessAeStyle.TEXT_FIELD_HEIGHT);
+        return List.of(new SearchField(searchField, area, this::gtlcore$setJeiSearchText));
+    }
+
     public <I> List<IGhostIngredientHandler.Target<I>> getJeiGhostIngredientTargets(
                                                                                     ITypedIngredient<I> ingredient) {
+        var address = menu.getSelectedAddress();
+        if (address == null || configuratorOverlay.isOpen()) return List.of();
         Object value = ingredient.getIngredient();
         boolean item = value instanceof ItemStack;
         boolean fluid = value instanceof FluidStack;
@@ -1294,6 +1337,12 @@ public final class MEChamberManagerTerminalScreen extends AEBaseScreen<MEChamber
 
                 @Override
                 public void accept(I accepted) {
+                    // JEI keeps these targets from drag start until release, even across page changes.
+                    if (configuratorOverlay.isOpen() || !address.equals(menu.getSelectedAddress())) return;
+                    ContentPage current = currentContentPage();
+                    if (page.storage() != current.storage() || page.mode() != current.mode() ||
+                            page.storagePage() != current.storagePage())
+                        return;
                     if (accepted instanceof ItemStack stack && item) {
                         sendSlotConfig(content, AEItemKey.of(stack));
                     } else if (accepted instanceof FluidStack stack && fluid) {

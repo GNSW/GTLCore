@@ -10,8 +10,10 @@ import org.spongepowered.asm.mixin.injection.ModifyArg;
 @Mixin(value = CommonProperties.class, remap = false)
 public abstract class CommonPropertiesMixin {
 
-    @ModifyArg(method = "<init>", index = 1, at = @At(value = "INVOKE",
-            target = "Ldev/latvian/mods/kubejs/CommonProperties;get(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;"))
+    @ModifyArg(method = "<init>",
+               index = 1,
+               at = @At(value = "INVOKE",
+                        target = "Ldev/latvian/mods/kubejs/CommonProperties;get(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;"))
     private String gtlcore$packDefault(String key, String fallback) {
         return "packmode".equals(key) ? "default" : fallback;
     }

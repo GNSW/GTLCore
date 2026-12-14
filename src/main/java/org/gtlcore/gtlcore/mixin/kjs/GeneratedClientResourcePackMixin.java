@@ -18,8 +18,10 @@ import java.util.stream.Stream;
 public abstract class GeneratedClientResourcePackMixin {
 
     // Only extend the namespace listing. The second list() reads each lang directory.
-    @WrapOperation(method = "generate", at = @At(value = "INVOKE", ordinal = 0,
-            target = "Ljava/nio/file/Files;list(Ljava/nio/file/Path;)Ljava/util/stream/Stream;"))
+    @WrapOperation(method = "generate",
+                   at = @At(value = "INVOKE",
+                            ordinal = 0,
+                            target = "Ljava/nio/file/Files;list(Ljava/nio/file/Path;)Ljava/util/stream/Stream;"))
     private Stream<Path> gtlcore$includeTranslations(Path directory, Operation<Stream<Path>> original) throws IOException {
         return C2Pack.namespaces(directory, original.call(directory));
     }

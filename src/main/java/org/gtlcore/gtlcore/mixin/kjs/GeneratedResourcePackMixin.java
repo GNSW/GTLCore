@@ -18,8 +18,9 @@ import java.util.stream.Stream;
 public abstract class GeneratedResourcePackMixin {
 
     // Keep KubeJS's pack priority, lazy file readers and namespace handling.
-    @WrapOperation(method = "getGenerated", at = @At(value = "INVOKE",
-            target = "Ljava/nio/file/Files;list(Ljava/nio/file/Path;)Ljava/util/stream/Stream;"))
+    @WrapOperation(method = "getGenerated",
+                   at = @At(value = "INVOKE",
+                            target = "Ljava/nio/file/Files;list(Ljava/nio/file/Path;)Ljava/util/stream/Stream;"))
     private Stream<Path> gtlcore$includeBundledNamespaces(Path directory, Operation<Stream<Path>> original) throws IOException {
         return C2Pack.namespaces(directory, original.call(directory));
     }

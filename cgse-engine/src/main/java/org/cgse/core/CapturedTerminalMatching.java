@@ -290,6 +290,7 @@ final class CapturedTerminalMatching<K> implements AutoCloseable {
     List<CapturedFlowAllocation.Variant> results() { return List.copyOf(variants); }
 
     Map<K, BigInteger> missing() { return missing; }
+    boolean stockUnresolved() { return matching.stockUnresolved(); }
 
     private boolean reserve(long bytes) {
         if (!budget.tryReserve(bytes)) { declined = "storage"; return false; }

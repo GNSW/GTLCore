@@ -82,7 +82,10 @@ final class CountCycleElimination {
         for (var entry : left.terms.entrySet()) { check(); terms.put(entry.getKey(), product(entry.getValue(), lm)); }
         for (var entry : right.terms().entrySet()) { check(); terms.merge(entry.getKey(), product(entry.getValue(), rm), BigInteger::add); }
         terms.values().removeIf(v -> v.signum() == 0);
-        if (terms.size() > 16 || terms.size() > Math.max(left.terms.size(), right.terms().size())) return null;
+        // A resource balance may introduce several bounded side terms while
+        // eliminating an unbounded variable. Dropping that wider intermediate
+        // row can leave the same lower bounds amplifying indefinitely.
+        if (terms.size() > 16) return null;
         BigInteger upper = product(left.upper, lm).add(product(right.upper(), rm));
         if (upper.bitLength() > 2048 || terms.values().stream().anyMatch(v -> v.bitLength() > 2048)) return null;
         var parents = new LinkedHashMap<Integer, BigInteger>();

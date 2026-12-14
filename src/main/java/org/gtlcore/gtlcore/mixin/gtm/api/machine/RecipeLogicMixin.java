@@ -45,6 +45,21 @@ public abstract class RecipeLogicMixin implements ILockRecipe, IRecipeStatus {
     @Persisted
     @Getter
     private boolean isLock = false;
+
+    @Unique
+    @Persisted
+    private boolean gtlcore$lockConfigurator;
+
+    @Override
+    public boolean hasLockConfigurator() {
+        return gtlcore$lockConfigurator;
+    }
+
+    @Override
+    public void markLockConfigurator() {
+        gtlcore$lockConfigurator = true;
+    }
+
     @Persisted
     @Getter
     @Setter

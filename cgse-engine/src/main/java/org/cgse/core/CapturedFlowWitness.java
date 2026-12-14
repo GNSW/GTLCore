@@ -59,7 +59,9 @@ final class CapturedFlowWitness<K> implements AutoCloseable {
         }
         allowance = Math.min(work, budget.remainingWork() / 4);
         long bytes = 512L + 160L * (recipes.size() + seeds.size());
-        if (allowance < 1024 || !budget.tryReserve(bytes)) { done = true; return; }
+        // Even a small remaining share can schedule a concrete single binding.
+        // NEXT charges the actual schedule, with the same request-wide limits.
+        if (allowance < (budget.nextEnabled() ? 1 : 1024) || !budget.tryReserve(bytes)) { done = true; return; }
         memory = bytes;
         try (var costs = budget.trace(PlanningCostTrace.Origin.ALLOCATION, PlanningCostTrace.Stage.PREPARE)) {
             Map<K, BigInteger> goals = new LinkedHashMap<>();
@@ -88,7 +90,9 @@ final class CapturedFlowWitness<K> implements AutoCloseable {
     private boolean stepMeasured() {
         if (done) return true;
         budget.phase(assembly == null ? PlanningBudget.Phase.SOLVE : PlanningBudget.Phase.VERIFY);
-        if (budget.searchWork() - searchStarted >= allowance) {
+        // A scheduling slice limits discovery. Once a physical order exists,
+        // finish assembly and verification under the request's own limits.
+        if (assembly == null && budget.searchWork() - searchStarted >= allowance) {
             if (budget.nextEnabled()) budget.note("candidate_flow", "inconclusive; witness_work=" + allowance);
             finishObservation(PlanningBudget.CandidateOutcome.INCONCLUSIVE); done = true; return true;
         }

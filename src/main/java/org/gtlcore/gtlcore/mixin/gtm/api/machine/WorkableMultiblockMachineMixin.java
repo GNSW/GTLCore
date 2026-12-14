@@ -12,7 +12,9 @@ import com.gregtechceu.gtceu.api.block.ActiveBlock;
 import com.gregtechceu.gtceu.api.capability.IDataAccessHatch;
 import com.gregtechceu.gtceu.api.capability.IParallelHatch;
 import com.gregtechceu.gtceu.api.capability.recipe.*;
+import com.gregtechceu.gtceu.api.gui.fancy.ConfiguratorPanel;
 import com.gregtechceu.gtceu.api.machine.IMachineBlockEntity;
+import com.gregtechceu.gtceu.api.machine.feature.IFancyUIMachine;
 import com.gregtechceu.gtceu.api.machine.feature.IRecipeLogicMachine;
 import com.gregtechceu.gtceu.api.machine.feature.multiblock.*;
 import com.gregtechceu.gtceu.api.machine.multiblock.MultiblockControllerMachine;
@@ -68,6 +70,20 @@ public abstract class WorkableMultiblockMachineMixin extends MultiblockControlle
     }
 
     @Unique
+    @Persisted
+    private boolean gtlcore$distinctConfigurator;
+
+    @Override
+    public boolean hasDistinctConfigurator() {
+        return gtlcore$distinctConfigurator;
+    }
+
+    @Override
+    public void markDistinctConfigurator() {
+        gtlcore$distinctConfigurator = true;
+    }
+
+    @Unique
     private boolean gtlcore$forming;
 
     @WrapMethod(method = "onStructureFormed", remap = false)
@@ -80,6 +96,11 @@ public abstract class WorkableMultiblockMachineMixin extends MultiblockControlle
             gtlcore$forming = nested;
         }
         if (nested) return;
+        // 预热一次配置器挂载：Jade 靠 attachConfigurators 里打上的标记判断机器有没有隔离/锁定按钮，
+        // 不预热的话覆写了 attachConfigurators 的机器要等玩家开过一次 GUI 才认得出
+        if (this instanceof IFancyUIMachine fancy) {
+            fancy.attachConfigurators(new ConfiguratorPanel(0, 0));
+        }
         if (this.getLevel() instanceof ServerLevel sl) {
             // Invalidating the structure resets SUSPEND to IDLE. Reapply every control
             // cover synchronously, without waiting for another redstone neighbor update.

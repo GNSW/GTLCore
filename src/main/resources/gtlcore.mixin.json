@@ -166,6 +166,7 @@
     "kjs.ScriptManagerMixin",
     "gtm.ChemicalHelperMixin",
     "gtm.GTDynamicDataPackMixin",
+    "mc.ClimateTreeMixin",
     "mc.RecipeGsonAccessor",
     "mc.RecipeScanMixin",
     "gtm.RecyclingRecipesMixin",

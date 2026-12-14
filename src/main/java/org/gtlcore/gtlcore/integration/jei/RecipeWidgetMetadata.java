@@ -6,6 +6,9 @@ import com.gregtechceu.gtceu.api.capability.recipe.*;
 import com.gregtechceu.gtceu.api.recipe.GTRecipe;
 import com.gregtechceu.gtceu.api.recipe.GTRecipeType;
 import com.gregtechceu.gtceu.api.recipe.content.Content;
+import com.gregtechceu.gtceu.api.recipe.ui.GTRecipeTypeUI;
+import com.gregtechceu.gtceu.common.recipe.condition.ResearchCondition;
+import com.gregtechceu.gtceu.config.ConfigHolder;
 import com.gregtechceu.gtceu.integration.GTRecipeWidget;
 
 import com.lowdragmc.lowdraglib.gui.editor.annotation.ConfigSetter;
@@ -14,10 +17,13 @@ import com.lowdragmc.lowdraglib.gui.widget.SlotWidget;
 import com.lowdragmc.lowdraglib.gui.widget.TankWidget;
 import com.lowdragmc.lowdraglib.side.fluid.IFluidTransfer;
 import com.lowdragmc.lowdraglib.side.item.IItemTransfer;
+import com.lowdragmc.lowdraglib.utils.TagOrCycleFluidTransfer;
+import com.lowdragmc.lowdraglib.utils.TagOrCycleItemStackTransfer;
 
 import com.google.common.collect.HashBasedTable;
 import com.google.common.collect.Table;
 import mezz.jei.api.gui.builder.IRecipeLayoutBuilder;
+import mezz.jei.api.gui.builder.IRecipeSlotBuilder;
 import mezz.jei.api.recipe.RecipeIngredientRole;
 import mezz.jei.api.runtime.IClickableIngredient;
 
@@ -51,8 +57,10 @@ public final class RecipeWidgetMetadata implements AutoCloseable {
     }
 
     public static boolean canIndex(GTRecipe recipe) {
-        if (CURRENT.get() == null || !recipe.conditions.isEmpty() ||
-                recipe.recipeType.isScanner() || recipe.recipeType.isHasResearchSlot()) return false;
+        if (CURRENT.get() == null) return false;
+        for (var condition : recipe.conditions) {
+            if (!(condition instanceof ResearchCondition)) return false;
+        }
         // Custom layouts can add searchable slots such as coils and dimension markers.
         var ui = recipe.recipeType.getRecipeUI();
         return ((RecipeUIAccessor) ui).gtlcore$getUiBuilder() == null;
@@ -63,7 +71,7 @@ public final class RecipeWidgetMetadata implements AutoCloseable {
         if (cache == null) return false;
         // Once a type's slot bindings are known, ordinary recipes only need four
         // transfers. Avoid building two Guava tables and two linked maps per recipe.
-        if (Boolean.TRUE.equals(cache.standardSlots.get(recipe.recipeType)) &&
+        if (!recipe.recipeType.isHasResearchSlot() && Boolean.TRUE.equals(cache.standardSlots.get(recipe.recipeType)) &&
                 widget.getClass() == GTRecipeWidget.class &&
                 energyOnly(recipe.tickInputs) && energyOnly(recipe.tickOutputs) &&
                 standardContents(recipe.inputs) && standardContents(recipe.outputs)) {
@@ -79,9 +87,20 @@ public final class RecipeWidgetMetadata implements AutoCloseable {
             if (cell.getColumnKey() != ItemRecipeCapability.CAP && cell.getColumnKey() != FluidRecipeCapability.CAP &&
                     cell.getColumnKey().doRenderSlot) return false;
         }
-        add(builder, storage.get(IO.IN, ItemRecipeCapability.CAP), storage.get(IO.IN, FluidRecipeCapability.CAP),
-                RecipeIngredientRole.INPUT, recipe.recipeType.getMaxInputs(ItemRecipeCapability.CAP),
+        var inputs = storage.get(IO.IN, ItemRecipeCapability.CAP);
+        int maxItems = recipe.recipeType.getMaxInputs(ItemRecipeCapability.CAP);
+        if (recipe.recipeType.isHasResearchSlot() && (!(inputs instanceof IItemTransfer items) || items.getSlots() != maxItems)) return false;
+        add(builder, inputs, storage.get(IO.IN, FluidRecipeCapability.CAP),
+                RecipeIngredientRole.INPUT, maxItems,
                 recipe.recipeType.getMaxInputs(FluidRecipeCapability.CAP));
+        if (recipe.recipeType.isHasResearchSlot() && ConfigHolder.INSTANCE.machines.enableResearch && !recipe.conditions.isEmpty()) {
+            // The binding after the regular inputs comes from GT's research condition.
+            // Use the same capability as the real layout for config, data sticks and NBT.
+            var slot = new SlotWidget();
+            var holder = new GTRecipeTypeUI.RecipeHolder(() -> 0, storage, recipe.data.copy(), recipe.conditions, false, false);
+            ItemRecipeCapability.CAP.applyWidgetInfo(slot, maxItems, true, IO.IN, holder, recipe.recipeType, recipe, null, inputs);
+            addSlot(builder, RecipeIngredientRole.INPUT, slot.getXEIIngredients());
+        }
         add(builder, storage.get(IO.OUT, ItemRecipeCapability.CAP), storage.get(IO.OUT, FluidRecipeCapability.CAP),
                 RecipeIngredientRole.OUTPUT, recipe.recipeType.getMaxOutputs(ItemRecipeCapability.CAP),
                 recipe.recipeType.getMaxOutputs(FluidRecipeCapability.CAP));
@@ -124,12 +143,16 @@ public final class RecipeWidgetMetadata implements AutoCloseable {
     private static boolean hasStandardSlots(GTRecipe recipe, Table<IO, RecipeCapability<?>, Object> storage) {
         var type = recipe.recipeType;
         var ui = type.getRecipeUI();
-        if (!ui.hasCustomUI()) return true;
+        if (!ui.hasCustomUI()) return !type.isHasResearchSlot();
         var template = ui.createUITemplate(() -> 0, storage, recipe.data.copy(), recipe.conditions);
         var expected = new HashSet<String>();
         for (RecipeCapability<?> capability : List.of(ItemRecipeCapability.CAP, FluidRecipeCapability.CAP)) {
             for (int i = 0; i < type.getMaxInputs(capability); i++) expected.add(capability.slotName(IO.IN, i));
             for (int i = 0; i < type.getMaxOutputs(capability); i++) expected.add(capability.slotName(IO.OUT, i));
+        }
+        if (type.isHasResearchSlot()) {
+            var item = ItemRecipeCapability.CAP;
+            expected.add(item.slotName(IO.IN, type.getMaxInputs(item)));
         }
         for (var element : template.getContainedWidgets(true)) {
             if (element instanceof IRecipeIngredientSlot && !expected.remove(element.getId())) return false;
@@ -139,14 +162,41 @@ public final class RecipeWidgetMetadata implements AutoCloseable {
 
     private static void add(IRecipeLayoutBuilder builder, Object item, Object fluid, RecipeIngredientRole role,
                             int maxItems, int maxFluids) {
-        if (item instanceof IItemTransfer items) {
+        // JEI's IngredientSupplierBuilder keeps one accumulator per role. LDLib
+        // already expands each tag and cycle into an ordered list in getUnwrapped().
+        // Submit those values once, without constructing temporary widgets,
+        // clickable rectangles or a second set of stacks for the same tags.
+        IRecipeSlotBuilder index = null;
+        if (item != null && item.getClass() == TagOrCycleItemStackTransfer.class) {
+            var items = (TagOrCycleItemStackTransfer) item;
+            var slots = items.getUnwrapped();
+            for (int i = 0, n = Math.min(slots.size(), maxItems); i < n; i++) {
+                if (items.getStackInSlot(i).isEmpty()) continue;
+                for (var stack : slots.get(i)) {
+                    if (stack.isEmpty()) continue;
+                    if (index == null) index = builder.addSlot(role);
+                    index.addItemStack(stack);
+                }
+            }
+        } else if (item instanceof IItemTransfer items) {
             var slot = new SlotWidget();
             for (int i = 0; i < Math.min(items.getSlots(), maxItems); i++) {
                 slot.setHandlerSlot(items, i);
                 addSlot(builder, role, slot.getXEIIngredients());
             }
         }
-        if (fluid instanceof IFluidTransfer fluids) {
+        if (fluid != null && fluid.getClass() == TagOrCycleFluidTransfer.class) {
+            var fluids = (TagOrCycleFluidTransfer) fluid;
+            var tanks = fluids.getUnwrapped();
+            for (int i = 0, n = Math.min(tanks.size(), maxFluids); i < n; i++) {
+                if (fluids.getFluidInTank(i).isEmpty()) continue;
+                for (var stack : tanks.get(i)) {
+                    if (stack.isEmpty()) continue;
+                    if (index == null) index = builder.addSlot(role);
+                    index.addFluidStack(stack.getFluid(), stack.getAmount(), stack.getTag());
+                }
+            }
+        } else if (fluid instanceof IFluidTransfer fluids) {
             var slot = new TankWidget().setClientSideWidget();
             for (int i = 0; i < Math.min(fluids.getTanks(), maxFluids); i++) {
                 slot.setFluidTank(fluids, i);

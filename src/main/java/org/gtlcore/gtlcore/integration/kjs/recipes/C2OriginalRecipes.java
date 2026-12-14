@@ -19,7 +19,6 @@ import dev.latvian.mods.kubejs.server.DataExport;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
-import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ForkJoinPool;
@@ -31,7 +30,7 @@ public final class C2OriginalRecipes {
 
     private record Input(ResourceLocation id, JsonObject data, GTRecipeSerializer serializer) {}
 
-    private final List<Input> inputs = new ArrayList<>();
+    private final Input[] inputs;
     private final Map<ResourceLocation, JsonElement> editable = new LinkedHashMap<>();
     private final ForkJoinTask<Recipe<?>[]> task;
 
@@ -43,28 +42,34 @@ public final class C2OriginalRecipes {
     }
 
     public C2OriginalRecipes(Map<ResourceLocation, JsonElement> originals, ForkJoinPool pool) {
+        // Freeze serializer lookup on the event thread. Worker tasks only inspect their
+        // own JSON values. Retain the exact encounter order, even for unordered maps.
         var serializers = new HashMap<String, GTRecipeSerializer>();
-        for (var entry : originals.entrySet()) {
-            var id = entry.getKey();
-            var value = entry.getValue();
-            if (id != null && !id.getPath().startsWith("_") && !"laserio".equals(id.getNamespace()) &&
-                    !C2Catalog.REMOVED.contains(id) && value instanceof JsonObject data &&
-                    !data.has("conditions") && data.has("type") && data.get("type").isJsonPrimitive()) {
-                String type = data.get("type").getAsString();
-                if (type.startsWith("gtceu:")) {
-                    var serializer = serializers.computeIfAbsent(type, name -> {
-                        var key = ResourceLocation.tryParse(name);
-                        return key != null && BuiltInRegistries.RECIPE_SERIALIZER.get(key) instanceof GTRecipeSerializer gt ? gt : null;
-                    });
-                    if (serializer != null) {
-                        inputs.add(new Input(id, data, serializer));
-                        continue;
-                    }
-                }
+        for (var entry : BuiltInRegistries.RECIPE_SERIALIZER.entrySet()) {
+            var id = entry.getKey().location();
+            if (id.getNamespace().equals("gtceu") && entry.getValue() instanceof GTRecipeSerializer gt) {
+                serializers.put(id.toString(), gt);
             }
-            editable.put(id, value);
         }
+        var ordered = new ArrayList<>(originals.entrySet());
+        inputs = new Input[ordered.size()];
+        pool.submit(() -> IntStream.range(0, ordered.size()).parallel().forEach(i -> {
+            var entry = ordered.get(i);
+            var id = entry.getKey();
+            if (id == null || id.getPath().startsWith("_") || "laserio".equals(id.getNamespace()) ||
+                    C2Catalog.REMOVED.contains(id) || !(entry.getValue() instanceof JsonObject data)) return;
+            var type = data.get("type");
+            if (type == null || !type.isJsonPrimitive()) return;
+            var serializer = serializers.get(type.getAsString());
+            if (serializer != null && !data.has("conditions")) inputs[i] = new Input(id, data, serializer);
+        })).join();
         task = pool.submit(this::decode);
+        // GT decoding can already run while we assemble the smaller editable map.
+        for (int i = 0; i < inputs.length; i++) {
+            if (inputs[i] != null) continue;
+            var entry = ordered.get(i);
+            editable.put(entry.getKey(), entry.getValue());
+        }
     }
 
     public Set<Map.Entry<ResourceLocation, JsonElement>> editableEntries() {
@@ -72,10 +77,11 @@ public final class C2OriginalRecipes {
     }
 
     private Recipe<?>[] decode() {
-        var decoded = new Recipe<?>[inputs.size()];
+        var decoded = new Recipe<?>[inputs.length];
         var platform = RecipePlatformHelper.get();
         IntStream.range(0, decoded.length).parallel().forEach(i -> {
-            var input = inputs.get(i);
+            var input = inputs[i];
+            if (input == null) return;
             try {
                 decoded[i] = platform.fromJson(input.serializer(), input.id(), input.data());
             } catch (RuntimeException e) {
@@ -88,8 +94,8 @@ public final class C2OriginalRecipes {
     public void publish(Map<ResourceLocation, Recipe<?>> recipes) {
         var decoded = task.join();
         for (int i = 0; i < decoded.length; i++) {
-            if (decoded[i] != null) recipes.put(inputs.get(i).id(), decoded[i]);
+            if (decoded[i] != null) recipes.put(inputs[i].id(), decoded[i]);
         }
-        GTLCore.LOGGER.info("Prepared {} unchanged GT recipes alongside {} editable recipes", inputs.size(), editable.size());
+        GTLCore.LOGGER.info("Prepared {} unchanged GT recipes alongside {} editable recipes", inputs.length - editable.size(), editable.size());
     }
 }

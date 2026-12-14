@@ -1,5 +1,6 @@
 package org.gtlcore.gtlcore.integration.kjs.recipes;
 
+import org.gtlcore.gtlcore.GTLCore;
 import org.gtlcore.gtlcore.data.recipe.GenerateDisassembly;
 
 import com.gregtechceu.gtceu.api.recipe.GTRecipeSerializer;
@@ -11,6 +12,7 @@ import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.world.item.crafting.Recipe;
 import net.minecraft.world.item.crafting.RecipeManager;
+import net.minecraftforge.fml.loading.FMLEnvironment;
 
 import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
@@ -56,7 +58,57 @@ public final class C2Recipes {
     private C2Recipes() {}
 
     public static void prepare() {
+        Util.backgroundExecutor().execute(C2Recipes::loadWorldClasses);
         PREPARED.set(prepareGroups());
+    }
+
+    // These classes spend time in ModLauncher's transformers on the world-open
+    // path. Use one worker during loading. Do not run static initializers, build
+    // world state or wait for the worker before starting a connection.
+    private static void loadWorldClasses() {
+        preload(
+                "com.gregtechceu.gtceu.data.recipe.generated.MaterialRecipeHandler",
+                "com.gregtechceu.gtceu.data.recipe.generated.OreRecipeHandler",
+                "com.gregtechceu.gtceu.data.recipe.generated.PartsRecipeHandler",
+                "com.gregtechceu.gtceu.data.recipe.generated.RecyclingRecipeHandler",
+                "com.gregtechceu.gtceu.data.recipe.serialized.chemistry.NaquadahRecipes",
+                "com.gregtechceu.gtceu.data.recipe.serialized.chemistry.PlatGroupMetalsRecipes",
+                "com.gregtechceu.gtceu.data.recipe.misc.MetaTileEntityMachineRecipeLoader",
+                "com.gregtechceu.gtceu.data.recipe.misc.MachineRecipeLoader",
+                "com.hepdd.gtmthings.data.GTMTRecipe",
+                "com.gregtechceu.gtceu.api.data.worldgen.ores.OreGenCache",
+                "dev.latvian.mods.kubejs.recipe.RecipesEventJS",
+                "dev.latvian.mods.kubejs.util.Tags",
+                "net.minecraft.world.level.storage.loot.LootDataManager",
+                "net.minecraft.world.level.chunk.LevelChunkSection",
+                "net.minecraft.world.entity.ai.Brain",
+                "net.minecraft.server.level.ServerChunkCache",
+                "net.minecraft.server.level.ChunkMap",
+                "net.minecraft.server.level.ChunkHolder",
+                "net.minecraft.world.level.chunk.storage.IOWorker",
+                "net.minecraft.world.level.chunk.storage.RegionFile",
+                "net.minecraft.world.level.chunk.PalettedContainer");
+        if (FMLEnvironment.dist.isClient()) {
+            preload(
+                    "com.gregtechceu.gtceu.integration.jei.multipage.MultiblockInfoCategory",
+                    "com.gregtechceu.gtceu.integration.jei.recipe.GTRecipeTypeCategory",
+                    "appeng.integration.modules.jei.CertusGrowthCategory",
+                    "appeng.integration.modules.jei.transfer.EncodePatternTransferHandler",
+                    "mezz.jei.gui.overlay.ingredients.IngredientGrid",
+                    "mezz.jei.gui.overlay.ingredients.IngredientGridWithNavigation");
+        }
+    }
+
+    private static void preload(String... classes) {
+        var loader = C2Recipes.class.getClassLoader();
+        for (String name : classes) {
+            try {
+                Class.forName(name, false, loader);
+            } catch (ClassNotFoundException | NoClassDefFoundError ignored) {
+                // Optional addons and other GT versions can have different loaders.
+                GTLCore.LOGGER.debug("Skipping absent class during recipe warmup: {}", name);
+            }
+        }
     }
 
     private static List<CompletableFuture<List<Prepared>>> prepareGroups() {

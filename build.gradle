@@ -193,6 +193,7 @@ dependencies {
 
     modRuntimeOnly("dev:rubidium-extra:0.5.4.3+mc1.20.1-build.121")
 
+    modCompileOnly("dev:jecharacters:1.20.1-forge-4.5.11-dev-shadow")
     modRuntimeOnly("dev:jecharacters:1.20.1-forge-4.5.11-dev-shadow")
 
     forgeRuntimeLibrary(runtimeOnly("icyllis.modernui:ModernUI-Core:3.10.1")) // Modern UI core framework

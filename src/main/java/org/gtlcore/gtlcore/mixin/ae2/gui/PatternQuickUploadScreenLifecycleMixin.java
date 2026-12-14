@@ -10,23 +10,14 @@ import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
-import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
 @Mixin(Screen.class)
 public abstract class PatternQuickUploadScreenLifecycleMixin {
 
-    @Inject(method = "keyPressed", at = @At("HEAD"), cancellable = true)
-    private void gtlcore$handlePatternQuickUploadSelectionKey(int keyCode, int scanCode, int modifiers,
-                                                              CallbackInfoReturnable<Boolean> cir) {
-        if (gtlcore$isPatternEncodingTermScreen() && PatternQuickUploadSelectionOverlay.keyPressed(keyCode)) {
-            cir.setReturnValue(true);
-        }
-    }
-
     @Inject(method = "removed", at = @At("TAIL"))
     private void gtlcore$closePatternQuickUploadSelection(CallbackInfo ci) {
         if (gtlcore$isPatternEncodingTermScreen()) {
-            PatternQuickUploadSelectionOverlay.close();
+            PatternQuickUploadSelectionOverlay.clearDuplicateNotice();
         }
     }
 

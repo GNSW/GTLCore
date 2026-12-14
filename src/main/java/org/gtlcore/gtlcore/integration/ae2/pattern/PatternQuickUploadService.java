@@ -5,7 +5,7 @@ import org.gtlcore.gtlcore.api.machine.trait.IRecipeCapabilityMachine;
 import org.gtlcore.gtlcore.api.machine.trait.MEPatternRecipeHandlePart;
 import org.gtlcore.gtlcore.common.machine.multiblock.part.ae.MEIOPartMachine;
 import org.gtlcore.gtlcore.common.machine.multiblock.part.ae.MEMolecularAssemblerIOPartMachine;
-import org.gtlcore.gtlcore.common.machine.multiblock.part.ae.MEPatternBufferPartMachineBase;
+import org.gtlcore.gtlcore.common.machine.multiblock.part.ae.MEPatternBufferPartMachine;
 import org.gtlcore.gtlcore.common.machine.multiblock.part.ae.MEPatternBufferProxyPartMachine;
 
 import com.gregtechceu.gtceu.api.machine.MetaMachine;
@@ -24,6 +24,7 @@ import net.minecraft.resources.ResourceLocation;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.Level;
 
 import appeng.api.crafting.IPatternDetails;
@@ -35,6 +36,7 @@ import appeng.api.stacks.AEItemKey;
 import appeng.blockentity.crafting.IMolecularAssemblerSupportedPattern;
 import appeng.crafting.pattern.AEProcessingPattern;
 import appeng.helpers.patternprovider.PatternContainer;
+import appeng.menu.me.common.MEStorageMenu;
 import com.glodblock.github.extendedae.common.tileentities.matrix.TileAssemblerMatrixPattern;
 import org.jetbrains.annotations.Nullable;
 
@@ -65,21 +67,23 @@ public final class PatternQuickUploadService {
             return SearchResult.fail(Component.translatable("message.gtlcore.pattern_quick_upload_no_network"));
         }
 
-        Set<ResourceLocation> recipeTypeIds = new LinkedHashSet<>(PatternQuickUploadMetadata.readRecipeTypeIds(patternStack));
-        if (recipeTypeIds.isEmpty()) {
-            recipeTypeIds.addAll(PatternQuickUploadRecipeTypeResolver.findRecipeTypeIds(player, patternStack));
-        }
+        Set<ResourceLocation> recipeTypeIds = PatternQuickUploadRecipeTypeResolver.resolve(player, patternStack, patternDetails, null);
         GTLCore.LOGGER.debug("{} pattern recipe types={}", LOG_PREFIX, recipeTypeIds);
-        if (recipeTypeIds.isEmpty()) {
-            return SearchResult.fail(Component.translatable("message.gtlcore.pattern_quick_upload_no_recipe_type"));
+        IGrid grid = node.getGrid();
+        var assemblies = new AssemblySearch(grid, patternStack, patternDetails, recipeTypeIds);
+        if (!recipeTypeIds.isEmpty()) {
+            assemblies.collect(player.serverLevel());
+            if (!assemblies.targets.isEmpty()) return SearchResult.success(selectTargets(assemblies.targets));
         }
-
-        List<Target> targets = findTargets(player, node.getGrid(), patternStack, patternDetails, recipeTypeIds);
-        GTLCore.LOGGER.debug("{} target count={}", LOG_PREFIX, targets.size());
-        if (targets.isEmpty()) {
-            return SearchResult.fail(Component.translatable("message.gtlcore.pattern_quick_upload_no_target"));
+        var providers = PatternProviderTargets.find(grid, patternStack, patternDetails, recipeTypeIds);
+        if (assemblies.unavailable != null) {
+            if (providers.candidates().isEmpty()) return SearchResult.fail(assemblies.unavailable);
+            var choices = providers.candidates().stream().map(target -> target.withWarning(assemblies.unavailable)).toList();
+            return SearchResult.success(new PatternQuickUploadMatch<>(PatternQuickUploadMatch.Status.MANUAL, choices));
         }
-        return SearchResult.success(selectTargets(targets));
+        if (providers.status() != PatternQuickUploadMatch.Status.NONE) return SearchResult.success(providers);
+        return SearchResult.fail(Component.translatable(recipeTypeIds.isEmpty() ?
+                "message.gtlcore.pattern_quick_upload_no_recipe_type" : "message.gtlcore.pattern_quick_upload_no_target"));
     }
 
     public static boolean insertIntoTarget(ServerPlayer player, ItemStack patternStack, BlockPos targetPos) {
@@ -96,6 +100,13 @@ public final class PatternQuickUploadService {
     }
 
     public static UploadResult insertIntoTargetSlotResult(ServerPlayer player, ItemStack patternStack, Target target) {
+        if (target.provider() != null) {
+            var provider = target.provider().resolve(player, target);
+            if (provider == null || !provider.isVisibleInTerminal()) return new UploadResult(UploadStatus.FAILED, target, -1);
+            if (containsPattern(provider, patternStack)) return new UploadResult(UploadStatus.DUPLICATE, target, -1);
+            int slot = insertPattern(provider, patternStack.copy());
+            return new UploadResult(slot >= 0 ? UploadStatus.INSERTED : UploadStatus.FAILED, target, slot);
+        }
         for (BlockPos bufferPos : target.bufferPositions()) {
             PatternContainer container = resolveVisiblePatternContainer(player, target.levelKey(), bufferPos);
             if (container != null && containsPattern(container, patternStack)) {
@@ -120,10 +131,19 @@ public final class PatternQuickUploadService {
                                                                    ResourceKey<Level> targetLevelKey,
                                                                    BlockPos targetPos) {
         PatternContainer container = resolvePatternContainer(player.server.getLevel(targetLevelKey), targetPos);
-        return container != null && container.isVisibleInTerminal() ? container : null;
+        if (container == null || !container.isVisibleInTerminal() || !active(container)) return null;
+        if (player.containerMenu instanceof MEStorageMenu menu) {
+            var node = menu.getNetworkNode();
+            if (node == null || container.getGrid() != node.getGrid()) return null;
+        }
+        return container;
     }
 
     public static boolean removeFromTarget(ServerPlayer player, ItemStack patternStack, Target target) {
+        if (target.provider() != null) {
+            var provider = target.provider().resolve(player, target);
+            return provider != null && removePattern(provider, patternStack);
+        }
         for (BlockPos bufferPos : target.bufferPositions()) {
             if (removeFromTarget(player, patternStack, target.levelKey(), bufferPos)) {
                 return true;
@@ -133,6 +153,10 @@ public final class PatternQuickUploadService {
     }
 
     public static boolean removeFromTarget(ServerPlayer player, ItemStack patternStack, Target target, int slot) {
+        if (target.provider() != null) {
+            var provider = target.provider().resolve(player, target);
+            return provider != null && removePattern(provider, patternStack, slot);
+        }
         for (BlockPos bufferPos : target.bufferPositions()) {
             if (removeFromTarget(player, patternStack, target.levelKey(), bufferPos, slot)) {
                 return true;
@@ -208,18 +232,6 @@ public final class PatternQuickUploadService {
         return removed;
     }
 
-    private static List<Target> findTargets(ServerPlayer player, IGrid grid, ItemStack patternStack,
-                                            IPatternDetails patternDetails, Set<ResourceLocation> recipeTypeIds) {
-        List<Target> targets = new ArrayList<>();
-        Set<TargetKey> seen = new HashSet<>();
-        GTLCore.LOGGER.debug("{} scanning grid machine classes", LOG_PREFIX);
-        collectTargetsFromGrid(grid, patternStack, patternDetails, recipeTypeIds, targets, seen);
-        GTLCore.LOGGER.debug("{} scanning loaded multiblocks in {}", LOG_PREFIX, player.serverLevel().dimension().location());
-        collectTargetsFromLoadedMultiblocks(player.serverLevel(), grid, patternStack, patternDetails, recipeTypeIds,
-                targets, seen);
-        return targets;
-    }
-
     private static PatternQuickUploadMatch<Target> selectTargets(List<Target> targets) {
         return PatternQuickUploadMatch.select(collapseEquivalentAssemblyTargetsByGroup(targets));
     }
@@ -288,352 +300,148 @@ public final class PatternQuickUploadService {
                 firstTarget.recipeTypeName(),
                 firstTarget.targetIcon(),
                 firstTarget.targetMachineId(),
-                List.copyOf(bufferPositions));
+                List.copyOf(bufferPositions), null);
     }
 
-    private static void collectTargetsFromGrid(IGrid grid, ItemStack patternStack, IPatternDetails patternDetails,
-                                               Set<ResourceLocation> recipeTypeIds,
-                                               List<Target> targets, Set<TargetKey> seen) {
-        for (Class<?> machineClass : grid.getMachineClasses()) {
-            Class<? extends PatternContainer> containerClass = asPatternContainerClass(machineClass);
-            if (containerClass == null) {
-                continue;
-            }
-            collectTargetsFromPatternContainerClass(grid, containerClass, patternStack, patternDetails, recipeTypeIds,
-                    targets, seen);
+    // A proxy's self() can point to the buffer. Controller ownership belongs to the physical part.
+    static List<IMultiController> formedControllers(IMultiPart part) {
+        var controllers = part.getControllers().stream().filter(IMultiController::isFormed).toList();
+        if (!controllers.isEmpty()) return controllers;
+        MetaMachine machine = part instanceof MetaMachine physical ? physical : part.self();
+        if (!(machine.getLevel() instanceof ServerLevel level)) return List.of();
+        // The local MultiblockWorldSavedData mixin disables getControllerInChunk. Use its live chunk index.
+        var data = MultiblockWorldSavedData.getOrCreate(level);
+        List<IMultiController> owners = new ArrayList<>();
+        for (var state : data.chunkPosMapping.getOrDefault(new ChunkPos(machine.getPos()), Collections.emptySet())) {
+            if (!level.hasChunkAt(state.controllerPos)) continue;
+            var owner = state.getController();
+            if (owner != null && owner.isFormed() && owner.getParts().contains(part)) owners.add(owner);
         }
+        return owners;
     }
 
-    @Nullable
-    private static Class<? extends PatternContainer> asPatternContainerClass(Class<?> machineClass) {
-        return PatternContainer.class.isAssignableFrom(machineClass) ?
-                machineClass.asSubclass(PatternContainer.class) :
-                null;
+    private static boolean active(PatternContainer container) {
+        if (container instanceof MEIOPartMachine machine) return machine.getMainNode().isActive();
+        return container instanceof TileAssemblerMatrixPattern matrix && matrix.getMainNode().isActive();
     }
 
-    private static <T extends PatternContainer> void collectTargetsFromPatternContainerClass(
-                                                                                             IGrid grid, Class<T> containerClass, ItemStack patternStack, IPatternDetails patternDetails,
-                                                                                             Set<ResourceLocation> recipeTypeIds,
-                                                                                             List<Target> targets, Set<TargetKey> seen) {
-        for (T container : grid.getActiveMachines(containerClass)) {
-            collectTargetsFromPatternContainer(grid, container, patternStack, patternDetails, recipeTypeIds, targets, seen);
-        }
-    }
+    private static final class AssemblySearch {
 
-    private static void collectTargetsFromPatternContainer(IGrid grid, PatternContainer container, ItemStack patternStack,
-                                                           IPatternDetails patternDetails,
-                                                           Set<ResourceLocation> recipeTypeIds, List<Target> targets,
-                                                           Set<TargetKey> seen) {
-        if (patternDetails instanceof AEProcessingPattern && container instanceof MEPatternBufferPartMachineBase buffer) {
-            Level level = buffer.getLevel();
-            if (level == null) {
-                GTLCore.LOGGER.debug("{} skipped grid buffer with no level at {}", LOG_PREFIX, buffer.getPos());
-                return;
-            }
-            GTLCore.LOGGER.debug("{} found grid buffer at {} {}", LOG_PREFIX, level.dimension().location(), buffer.getPos());
-            collectTargetsFromBuffer(grid, level.dimension(), buffer, buffer.getControllers(),
-                    patternStack, recipeTypeIds, targets, seen);
-            return;
-        }
-        if (!(patternDetails instanceof IMolecularAssemblerSupportedPattern)) {
-            return;
-        }
-        if (container instanceof MEMolecularAssemblerIOPartMachine molecularAssembler) {
-            Level level = molecularAssembler.getLevel();
-            if (level == null) {
-                GTLCore.LOGGER.debug("{} skipped grid molecular assembler with no level at {}",
-                        LOG_PREFIX,
-                        molecularAssembler.getPos());
-                return;
-            }
-            GTLCore.LOGGER.debug("{} found grid molecular assembler at {} {}",
-                    LOG_PREFIX,
-                    level.dimension().location(),
-                    molecularAssembler.getPos());
-            collectTargetsFromMolecularAssembler(grid, level.dimension(), molecularAssembler,
-                    patternStack, recipeTypeIds, targets, seen);
-            return;
-        }
-        if (container instanceof TileAssemblerMatrixPattern matrixPattern) {
-            Level level = matrixPattern.getLevel();
-            if (level == null) {
-                GTLCore.LOGGER.debug("{} skipped grid assembler matrix with no level at {}",
-                        LOG_PREFIX,
-                        matrixPattern.getBlockPos());
-                return;
-            }
-            GTLCore.LOGGER.debug("{} found grid assembler matrix at {} {}",
-                    LOG_PREFIX,
-                    level.dimension().location(),
-                    matrixPattern.getBlockPos());
-            collectTargetsFromAssemblerMatrix(level.dimension(), matrixPattern, patternStack, recipeTypeIds, targets,
-                    seen);
-        }
-    }
+        private final IGrid grid;
+        private final ItemStack stack;
+        private final Set<ResourceLocation> types;
+        private final boolean processing;
+        private final Map<MEIOPartMachine, Set<IMultiController>> owners = new LinkedHashMap<>();
+        private final List<Target> targets = new ArrayList<>();
+        @Nullable
+        private Component unavailable;
 
-    private static void collectTargetsFromLoadedMultiblocks(ServerLevel level, IGrid grid, ItemStack patternStack,
-                                                            IPatternDetails patternDetails,
-                                                            Set<ResourceLocation> recipeTypeIds, List<Target> targets,
-                                                            Set<TargetKey> seen) {
-        MultiblockWorldSavedData savedData = MultiblockWorldSavedData.getOrCreate(level);
-        for (MultiblockState state : List.copyOf(savedData.mapping.values())) {
-            IMultiController controller = state.getController();
-            if (controller == null || !controller.isFormed()) {
-                continue;
-            }
-            GTLCore.LOGGER.debug("{} found formed controller {} in {}",
-                    LOG_PREFIX,
-                    controller.self().getPos(),
-                    level.dimension().location());
-            collectTargetsFromController(level.dimension(), grid, controller, patternStack, patternDetails, recipeTypeIds,
-                    targets, seen);
+        private AssemblySearch(IGrid grid, ItemStack stack, IPatternDetails pattern, Set<ResourceLocation> types) {
+            this.grid = grid;
+            this.stack = stack;
+            this.types = types;
+            this.processing = pattern instanceof AEProcessingPattern;
         }
-    }
 
-    private static void collectTargetsFromController(ResourceKey<Level> levelKey, IGrid grid, IMultiController controller,
-                                                     ItemStack patternStack, IPatternDetails patternDetails,
-                                                     Set<ResourceLocation> recipeTypeIds,
-                                                     List<Target> targets, Set<TargetKey> seen) {
-        for (IMultiPart part : controller.getParts()) {
-            collectTargetsFromPart(levelKey, grid, controller, part, patternStack, patternDetails, recipeTypeIds, targets,
-                    seen);
-        }
-        collectTargetsFromRecipeCapabilityCache(levelKey, grid, controller, patternStack, patternDetails, recipeTypeIds,
-                targets, seen);
-    }
-
-    private static void collectTargetsFromRecipeCapabilityCache(ResourceKey<Level> levelKey, IGrid grid,
-                                                                IMultiController controller,
-                                                                ItemStack patternStack,
-                                                                IPatternDetails patternDetails,
-                                                                Set<ResourceLocation> recipeTypeIds,
-                                                                List<Target> targets, Set<TargetKey> seen) {
-        if (!(controller instanceof IRecipeCapabilityMachine recipeMachine)) {
-            return;
-        }
-        for (MEPatternRecipeHandlePart patternPart : recipeMachine.getMEPatternRecipeHandleParts()) {
-            for (var handler : patternPart.getMERecipeHandlers()) {
-                if (handler instanceof MachineTrait trait) {
-                    collectTargetsFromMachine(levelKey, grid, controller, trait.getMachine(),
-                            patternStack, patternDetails, recipeTypeIds, targets, seen);
-                    break;
+        private void collect(ServerLevel level) {
+            for (Class<?> type : grid.getMachineClasses()) {
+                if (MEIOPartMachine.class.isAssignableFrom(type) && PatternContainer.class.isAssignableFrom(type)) {
+                    for (var machine : grid.getMachines(type.asSubclass(MEIOPartMachine.class))) {
+                        register(machine, null);
+                    }
+                } else if (!processing && TileAssemblerMatrixPattern.class.isAssignableFrom(type)) {
+                    for (var matrix : grid.getMachines(type.asSubclass(TileAssemblerMatrixPattern.class))) {
+                        if (matrix.getLevel() != null && matrix.getGrid() == grid) {
+                            consider(matrix, matrix.getLevel(), matrix.getBlockPos(), types.iterator().next(), null, matrix.isFormed());
+                        }
+                    }
                 }
             }
-        }
-    }
-
-    private static void collectTargetsFromPart(ResourceKey<Level> levelKey, IGrid grid, IMultiController controller,
-                                               IMultiPart part, ItemStack patternStack,
-                                               IPatternDetails patternDetails,
-                                               Set<ResourceLocation> recipeTypeIds, List<Target> targets,
-                                               Set<TargetKey> seen) {
-        if (part == null || !part.isFormed()) {
-            return;
-        }
-        collectTargetsFromMachine(levelKey, grid, controller, part.self(), patternStack, patternDetails, recipeTypeIds,
-                targets, seen);
-    }
-
-    private static void collectTargetsFromMachine(ResourceKey<Level> levelKey, IGrid grid, IMultiController controller,
-                                                  MetaMachine machine, ItemStack patternStack,
-                                                  IPatternDetails patternDetails,
-                                                  Set<ResourceLocation> recipeTypeIds, List<Target> targets,
-                                                  Set<TargetKey> seen) {
-        if (machine == null) {
-            return;
-        }
-        if (patternDetails instanceof AEProcessingPattern && machine instanceof MEPatternBufferPartMachineBase buffer) {
-            collectTargetsFromBuffer(grid, levelKey, buffer, List.of(controller), patternStack, recipeTypeIds, targets, seen);
-        } else if (patternDetails instanceof AEProcessingPattern && machine instanceof MEPatternBufferProxyPartMachine proxy) {
-            MEPatternBufferPartMachineBase buffer = proxy.getBuffer();
-            if (buffer != null) {
-                collectTargetsFromBuffer(grid, levelKey, buffer, List.of(controller), patternStack, recipeTypeIds, targets, seen);
-            }
-        } else if (patternDetails instanceof IMolecularAssemblerSupportedPattern &&
-                machine instanceof MEMolecularAssemblerIOPartMachine molecularAssembler) {
-                    collectTargetsFromMolecularAssembler(grid, levelKey, molecularAssembler,
-                            patternStack, recipeTypeIds, targets, seen);
+            // Keep the reverse lookup for controllers whose pattern handlers are already cached.
+            for (MultiblockState state : List.copyOf(MultiblockWorldSavedData.getOrCreate(level).mapping.values())) {
+                if (!level.hasChunkAt(state.controllerPos)) continue;
+                IMultiController controller = state.getController();
+                if (controller == null || !controller.isFormed()) continue;
+                for (IMultiPart part : controller.getParts()) {
+                    if (part instanceof MetaMachine machine) register(machine, controller);
                 }
-    }
+                if (processing && controller instanceof IRecipeCapabilityMachine recipeMachine) {
+                    for (MEPatternRecipeHandlePart patternPart : recipeMachine.getMEPatternRecipeHandleParts()) {
+                        for (var handler : patternPart.getMERecipeHandlers()) {
+                            if (handler instanceof MachineTrait trait) {
+                                register(trait.getMachine(), controller);
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            owners.forEach(this::match);
+        }
 
-    private static void collectTargetsFromBuffer(IGrid grid, ResourceKey<Level> levelKey, MEPatternBufferPartMachineBase buffer,
-                                                 Iterable<IMultiController> controllers, ItemStack patternStack,
-                                                 Set<ResourceLocation> recipeTypeIds, List<Target> targets,
-                                                 Set<TargetKey> seen) {
-        if (!isOnCurrentGrid(grid, levelKey, buffer)) {
-            return;
-        }
-        if (!buffer.isVisibleInTerminal()) {
-            GTLCore.LOGGER.debug("{} skipped buffer {} {}: hidden in terminal",
-                    LOG_PREFIX,
-                    levelKey.location(),
-                    buffer.getPos());
-            return;
-        }
-        if (!hasFormedController(controllers)) {
-            GTLCore.LOGGER.debug("{} skipped buffer {} {}: no formed controller",
-                    LOG_PREFIX,
-                    levelKey.location(),
-                    buffer.getPos());
-            return;
-        }
-        if (!canAcceptPattern(buffer, patternStack)) {
-            GTLCore.LOGGER.debug("{} skipped buffer {} {}: no insertable pattern slot",
-                    LOG_PREFIX,
-                    levelKey.location(),
-                    buffer.getPos());
-            return;
-        }
-        Set<GTRecipeType> supportedRecipeTypes = getSupportedRecipeTypes(controllers);
-        GTLCore.LOGGER.debug("{} buffer {} {} supports recipe types {}",
-                LOG_PREFIX,
-                levelKey.location(),
-                buffer.getPos(),
-                supportedRecipeTypes.stream()
-                        .map(recipeType -> recipeType.registryName)
-                        .filter(Objects::nonNull)
-                        .toList());
-        for (GTRecipeType recipeType : supportedRecipeTypes) {
-            if (recipeType.registryName == null) {
-                continue;
+        private void register(MetaMachine machine, @Nullable IMultiController controller) {
+            if (processing && machine instanceof MEPatternBufferProxyPartMachine proxy) {
+                var level = proxy.getLevel();
+                var pos = proxy.getBufferPos();
+                if (level == null || pos == null || !level.hasChunkAt(pos)) return;
+                machine = MetaMachine.getMachine(level, pos);
             }
-            if (!recipeTypeMatches(recipeType, recipeTypeIds)) {
-                continue;
+            if (processing ? !(machine instanceof MEPatternBufferPartMachine) : !(machine instanceof MEMolecularAssemblerIOPartMachine)) return;
+            var part = (MEIOPartMachine) machine;
+            if (part.getLevel() == null || part.getMainNode().getGrid() != grid) {
+                GTLCore.LOGGER.debug("{} skipped assembly {}: not on current ME network", LOG_PREFIX, part.getPos());
+                return;
             }
-            TargetKey key = new TargetKey(levelKey, buffer.getPos(), recipeType.registryName);
-            if (seen.add(key)) {
-                var terminalGroup = buffer.getTerminalGroup();
-                ResourceLocation targetMachineId = targetMachineId(controllers, terminalGroup.icon());
-                targets.add(new Target(
-                        levelKey,
-                        buffer.getPos(),
-                        terminalGroup.name(),
-                        recipeType.registryName,
-                        recipeTypeName(recipeType),
-                        terminalGroup.icon(),
-                        targetMachineId));
-                GTLCore.LOGGER.debug("{} accepted target {} {} recipeType={} name={}",
-                        LOG_PREFIX,
-                        levelKey.location(),
-                        buffer.getPos(),
-                        recipeType.registryName,
-                        terminalGroup.name().getString());
-            }
+            var controllers = owners.computeIfAbsent(part, ignored -> new LinkedHashSet<>());
+            if (controller != null) controllers.add(controller);
         }
-    }
 
-    private static void collectTargetsFromMolecularAssembler(IGrid grid, ResourceKey<Level> levelKey,
-                                                             MEMolecularAssemblerIOPartMachine molecularAssembler,
-                                                             ItemStack patternStack,
-                                                             Set<ResourceLocation> recipeTypeIds,
-                                                             List<Target> targets,
-                                                             Set<TargetKey> seen) {
-        if (!isOnCurrentGrid(grid, levelKey, molecularAssembler)) {
-            return;
-        }
-        if (!molecularAssembler.isVisibleInTerminal()) {
-            GTLCore.LOGGER.debug("{} skipped molecular assembler {} {}: hidden in terminal",
-                    LOG_PREFIX,
-                    levelKey.location(),
-                    molecularAssembler.getPos());
-            return;
-        }
-        List<IMultiController> controllers = molecularAssembler.getControllers();
-        if (!hasFormedController(controllers)) {
-            GTLCore.LOGGER.debug("{} skipped molecular assembler {} {}: no formed controller",
-                    LOG_PREFIX,
-                    levelKey.location(),
-                    molecularAssembler.getPos());
-            return;
-        }
-        if (!canAcceptPattern(molecularAssembler, patternStack)) {
-            GTLCore.LOGGER.debug("{} skipped molecular assembler {} {}: no insertable pattern slot",
-                    LOG_PREFIX,
-                    levelKey.location(),
-                    molecularAssembler.getPos());
-            return;
-        }
-        for (ResourceLocation recipeTypeId : recipeTypeIds) {
-            if (!PatternQuickUploadRecipeTypeResolver.isMolecularRecipeTypeId(recipeTypeId)) {
-                continue;
-            }
-            TargetKey key = new TargetKey(levelKey, molecularAssembler.getPos(), recipeTypeId);
-            if (seen.add(key)) {
-                var terminalGroup = molecularAssembler.getTerminalGroup();
-                ResourceLocation targetMachineId = targetMachineId(controllers, terminalGroup.icon());
-                targets.add(new Target(
-                        levelKey,
-                        molecularAssembler.getPos(),
-                        terminalGroup.name(),
-                        recipeTypeId,
-                        PatternQuickUploadMetadata.recipeTypeName(recipeTypeId),
-                        terminalGroup.icon(),
-                        targetMachineId));
-                GTLCore.LOGGER.debug("{} accepted molecular assembler target {} {} recipeType={} name={}",
-                        LOG_PREFIX,
-                        levelKey.location(),
-                        molecularAssembler.getPos(),
-                        recipeTypeId,
-                        terminalGroup.name().getString());
+        private void match(MEIOPartMachine machine, Set<IMultiController> controllers) {
+            var level = machine.getLevel();
+            controllers.addAll(formedControllers(machine));
+            if (machine instanceof MEPatternBufferPartMachine buffer) {
+                for (BlockPos pos : buffer.getBoundProxyPositions()) {
+                    if (level.hasChunkAt(pos) && MetaMachine.getMachine(level, pos) instanceof MEPatternBufferProxyPartMachine proxy &&
+                            buffer.getPos().equals(proxy.getBufferPos())) {
+                        controllers.addAll(formedControllers(proxy));
+                    }
+                }
+                for (var controller : controllers) {
+                    for (var recipe : getSupportedRecipeTypes(List.of(controller))) {
+                        if (recipe.registryName != null && recipeTypeMatches(recipe, types)) {
+                            consider(buffer, level, buffer.getPos(), recipe.registryName, controller, true);
+                            return;
+                        }
+                    }
+                }
+                GTLCore.LOGGER.debug("{} skipped buffer {} {}: {} formed controllers, no match for {}",
+                        LOG_PREFIX, level.dimension().location(), buffer.getPos(), controllers.size(), types);
+            } else if (machine instanceof MEMolecularAssemblerIOPartMachine assembler) {
+                var controller = controllers.isEmpty() ? null : controllers.iterator().next();
+                consider(assembler, level, assembler.getPos(), types.iterator().next(), controller, controller != null);
             }
         }
-    }
 
-    /**
-     * Every pattern block of a matrix reports the same terminal group, so the shared collapsing pass folds them back
-     * into one target holding all insertable positions.
-     */
-    private static void collectTargetsFromAssemblerMatrix(ResourceKey<Level> levelKey,
-                                                          TileAssemblerMatrixPattern matrixPattern,
-                                                          ItemStack patternStack,
-                                                          Set<ResourceLocation> recipeTypeIds,
-                                                          List<Target> targets,
-                                                          Set<TargetKey> seen) {
-        BlockPos matrixPos = matrixPattern.getBlockPos();
-        if (!matrixPattern.isVisibleInTerminal()) {
-            GTLCore.LOGGER.debug("{} skipped assembler matrix {} {}: hidden in terminal",
-                    LOG_PREFIX,
-                    levelKey.location(),
-                    matrixPos);
-            return;
-        }
-        if (!matrixPattern.isFormed()) {
-            GTLCore.LOGGER.debug("{} skipped assembler matrix {} {}: not formed",
-                    LOG_PREFIX,
-                    levelKey.location(),
-                    matrixPos);
-            return;
-        }
-        if (!canAcceptPattern(matrixPattern, patternStack)) {
-            GTLCore.LOGGER.debug("{} skipped assembler matrix {} {}: no insertable pattern slot",
-                    LOG_PREFIX,
-                    levelKey.location(),
-                    matrixPos);
-            return;
-        }
-        for (ResourceLocation recipeTypeId : recipeTypeIds) {
-            if (!PatternQuickUploadRecipeTypeResolver.isMolecularRecipeTypeId(recipeTypeId)) {
-                continue;
+        // A matching but unavailable assembly still takes precedence over automatic provider upload.
+        private void consider(PatternContainer container, Level level, BlockPos pos, ResourceLocation type,
+                              @Nullable IMultiController controller, boolean formed) {
+            String reason = null;
+            if (!formed) reason = "unformed";
+            else if (!active(container)) reason = "inactive";
+            else if (!container.isVisibleInTerminal()) reason = "hidden";
+            else if (!canAcceptPattern(container, stack)) reason = "full";
+            if (reason != null) {
+                GTLCore.LOGGER.debug("{} matching assembly {} {} recipe={} unavailable: {}",
+                        LOG_PREFIX, level.dimension().location(), pos, type, reason);
+                if (unavailable == null) unavailable = Component.translatable("message.gtlcore.pattern_quick_upload_assembly_" + reason);
+                return;
             }
-            TargetKey key = new TargetKey(levelKey, matrixPos, recipeTypeId);
-            if (seen.add(key)) {
-                var terminalGroup = matrixPattern.getTerminalGroup();
-                AEItemKey icon = terminalGroup.icon();
-                targets.add(new Target(
-                        levelKey,
-                        matrixPos,
-                        terminalGroup.name(),
-                        recipeTypeId,
-                        PatternQuickUploadMetadata.recipeTypeName(recipeTypeId),
-                        icon,
-                        icon == null ? null : icon.getId()));
-                GTLCore.LOGGER.debug("{} accepted assembler matrix target {} {} recipeType={} name={}",
-                        LOG_PREFIX,
-                        levelKey.location(),
-                        matrixPos,
-                        recipeTypeId,
-                        terminalGroup.name().getString());
-            }
+            var group = container.getTerminalGroup();
+            var icon = group.icon();
+            var machineId = controller != null ? controller.self().getDefinition().getId() : icon == null ? null : icon.getId();
+            targets.add(new Target(level.dimension(), pos, group.name(), type, PatternQuickUploadMetadata.recipeTypeName(type), icon, machineId));
+            GTLCore.LOGGER.debug("{} matched assembly {} {} recipe={} machine={}",
+                    LOG_PREFIX, level.dimension().location(), pos, type, machineId);
         }
     }
 
@@ -641,7 +449,7 @@ public final class PatternQuickUploadService {
      * Large variants such as {@code gtceu:large_chemical_reactor} copy every recipe of their small map, so a pattern
      * resolved against the small type also belongs on machines of the large type.
      */
-    private static boolean recipeTypeMatches(GTRecipeType machineRecipeType, Set<ResourceLocation> recipeTypeIds) {
+    static boolean recipeTypeMatches(GTRecipeType machineRecipeType, Set<ResourceLocation> recipeTypeIds) {
         if (recipeTypeIds.contains(machineRecipeType.registryName)) {
             return true;
         }
@@ -650,46 +458,7 @@ public final class PatternQuickUploadService {
                 recipeTypeIds.contains(smallRecipeMap.registryName);
     }
 
-    private static boolean hasFormedController(Iterable<IMultiController> controllers) {
-        for (IMultiController controller : controllers) {
-            if (controller != null && controller.isFormed()) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    @Nullable
-    private static ResourceLocation targetMachineId(Iterable<IMultiController> controllers,
-                                                    @Nullable AEItemKey fallbackIcon) {
-        for (IMultiController controller : controllers) {
-            if (controller != null && controller.isFormed()) {
-                return controller.self().getDefinition().getId();
-            }
-        }
-        return fallbackIcon == null ? null : fallbackIcon.getId();
-    }
-
-    private static boolean isOnCurrentGrid(IGrid grid, ResourceKey<Level> levelKey, MEIOPartMachine machine) {
-        var mainNode = machine.getMainNode();
-        if (!mainNode.isActive()) {
-            GTLCore.LOGGER.debug("{} skipped target {} {}: ME node inactive",
-                    LOG_PREFIX,
-                    levelKey.location(),
-                    machine.getPos());
-            return false;
-        }
-        if (mainNode.getGrid() != grid) {
-            GTLCore.LOGGER.debug("{} skipped target {} {}: not on current ME network",
-                    LOG_PREFIX,
-                    levelKey.location(),
-                    machine.getPos());
-            return false;
-        }
-        return true;
-    }
-
-    private static Set<GTRecipeType> getSupportedRecipeTypes(Iterable<IMultiController> controllers) {
+    static Set<GTRecipeType> getSupportedRecipeTypes(Iterable<IMultiController> controllers) {
         Set<GTRecipeType> recipeTypes = new LinkedHashSet<>();
         for (IMultiController controller : controllers) {
             if (controller == null || !controller.isFormed()) {
@@ -720,7 +489,7 @@ public final class PatternQuickUploadService {
         return false;
     }
 
-    private static void addExpandedRecipeType(Set<GTRecipeType> target, GTRecipeType recipeType) {
+    static void addExpandedRecipeType(Set<GTRecipeType> target, GTRecipeType recipeType) {
         ArrayDeque<GTRecipeType> pendingRecipeTypes = new ArrayDeque<>();
         Set<GTRecipeType> visitedRecipeTypes = Collections.newSetFromMap(new IdentityHashMap<>());
         pendingRecipeTypes.add(recipeType);
@@ -781,7 +550,7 @@ public final class PatternQuickUploadService {
      */
     @Nullable
     private static PatternContainer resolvePatternContainer(@Nullable ServerLevel level, BlockPos pos) {
-        if (level == null) {
+        if (level == null || !level.hasChunkAt(pos)) {
             return null;
         }
         if (MetaMachine.getMachine(level, pos) instanceof PatternContainer container) {
@@ -800,7 +569,7 @@ public final class PatternQuickUploadService {
         return false;
     }
 
-    private static boolean canAcceptPattern(PatternContainer container, ItemStack patternStack) {
+    static boolean canAcceptPattern(PatternContainer container, ItemStack patternStack) {
         return containsPattern(container, patternStack) || canInsert(container, patternStack);
     }
 
@@ -872,10 +641,6 @@ public final class PatternQuickUploadService {
         return true;
     }
 
-    private static Component recipeTypeName(GTRecipeType recipeType) {
-        return PatternQuickUploadMetadata.recipeTypeName(recipeType.registryName);
-    }
-
     private static boolean isQuickUploadPattern(@Nullable IPatternDetails patternDetails) {
         return patternDetails instanceof AEProcessingPattern ||
                 patternDetails instanceof IMolecularAssemblerSupportedPattern;
@@ -902,7 +667,8 @@ public final class PatternQuickUploadService {
 
     public record Target(ResourceKey<Level> levelKey, BlockPos bufferPos, Component targetName, ResourceLocation recipeTypeId,
                          Component recipeTypeName, @Nullable AEItemKey targetIcon,
-                         @Nullable ResourceLocation targetMachineId, List<BlockPos> bufferPositions) {
+                         @Nullable ResourceLocation targetMachineId, List<BlockPos> bufferPositions,
+                         @Nullable PatternProviderTargets.Address provider) {
 
         public Target {
             Objects.requireNonNull(levelKey, "levelKey");
@@ -918,33 +684,36 @@ public final class PatternQuickUploadService {
 
         public Target(ResourceKey<Level> levelKey, BlockPos bufferPos, Component targetName,
                       ResourceLocation recipeTypeId, Component recipeTypeName) {
-            this(levelKey, bufferPos, targetName, recipeTypeId, recipeTypeName, null, null, List.of(bufferPos));
+            this(levelKey, bufferPos, targetName, recipeTypeId, recipeTypeName, null, null, List.of(bufferPos), null);
         }
 
         public Target(ResourceKey<Level> levelKey, BlockPos bufferPos, Component targetName,
                       ResourceLocation recipeTypeId, Component recipeTypeName, AEItemKey targetIcon) {
             this(levelKey, bufferPos, targetName, recipeTypeId, recipeTypeName, targetIcon,
-                    targetIcon == null ? null : targetIcon.getId(), List.of(bufferPos));
+                    targetIcon == null ? null : targetIcon.getId(), List.of(bufferPos), null);
         }
 
         public Target(ResourceKey<Level> levelKey, BlockPos bufferPos, Component targetName,
                       ResourceLocation recipeTypeId, Component recipeTypeName, AEItemKey targetIcon,
                       @Nullable ResourceLocation targetMachineId) {
             this(levelKey, bufferPos, targetName, recipeTypeId, recipeTypeName, targetIcon, targetMachineId,
-                    List.of(bufferPos));
+                    List.of(bufferPos), null);
+        }
+
+        private Target withWarning(Component warning) {
+            return new Target(levelKey, bufferPos, targetName, recipeTypeId, warning.copy().append(" · ").append(recipeTypeName),
+                    targetIcon, targetMachineId, bufferPositions, provider);
         }
 
         private Target withSingleBufferPos(BlockPos bufferPos) {
             return new Target(levelKey, bufferPos, targetName, recipeTypeId, recipeTypeName, targetIcon, targetMachineId,
-                    List.of(bufferPos));
+                    List.of(bufferPos), provider);
         }
 
         public boolean showsSinglePosition() {
             return bufferPositions.size() == 1;
         }
     }
-
-    private record TargetKey(ResourceKey<Level> levelKey, BlockPos bufferPos, ResourceLocation recipeTypeId) {}
 
     private record TargetGroupKey(ResourceKey<Level> levelKey, ResourceLocation recipeTypeId, String targetName,
                                   ResourceLocation targetMachineId) {}

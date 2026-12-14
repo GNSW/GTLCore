@@ -2,7 +2,9 @@ package org.gtlcore.gtlcore.mixin.ae2.gui;
 
 import org.gtlcore.gtlcore.GTLCore;
 import org.gtlcore.gtlcore.api.crafting.IAutoExpandMenu;
+import org.gtlcore.gtlcore.client.ae2.wireless.PatternProviderBindingScreen;
 import org.gtlcore.gtlcore.client.gui.ModifyIconButton;
+import org.gtlcore.gtlcore.integration.ae2.pattern.PatternProviderBindings;
 
 import net.minecraft.client.gui.GuiGraphics;
 import net.minecraft.client.renderer.Rect2i;
@@ -50,6 +52,7 @@ public abstract class PatternProviderScreenMixin<C extends PatternProviderMenu> 
                 Component.translatable("gui.gtlcore.pattern_provider.auto_expand"),
                 Component.translatable("gui.gtlcore.pattern_provider.auto_expand.off")));
         addToLeftToolbar(this.gtlcore$autoExpandButton);
+        addToLeftToolbar(PatternProviderBindingScreen.button((PatternProviderBindings.Menu) menu));
     }
 
     @Inject(method = "updateBeforeRender", at = @At("TAIL"), remap = false)

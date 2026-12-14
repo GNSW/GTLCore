@@ -37,9 +37,7 @@ import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
-import java.util.LinkedHashSet;
 import java.util.List;
-import java.util.Set;
 
 /**
  * @author EasterFG on 2024/9/12
@@ -120,7 +118,6 @@ public abstract class PatternEncodingTermMenuMixin extends MEStorageMenu impleme
 
         ItemStack encodedPattern = encodePattern();
         if (encodedPattern != null) {
-            gTLCore$writeQuickUploadMetadata(encodedPattern);
             var encodeOutput = this.encodedPatternSlot.getItem();
 
             // first check the output slots, should either be null, or a pattern (encoded or otherwise)
@@ -146,6 +143,8 @@ public abstract class PatternEncodingTermMenuMixin extends MEStorageMenu impleme
                 }
             }
 
+            gTLCore$writeQuickUploadMetadata(encodedPattern, this.gTLCore$pendingQuickUploadRecipeTypeId);
+            this.gTLCore$pendingQuickUploadRecipeTypeId = null;
             gTLCore$writePatternEncoder(encodedPattern);
             this.encodedPatternSlot.set(encodedPattern);
             gTLCore$awardPatternEncoded();
@@ -228,7 +227,7 @@ public abstract class PatternEncodingTermMenuMixin extends MEStorageMenu impleme
                 PatternQuickUploadService.Target target = match.uniqueCandidate();
                 gTLCore$encodeAndUploadPattern(player, target);
             }
-            case AMBIGUOUS -> {
+            case AMBIGUOUS, MANUAL -> {
                 this.gTLCore$pendingQuickUploadTargets = List.copyOf(match.candidates());
                 WirelessAePackets.CHANNEL.send(
                         PacketDistributor.PLAYER.with(() -> player),
@@ -330,7 +329,7 @@ public abstract class PatternEncodingTermMenuMixin extends MEStorageMenu impleme
         ItemStack encodeOutput = this.encodedPatternSlot.getItem();
         if (PatternDetailsHelper.isEncodedPattern(encodeOutput)) {
             ItemStack pattern = encodeOutput.copy();
-            gTLCore$writeQuickUploadMetadata(pattern, false);
+            gTLCore$writeQuickUploadMetadata(pattern, null);
             return pattern;
         }
         if (!encodeOutput.isEmpty() && !AEItems.BLANK_PATTERN.isSameAs(encodeOutput)) {
@@ -343,7 +342,7 @@ public abstract class PatternEncodingTermMenuMixin extends MEStorageMenu impleme
             player.displayClientMessage(Component.translatable("message.gtlcore.pattern_quick_upload_invalid_pattern"), true);
             return null;
         }
-        gTLCore$writeQuickUploadMetadata(encodedPattern, false);
+        gTLCore$writeQuickUploadMetadata(encodedPattern, this.gTLCore$pendingQuickUploadRecipeTypeId);
         return encodedPattern;
     }
 
@@ -380,40 +379,11 @@ public abstract class PatternEncodingTermMenuMixin extends MEStorageMenu impleme
     }
 
     @Unique
-    private void gTLCore$writeQuickUploadMetadata(ItemStack patternStack) {
-        gTLCore$writeQuickUploadMetadata(patternStack, true);
-    }
-
-    @Unique
-    private void gTLCore$writeQuickUploadMetadata(ItemStack patternStack, boolean consumePendingRecipeType) {
-        if (!(this.getPlayer() instanceof ServerPlayer player)) {
-            return;
-        }
-
-        Set<ResourceLocation> recipeTypeIds = new LinkedHashSet<>();
-        if (this.gTLCore$pendingQuickUploadRecipeTypeId != null) {
-            GTLCore.LOGGER.debug("{} using pending recipe type {}",
-                    GTLCORE$QUICK_UPLOAD_LOG,
-                    this.gTLCore$pendingQuickUploadRecipeTypeId);
-            recipeTypeIds.addAll(PatternQuickUploadRecipeTypeResolver
-                    .expandProxiedRecipeTypeIds(this.gTLCore$pendingQuickUploadRecipeTypeId));
-            if (consumePendingRecipeType) {
-                this.gTLCore$pendingQuickUploadRecipeTypeId = null;
-            }
-        } else {
-            GTLCore.LOGGER.debug("{} resolving recipe type from encoded pattern {}",
-                    GTLCORE$QUICK_UPLOAD_LOG,
-                    patternStack.getHoverName().getString());
-            recipeTypeIds.addAll(PatternQuickUploadRecipeTypeResolver.findRecipeTypeIds(player, patternStack));
-        }
-        if (!recipeTypeIds.isEmpty()) {
-            GTLCore.LOGGER.debug("{} writing recipe types {}", GTLCORE$QUICK_UPLOAD_LOG, recipeTypeIds);
-            PatternQuickUploadMetadata.writeRecipeTypeIds(patternStack, recipeTypeIds);
-        } else {
-            GTLCore.LOGGER.debug("{} no recipe type metadata found for pattern {}",
-                    GTLCORE$QUICK_UPLOAD_LOG,
-                    patternStack.getHoverName().getString());
-        }
+    private void gTLCore$writeQuickUploadMetadata(ItemStack stack, @Nullable ResourceLocation transferredType) {
+        if (!(this.getPlayer() instanceof ServerPlayer player)) return;
+        var pattern = PatternDetailsHelper.decodePattern(stack, player.level());
+        var types = PatternQuickUploadRecipeTypeResolver.resolve(player, stack, pattern, transferredType);
+        if (!types.isEmpty()) PatternQuickUploadMetadata.writeRecipeTypeIds(stack, types);
     }
 
     @Unique

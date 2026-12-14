@@ -2,6 +2,7 @@ package org.gtlcore.gtlcore.integration.jei.grouping;
 
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -31,10 +32,10 @@ public final class TagGroupingRules {
             "double_plates", "long_rods", "small_springs", "small_gears");
 
     private final List<String> preferredTags;
-    private final List<Pattern> categoryTags;
-    private final List<Pattern> tagBlacklist;
-    private final List<Pattern> itemBlacklist;
-    private final List<Pattern> ignoredTags;
+    private final Patterns categoryTags;
+    private final Patterns tagBlacklist;
+    private final Patterns itemBlacklist;
+    private final Patterns ignoredTags;
 
     public TagGroupingRules(List<String> preferredTags, List<String> tagBlacklist,
                             List<String> itemBlacklist, List<String> ignoredTags) {
@@ -44,10 +45,10 @@ public final class TagGroupingRules {
     public TagGroupingRules(List<String> preferredTags, List<String> categoryTags, List<String> tagBlacklist,
                             List<String> itemBlacklist, List<String> ignoredTags) {
         this.preferredTags = preferredTags;
-        this.categoryTags = compile(categoryTags);
-        this.tagBlacklist = compile(tagBlacklist);
-        this.itemBlacklist = compile(itemBlacklist);
-        this.ignoredTags = compile(ignoredTags);
+        this.categoryTags = new Patterns(categoryTags);
+        this.tagBlacklist = new Patterns(tagBlacklist);
+        this.itemBlacklist = new Patterns(itemBlacklist);
+        this.ignoredTags = new Patterns(ignoredTags);
     }
 
     public String selectTag(String itemId, List<String> tags, ToIntFunction<String> tagSize) {
@@ -55,31 +56,36 @@ public final class TagGroupingRules {
     }
 
     public String selectTag(String itemId, List<String> tags, String itemTypeTag, ToIntFunction<String> tagSize) {
-        if (matches(itemBlacklist, itemId) || tags.stream().anyMatch(tag -> matches(tagBlacklist, tag)) ||
-                itemTypeTag != null && matches(tagBlacklist, itemTypeTag)) {
-            return null;
-        }
+        if (itemBlacklist.matches(itemId) || itemTypeTag != null && tagBlacklist.matches(itemTypeTag)) return null;
+        for (String tag : tags) if (tagBlacklist.matches(tag)) return null;
         // A functional tag shared by a whole armor set must not override its slot.
         // Some mods omit Forge's slot tags, so the source also classifies ArmorItem.
-        if (itemTypeTag != null && !matches(ignoredTags, itemTypeTag)) {
+        if (itemTypeTag != null && !ignoredTags.matches(itemTypeTag)) {
             return itemTypeTag;
         }
         for (String preferred : preferredTags) {
-            if (tags.contains(preferred) && !matches(ignoredTags, preferred)) {
+            if (tags.contains(preferred) && !ignoredTags.matches(preferred)) {
                 return preferred;
             }
         }
-        for (Pattern category : categoryTags) {
-            // Prefer the tool type over material/tier sub-tags matched by a wildcard.
-            String match = tags.stream().filter(tag -> category.matcher(tag).matches() && !matches(ignoredTags, tag))
-                    .min(Comparator.comparingInt(TagGroupingRules::depth).thenComparing(Comparator.naturalOrder())).orElse(null);
-            if (match != null) return match;
+        // Evaluate each tag once. Configuration order wins, then the shallower
+        // tool category and finally lexical order for ties under the same glob.
+        String best = null;
+        int rank = Integer.MAX_VALUE;
+        for (String tag : tags) {
+            int candidate = categoryTags.rank(tag);
+            if (candidate == Integer.MAX_VALUE || candidate > rank || ignoredTags.matches(tag)) continue;
+            if (candidate < rank || depth(tag) < depth(best) || depth(tag) == depth(best) && tag.compareTo(best) < 0) {
+                best = tag;
+                rank = candidate;
+            }
         }
+        if (best != null) return best;
         // Keep material-specific tags even when they contain only one item. Falling back
         // to a parent would combine different metals merely because they are all ingots.
         Comparator<String> order = Comparator.comparingInt(TagGroupingRules::depth).reversed()
                 .thenComparingInt(tagSize).thenComparing(Comparator.naturalOrder());
-        String standardTag = tags.stream().filter(tag -> isStandardCategory(tag) && !matches(ignoredTags, tag))
+        String standardTag = tags.stream().filter(tag -> isStandardCategory(tag) && !ignoredTags.matches(tag))
                 .min(order).orElse(null);
         if (standardTag != null) return standardTag;
         // A tag's existence or namespace does not make it an item category.
@@ -92,20 +98,23 @@ public final class TagGroupingRules {
         // Some useful categories (notably shulker_boxes in 1.20.1) exist only
         // in the block registry. Import configured categories, not mining tags.
         for (String tag : blockTags) {
-            if ((preferredTags.contains(tag) || matches(categoryTags, tag)) && !tags.contains(tag)) tags.add(tag);
+            if ((preferredTags.contains(tag) || categoryTags.matches(tag)) && !tags.contains(tag)) tags.add(tag);
         }
         return List.copyOf(tags);
     }
 
     public static <T> List<Group<T>> group(List<T> elements, java.util.function.Function<T, String> tagOf) {
         Map<String, List<T>> groups = new LinkedHashMap<>();
+        var labels = new ArrayList<String>(elements.size());
         for (T element : elements) {
             String tag = tagOf.apply(element);
+            labels.add(tag);
             if (tag != null) groups.computeIfAbsent(tag, ignored -> new ArrayList<>()).add(element);
         }
         List<Group<T>> result = new ArrayList<>();
+        int index = 0;
         for (T element : elements) {
-            String tag = tagOf.apply(element);
+            String tag = labels.get(index++);
             if (tag == null) {
                 result.add(new Group<>(null, List.of(element)));
             } else {
@@ -126,7 +135,9 @@ public final class TagGroupingRules {
     }
 
     private static int depth(String tag) {
-        return (int) tag.chars().filter(character -> character == '/').count();
+        int depth = 0;
+        for (int i = 0; i < tag.length(); i++) if (tag.charAt(i) == '/') depth++;
+        return depth;
     }
 
     private static boolean isStandardCategory(String tag) {
@@ -137,15 +148,41 @@ public final class TagGroupingRules {
         return CATEGORY_ROOTS.contains(slash < 0 ? path : path.substring(0, slash));
     }
 
-    private static List<Pattern> compile(List<String> patterns) {
-        return patterns.stream().map(String::trim).filter(value -> !value.isEmpty())
-                .map(value -> Pattern.compile("\\Q" + value.replace("\\E", "\\E\\\\E\\Q")
-                        .replace("*", "\\E.*\\Q") + "\\E"))
-                .toList();
-    }
+    private static final class Patterns {
 
-    private static boolean matches(List<Pattern> patterns, String value) {
-        return patterns.stream().anyMatch(pattern -> pattern.matcher(value).matches());
+        private record Glob(int rank, String prefix, Pattern pattern) {}
+
+        private final Map<String, Integer> exact = new HashMap<>();
+        private final List<Glob> globs = new ArrayList<>();
+
+        Patterns(List<String> patterns) {
+            for (int i = 0; i < patterns.size(); i++) {
+                String value = patterns.get(i).trim();
+                if (value.isEmpty()) continue;
+                int star = value.indexOf('*');
+                if (star < 0) {
+                    exact.putIfAbsent(value, i);
+                } else {
+                    // Resource IDs have no line breaks. A trailing wildcard is a prefix test.
+                    Pattern pattern = star == value.length() - 1 ? null :
+                            Pattern.compile(Pattern.quote(value).replace("*", "\\E.*\\Q"));
+                    globs.add(new Glob(i, value.substring(0, star), pattern));
+                }
+            }
+        }
+
+        int rank(String value) {
+            int rank = exact.getOrDefault(value, Integer.MAX_VALUE);
+            for (var glob : globs) {
+                if (glob.rank >= rank) break;
+                if (value.startsWith(glob.prefix) && (glob.pattern == null || glob.pattern.matcher(value).matches())) return glob.rank;
+            }
+            return rank;
+        }
+
+        boolean matches(String value) {
+            return rank(value) != Integer.MAX_VALUE;
+        }
     }
 
     public record Group<T>(String tag, List<T> elements) {

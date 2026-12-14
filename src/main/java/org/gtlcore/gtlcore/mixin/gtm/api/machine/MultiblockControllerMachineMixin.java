@@ -152,6 +152,7 @@ public abstract class MultiblockControllerMachineMixin extends MetaMachine imple
     @Override
     public void gtlcore$queueFormationCheck(long periodID, boolean eager, boolean recheckFormed) {
         if (!(getLevel() instanceof ServerLevel serverLevel) ||
+                !serverLevel.getServer().isRunning() ||
                 !gtlcore$patternRetry.shouldCheck(periodID, eager) ||
                 !gtlcore$formationCheckQueued.compareAndSet(false, true))
             return;
@@ -159,6 +160,9 @@ public abstract class MultiblockControllerMachineMixin extends MetaMachine imple
         try {
             serverLevel.getServer().execute(() -> {
                 try {
+                    // During shutdown execute() can run inline on the GT search worker.
+                    // No formation or invalidation may race world saving on that thread.
+                    if (!serverLevel.getServer().isSameThread() || !serverLevel.getServer().isRunning()) return;
                     if (isInValid() || getLevel() != serverLevel || !gtlcore$patternRetry.isActive() ||
                             gtlcore$structureRecoveryFailed)
                         return;

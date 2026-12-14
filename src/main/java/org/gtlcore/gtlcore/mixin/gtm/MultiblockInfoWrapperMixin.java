@@ -19,6 +19,6 @@ public abstract class MultiblockInfoWrapperMixin {
                at = @At(value = "INVOKE",
                         target = "Lcom/lowdragmc/lowdraglib/jei/ModularWrapper;<init>(Lcom/lowdragmc/lowdraglib/gui/widget/Widget;)V"))
     private static Widget MultiblockInfoWrapper(Widget par1, @Local(ordinal = 0, argsOnly = true) MultiblockMachineDefinition definition) {
-        return PatternPreviewWidget.getPatternWidget(definition);
+        return PatternPreviewWidget.forJei(definition);
     }
 }

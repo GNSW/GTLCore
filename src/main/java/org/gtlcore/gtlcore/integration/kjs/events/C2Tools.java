@@ -1,0 +1,126 @@
+package org.gtlcore.gtlcore.integration.kjs.events;
+
+import com.gregtechceu.gtceu.api.capability.GTCapabilityHelper;
+import com.gregtechceu.gtceu.api.machine.feature.IRecipeLogicMachine;
+import com.gregtechceu.gtceu.api.machine.feature.ITieredMachine;
+import com.gregtechceu.gtceu.api.recipe.RecipeHelper;
+import com.gregtechceu.gtceu.common.data.GTRecipeTypes;
+import com.gregtechceu.gtceu.utils.FormattingUtil;
+
+import net.minecraft.core.BlockPos;
+import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.world.entity.item.ItemEntity;
+import net.minecraft.world.item.BlockItem;
+import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.level.block.Block;
+import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.phys.BlockHitResult;
+import net.minecraftforge.common.util.FakePlayer;
+
+import com.hepdd.gtmthings.api.misc.WirelessEnergyManager;
+import dev.latvian.mods.kubejs.core.PlayerKJS;
+import dev.latvian.mods.kubejs.item.ItemClickedEventJS;
+
+import java.math.BigInteger;
+
+import static org.gtlcore.gtlcore.integration.kjs.events.C2Events.*;
+
+final class C2Tools {
+
+    private C2Tools() {}
+
+    private static BlockPos target(ServerPlayer player) {
+        return ((BlockHitResult) player.pick(5, 1, false)).getBlockPos();
+    }
+
+    static void twist(ServerPlayer player, ItemClickedEventJS event, boolean wireless) {
+        if (player instanceof FakePlayer || !player.isSteppingCarefully()) return;
+        var logic = GTCapabilityHelper.getRecipeLogic(player.level(), target(player), null);
+        if (logic == null || !logic.isWorking() || logic.getLastRecipe() == null) return;
+        int duration = logic.getDuration();
+        int progress = logic.getProgress();
+        var machine = logic.getMachine();
+        if (wireless) {
+            int remaining = duration - progress;
+            long eut = RecipeHelper.getInputEUt(logic.getLastRecipe());
+            if (remaining <= 0 || eut <= 0) return;
+            BigInteger cost = BigInteger.valueOf(eut).multiply(BigInteger.valueOf(remaining)).shiftLeft(2);
+            if (WirelessEnergyManager.addEUToGlobalEnergyMap(player.getUUID(), cost.negate(), machine)) {
+                logic.setProgress(progress + remaining / 2);
+                String reduction = remaining % 2 == 0 ? Integer.toString(remaining / 2) : Double.toString(remaining * .5);
+                message(player, "消耗了 " + FormattingUtil.formatNumbers(cost) + " EU，使机器运行时间减少了 " + reduction + " tick");
+            }
+            return;
+        }
+        if (player.isCreative()) {
+            logic.setProgress(duration - progress - 20);
+            return;
+        }
+        if (machine instanceof IRecipeLogicMachine recipeMachine &&
+                recipeMachine.getRecipeType() == GTRecipeTypes.PRIMITIVE_BLAST_FURNACE_RECIPES) {
+            logic.setProgress(progress + 100);
+        } else if (machine instanceof ITieredMachine tiered && tiered.getTier() < 4 && duration > 40 &&
+                RecipeHelper.getInputEUt(logic.getLastRecipe()) > 0) {
+            int ticks = duration > 400 ? 40 : duration > 200 ? 20 : 10;
+            logic.setProgress(progress + (4 - tiered.getTier()) * ticks);
+        } else {
+            return;
+        }
+        ((PlayerKJS) player).kjs$damageHeldItem();
+        var tag = data(player);
+        int charges = tag.getInt("tt");
+        tag.putInt("tt", charges - 1);
+        if (charges > 0) {
+            message(player, "可使用次数：" + (charges - 1));
+        } else {
+            player.getCooldowns().addCooldown(event.getItem().getItem(), 20);
+        }
+    }
+
+    static void changeSpeed(ServerPlayer player) {
+        if (!holds(player, "gtceu:echoite_vajra")) return;
+        var tool = player.getMainHandItem().getOrCreateTagElement("GT.Tool");
+        float speed = tool.getFloat("ToolSpeed");
+        int step = player.isSteppingCarefully() ? 10 : 1;
+        speed = speed < 100 ? speed + step : speed < 1000 ? speed + step * 10 : 10;
+        tool.putFloat("ToolSpeed", speed);
+        message(player, "速度：" + (speed == (int) speed ? Integer.toString((int) speed) : Float.toString(speed)));
+    }
+
+    static void toggleMagnet(ServerPlayer player, ItemStack stack) {
+        if (!player.isSteppingCarefully() || ((PlayerKJS) player).kjs$isMiningBlock()) return;
+        var tag = stack.getOrCreateTagElement("GT.Behaviours");
+        boolean enabled = tag.getByte("RelocateMinedBlocks") == 1;
+        if (enabled) tag.remove("RelocateMinedBlocks");
+        else tag.putByte("RelocateMinedBlocks", (byte) 1);
+        message(player, "磁力吸引：" + (enabled ? "关闭" : "打开"));
+    }
+
+    static void commandWand(ServerPlayer player) {
+        BlockPos pos = target(player);
+        var level = player.serverLevel();
+        Block block = level.getBlockState(pos).getBlock();
+        if (BuiltInRegistries.BLOCK.getKey(block).toString().equals(AGGREGATION_CORE) && level.isEmptyBlock(pos.above())) {
+            var offhand = player.getOffhandItem();
+            if (offhand.getItem() instanceof BlockItem item && isCommandBlock(item.getBlock()) &&
+                    level.setBlockAndUpdate(pos.above(), item.getBlock().defaultBlockState())) {
+                offhand.shrink(1);
+            }
+        } else if (player.isSteppingCarefully() && isCommandBlock(block) && level.removeBlock(pos, false)) {
+            var drop = new ItemEntity(level, pos.getX(), pos.getY(), pos.getZ(), new ItemStack(block), 0, 0.2, 0);
+            drop.setDefaultPickUpDelay();
+            level.addFreshEntity(drop);
+        }
+    }
+
+    static void removeCommandBlock(ServerPlayer player, BlockPos pos) {
+        if (isCommandBlock(player.level().getBlockState(pos).getBlock())) {
+            player.level().removeBlock(pos, false);
+        }
+    }
+
+    private static boolean isCommandBlock(Block block) {
+        return block == Blocks.COMMAND_BLOCK || block == Blocks.CHAIN_COMMAND_BLOCK || block == Blocks.REPEATING_COMMAND_BLOCK;
+    }
+}

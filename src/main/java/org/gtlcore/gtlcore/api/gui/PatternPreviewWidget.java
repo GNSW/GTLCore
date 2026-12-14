@@ -10,8 +10,10 @@ import org.gtlcore.gtlcore.client.preview.PreviewPicking;
 import org.gtlcore.gtlcore.client.preview.PreviewRendererAccess;
 import org.gtlcore.gtlcore.client.preview.PreviewScenes;
 import org.gtlcore.gtlcore.client.preview.PreviewSettings;
+import org.gtlcore.gtlcore.client.preview.PreviewShapeCache;
 import org.gtlcore.gtlcore.client.preview.SparsePreviewShape;
 import org.gtlcore.gtlcore.integration.ae2.pattern.MultiblockPatternEncoding;
+import org.gtlcore.gtlcore.integration.kjs.C2Pack;
 import org.gtlcore.gtlcore.utils.datastructure.ModuleRenderInfo;
 
 import com.gregtechceu.gtceu.GTCEu;
@@ -92,6 +94,7 @@ import java.util.stream.Stream;
 public class PatternPreviewWidget extends WidgetGroup {
 
     private static TrackedDummyWorld LEVEL;
+    private static TrackedDummyWorld indexLevel;
     private static final int REGION_SIZE = 512;
     private static final float HIGHLIGHT_SCALE = 1.03f;
     private static final float HIGHLIGHT_INTENSITY = 0.6f;
@@ -99,10 +102,10 @@ public class PatternPreviewWidget extends WidgetGroup {
     private static final float CONTROLLER_VIEW_FRACTION = 0.25f;
     private static int LAST_OFFSET_INDEX = 0;
     private static final Map<MultiblockMachineDefinition, MBPattern[]> CACHE = new Object2ObjectOpenHashMap<>();
-    private final SceneWidget sceneWidget;
+    private SceneWidget sceneWidget;
     private DraggableScrollableWidgetGroup scrollableWidgetGroup;
     private final MultiblockMachineDefinition controllerDefinition;
-    private final MBPattern[] patterns;
+    private MBPattern[] patterns;
     private int index;
     private int layer;
     private final List<SlotWidget> slotWidgets;
@@ -116,14 +119,23 @@ public class PatternPreviewWidget extends WidgetGroup {
     private boolean replaceablePositionsDirty = true;
 
     protected PatternPreviewWidget(MultiblockMachineDefinition controllerDefinition) {
-        super(0, 0, 160, 160);
-        try {
-            setClientSideWidget();
-            this.controllerDefinition = controllerDefinition;
-            layer = -1;
-            slotWidgets = new ObjectArrayList<>();
-            candidates = new ObjectArrayList<>();
+        this(controllerDefinition, false);
+    }
 
+    private PatternPreviewWidget(MultiblockMachineDefinition controllerDefinition, boolean deferred) {
+        super(0, 0, 160, 160);
+        setClientSideWidget();
+        this.controllerDefinition = controllerDefinition;
+        layer = -1;
+        slotWidgets = new ObjectArrayList<>();
+        candidates = new ObjectArrayList<>();
+        if (!deferred) ensurePreview();
+    }
+
+    public void ensurePreview() {
+        if (sceneWidget != null) return;
+        try {
+            ensureLevel();
             addWidget(sceneWidget = new SceneWidget(3, 3, 150, 150, LEVEL) {
 
                 @Override
@@ -318,6 +330,7 @@ public class PatternPreviewWidget extends WidgetGroup {
     }
 
     public List<List<GenericStack>> patternInputs() {
+        ensurePreview();
         return patternIngredients(true);
     }
 
@@ -407,6 +420,7 @@ public class PatternPreviewWidget extends WidgetGroup {
     public static void clearSharedPreviewState() {
         CACHE.clear();
         LEVEL = null;
+        indexLevel = null;
         LAST_OFFSET_INDEX = 0;
     }
 
@@ -444,7 +458,7 @@ public class PatternPreviewWidget extends WidgetGroup {
         if (previewControls != null) previewControls.sceneChanged();
     }
 
-    public static PatternPreviewWidget getPatternWidget(MultiblockMachineDefinition controllerDefinition) {
+    private static void ensureLevel() {
         if (LEVEL == null) {
             if (Minecraft.getInstance().level == null) {
                 GTCEu.LOGGER.error("Try to init pattern previews before level load");
@@ -452,7 +466,78 @@ public class PatternPreviewWidget extends WidgetGroup {
             }
             LEVEL = new TrackedDummyWorld();
         }
+    }
+
+    public static PatternPreviewWidget getPatternWidget(MultiblockMachineDefinition controllerDefinition) {
         return new PatternPreviewWidget(controllerDefinition);
+    }
+
+    public static PatternPreviewWidget forJei(MultiblockMachineDefinition definition) {
+        return new PatternPreviewWidget(definition, PreviewSettings.enabled());
+    }
+
+    /**
+     * JEI indexes only page zero. Read the host's pick-block stacks in a scratch world without
+     * forming controllers, building module scenes or attaching widgets. The real preview gathers
+     * its own materials again after formation, including explicit replacements for transfers.
+     */
+    public List<List<ItemStack>> indexMaterials() {
+        var cached = CACHE.get(controllerDefinition);
+        if (cached != null) return cached.length == 0 ? List.of() : cached[0].parts;
+        var pages = indexPages();
+        var result = indexFirstController(pages);
+        if (result != null) return result;
+        // An unusual first page without a controller may still have a valid later page.
+        if (pages.size() == 1 && pages.get(0) != null) {
+            result = indexFirstController(controllerDefinition.getMatchingShapes());
+        }
+        return result == null ? List.of() : result;
+    }
+
+    private List<MultiblockShapeInfo> indexPages() {
+        if (!C2Pack.ENABLED || controllerDefinition.getClass() != MultiblockMachineDefinition.class) {
+            return controllerDefinition.getMatchingShapes();
+        }
+        if (PreviewSettings.enabled()) {
+            var cached = PreviewShapeCache.get(controllerDefinition);
+            if (cached != null) return cached;
+        }
+        var supplied = controllerDefinition.getShapes().get();
+        if (!supplied.isEmpty()) return supplied;
+
+        // GT enumerates repetition counts in ascending order. JEI needs only the first
+        // page. Do not cache a partial list where the interactive preview expects all pages.
+        var pattern = controllerDefinition.getPatternFactory().get();
+        int[] counts = new int[pattern.aisleRepetitions.length];
+        for (int i = 0; i < counts.length; i++) {
+            int[] range = pattern.aisleRepetitions[i];
+            if (range[0] > range[1]) return List.of();
+            counts[i] = range[0];
+        }
+        return List.of(new MultiblockShapeInfo(pattern.getPreview(counts)));
+    }
+
+    private List<List<ItemStack>> indexFirstController(List<MultiblockShapeInfo> pages) {
+        for (var shape : pages) {
+            if (shape == null) continue;
+            var sparse = new SparsePreviewShape(shape, controllerDefinition);
+            if (sparse.controller == null) continue;
+            if (indexLevel == null) indexLevel = new TrackedDummyWorld();
+            Map<BlockPos, BlockInfo> blocks = new Object2ObjectOpenHashMap<>(sparse.blocks.length);
+            try {
+                for (int i = 0; i < sparse.blocks.length; i++) {
+                    var pos = BlockPos.of(sparse.positions[i]).offset(0, 50, 0);
+                    var info = reusableBlockInfo(sparse.blocks[i].getBlockState());
+                    blocks.put(pos, info);
+                    indexLevel.addBlock(pos, info);
+                }
+                return sortedParts(gatherBlockDrops(indexLevel, blocks, null));
+            } finally {
+                indexLevel.clear();
+                plainBlocks.clear();
+            }
+        }
+        return null;
     }
 
     public void setPage(int index, ClickData x) {
@@ -683,7 +768,7 @@ public class PatternPreviewWidget extends WidgetGroup {
                 predicateMap = new Object2ObjectOpenHashMap<>(hostPredicates);
             }
 
-            partsMap = gatherBlockDrops(blockMap, materials);
+            partsMap = gatherBlockDrops(LEVEL, blockMap, materials);
 
             // Form each module pattern and merge their predicateMaps
             if (controllerBase instanceof IModularMachineHost<?> host) {
@@ -707,7 +792,12 @@ public class PatternPreviewWidget extends WidgetGroup {
             }
         }
 
-        var parts = partsMap.values().stream()
+        return controllerBase == null ? null :
+                new MBPattern(blockMap, moduleOnlyBlocks, sortedParts(partsMap), predicateMap, controllerBase, materials);
+    }
+
+    private static List<List<ItemStack>> sortedParts(Map<ItemStackKey, PartInfo> partsMap) {
+        return partsMap.values().stream()
                 .sorted((one, two) -> {
                     if (one.isController) return -1;
                     if (two.isController) return +1;
@@ -719,8 +809,6 @@ public class PatternPreviewWidget extends WidgetGroup {
                 .map(PartInfo::getItemStack)
                 .filter(list -> !list.isEmpty())
                 .collect(Collectors.toList());
-
-        return controllerBase == null ? null : new MBPattern(blockMap, moduleOnlyBlocks, parts, predicateMap, controllerBase, materials);
     }
 
     private void loadControllerFormed(Collection<BlockPos> positions, IMultiController controllerBase) {
@@ -935,19 +1023,21 @@ public class PatternPreviewWidget extends WidgetGroup {
         }
     }
 
-    private Map<ItemStackKey, PartInfo> gatherBlockDrops(Map<BlockPos, BlockInfo> blocks, Map<BlockPos, AEItemKey> materials) {
+    private static Map<ItemStackKey, PartInfo> gatherBlockDrops(TrackedDummyWorld world,
+                                                                Map<BlockPos, BlockInfo> blocks,
+                                                                @Nullable Map<BlockPos, AEItemKey> materials) {
         Map<ItemStackKey, PartInfo> partsMap = new Object2ObjectOpenHashMap<>();
         for (Map.Entry<BlockPos, BlockInfo> entry : blocks.entrySet()) {
             BlockPos pos = entry.getKey();
-            BlockState blockState = LEVEL.getBlockState(pos);
-            ItemStack itemStack = blockState.getBlock().getCloneItemStack(LEVEL, pos, blockState);
+            BlockState blockState = world.getBlockState(pos);
+            ItemStack itemStack = blockState.getBlock().getCloneItemStack(world, pos, blockState);
 
             if (itemStack.isEmpty() && !blockState.getFluidState().isEmpty()) {
                 Fluid fluid = blockState.getFluidState().getType();
                 itemStack = fluid.getBucket().getDefaultInstance();
             }
 
-            if (!itemStack.isEmpty()) materials.put(pos, AEItemKey.of(itemStack));
+            if (materials != null && !itemStack.isEmpty()) materials.put(pos, AEItemKey.of(itemStack));
             ItemStackKey itemStackKey = new ItemStackKey(itemStack);
             partsMap.computeIfAbsent(itemStackKey, key -> new PartInfo(key, entry.getValue())).amount++;
         }

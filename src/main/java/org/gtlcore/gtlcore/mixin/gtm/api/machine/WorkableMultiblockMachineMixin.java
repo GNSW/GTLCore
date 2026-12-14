@@ -35,6 +35,8 @@ import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.level.block.Block;
 
 import com.hepdd.gtmthings.common.block.machine.multiblock.part.appeng.MEOutputPartMachine;
+import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
+import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import it.unimi.dsi.fastutil.longs.LongSet;
 import it.unimi.dsi.fastutil.objects.*;
 import lombok.Getter;
@@ -65,8 +67,19 @@ public abstract class WorkableMultiblockMachineMixin extends MultiblockControlle
         super(holder);
     }
 
-    @Inject(method = "onStructureFormed", at = @At("TAIL"), remap = false)
-    public void onStructureFormed(CallbackInfo ci) {
+    @Unique
+    private boolean gtlcore$forming;
+
+    @WrapMethod(method = "onStructureFormed", remap = false)
+    private void gtlcore$finishFormation(Operation<Void> original) {
+        boolean nested = gtlcore$forming;
+        gtlcore$forming = true;
+        try {
+            original.call();
+        } finally {
+            gtlcore$forming = nested;
+        }
+        if (nested) return;
         if (this.getLevel() instanceof ServerLevel sl) {
             // Invalidating the structure resets SUSPEND to IDLE. Reapply every control
             // cover synchronously, without waiting for another redstone neighbor update.
@@ -325,7 +338,10 @@ public abstract class WorkableMultiblockMachineMixin extends MultiblockControlle
 
     @Override
     public void upDate() {
-        if (!this.isFormed) return;
+        // A pattern buffer proxy can bind from self() while GT is still streaming the
+        // new parts into partPositions. getParts() would clear that same list using the
+        // previous positions. The refresh after successful formation includes this bind.
+        if (!this.isFormed || gtlcore$forming) return;
         rebuildRecipeHandleParts(traitSubscriptions, getParts(), recipeLogic, isDistinct);
     }
 

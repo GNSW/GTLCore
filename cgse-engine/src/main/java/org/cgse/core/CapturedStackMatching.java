@@ -57,6 +57,7 @@ final class CapturedStackMatching<K> implements AutoCloseable {
     private Map<K, Row<K>> byKey;
     private final ArrayDeque<List<Row<K>>> components = new ArrayDeque<>();
     private CapturedEdgeCounts<K> counts;
+    private boolean stockUnresolved;
     private final long started, work;
     private int next;
     private long allowance, memory, indexBytes;
@@ -132,6 +133,7 @@ final class CapturedStackMatching<K> implements AutoCloseable {
         if (counts != null) {
             if (!counts.step()) return false;
             declined = counts.declined();
+            stockUnresolved |= counts.stockUnresolved();
             memory += counts.transferAssignments();
             counts.close();
             counts = null;
@@ -268,6 +270,8 @@ final class CapturedStackMatching<K> implements AutoCloseable {
     }
 
     String declined() { return declined; }
+
+    boolean stockUnresolved() { return stockUnresolved; }
 
     void finishMatching() {
         rows.clear();

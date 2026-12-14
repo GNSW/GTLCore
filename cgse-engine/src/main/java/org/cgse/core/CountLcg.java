@@ -414,13 +414,28 @@ final class CountLcg implements AutoCloseable {
 
     CountLcg(List<ExactLinearProgram.Constraint> rows, BigInteger[] lower, BigInteger[] upper,
              PlanningBudget budget, long maximumWork, boolean retainProof) {
+        this(rows, lower, upper, budget, maximumWork, retainProof, false);
+    }
+
+    static CountLcg capturedFlow(List<ExactLinearProgram.Constraint> rows, BigInteger[] lower, BigInteger[] upper,
+                                 PlanningBudget budget, long maximumWork) {
+        return new CountLcg(rows, lower, upper, budget, maximumWork, false, true);
+    }
+
+    private CountLcg(List<ExactLinearProgram.Constraint> rows, BigInteger[] lower, BigInteger[] upper,
+                     PlanningBudget budget, long maximumWork, boolean retainProof, boolean capturedFlow) {
         this.rows = rows;
         originalRows = rows.size();
         this.budget = budget;
         this.retainProof = retainProof || budget.proofJournal() != null;
         allowance = Math.min(maximumWork, budget.remainingWork() / 8);
         long terms = rows.stream().mapToLong(r -> r.terms().size()).sum();
-        boolean admitted = allowance >= 1024 && CountModelViews.admissible(lower.length, rows.size(), terms, budget);
+        // Small flow models can finish inside a sub-1024 slice. The loops
+        // below charge one unit per column, row and incidence. Admit them
+        // when the slice covers indexing and leaves work for propagation.
+        boolean fits = capturedFlow && allowance > lower.length + (long) rows.size() + terms;
+        boolean admitted = (fits || allowance >= 1024) &&
+                CountModelViews.admissible(lower.length, rows.size(), terms, budget);
         long bytes = admitted ? 2112 + 552L * lower.length + 112L * terms + 256L * rows.size() : 0;
         admitted = admitted && budget.tryReserve(bytes);
         memory = admitted ? bytes : 0;
@@ -1521,6 +1536,12 @@ final class CountLcg implements AutoCloseable {
         tighten(literal, reason, null);
     }
 
+    // The base trail estimate covers a machine-sized integer. Growing bounds
+    // and their lazy explanations keep the extra magnitude words live too.
+    private static long extraMagnitudeBytes(BigInteger value) {
+        return 8L * (Math.max(0, value.bitLength() - 1) / 64);
+    }
+
     private void tighten(Literal literal, List<Literal> reason, LinearReason linear) {
         charge();
         if (truth(literal) == 1) return;
@@ -1532,7 +1553,8 @@ final class CountLcg implements AutoCloseable {
             conflict = why;
             return;
         }
-        long bytes = 192L + 96L * (reason == null ? 0 : reason.size()) + (linear == null ? 0 : 128);
+        long bytes = 192L + extraMagnitudeBytes(literal.value) + 96L * (reason == null ? 0 : reason.size())
+                + (linear == null ? 0 : 128L + extraMagnitudeBytes(linear.slack));
         reserve(bytes);
         BigInteger old = literal.minimum ? low[literal.variable] : high[literal.variable];
         trail.add(new Change(literal, old, level, reason == null ? null : List.copyOf(reason), linear, bytes));

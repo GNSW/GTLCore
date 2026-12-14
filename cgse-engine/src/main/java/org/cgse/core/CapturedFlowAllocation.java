@@ -70,6 +70,7 @@ final class CapturedFlowAllocation<K> implements AutoCloseable {
     private boolean terminalPreview;
     private GraphMode mode;
     private boolean previews, supplying;
+    private boolean omittedInputs, stockInfeasible;
     private CapturedFlowAllocation<K> supplied;
     private final Map<K, Integer> supplies = new LinkedHashMap<>();
     private final Map<K, BigInteger> gaps = new LinkedHashMap<>();
@@ -79,6 +80,10 @@ final class CapturedFlowAllocation<K> implements AutoCloseable {
     private Alternative restricted;
     private int pairing, pairChoices;
     private long variantBytes;
+    private boolean sourcePairing, feedbackDeclined, feedbackChecked, narrowed;
+    private Map<K, Integer> arrivals;
+    private Map<Integer, Long> firstCopies;
+    private long arrivalBytes;
 
     private record FirstUse<K>(K key, int variable, BigInteger input, BigInteger stock) {}
 
@@ -139,6 +144,17 @@ final class CapturedFlowAllocation<K> implements AutoCloseable {
         return this;
     }
 
+    // The session keeps the stock search separate from the expanded credit
+    // model. A filtered input or an inconclusive count search can still hide
+    // a payable binding in the original domains.
+    boolean stockUnresolved() { return omittedInputs || !stockInfeasible; }
+
+    CapturedFlowAllocation<K> symbolicSupply(GraphMode mode) {
+        symbolic(mode, false);
+        supplying = true;
+        return this;
+    }
+
     Map<K, BigInteger> refill() {
         if (supplied != null) return supplied.refill();
         if (supplying) return gaps;
@@ -163,18 +179,28 @@ final class CapturedFlowAllocation<K> implements AutoCloseable {
         close();
         previews = false;
         supplied = new CapturedFlowAllocation<>(entries, producers, target, amount, stock, external,
-                seeds, force, budget).symbolic(mode, false);
-        supplied.supplying = true;
+                seeds, force, budget).symbolicSupply(mode);
         return true;
     }
 
     /** Called after disposing of the rejected physical witness. Try another
      * decomposition before changing a count. A branch is a local suggestion,
      * never a learned conflict about this assignment or the complete model. */
-    boolean retry() {
-        if (supplied != null) return supplied.retry();
+    boolean retry() { return retry(false); }
+
+    boolean retry(boolean orderRejected) {
+        if (supplied != null) return supplied.retry(orderRejected);
         if (mode == null || !done || results.isEmpty() || counts == null || budget.remainingWork() == 0)
             return false;
+        // Try the cheap known co-product permutation first. Otherwise
+        // separate once per stock vector, before blind column rotations.
+        if (orderRejected && budget.nextEnabled() && mode == GraphMode.FULL && !supplying &&
+                refillCaps.isEmpty() && restricted == null &&
+                !feedbackChecked && !feedbackDeclined && !(pairing == 0 && sourcePairing) &&
+                budget.searchWork() - solveStart < solveAllowance) {
+            feedbackChecked = true;
+            if (feedback()) return true;
+        }
         if (mode == GraphMode.FULL && pairing < pairChoices && budget.searchWork() - solveStart < solveAllowance) {
             resetRecovery();
             pairing++;
@@ -212,6 +238,144 @@ final class CapturedFlowAllocation<K> implements AutoCloseable {
         return nextBranch() || beginSupply();
     }
 
+    private boolean feedback() {
+        long bytes = 2048L + 160L * variables + 448L * resources.size();
+        for (var pattern : patterns) {
+            budget.check();
+            if (counts[pattern.variable].signum() == 0) continue;
+            bytes += 768L + 768L * pattern.slots.size();
+            for (int i = 0; i < pattern.slots.size(); i++) {
+                budget.check();
+                if (!pattern.groups.containsKey(i)) {
+                    int edges = pattern.slots.get(i).size();
+                    bytes += 320L * edges;
+                    if (pattern.slots.size() > 1 && edges > 1) bytes += 384L + 384L * edges;
+                }
+            }
+        }
+        for (var row : resources.values()) { budget.check(); bytes += 192L * row.size(); }
+        if (!budget.tryReserve(bytes)) return false;
+        try {
+            var pass = new CapturedStartupFeedback<>(stock, external, counts, resources, budget);
+            for (var pattern : patterns) {
+                budget.check();
+                if (counts[pattern.variable].signum() > 0)
+                    pass.add(pattern.variable, entries.get(pattern.entry).recipe(), pattern.slots, pattern.groups.keySet());
+            }
+            pass.separate();
+            if (!pass.guards.isEmpty()) {
+                // The published proof format does not encode local activation
+                // lemmas. They never enter a proof journal or a supply model.
+                if (budget.proofJournal() != null || !budget.tryReserve(pass.retained)) return false;
+                memory += pass.retained;
+                guards.addAll(pass.guards);
+                rows.addAll(pass.rows);
+                variables = pass.columns;
+                narrowed = true;
+                budget.note("candidate_startup", "blocked_components=" + pass.guards.size() +
+                        "; funding_rows=" + pass.rows.size() + "; scope=stock_counts");
+                resetRecovery();
+                if (!repairSupply(pass)) releasePoint();
+                feedbackChecked = false;
+                pairing = 0;
+                return true;
+            }
+            if (!pass.firstCopies.isEmpty() || pairing == 0 && pairChoices > 0 && inverted(pass.arrivals)) {
+                long keep = 256L + 128L * (pass.arrivals.size() + pass.firstCopies.size());
+                if (!budget.tryReserve(keep)) return false;
+                memory += keep;
+                arrivalBytes = keep;
+                arrivals = pass.arrivals;
+                firstCopies = pass.firstCopies;
+                resetRecovery();
+                if (separated != null) { separated.begin(counts); matching = true; }
+                budget.note("candidate_pairing", "activation_order; same_marginals=true");
+                return true;
+            }
+            return false;
+        } finally { budget.release(bytes); }
+    }
+
+    private boolean inverted(Map<K, Integer> layers) {
+        if (layers.isEmpty()) return false;
+        for (var pattern : patterns) {
+            budget.check();
+            if (counts[pattern.variable].compareTo(BigInteger.ONE) <= 0) continue;
+            var inputs = entries.get(pattern.entry).recipe().inputs();
+            int flexible = 0;
+            boolean changed = false;
+            for (int i = 0; i < inputs.size(); i++) {
+                budget.check();
+                if (pattern.groups.containsKey(i)) continue;
+                int previous = 0, positive = 0;
+                for (var edge : pattern.slots.get(i).entrySet()) {
+                    budget.check();
+                    if (counts[edge.getValue()].signum() == 0) continue;
+                    var key = inputs.get(i).candidates().get(edge.getKey()).stack().what();
+                    int level = layers.getOrDefault(key, 0);
+                    changed |= previous > level;
+                    previous = level;
+                    positive++;
+                }
+                if (positive > 1) flexible++;
+                if (changed && flexible >= 2) return true;
+            }
+        }
+        return false;
+    }
+
+    // A new startup lower bound often changes just the supplier count.
+    // Preserve the other (possibly expensive) marginals when they still
+    // satisfy every resource row and guard. This is only a candidate: the
+    // ordinary matching, physical scheduling and verification still follow.
+    private boolean repairSupply(CapturedStartupFeedback<K> pass) {
+        long extra = 96L * (variables - counts.length);
+        if (extra > budget.availableBytes()) return false;
+        var candidate = Arrays.copyOf(counts, variables);
+        if (!pass.rematch(candidate) && pass.increases.isEmpty()) return false;
+        for (var term : pass.increases.entrySet()) {
+            budget.check();
+            int id = term.getKey();
+            candidate[id] = candidate[id].max(term.getValue());
+        }
+        // Each new credit has one defining row d*y <= g*x. Credits only
+        // refer to earlier columns, so one forward substitution suffices.
+        int next = counts.length;
+        for (var row : pass.rows) {
+            var amount = row.upper();
+            for (var term : row.terms().entrySet()) {
+                budget.check();
+                if (term.getKey() != next)
+                    amount = amount.subtract(candidate[term.getKey()].multiply(term.getValue()));
+            }
+            candidate[next] = amount.divide(row.terms().get(next));
+            next++;
+        }
+        for (var row : rows) {
+            budget.check();
+            var slack = row.upper();
+            for (var term : row.terms().entrySet()) {
+                budget.check();
+                slack = slack.subtract(candidate[term.getKey()].multiply(term.getValue()));
+            }
+            if (slack.signum() < 0) return false;
+        }
+        for (var guard : guards) if (guard.impliedBy(candidate, candidate, budget)) return false;
+        if (!budget.tryReserve(extra)) return false;
+        memory += extra;
+        counts = candidate;
+        if (separated != null) { separated.begin(counts); matching = true; }
+        budget.note("candidate_startup", "reused_counts; raised=" + pass.increases.size());
+        return true;
+    }
+
+    private void releasePoint() {
+        if (counts == null) return;
+        long bytes = 96L * counts.length;
+        budget.release(bytes); memory -= bytes;
+        counts = null;
+    }
+
     private void branch(int id, boolean[] queued) {
         budget.compilationCheck();
         if (counts[id].signum() > 0 && !queued[id]) {
@@ -226,11 +390,7 @@ final class CapturedFlowAllocation<K> implements AutoCloseable {
     private boolean nextBranch() {
         if (alternatives.isEmpty() || budget.searchWork() - solveStart + 1024 >= solveAllowance) return false;
         resetRecovery();
-        if (counts != null) {
-            long bytes = 96L * counts.length;
-            budget.release(bytes); memory -= bytes;
-            counts = null;
-        }
+        releasePoint();
         restricted = alternatives.removeFirst();
         pairing = 0;
         gaps.clear();
@@ -242,6 +402,7 @@ final class CapturedFlowAllocation<K> implements AutoCloseable {
         results.clear();
         budget.release(variantBytes); memory -= variantBytes; variantBytes = 0;
         restoring = pairChoices = 0;
+        sourcePairing = false;
         for (var group : terminalGroups.values()) {
             budget.compilationCheck();
             group.cursor = null; group.left = BigInteger.ZERO;
@@ -272,6 +433,8 @@ final class CapturedFlowAllocation<K> implements AutoCloseable {
             budget.phase(PlanningBudget.Phase.SOLVE);
             if (!search.step()) return false;
             counts = search.counts();
+            if (!supplying && mode != null && restricted == null && !narrowed && counts == null)
+                stockInfeasible = search.infeasible();
             boolean uncover = mode == null && counts == null && refillCaps.isEmpty() && !guards.isEmpty() && search.infeasible() && !bindingHints &&
                     solveAllowance - (budget.searchWork() - solveStart) >= 1024;
             search.close(); search = null;
@@ -354,7 +517,10 @@ final class CapturedFlowAllocation<K> implements AutoCloseable {
                 high[id] = provisional[id];
             }
             budget.note("candidate_flow", "patterns=" + patterns.size() + "; variables=" + variables + "; rows=" + rows.size());
-            search = new CountLcg(rows, low, high, budget, solveAllowance - (budget.searchWork() - solveStart));
+            long remaining = solveAllowance - (budget.searchWork() - solveStart);
+            search = mode == GraphMode.FULL && budget.nextEnabled() && refillCaps.isEmpty()
+                    ? CountLcg.capturedFlow(rows, low, high, budget, remaining)
+                    : new CountLcg(rows, low, high, budget, remaining);
             if (column != 0) search.lowFirstColumns(column);
             // Credits are appended during row finalization, after guards
             // and with matching disabled. They form the entire suffix.
@@ -362,6 +528,9 @@ final class CapturedFlowAllocation<K> implements AutoCloseable {
             if (!guards.isEmpty() && !bindingHints) {
                 int learned = 0;
                 for (var guard : guards) if (search.learn(guard)) learned++;
+                // Never re-submit an unchanged point when a guard could
+                // not be imported by this integer search.
+                if (learned < guards.size()) feedbackDeclined = true;
                 budget.note("candidate_startup", "admitted=" + learned + "; guards=" + guards.size());
             }
         }
@@ -452,7 +621,10 @@ final class CapturedFlowAllocation<K> implements AutoCloseable {
                             value.family() != null || value.stack().amount() <= 0) terminalPreview = false;
                     // Dispatch consumption and read arcs require a different
                     // formulation. Do not silently linearize either of them.
-                    if (value.configuration() || value.reusable()) entry = -1;
+                    if (value.configuration() || value.reusable()) {
+                        omittedInputs = true;
+                        entry = -1;
+                    }
                     else if (!supplying && terminalGroups != null && support == null && input.candidates().size() > 1 &&
                             producers.containsKey(value.stack().what()) && !external.contains(value.stack().what()) &&
                             stock.getOrDefault(value.stack().what(), 0L) <= 0) {
@@ -808,10 +980,23 @@ final class CapturedFlowAllocation<K> implements AutoCloseable {
                 domain = recipe.domain(budget).encoder();
                 recovery = new CapturedAllocationRecovery<>(recipe, domain, firings, allocation, budget);
                 if (mode == GraphMode.FULL && firings.compareTo(BigInteger.ONE) > 0) {
-                    pairChoices += recovery.prioritize(stock, external, gaps, pairing - pairChoices);
+                    pairChoices += recovery.prioritize(stock, external, gaps, pairing - pairChoices, producers,
+                            pairChoices == 0 && !supplying && budget.nextEnabled());
+                    sourcePairing |= recovery.hasSourcePairing();
+                    if (arrivals != null) {
+                        recovery.prioritizeArrivals(arrivals);
+                        recovery.firstBatch(pattern.slots, firstCopies);
+                    }
                 }
             } finally { budget.release(scratch); memory -= scratch; }
-        } else done = true;
+        } else {
+            if (arrivals != null) {
+                budget.release(arrivalBytes); memory -= arrivalBytes; arrivalBytes = 0;
+                arrivals = null;
+                firstCopies = null;
+            }
+            done = true;
+        }
     }
 
     boolean bindingHints() { return bindingHints; }
@@ -831,6 +1016,8 @@ final class CapturedFlowAllocation<K> implements AutoCloseable {
     @Override public void close() {
         if (supplied != null) supplied.close();
         supplied = null;
+        arrivals = null;
+        firstCopies = null;
         if (search != null) search.close(); search = null;
         if (recovery != null) recovery.close(); recovery = null;
         if (domain != null) domain.close(); domain = null;

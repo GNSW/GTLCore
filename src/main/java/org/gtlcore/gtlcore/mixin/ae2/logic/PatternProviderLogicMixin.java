@@ -7,12 +7,14 @@ import org.gtlcore.gtlcore.integration.ae2.compat.MAE2Compat;
 import org.gtlcore.gtlcore.integration.ae2.crafting.IPatternProviderAutoExpand;
 import org.gtlcore.gtlcore.integration.ae2.crafting.PatternCapacityProbe;
 import org.gtlcore.gtlcore.integration.ae2.graph.GraphDispatchContext;
+import org.gtlcore.gtlcore.integration.ae2.pattern.PatternProviderBindings;
 import org.gtlcore.gtlcore.utils.NumberUtils;
 
 import com.gregtechceu.gtceu.common.data.GTItems;
 
 import net.minecraft.core.Direction;
 import net.minecraft.nbt.CompoundTag;
+import net.minecraft.resources.ResourceLocation;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.Level;
@@ -53,7 +55,7 @@ import java.util.WeakHashMap;
  * @author EasterFG on 2024/10/13
  */
 @Mixin(PatternProviderLogic.class)
-public abstract class PatternProviderLogicMixin implements IAutoExpandSettings, IPatternProviderAutoExpand,
+public abstract class PatternProviderLogicMixin implements PatternProviderBindings, IAutoExpandSettings, IPatternProviderAutoExpand,
                                                 org.gtlcore.gtlcore.integration.ae2.manipulator.SharedManipulatorPatterns {
 
     @Shadow(remap = false)
@@ -81,6 +83,25 @@ public abstract class PatternProviderLogicMixin implements IAutoExpandSettings, 
         org.gtlcore.gtlcore.integration.ae2.manipulator.ManipulatorPatternSharing.track((PatternProviderLogic) (Object) this);
         ((PatternProviderLogic) (Object) this).updatePatterns();
         saveChanges();
+    }
+
+    @Unique
+    private Set<ResourceLocation> gtlcore$bindings = Set.of();
+
+    @Override
+    public Set<ResourceLocation> gtlcore$bindings() {
+        return gtlcore$bindings;
+    }
+
+    @Override
+    public void gtlcore$setBindings(Set<ResourceLocation> bindings) {
+        gtlcore$bindings = Set.copyOf(bindings);
+        saveChanges();
+    }
+
+    @Override
+    public Set<Direction> gtlcore$outputSides() {
+        return getActiveSides();
     }
 
     private static final String AUTO_EXPAND_KEY = "gtlcore:auto_expand";
@@ -126,6 +147,8 @@ public abstract class PatternProviderLogicMixin implements IAutoExpandSettings, 
 
     @Inject(method = "writeToNBT", at = @At("TAIL"), remap = false)
     private void gtlcore$writeAutoExpand(CompoundTag tag, CallbackInfo ci) {
+        if (gtlcore$bindings.isEmpty()) tag.remove(PatternProviderBindings.KEY);
+        else tag.putString(PatternProviderBindings.KEY, PatternProviderBindings.encode(gtlcore$bindings));
         tag.putBoolean(AUTO_EXPAND_KEY, gtlcore$autoExpand);
         if (gtlcore$manipulatorSource != null) {
             tag.putLong("gtlcore:manipulator_source", gtlcore$manipulatorSource.asLong());
@@ -135,6 +158,7 @@ public abstract class PatternProviderLogicMixin implements IAutoExpandSettings, 
 
     @Inject(method = "readFromNBT", at = @At("TAIL"), remap = false)
     private void gtlcore$readAutoExpand(CompoundTag tag, CallbackInfo ci) {
+        gtlcore$bindings = Set.copyOf(PatternProviderBindings.decode(tag.getString(PatternProviderBindings.KEY)));
         gtlcore$manipulatorSource = tag.contains("gtlcore:manipulator_source") ? net.minecraft.core.BlockPos.of(tag.getLong("gtlcore:manipulator_source")) : null;
         gtlcore$manipulatorSourceSide = tag.contains("gtlcore:manipulator_side") ? Direction.values()[tag.getInt("gtlcore:manipulator_side")] : null;
         if (gtlcore$manipulatorSource != null) org.gtlcore.gtlcore.integration.ae2.manipulator.ManipulatorPatternSharing.track((PatternProviderLogic) (Object) this);

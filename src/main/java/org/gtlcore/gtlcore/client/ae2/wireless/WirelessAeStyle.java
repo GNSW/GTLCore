@@ -81,6 +81,11 @@ final class WirelessAeStyle {
         drawPanelFrame(graphics, x, y, width, height, PANEL_SHADOW, PANEL_SHADE);
     }
 
+    static void drawAe2Panel(GuiGraphics graphics, int x, int y, int width, int height) {
+        // background.png has a one-pixel outline and two pixels of bevel on each side.
+        drawNineSlice(graphics, AE2_BACKGROUND, x, y, width, height, PANEL_TEXTURE_SIZE, PANEL_TEXTURE_SIZE, 3);
+    }
+
     static void drawInsetPanel(GuiGraphics graphics, int x, int y, int width, int height) {
         drawNineSlice(graphics, INSET_PANEL, x, y, width, height, 120, 52, 4);
     }

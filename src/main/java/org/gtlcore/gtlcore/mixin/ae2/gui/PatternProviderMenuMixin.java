@@ -2,7 +2,9 @@ package org.gtlcore.gtlcore.mixin.ae2.gui;
 
 import org.gtlcore.gtlcore.api.crafting.IAutoExpandMenu;
 import org.gtlcore.gtlcore.api.crafting.IAutoExpandSettings;
+import org.gtlcore.gtlcore.integration.ae2.pattern.PatternProviderBindings;
 
+import net.minecraft.resources.ResourceLocation;
 import net.minecraft.world.entity.player.Inventory;
 import net.minecraft.world.inventory.MenuType;
 
@@ -19,8 +21,34 @@ import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
+import java.util.Set;
+
 @Mixin(PatternProviderMenu.class)
-public abstract class PatternProviderMenuMixin extends AEBaseMenu implements IAutoExpandMenu {
+public abstract class PatternProviderMenuMixin extends AEBaseMenu implements IAutoExpandMenu, PatternProviderBindings.Menu {
+
+    @Unique
+    @GuiSync(PatternProviderBindings.Menu.SYNC_BINDINGS)
+    public String gtlcore$bindingData = "";
+
+    @Override
+    public String gtlcore$bindingData() {
+        return gtlcore$bindingData;
+    }
+
+    @Override
+    public void gtlcore$saveBindings(String data) {
+        if (isClientSide()) {
+            sendClientAction(PatternProviderBindings.KEY, data);
+            return;
+        }
+        var types = PatternProviderBindings.decode(data);
+        if (!PatternProviderBindings.encode(types).equals(data) || !PatternProviderBindings.availableTypes().containsAll(types)) return;
+        ((PatternProviderBindings) logic).gtlcore$setBindings(types);
+        gtlcore$bindingData = data;
+    }
+
+    @Unique
+    private Set<ResourceLocation> gtlcore$lastBindings;
 
     @Shadow(remap = false)
     @Final
@@ -39,6 +67,7 @@ public abstract class PatternProviderMenuMixin extends AEBaseMenu implements IAu
             remap = false)
     private void gtlcore$registerAutoExpandAction(MenuType<?> menuType, int id, Inventory playerInventory,
                                                   PatternProviderLogicHost host, CallbackInfo ci) {
+        registerClientAction(PatternProviderBindings.KEY, String.class, this::gtlcore$saveBindings);
         this.registerClientAction(IAutoExpandMenu.ACTION_TOGGLE_AUTO_EXPAND, this::gtlcore$toggleAutoExpand);
     }
 
@@ -47,6 +76,11 @@ public abstract class PatternProviderMenuMixin extends AEBaseMenu implements IAu
                      target = "Lappeng/menu/AEBaseMenu;broadcastChanges()V"))
     private void gtlcore$syncAutoExpand(CallbackInfo ci) {
         if (isServerSide()) {
+            var types = ((PatternProviderBindings) logic).gtlcore$bindings();
+            if (types != gtlcore$lastBindings) {
+                gtlcore$bindingData = PatternProviderBindings.encode(types);
+                gtlcore$lastBindings = types;
+            }
             this.gtlcore$autoExpand = ((IAutoExpandSettings) this.logic).isPatternAutoExpand();
         }
     }

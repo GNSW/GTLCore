@@ -42,6 +42,10 @@ final class CapturedReachableWitness<K> implements AutoCloseable {
     private final Map<String, GraphRecipe<K>> recipes = new LinkedHashMap<>();
     private final Map<String, Variant<K>> variants = new LinkedHashMap<>();
     private final List<PlanStep> steps = new ArrayList<>();
+    private final Map<K, Guard> guards = new LinkedHashMap<>();
+    private int prefix = -1, changed, tracked;
+    private long span = 1;
+    private boolean disabled, capacityChecked;
     private List<Integer> providers = List.of();
     private int provider, discovering = -1, discoverSlot, discoverCandidate;
     private int cursor, slot, candidate;
@@ -79,7 +83,10 @@ final class CapturedReachableWitness<K> implements AutoCloseable {
         try (var costs = budget.trace(PlanningCostTrace.Origin.ALLOCATION,
                 !indexed ? PlanningCostTrace.Stage.PREPARE : assembly == null ? PlanningCostTrace.Stage.SEARCH : PlanningCostTrace.Stage.VERIFY)) {
             budget.checkpoint();
-            if (budget.nodes() - workStarted >= allowance) return stop("local_work_limit");
+            // The exploratory share ends at proposal. Physical replay and
+            // force-craft verification still debit the full request budget.
+            if (assembly == null && verification == null && budget.nodes() - workStarted >= allowance)
+                return stop("local_work_limit");
             if (!indexed) index();
             else if (verification != null) verify();
             else if (assembly != null) {
@@ -141,18 +148,22 @@ final class CapturedReachableWitness<K> implements AutoCloseable {
     }
 
     private BigInteger have(K key) {
-        return inventory.getOrDefault(key, PlanningInventory.exactAmount(stock, key));
+        var value = inventory.get(key);
+        return value == null ? PlanningInventory.exactAmount(stock, key) : value;
     }
 
     private boolean supplied(K key) { return external.contains(key) && (!force || !key.equals(target)); }
 
     private boolean goalsReached() {
         budget.check();
-        if (!supplied(target) && have(target).compareTo(targetGoal) < 0) return false;
+        // Inventory only changes at firing boundaries. Record the goal tests
+        // once per firing, including a final reserve that is already funded.
+        boolean boundary = prefix >= 0 && cursor == 0 && slot == 0 && candidate == 0;
+        if (!supplied(target) && !funded(target, targetGoal, boundary)) return false;
         for (var seed : seeds.entrySet()) {
             budget.check();
             if (!seed.getKey().equals(target) && !supplied(seed.getKey()) &&
-                    have(seed.getKey()).compareTo(BigInteger.valueOf(seed.getValue())) < 0) return false;
+                    !funded(seed.getKey(), BigInteger.valueOf(seed.getValue()), boundary)) return false;
         }
         return !force || !steps.isEmpty();
     }
@@ -171,7 +182,7 @@ final class CapturedReachableWitness<K> implements AutoCloseable {
         BigInteger quantity = BigInteger.valueOf(value.amount()).multiply(BigInteger.valueOf(input.multiplier()));
         if (quantity.signum() <= 0) { declined.add(entry); next(); return; }
         BigInteger total = needed.getOrDefault(value.what(), BigInteger.ZERO).add(quantity);
-        if (!supplied(value.what()) && total.compareTo(have(value.what())) > 0) return;
+        if (!supplied(value.what()) && !funded(value.what(), total, true)) return;
         needed.put(value.what(), total);
         choices.add(Map.of(at, input.multiplier()));
         slot++; candidate = 0;
@@ -188,6 +199,7 @@ final class CapturedReachableWitness<K> implements AutoCloseable {
         BigInteger ordinal = domain.ordinal(choices);
         String id = source.id() + "#" + ordinal;
         var recipe = recipes.get(id);
+        boolean repeated = recipe != null;
         if (recipe == null) {
             var resolved = domain.resolve(ordinal);
             if (!reserve(512L + 192L * (resolved.slots().size() + resolved.outputs().size()))) return;
@@ -196,6 +208,9 @@ final class CapturedReachableWitness<K> implements AutoCloseable {
         }
         BigInteger deltaTarget = BigInteger.valueOf(recipe.outputs().getOrDefault(target, 0L))
                 .subtract(BigInteger.valueOf(recipe.inputs().getOrDefault(target, 0L)));
+        // Target batches depend on the exact deficit. Never extrapolate one
+        // across a changing deficit, even if the material guards are stable.
+        boolean targetBatch = deltaTarget.signum() > 0 && targetGoal.compareTo(have(target)) > 0;
         BigInteger runs = deltaTarget.signum() > 0 ? targetGoal.subtract(have(target)).max(BigInteger.ONE)
                 .add(deltaTarget).subtract(BigInteger.ONE).divide(deltaTarget) : BigInteger.ONE;
         runs = runs.min(BigInteger.valueOf(Long.MAX_VALUE));
@@ -203,10 +218,10 @@ final class CapturedReachableWitness<K> implements AutoCloseable {
             budget.check();
             if (supplied(input.getKey())) continue;
             BigInteger required = BigInteger.valueOf(input.getValue());
-            BigInteger available = have(input.getKey());
-            if (required.compareTo(available) > 0) { next(); return; }
+            if (!funded(input.getKey(), required, true)) { next(); return; }
             BigInteger loss = required.subtract(BigInteger.valueOf(recipe.outputs().getOrDefault(input.getKey(), 0L)));
-            if (loss.signum() > 0) runs = runs.min(available.subtract(required).divide(loss).add(BigInteger.ONE));
+            if (loss.signum() > 0 && runs.compareTo(BigInteger.ONE) > 0)
+                runs = runs.min(have(input.getKey()).subtract(required).divide(loss).add(BigInteger.ONE));
         }
         for (var input : recipe.inputs().entrySet()) {
             budget.check();
@@ -219,11 +234,232 @@ final class CapturedReachableWitness<K> implements AutoCloseable {
         if (!reserve(64)) return;
         steps.add(PlanStep.batch(id, runs));
         cursor = slot = candidate = 0; needed.clear(); choices.clear();
+        if (budget.nextEnabled() && repeated && !capacityChecked && !done && !supplied(target) &&
+                have(target).compareTo(targetGoal) < 0) {
+            capacityChecked = true;
+            if (belowGoal()) { stop("target_ceiling"); return; }
+        }
+        // Distinct bindings on a long state chain need no tracking. Start
+        // observing only after binding reuse outside a variable target batch.
+        if (budget.nextEnabled() && !done && !disabled &&
+                (prefix >= 0 || repeated && !targetBatch)) progress(targetBatch);
+    }
+
+    /**
+     * Check this forward trajectory only, after its first repeated binding.
+     * Bound each target slot by stock plus all of its direct suppliers.
+     * Suppliers can spend the same raw inventory independently and every
+     * deeper produced input is unbounded. This optimistic relaxation can
+     * discard a stalled attempt, never prove the original order impossible.
+     */
+    private boolean belowGoal() {
+        long scratch = 256L + 256L * discovered.size() + 96L * order.size();
+        if (!budget.tryReserve(scratch)) return false;
+        try {
+            var targets = new HashSet<Integer>();
+            for (int source : producers.getOrDefault(target, List.of())) {
+                budget.check();
+                if (!declined.contains(source)) targets.add(source);
+            }
+            var supply = new LinkedHashMap<K, BigInteger>();
+            var suppliers = new HashSet<Integer>();
+            for (int idx : targets) {
+                budget.check();
+                for (var slot : entries.get(idx).recipe().inputs()) for (var c : slot.candidates()) {
+                    budget.check();
+                    // A container may itself deliver the requested product.
+                    if (target.equals(c.remaining())) return false;
+                    K key = c.stack().what();
+                    if (supply.putIfAbsent(key, have(key)) == null)
+                        for (int source : producers.getOrDefault(key, List.of())) {
+                            budget.check();
+                            if (!declined.contains(source)) suppliers.add(source);
+                        }
+                }
+            }
+            // A null ceiling means unlimited. Self-returns cannot bootstrap a
+            // missing tool. Any other incoming return is allowed without limit.
+            for (int idx : suppliers) {
+                budget.check();
+                var recipe = entries.get(idx).recipe();
+                var runs = ceiling(recipe, null);
+                for (var output : recipe.outputs()) {
+                    budget.check();
+                    var n = supply.get(output.what());
+                    if (n == null || output.amount() <= 0) continue;
+                    supply.put(output.what(), runs == null ? null : n.add(runs.multiply(BigInteger.valueOf(output.amount()))));
+                }
+                for (var slot : recipe.inputs()) for (var c : slot.candidates()) {
+                    budget.check();
+                    if (c.remaining() != null && !c.remaining().equals(c.stack().what()) && supply.containsKey(c.remaining()))
+                        supply.put(c.remaining(), null);
+                }
+            }
+            var total = have(target);
+            for (int idx : targets) {
+                budget.check();
+                var recipe = entries.get(idx).recipe();
+                var runs = ceiling(recipe, supply);
+                if (runs == null) return false;
+                for (var output : recipe.outputs()) {
+                    budget.check();
+                    if (target.equals(output.what()) && output.amount() > 0)
+                        total = total.add(runs.multiply(BigInteger.valueOf(output.amount())));
+                }
+                if (total.compareTo(targetGoal) >= 0) return false;
+            }
+            return true;
+        } finally { budget.release(scratch); }
+    }
+
+    private BigInteger ceiling(CapturedRecipe<K> recipe, Map<K, BigInteger> supply) {
+        BigInteger limit = null;
+        slots: for (var slot : recipe.inputs()) {
+            BigInteger units = BigInteger.ZERO;
+            if (slot.multiplier() <= 0) return null;
+            for (var c : slot.candidates()) {
+                budget.check();
+                K key = c.stack().what();
+                if (supplied(key) || c.stack().amount() <= 0) continue slots;
+                var n = supply == null ? (producers.containsKey(key) ? null : have(key)) : supply.get(key);
+                if (n == null || n.signum() > 0 && key.equals(c.remaining())) continue slots;
+                units = units.add(n.divide(BigInteger.valueOf(c.stack().amount())));
+            }
+            var count = units.divide(BigInteger.valueOf(slot.multiplier()));
+            limit = limit == null ? count : limit.min(count);
+            if (limit.signum() == 0) break;
+        }
+        return limit;
     }
 
     private void put(K key, BigInteger value) {
         if (!inventory.containsKey(key) && !reserve(160)) return;
+        if (prefix >= 0) {
+            var guard = guard(key, have(key));
+            if (guard != null) changed += guard.update(value);
+        }
         inventory.put(key, value);
+    }
+
+    // Smallest upward and downward changes that would flip any observed
+    // comparison on this key. Both thresholds are strictly positive.
+    private static final class Guard {
+        final BigInteger initial;
+        BigInteger up, down;
+        boolean flipped;
+
+        Guard(BigInteger initial) { this.initial = initial; }
+
+        int update(BigInteger value) {
+            var delta = value.subtract(initial);
+            boolean now = delta.signum() > 0 ? up != null && delta.compareTo(up) >= 0
+                    : down != null && delta.negate().compareTo(down) >= 0;
+            if (now == flipped) return 0;
+            flipped = now;
+            return now ? 1 : -1;
+        }
+    }
+
+    private Guard guard(K key, BigInteger value) {
+        var existing = guards.get(key);
+        if (existing != null) return existing;
+        if (guards.size() == tracked) {
+            if (!budget.tryReserve(320)) {
+                // Keep the original greedy attempt if optional tracking cannot fit.
+                disabled = true;
+                prefix = -1;
+                return null;
+            }
+            tracked++;
+            memory += 320;
+        }
+        var guard = new Guard(value);
+        guards.put(key, guard);
+        return guard;
+    }
+
+    private boolean funded(K key, BigInteger threshold, boolean observe) {
+        var value = have(key);
+        boolean ok = value.compareTo(threshold) >= 0;
+        if (!observe || prefix < 0) return ok;
+        var guard = guard(key, value);
+        if (guard == null) return ok;
+        budget.operation(PlanningBudget.Operation.INTEGER, Math.max(value.bitLength(), threshold.bitLength()));
+        if (ok) {
+            var down = value.subtract(threshold).add(BigInteger.ONE);
+            guard.down = guard.down == null ? down : guard.down.min(down);
+        } else {
+            var up = threshold.subtract(value);
+            guard.up = guard.up == null ? up : guard.up.min(up);
+        }
+        changed += guard.update(value);
+        return ok;
+    }
+
+    private void resetPrefix(int start) {
+        guards.clear();
+        prefix = start;
+        changed = 0;
+    }
+
+    /**
+     * At a firing boundary choices restart at the first entry. Repeating a
+     * word with net change D shifts each comparison in copy j by j*D.
+     * A failed test with gap g first succeeds at ceil(g/D) when D > 0.
+     * A paid test with slack s first fails at ceil((s+1)/-D) when D < 0.
+     * Before either event all choices repeat, including rejected candidates
+     * and shared-slot debits. This describes only this greedy trajectory.
+     */
+    private void progress(boolean targetBatch) {
+        if (targetBatch) {
+            if (prefix >= 0) resetPrefix(-1);
+            span = 1;
+            return;
+        }
+        if (prefix < 0) {
+            resetPrefix(steps.size());
+            return;
+        }
+        if (changed != 0) {
+            // Doubling checkpoints amortize the scan on long changing chains.
+            if (steps.size() - prefix >= span) {
+                span *= 2;
+                resetPrefix(steps.size());
+            }
+            return;
+        }
+        BigInteger copies = null;
+        for (var entry : guards.entrySet()) {
+            budget.check();
+            var guard = entry.getValue();
+            var delta = have(entry.getKey()).subtract(guard.initial);
+            var gap = delta.signum() > 0 ? guard.up : guard.down;
+            if (delta.signum() == 0 || gap == null) continue;
+            budget.operation(PlanningBudget.Operation.INTEGER, Math.max(delta.bitLength(), gap.bitLength()));
+            BigInteger first = CheckedAmounts.ceilDiv(gap, delta.abs());
+            copies = copies == null ? first : copies.min(first);
+        }
+        if (copies == null) {
+            stop("stable_prefix");
+            return;
+        }
+        if (copies.compareTo(BigInteger.ONE) > 0) {
+            int length = steps.size() - prefix;
+            if (!reserve(128L + 16L * length + copies.bitLength() / 8)) return;
+            var tail = steps.subList(prefix, steps.size());
+            PlanStep word = length == 1 ? tail.get(0) : new PlanStep.Sequence(List.copyOf(tail));
+            tail.clear();
+            steps.add(PlanStep.repeat(word, copies));
+            for (var entry : guards.entrySet()) {
+                K key = entry.getKey();
+                BigInteger base = entry.getValue().initial, gain = have(key).subtract(base);
+                if (gain.signum() == 0) continue;
+                budget.operation(PlanningBudget.Operation.INTEGER, gain.bitLength() + copies.bitLength());
+                inventory.put(key, base.add(gain.multiply(copies)));
+            }
+        }
+        span = 1;
+        resetPrefix(steps.size());
     }
 
     private void verify() {
@@ -286,6 +522,7 @@ final class CapturedReachableWitness<K> implements AutoCloseable {
         if (verification != null) verification.close(); verification = null;
         if (assembly != null) assembly.close(); assembly = null;
         domains.values().forEach(CapturedRecipeDomain::close); domains.clear();
+        guards.clear();
         budget.release(memory); memory = 0; done = true;
     }
 }

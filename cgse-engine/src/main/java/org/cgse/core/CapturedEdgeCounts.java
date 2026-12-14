@@ -22,6 +22,8 @@ final class CapturedEdgeCounts<K> implements AutoCloseable {
         final List<CapturedStackMatching.Row<K>> members = new ArrayList<>();
         BigInteger need = ZERO;
         int offset;
+        int payable, soleIndex;
+        K soleKey;
 
         Group(Map<K, BigInteger> prices) { this.prices = prices; }
     }
@@ -94,12 +96,28 @@ final class CapturedEdgeCounts<K> implements AutoCloseable {
         var pooled = new LinkedHashMap<Map<K, BigInteger>, Group<K>>();
         for (var row : rows) {
             var prices = new LinkedHashMap<K, BigInteger>();
+            K soleKey = null;
+            int payable = 0, soleIndex = 0;
             for (K key : row.choices) {
                 budget.compilationCheck();
-                prices.put(key, row.quantities == null ? row.size : row.quantities.get(key));
-                available.putIfAbsent(key, left.get(key).max(ZERO));
+                var cost = row.quantities == null ? row.size : row.quantities.get(key);
+                var stock = left.get(key).max(ZERO);
+                if (stock.compareTo(cost) >= 0) {
+                    soleKey = key;
+                    soleIndex = prices.size();
+                    payable++;
+                }
+                prices.put(key, cost);
+                available.putIfAbsent(key, stock);
             }
             var group = pooled.computeIfAbsent(prices, Group::new);
+            // Equal price maps may enumerate keys in different orders. Use
+            // only the representative's column numbers for the pooled group.
+            if (group.members.isEmpty()) {
+                group.payable = payable;
+                group.soleKey = soleKey;
+                group.soleIndex = soleIndex;
+            }
             group.members.add(row);
             group.need = group.need.add(row.need);
         }
@@ -109,12 +127,15 @@ final class CapturedEdgeCounts<K> implements AutoCloseable {
             if (!budget.sameUnit(first, key)) { commonUnit = false; break; }
         }
         groups.addAll(pooled.values());
-        boolean repeated = false;
+        boolean repeated = false, forced = false, flexible = false, blocked = false;
         for (var group : groups) {
             budget.compilationCheck();
             group.offset = edges;
             edges += group.prices.size();
             repeated |= group.need.compareTo(ONE) > 0;
+            forced |= group.payable == 1;
+            flexible |= group.payable > 1;
+            blocked |= group.payable == 0;
             if (commonUnit) lower = lower.add(Collections.min(group.prices.values()).multiply(group.need));
         }
         if (commonUnit) for (var stock : available.values()) {
@@ -124,6 +145,8 @@ final class CapturedEdgeCounts<K> implements AutoCloseable {
         lower = lower.max(ZERO);
         best = new BigInteger[edges];
         Arrays.fill(best, ZERO);
+        if (budget.nextEnabled() && forced && flexible && !blocked && lower.signum() == 0 &&
+                reserveForced()) return true;
         // A complete compressed assignment is useful even if the integer
         // solver cannot admit the component. Prefer large stacks first.
         var spare = new HashMap<>(available);
@@ -167,6 +190,8 @@ final class CapturedEdgeCounts<K> implements AutoCloseable {
             best[cheapest] = best[cheapest].add(need);
         }
         upper = deficit(best);
+        if (budget.nextEnabled() && !blocked && groups.size() > 1 && lower.signum() == 0 &&
+                upper.signum() > 0 && tryRelativeCost(spare)) return true;
         if (groups.size() == 2 && lower.signum() == 0 && upper.signum() > 0)
             tryPair(groups.get(0), groups.get(1), available, null);
         if (repeated && groups.size() > 1 && upper.compareTo(lower) > 0) tryProportional();
@@ -183,6 +208,90 @@ final class CapturedEdgeCounts<K> implements AutoCloseable {
                 }
             }
         }
+        return true;
+    }
+
+    // Minimize the sum of fractions of stock used, ignoring competition
+    // between groups. Compare price/stock exactly, even for mixed units.
+    // The separable optimum can be accepted only when every debit fits.
+    // Keep the existing refill incumbent untouched on any collision.
+    private boolean tryRelativeCost(Map<K, BigInteger> spare) {
+        spare.clear();
+        var columns = new int[groups.size()];
+        int i = 0;
+        for (var group : groups) {
+            int column = group.offset;
+            K key = null;
+            BigInteger cost = null, capacity = null;
+            for (var edge : group.prices.entrySet()) {
+                budget.check();
+                var stock = available.get(edge.getKey());
+                var price = edge.getValue();
+                if (stock.compareTo(price) >= 0 && (cost == null ||
+                        price.multiply(capacity).compareTo(cost.multiply(stock)) < 0)) {
+                    key = edge.getKey();
+                    cost = price;
+                    capacity = stock;
+                    columns[i] = column;
+                }
+                column++;
+            }
+            if (cost == null) return false;
+            var left = spare.getOrDefault(key, capacity).subtract(cost.multiply(group.need));
+            if (left.signum() < 0) return false;
+            spare.put(key, left);
+            i++;
+        }
+        Arrays.fill(best, ZERO);
+        for (i = 0; i < groups.size(); i++) {
+            budget.check();
+            best[columns[i]] = groups.get(i).need;
+        }
+        upper = ZERO;
+        return true;
+    }
+
+    // In a stock-only assignment an edge with capacity floor(stock/price)
+    // equal to zero cannot be used. A group with one remaining edge must put
+    // all copies there. Reserve these debits before flexible groups compete
+    // for the same stock. A failed greedy completion changes no refill bound.
+    private boolean reserveForced() {
+        var free = new HashMap<>(available);
+        for (var group : groups) {
+            budget.check();
+            if (group.payable != 1) continue;
+            K key = group.soleKey;
+            var rest = free.get(key).subtract(group.need.multiply(group.prices.get(key)));
+            if (rest.signum() < 0) return false;
+            free.put(key, rest);
+        }
+        for (var group : groups) {
+            budget.check();
+            if (group.payable == 1) {
+                best[group.offset + group.soleIndex] = group.need;
+                continue;
+            }
+            int column = group.offset;
+            var need = group.need;
+            for (var edge : group.prices.entrySet()) {
+                budget.check();
+                var stock = free.get(edge.getKey());
+                var price = edge.getValue();
+                if (stock.compareTo(price) >= 0) {
+                    var take = stock.divide(price).min(need);
+                    best[column] = take;
+                    free.put(edge.getKey(), stock.subtract(price.multiply(take)));
+                    need = need.subtract(take);
+                    if (need.signum() == 0) break;
+                }
+                column++;
+            }
+            if (need.signum() != 0) {
+                Arrays.fill(best, ZERO);
+                return false;
+            }
+        }
+        upper = ZERO;
         return true;
     }
 
@@ -683,6 +792,8 @@ final class CapturedEdgeCounts<K> implements AutoCloseable {
     }
 
     String declined() { return declined; }
+
+    boolean stockUnresolved() { return lower.signum() == 0 && upper != null && upper.signum() > 0; }
 
     long transferAssignments() {
         memory -= retained;

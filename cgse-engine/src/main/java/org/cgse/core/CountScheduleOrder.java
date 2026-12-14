@@ -14,6 +14,7 @@ final class CountScheduleOrder<K> implements AutoCloseable {
     private final PlanningBudget budget;
     private final long allowance;
     private final Map<K, BitSet> returns = new HashMap<>();
+    private final BitSet cyclic = new BitSet();
     private long memory, work;
 
     CountScheduleOrder(RecipeCountModel<K> model, List<SequenceSummary<K>> actions, PlanningBudget budget) {
@@ -58,6 +59,9 @@ final class CountScheduleOrder<K> implements AutoCloseable {
                 for (int i = 0; i < paths.length; i++) {
                     budget.check();
                     if (paths[i].intersects(suppliers)) capable.set(i);
+                    if (model.graphMode == GraphMode.FULL && budget.nextEnabled() && capable.get(i)
+                            && actions.get(i).required(key).signum() > 0 && !model.external.contains(key))
+                        cyclic.set(i);
                 }
                 returns.put(key, capable);
             }
@@ -77,19 +81,28 @@ final class CountScheduleOrder<K> implements AutoCloseable {
         int fallback = visited.nextClearBit(0);
         if (!available()) return fallback;
         long before = budget.threadWork();
-        int best = -1, bestUnlock = Integer.MIN_VALUE, bestFunded = Integer.MIN_VALUE;
+        int best = -1, bestCycles = Integer.MIN_VALUE, bestUnlock = Integer.MIN_VALUE, bestFunded = Integer.MIN_VALUE;
         try {
-            for (int i = 0; i < remaining.length; i++) if (!visited.get(i) && remaining[i].signum() > 0 && enabled(i, held, null)) {
-                int unlocked = 0, funded = 0;
+            // A return can re-enable an earlier producer in the same pass.
+            // The caller still bounds the pass by the number of recipes.
+            for (int i = 0; i < remaining.length; i++) if ((!visited.get(i) || cyclic.get(i))
+                    && remaining[i].signum() > 0 && enabled(i, held, null)) {
+                int cycles = 0, unlocked = 0, funded = 0;
                 for (int j = 0; j < remaining.length; j++) if (remaining[j].signum() > 0 && (j != i || remaining[j].compareTo(BigInteger.ONE) > 0)) {
                     boolean old = enabled(j, held, null), next = enabled(j, held, actions.get(i));
                     if (next) funded++;
                     if (next && !old) unlocked++;
                     if (!next && old) unlocked--;
+                    // Re-opening a return route can fund the rest of the order.
+                    // Several newly payable sinks can otherwise win the score
+                    // and spend the only start of a coupled cycle.
+                    if (next && cyclic.get(j)) cycles++;
                     if (work + budget.threadWork() - before >= allowance) return best < 0 ? i : best;
                 }
-                if (best < 0 || unlocked > bestUnlock || unlocked == bestUnlock && funded > bestFunded) {
+                if (best < 0 || cycles > bestCycles || cycles == bestCycles &&
+                        (unlocked > bestUnlock || unlocked == bestUnlock && funded > bestFunded)) {
                     best = i;
+                    bestCycles = cycles;
                     bestUnlock = unlocked;
                     bestFunded = funded;
                 }

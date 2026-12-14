@@ -29,6 +29,7 @@ public class GTLJadePlugin implements IWailaPlugin {
         registration.registerBlockDataProvider(new WirelessOpticalDataHatchProvide(), BlockEntity.class);
         registration.registerBlockDataProvider(new TickTimeProvider(), MetaMachineBlockEntity.class);
         registration.registerBlockDataProvider(new BatchProcessingProvider(), MetaMachineBlockEntity.class);
+        registration.registerBlockDataProvider(new MachineStateProvider(), MetaMachineBlockEntity.class);
         registration.registerBlockDataProvider(new RecipeMultiplierProvider(), MetaMachineBlockEntity.class);
         registration.registerBlockDataProvider(new MEPatternBufferProvider(), BlockEntity.class);
         registration.registerBlockDataProvider(new MEPatternBufferProxyProvider(), BlockEntity.class);
@@ -52,6 +53,7 @@ public class GTLJadePlugin implements IWailaPlugin {
         registration.registerBlockComponent(new WirelessOpticalDataHatchProvide(), Block.class);
         registration.registerBlockComponent(new TickTimeProvider(), MetaMachineBlock.class);
         registration.registerBlockComponent(new BatchProcessingProvider(), MetaMachineBlock.class);
+        registration.registerBlockComponent(new MachineStateProvider(), MetaMachineBlock.class);
         registration.registerBlockComponent(new RecipeMultiplierProvider(), MetaMachineBlock.class);
         registration.registerBlockComponent(new MEPatternBufferProvider(), Block.class);
         registration.registerBlockComponent(new MEPatternBufferProxyProvider(), Block.class);

@@ -36,7 +36,7 @@ public interface ILockRecipe {
                     GuiTextures.BUTTON_PUBLIC_PRIVATE.getSubTexture(0, 0.5, 1, 0.5),
                     iLockRecipe::isLock, (clickData, pressed) -> iLockRecipe.setLock(pressed))
                     .setTooltipsSupplier(pressed -> List.of(Component.translatable("config.gtceu.option.recipes")
-                            .append("[").append(Component.translatable(pressed ? "theoneprobe.ae2.locked" : "theoneprobe.ae2.unlocked").append("]")))));
+                            .append("[").append(Component.translatable(pressed ? "gui.gtlcore.recipe_lock.locked" : "gui.gtlcore.recipe_lock.unlocked").append("]")))));
         }
     }
 }

@@ -369,12 +369,17 @@ final class CountSchedule<K> implements AutoCloseable {
 
     private BigInteger limit(SequenceSummary<K> summary, BigInteger maximum) {
         if (maximum.signum() == 0) return maximum;
-        for (K key : summary.keys()) if (!model.external.contains(key)) {
+        // Every net loss is part of the prefix requirement. Output-only
+        // ports cannot limit a batch. Avoid building a set per scan.
+        for (var requirement : summary.required().entrySet()) {
+            K key = requirement.getKey();
+            if (model.external.contains(key)) continue;
             budget.check();
             BigInteger available = held.getOrDefault(key, BigInteger.ZERO);
-            if (available.compareTo(summary.required(key)) < 0) return BigInteger.ZERO;
-            if (summary.delta(key).signum() < 0)
-                maximum = maximum.min(available.subtract(summary.required(key)).divide(summary.delta(key).negate()).add(BigInteger.ONE));
+            if (available.compareTo(requirement.getValue()) < 0) return BigInteger.ZERO;
+            var change = summary.delta(key);
+            if (change.signum() < 0 && maximum.compareTo(BigInteger.ONE) > 0)
+                maximum = maximum.min(available.subtract(requirement.getValue()).divide(change.negate()).add(BigInteger.ONE));
         }
         return maximum;
     }
@@ -437,29 +442,51 @@ final class CountSchedule<K> implements AutoCloseable {
 
     private boolean blockedStartup() {
         if (model.recipes.stream().anyMatch(GraphRecipe::batchSensitiveInputs)) return false;
+        // The optimistic inventory only grows. Each unmet input crosses its
+        // threshold at most once, even with several producers of the same
+        // key. Index by gross inputs (including tools returned unchanged),
+        // not by the net consumers used to balance the physical scan.
+        record Need(int recipe, long quantity) {}
+        var byAmount = Comparator.comparingLong(Need::quantity);
+        Map<K, PriorityQueue<Need>> waiting = new HashMap<>();
+        int[] missing = new int[original.length];
+        var ready = new ArrayDeque<Integer>();
         Map<K, BigInteger> upper = new HashMap<>(initialHeld);
-        BitSet available = new BitSet();
-        boolean changed;
-        do {
-            changed = false;
-            for (int i = 0; i < original.length; i++) {
-                budget.check();
-                if (original[i].signum() == 0 || available.get(i)) continue;
-                GraphRecipe<K> recipe = model.recipes.get(i);
-                if (recipe.inputs().entrySet().stream().anyMatch(e -> !model.external.contains(e.getKey()) &&
-                        upper.getOrDefault(e.getKey(), BigInteger.ZERO).compareTo(BigInteger.valueOf(e.getValue())) < 0))
-                    continue;
-                available.set(i);
-                BigInteger count = original[i];
-                // Optimistically grant ALL outputs without consuming any input.
-                // A transition still unreachable here cannot occur in any
-                // ordering of this fixed multiset, even with enormous counts.
-                recipe.outputs().forEach((key, value) -> upper.merge(key, BigInteger.valueOf(value).multiply(count), BigInteger::add));
-                changed = true;
+        int pending = 0;
+        for (int i = 0; i < original.length; i++) {
+            budget.check();
+            if (original[i].signum() == 0) continue;
+            for (var input : model.recipes.get(i).inputs().entrySet()) {
+                budget.operation(PlanningBudget.Operation.SCAN, 0);
+                K key = input.getKey();
+                if (model.external.contains(key) ||
+                        upper.getOrDefault(key, BigInteger.ZERO).compareTo(BigInteger.valueOf(input.getValue())) >= 0) continue;
+                waiting.computeIfAbsent(key, k -> new PriorityQueue<>(byAmount)).add(new Need(i, input.getValue()));
+                missing[i]++;
             }
-        } while (changed);
-        for (int i = 0; i < original.length; i++) if (original[i].signum() > 0 && !available.get(i)) return true;
-        return false;
+            if (missing[i] == 0) ready.addLast(i);
+            else pending++;
+        }
+        // Optimistically grant ALL outputs without consuming any input.
+        // Only exhaustion of this closure can rule out the fixed multiset.
+        while (pending > 0 && !ready.isEmpty()) {
+            int i = ready.removeFirst();
+            for (var out : model.recipes.get(i).outputs().entrySet()) {
+                budget.operation(PlanningBudget.Operation.SCAN, 0);
+                var queue = waiting.get(out.getKey());
+                if (queue == null || queue.isEmpty()) continue;
+                var amount = upper.merge(out.getKey(), BigInteger.valueOf(out.getValue()).multiply(original[i]), BigInteger::add);
+                while (!queue.isEmpty() && amount.compareTo(BigInteger.valueOf(queue.peek().quantity())) >= 0) {
+                    budget.operation(PlanningBudget.Operation.SCAN, 0);
+                    int next = queue.remove().recipe();
+                    if (--missing[next] == 0) {
+                        pending--;
+                        ready.addLast(next);
+                    }
+                }
+            }
+        }
+        return pending > 0;
     }
 
     private boolean nextAttempt() {

@@ -11,6 +11,7 @@ import java.util.List;
 import java.util.NoSuchElementException;
 import java.util.Map;
 import java.util.TreeMap;
+import java.util.function.BiFunction;
 import java.util.function.Function;
 
 /**
@@ -104,7 +105,7 @@ public final class CapturedRecipeDomain<K> implements AutoCloseable {
 
     /**
      * Select one firing against a private inventory. Null capacity denotes
-     * unlimited supply. Failure of this greedy probe is inconclusive. In
+     * unlimited supply. Failure of this probe is inconclusive. In
      * particular no return, including a reusable read, funds a sibling slot.
      * The original slot coordinates are retained even for mixed stacks.
      */
@@ -118,14 +119,18 @@ public final class CapturedRecipeDomain<K> implements AutoCloseable {
             for (var input : recipe.inputs()) {
                 budget.check();
                 long need = input.multiplier();
+                boolean shared = false;
                 var selected = new LinkedHashMap<Integer, Long>();
                 for (int i = 0; i < input.candidates().size() && need > 0; i++) {
                     budget.check();
                     var stack = input.candidates().get(i).stack();
                     if (stack.amount() <= 0) return null;
                     K key = stack.what();
-                    var have = left.containsKey(key) ? left.get(key) : capacity.apply(key);
+                    var have = left.get(key);
+                    if (have != null) shared = true;
+                    else have = capacity.apply(key);
                     var unit = BigInteger.valueOf(stack.amount());
+                    if (have != null && have.compareTo(unit) < 0) continue;
                     long take = have == null ? need : have.divide(unit).min(BigInteger.valueOf(need)).longValueExact();
                     if (take <= 0 || take < need && !mixed(input)) continue;
                     reserve(256);
@@ -134,11 +139,21 @@ public final class CapturedRecipeDomain<K> implements AutoCloseable {
                     if (have != null) left.put(key, have.subtract(unit.multiply(BigInteger.valueOf(take))));
                     need -= take;
                 }
-                if (need != 0) return null;
+                if (need != 0) {
+                    if (!shared || !budget.nextEnabled()) return null;
+                    try (var match = rematch((key, maximum) -> capacity.apply(key))) {
+                        while (!match.step()) budget.checkpoint();
+                        return match.result();
+                    }
+                }
                 allocation.add(selected);
             }
             return ordinal(allocation);
         } finally { release(scratch); }
+    }
+
+    CapturedInputAllocation<K> rematch(BiFunction<K, BigInteger, BigInteger> capacity) {
+        return CapturedInputAllocation.rematch(recipe, this, capacity, budget);
     }
 
     /** Restore an independently solved slot allocation to its canonical variant. */

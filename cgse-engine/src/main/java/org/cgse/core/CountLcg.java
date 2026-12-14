@@ -1103,6 +1103,15 @@ final class CountLcg implements AutoCloseable {
                 }
                 integerCost(a, delta);
                 cached.add(a, delta);
+                // Carry a newly finite ceiling back through a supply chain
+                // before a feedback loop at the other end can send a new
+                // lower bound through the same chain on every iteration.
+                // At the root each endpoint can become finite only once.
+                if (level == 0 && old == null && cached.infinities == 0 && !queued.get(rowId)) {
+                    queued.set(rowId);
+                    queue.addFirst(rowId);
+                    continue;
+                }
             }
             enqueue(rowId);
         }

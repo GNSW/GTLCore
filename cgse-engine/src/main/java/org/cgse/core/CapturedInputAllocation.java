@@ -10,6 +10,8 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.BiFunction;
+import java.util.function.Function;
 
 /**
  * Optional factorized stock view for a fixed number of firings. Only its positive allocations
@@ -22,8 +24,7 @@ final class CapturedInputAllocation<K> implements AutoCloseable {
 
     private final CapturedRecipe<K> recipe;
     private final CapturedRecipeDomain<K>.Encoder domain;
-    private final Map<K, Long> stock;
-    private final Set<K> external;
+    private final Function<K, BigInteger> available;
     private final PlanningBudget budget;
     private final long firings;
     private final List<Variable> variables = new ArrayList<>();
@@ -34,7 +35,7 @@ final class CapturedInputAllocation<K> implements AutoCloseable {
     private CountLcg search;
     private int slot, candidate;
     private long memory;
-    private boolean built, done;
+    private boolean built, done, repricing;
     private List<BigInteger> results = List.of();
     private CapturedAllocationRecovery<K> recovery;
 
@@ -45,14 +46,67 @@ final class CapturedInputAllocation<K> implements AutoCloseable {
 
     CapturedInputAllocation(CapturedRecipe<K> recipe, CapturedRecipeDomain<K> domain, Map<K, Long> stock,
                            Set<K> external, long firings, PlanningBudget budget) {
+        this(recipe, domain, key -> external.contains(key) ? null : PlanningInventory.exactAmount(stock, key), firings, budget);
+        if (recipe.inputs().size() > 256 || budget.remainingWork() < 8192 || !reserve(512)) done = true;
+    }
+
+    private CapturedInputAllocation(CapturedRecipe<K> recipe, CapturedRecipeDomain<K> domain,
+                                    Function<K, BigInteger> available, long firings, PlanningBudget budget) {
         if (firings <= 0) throw new IllegalArgumentException("Non-positive firing count");
         this.recipe = recipe;
         this.domain = domain.encoder();
-        this.stock = stock;
-        this.external = external;
+        this.available = available;
         this.budget = budget;
         this.firings = firings;
-        if (recipe.inputs().size() > 256 || budget.remainingWork() < 8192 || !reserve(512)) done = true;
+    }
+
+    // Repair a single greedy firing. A flow with correct payments is
+    // sufficient. Only an overdrawn relaxation needs the integer model.
+    static <K> CapturedInputAllocation<K> rematch(CapturedRecipe<K> recipe, CapturedRecipeDomain<K> domain,
+            BiFunction<K, BigInteger, BigInteger> capacity, PlanningBudget budget) {
+        var balances = new LinkedHashMap<K, BigInteger>();
+        var work = new CapturedInputAllocation<>(recipe, domain, balances::get, 1, budget);
+        try {
+            work.done = true;
+            if (!work.reserve(1024L + 512L * recipe.inputs().size())) return work;
+            // Only pool identical input definitions. The list order, mode,
+            // prices, tags and returns are part of the equality check. Keep
+            // the original slot coordinates for the physical binding.
+            var groups = new LinkedHashMap<CapturedRecipe.Input<K>, List<Integer>>();
+            for (int i = 0; i < recipe.inputs().size(); i++) {
+                budget.check();
+                var input = recipe.inputs().get(i);
+                budget.operations(PlanningBudget.Operation.SCAN, 0, input.candidates().size());
+                groups.computeIfAbsent(input, k -> new ArrayList<>()).add(i);
+            }
+            for (var group : groups.entrySet()) {
+                var input = group.getKey();
+                if (!work.reserve(640L * input.candidates().size())) return work;
+                var copies = BigInteger.valueOf(input.multiplier()).multiply(BigInteger.valueOf(group.getValue().size()));
+                for (var option : input.candidates()) {
+                    budget.check();
+                    var stack = option.stack();
+                    if (stack.amount() <= 0) return work;
+                    var debit = BigInteger.valueOf(stack.amount()).multiply(copies);
+                    balances.merge(stack.what(), debit, BigInteger::add);
+                }
+            }
+            // No return can fund a sibling slot. A balance covering all
+            // potential debits is indistinguishable from unlimited supply.
+            balances.replaceAll((key, maximum) -> {
+                budget.check();
+                var value = capacity.apply(key, maximum);
+                return value == null || value.compareTo(maximum) >= 0 ? null : value;
+            });
+            var match = new CapturedFiringMatch<K>(budget);
+            var allocation = match.binding(recipe, groups, balances);
+            if (allocation != null) work.results = List.of(domain.ordinal(allocation));
+            else if (match.needsPrices()) {
+                work.done = false;
+                work.repricing = true;
+            }
+            return work;
+        } catch (RuntimeException | Error failure) { work.close(); throw failure; }
     }
 
     boolean step() {
@@ -84,7 +138,7 @@ final class CapturedInputAllocation<K> implements AutoCloseable {
             else {
                 for (var e : resources.entrySet()) {
                     budget.compilationCheck();
-                    rows.add(new ExactLinearProgram.Constraint(e.getValue(), PlanningInventory.exactAmount(stock, e.getKey())));
+                    rows.add(new ExactLinearProgram.Constraint(e.getValue(), available.apply(e.getKey())));
                 }
                 built = true;
             }
@@ -110,15 +164,16 @@ final class CapturedInputAllocation<K> implements AutoCloseable {
             long copies = mix ? 1 : input.multiplier();
             BigInteger amount = BigInteger.valueOf(value.stack().amount()).multiply(BigInteger.valueOf(copies));
             if (amount.signum() <= 0 || amount.bitLength() > 63) return;
-            if (!external.contains(value.stack().what()) && amount.compareTo(PlanningInventory.exactAmount(stock, value.stack().what())) > 0) return;
-            if (variables.size() >= 1024 || !reserve(768)) { done = true; return; }
+            var balance = available.apply(value.stack().what());
+            if (balance != null && amount.compareTo(balance) > 0) return;
+            if ((!repricing && variables.size() >= 1024) || !reserve(768)) { done = true; return; }
             int id = variables.size();
             variables.add(new Variable(slot, at));
             BigInteger maximum = BigInteger.valueOf(mix ? input.multiplier() : 1).multiply(BigInteger.valueOf(firings));
-            if (!external.contains(value.stack().what())) maximum = maximum.min(PlanningInventory.exactAmount(stock, value.stack().what()).divide(amount));
+            if (balance != null) maximum = maximum.min(balance.divide(amount));
             upper.add(maximum);
             slotTerms.put(id, BigInteger.ONE);
-            if (!external.contains(value.stack().what())) resources.computeIfAbsent(value.stack().what(), ignored -> new LinkedHashMap<>()).put(id, amount);
+            if (balance != null) resources.computeIfAbsent(value.stack().what(), ignored -> new LinkedHashMap<>()).put(id, amount);
         } else {
             if (slotTerms.isEmpty() || !reserve(256)) { done = true; return; }
             BigInteger total = BigInteger.valueOf(mix ? input.multiplier() : 1).multiply(BigInteger.valueOf(firings));

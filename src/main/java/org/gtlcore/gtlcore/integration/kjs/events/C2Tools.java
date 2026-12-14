@@ -62,11 +62,11 @@ final class C2Tools {
             logic.setProgress(progress + 100);
         } else if (machine instanceof ITieredMachine tiered && tiered.getTier() < 4 && duration > 40 &&
                 RecipeHelper.getInputEUt(logic.getLastRecipe()) > 0) {
-            int ticks = duration > 400 ? 40 : duration > 200 ? 20 : 10;
-            logic.setProgress(progress + (4 - tiered.getTier()) * ticks);
-        } else {
-            return;
-        }
+                    int ticks = duration > 400 ? 40 : duration > 200 ? 20 : 10;
+                    logic.setProgress(progress + (4 - tiered.getTier()) * ticks);
+                } else {
+                    return;
+                }
         ((PlayerKJS) player).kjs$damageHeldItem();
         var tag = data(player);
         int charges = tag.getInt("tt");

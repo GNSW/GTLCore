@@ -1,5 +1,7 @@
 package org.gtlcore.gtlcore.integration.ae2.pattern;
 
+import com.gregtechceu.gtceu.api.machine.MachineDefinition;
+import com.gregtechceu.gtceu.api.recipe.GTRecipeType;
 import com.gregtechceu.gtceu.api.registry.GTRegistries;
 
 import net.minecraft.core.Direction;
@@ -30,8 +32,16 @@ public interface PatternProviderBindings {
     }
 
     static Set<ResourceLocation> availableTypes() {
+        Set<GTRecipeType> expanded = new LinkedHashSet<>();
+        for (MachineDefinition machine : GTRegistries.MACHINES) {
+            GTRecipeType[] recipeTypes = machine.getRecipeTypes();
+            if (recipeTypes == null) continue;
+            for (GTRecipeType recipeType : recipeTypes) {
+                if (recipeType != null) PatternQuickUploadService.addExpandedRecipeType(expanded, recipeType);
+            }
+        }
         Set<ResourceLocation> types = new LinkedHashSet<>();
-        for (var type : GTRegistries.RECIPE_TYPES.values()) {
+        for (GTRecipeType type : expanded) {
             if (type.registryName != null) types.add(type.registryName);
         }
         BuiltInRegistries.RECIPE_TYPE.keySet().stream()

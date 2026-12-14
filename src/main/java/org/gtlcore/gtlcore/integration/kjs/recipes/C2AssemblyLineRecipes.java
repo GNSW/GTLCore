@@ -35,9 +35,10 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 9)
                 .condition(object("research",
                         array(object("researchId", "1x_gtceu_uv_energy_input_hatch", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
-                        "1x_gtceu_uv_energy_input_hatch"))))), "type", "research"))
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
+                                                "1x_gtceu_uv_energy_input_hatch"))))),
+                        "type", "research"))
                 .research("1x_gtceu_uv_energy_input_hatch", "{Count:1b,id:\"gtceu:uv_energy_input_hatch\"}", "{Count:1b,id:\"gtceu:data_module\"}",
                         512000, 1966080, 128)
                 .save(sink);
@@ -53,9 +54,10 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 9)
                 .condition(object("research",
                         array(object("researchId", "1x_gtceu_uv_energy_output_hatch", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
-                        "1x_gtceu_uv_energy_output_hatch"))))), "type", "research"))
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
+                                                "1x_gtceu_uv_energy_output_hatch"))))),
+                        "type", "research"))
                 .research("1x_gtceu_uv_energy_output_hatch", "{Count:1b,id:\"gtceu:uv_energy_output_hatch\"}",
                         "{Count:1b,id:\"gtceu:data_module\"}", 512000, 1966080, 128)
                 .save(sink);
@@ -71,9 +73,10 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 10)
                 .condition(object("research",
                         array(object("researchId", "1x_gtceu_uhv_energy_input_hatch", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
-                        "1x_gtceu_uhv_energy_input_hatch"))))), "type", "research"))
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
+                                                "1x_gtceu_uhv_energy_input_hatch"))))),
+                        "type", "research"))
                 .research("1x_gtceu_uhv_energy_input_hatch", "{Count:1b,id:\"gtceu:uhv_energy_input_hatch\"}",
                         "{Count:1b,id:\"gtceu:data_module\"}", 1024000, 7864320, 256)
                 .save(sink);
@@ -89,9 +92,10 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 10)
                 .condition(object("research",
                         array(object("researchId", "1x_gtceu_uhv_energy_output_hatch", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
-                        "1x_gtceu_uhv_energy_output_hatch"))))), "type", "research"))
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
+                                                "1x_gtceu_uhv_energy_output_hatch"))))),
+                        "type", "research"))
                 .research("1x_gtceu_uhv_energy_output_hatch", "{Count:1b,id:\"gtceu:uhv_energy_output_hatch\"}",
                         "{Count:1b,id:\"gtceu:data_module\"}", 1024000, 7864320, 256)
                 .save(sink);
@@ -107,9 +111,10 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 11)
                 .condition(object("research",
                         array(object("researchId", "1x_gtceu_uev_energy_input_hatch", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
-                        "1x_gtceu_uev_energy_input_hatch"))))), "type", "research"))
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
+                                                "1x_gtceu_uev_energy_input_hatch"))))),
+                        "type", "research"))
                 .research("1x_gtceu_uev_energy_input_hatch", "{Count:1b,id:\"gtceu:uev_energy_input_hatch\"}",
                         "{Count:1b,id:\"gtceu:data_module\"}", 2048000, 31457280, 512)
                 .save(sink);
@@ -125,9 +130,10 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 11)
                 .condition(object("research",
                         array(object("researchId", "1x_gtceu_uev_energy_output_hatch", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
-                        "1x_gtceu_uev_energy_output_hatch"))))), "type", "research"))
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
+                                                "1x_gtceu_uev_energy_output_hatch"))))),
+                        "type", "research"))
                 .research("1x_gtceu_uev_energy_output_hatch", "{Count:1b,id:\"gtceu:uev_energy_output_hatch\"}",
                         "{Count:1b,id:\"gtceu:data_module\"}", 2048000, 31457280, 512)
                 .save(sink);
@@ -143,9 +149,10 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 12)
                 .condition(object("research",
                         array(object("researchId", "1x_gtceu_uiv_energy_input_hatch", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
-                        "1x_gtceu_uiv_energy_input_hatch"))))), "type", "research"))
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
+                                                "1x_gtceu_uiv_energy_input_hatch"))))),
+                        "type", "research"))
                 .research("1x_gtceu_uiv_energy_input_hatch", "{Count:1b,id:\"gtceu:uiv_energy_input_hatch\"}",
                         "{Count:1b,id:\"gtceu:data_module\"}", 4096000, 125829120, 1024)
                 .save(sink);
@@ -161,9 +168,10 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 12)
                 .condition(object("research",
                         array(object("researchId", "1x_gtceu_uiv_energy_output_hatch", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
-                        "1x_gtceu_uiv_energy_output_hatch"))))), "type", "research"))
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
+                                                "1x_gtceu_uiv_energy_output_hatch"))))),
+                        "type", "research"))
                 .research("1x_gtceu_uiv_energy_output_hatch", "{Count:1b,id:\"gtceu:uiv_energy_output_hatch\"}",
                         "{Count:1b,id:\"gtceu:data_module\"}", 4096000, 125829120, 1024)
                 .save(sink);
@@ -179,9 +187,10 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 13)
                 .condition(object("research",
                         array(object("researchId", "1x_gtceu_uxv_energy_input_hatch", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
-                        "1x_gtceu_uxv_energy_input_hatch"))))), "type", "research"))
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
+                                                "1x_gtceu_uxv_energy_input_hatch"))))),
+                        "type", "research"))
                 .research("1x_gtceu_uxv_energy_input_hatch", "{Count:1b,id:\"gtceu:uxv_energy_input_hatch\"}",
                         "{Count:1b,id:\"gtceu:data_module\"}", 8192000, 503316480, 2048)
                 .save(sink);
@@ -197,9 +206,10 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 13)
                 .condition(object("research",
                         array(object("researchId", "1x_gtceu_uxv_energy_output_hatch", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
-                        "1x_gtceu_uxv_energy_output_hatch"))))), "type", "research"))
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
+                                                "1x_gtceu_uxv_energy_output_hatch"))))),
+                        "type", "research"))
                 .research("1x_gtceu_uxv_energy_output_hatch", "{Count:1b,id:\"gtceu:uxv_energy_output_hatch\"}",
                         "{Count:1b,id:\"gtceu:data_module\"}", 8192000, 503316480, 2048)
                 .save(sink);
@@ -215,9 +225,10 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 13)
                 .condition(object("research",
                         array(object("researchId", "1x_gtceu_opv_energy_input_hatch", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
-                        "1x_gtceu_opv_energy_input_hatch"))))), "type", "research"))
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
+                                                "1x_gtceu_opv_energy_input_hatch"))))),
+                        "type", "research"))
                 .research("1x_gtceu_opv_energy_input_hatch", "{Count:1b,id:\"gtceu:opv_energy_input_hatch\"}",
                         "{Count:1b,id:\"gtceu:data_module\"}", 16384000, 503316480, 4096)
                 .save(sink);
@@ -233,9 +244,10 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 13)
                 .condition(object("research",
                         array(object("researchId", "1x_gtceu_opv_energy_output_hatch", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
-                        "1x_gtceu_opv_energy_output_hatch"))))), "type", "research"))
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
+                                                "1x_gtceu_opv_energy_output_hatch"))))),
+                        "type", "research"))
                 .research("1x_gtceu_opv_energy_output_hatch", "{Count:1b,id:\"gtceu:opv_energy_output_hatch\"}",
                         "{Count:1b,id:\"gtceu:data_module\"}", 16384000, 503316480, 4096)
                 .save(sink);
@@ -261,8 +273,8 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 10)
                 .condition(object("research",
                         array(object("researchId", "1x_kubejs_magic_core", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id", "1x_kubejs_magic_core"))))),
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id", "1x_kubejs_magic_core"))))),
                         "type", "research"))
                 .research("1x_kubejs_magic_core", "{Count:1b,id:\"kubejs:magic_core\"}", "{Count:1b,id:\"gtceu:data_module\"}", 512000, 7864320, 128)
                 .save(sink);
@@ -288,9 +300,10 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 13)
                 .condition(object("research",
                         array(object("researchId", "1x_kubejs_wyvern_energy_core", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
-                        "1x_kubejs_wyvern_energy_core"))))), "type", "research"))
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
+                                                "1x_kubejs_wyvern_energy_core"))))),
+                        "type", "research"))
                 .research("1x_kubejs_wyvern_energy_core", "{Count:1b,id:\"kubejs:wyvern_energy_core\"}", "{Count:1b,id:\"gtceu:data_module\"}",
                         4096000, 503316480, 1024)
                 .save(sink);
@@ -316,9 +329,10 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 10)
                 .condition(object("research",
                         array(object("researchId", "1x_gtceu_high_performance_computation_array", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
-                        "1x_gtceu_high_performance_computation_array"))))), "type", "research"))
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
+                                                "1x_gtceu_high_performance_computation_array"))))),
+                        "type", "research"))
                 .research("1x_gtceu_high_performance_computation_array", "{Count:1b,id:\"gtceu:high_performance_computation_array\"}",
                         "{Count:1b,id:\"gtceu:data_module\"}", 1024000, 7864320, 256)
                 .save(sink);
@@ -340,9 +354,10 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 9)
                 .condition(object("research",
                         array(object("researchId", "1x_gtceu_advanced_computer_casing", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
-                        "1x_gtceu_advanced_computer_casing"))))), "type", "research"))
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
+                                                "1x_gtceu_advanced_computer_casing"))))),
+                        "type", "research"))
                 .research("1x_gtceu_advanced_computer_casing", "{Count:1b,id:\"gtceu:advanced_computer_casing\"}",
                         "{Count:1b,id:\"gtceu:data_module\"}", 512000, 1966080, 128)
                 .save(sink);
@@ -362,9 +377,10 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 9)
                 .condition(object("research",
                         array(object("researchId", "1x_gtceu_chemical_plant", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
-                        "1x_gtceu_chemical_plant"))))), "type", "research"))
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
+                                                "1x_gtceu_chemical_plant"))))),
+                        "type", "research"))
                 .research("1x_gtceu_chemical_plant", "{Count:1b,id:\"gtceu:chemical_plant\"}", "{Count:1b,id:\"gtceu:data_module\"}", 256000,
                         1966080, 64)
                 .save(sink);
@@ -391,9 +407,10 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 9)
                 .condition(object("research",
                         array(object("researchId", "1x_gtceu_multi_smelter", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
-                        "1x_gtceu_multi_smelter"))))), "type", "research"))
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
+                                                "1x_gtceu_multi_smelter"))))),
+                        "type", "research"))
                 .research("1x_gtceu_multi_smelter", "{Count:1b,id:\"gtceu:multi_smelter\"}", "{Count:1b,id:\"gtceu:data_module\"}", 1024000,
                         1966080, 256)
                 .save(sink);
@@ -413,9 +430,10 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 9)
                 .condition(object("research",
                         array(object("researchId", "1x_gtceu_hpca_active_cooler_component", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
-                        "1x_gtceu_hpca_active_cooler_component"))))), "type", "research"))
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
+                                                "1x_gtceu_hpca_active_cooler_component"))))),
+                        "type", "research"))
                 .research("1x_gtceu_hpca_active_cooler_component", "{Count:1b,id:\"gtceu:hpca_active_cooler_component\"}",
                         "{Count:1b,id:\"gtceu:data_module\"}", 512000, 1966080, 128)
                 .save(sink);
@@ -439,9 +457,10 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 11)
                 .condition(object("research",
                         array(object("researchId", "1x_kubejs_pellet_antimatter", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
-                        "1x_kubejs_pellet_antimatter"))))), "type", "research"))
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
+                                                "1x_kubejs_pellet_antimatter"))))),
+                        "type", "research"))
                 .research("1x_kubejs_pellet_antimatter", "{Count:1b,id:\"kubejs:pellet_antimatter\"}", "{Count:1b,id:\"gtceu:data_module\"}",
                         1024000, 31457280, 256)
                 .save(sink);
@@ -467,8 +486,8 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 12)
                 .condition(object("research",
                         array(object("researchId", "1x_gtceu_sps_crafting", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id", "1x_gtceu_sps_crafting"))))),
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id", "1x_gtceu_sps_crafting"))))),
                         "type", "research"))
                 .research("1x_gtceu_sps_crafting", "{Count:1b,id:\"gtceu:sps_crafting\"}", "{Count:1b,id:\"gtceu:data_module\"}", 1024000,
                         125829120, 256)
@@ -493,9 +512,10 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 12)
                 .condition(object("research",
                         array(object("researchId", "1x_gtceu_matter_fabricator", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
-                        "1x_gtceu_matter_fabricator"))))), "type", "research"))
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
+                                                "1x_gtceu_matter_fabricator"))))),
+                        "type", "research"))
                 .research("1x_gtceu_matter_fabricator", "{Count:1b,id:\"gtceu:matter_fabricator\"}", "{Count:1b,id:\"gtceu:data_module\"}", 2048000,
                         125829120, 512)
                 .save(sink);
@@ -519,9 +539,10 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 9)
                 .condition(object("research",
                         array(object("researchId", "1x_gtceu_large_recycler", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
-                        "1x_gtceu_large_recycler"))))), "type", "research"))
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
+                                                "1x_gtceu_large_recycler"))))),
+                        "type", "research"))
                 .research("1x_gtceu_large_recycler", "{Count:1b,id:\"gtceu:large_recycler\"}", "{Count:1b,id:\"gtceu:data_module\"}", 512000,
                         1966080, 128)
                 .save(sink);
@@ -540,9 +561,10 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 8)
                 .condition(object("research",
                         array(object("researchId", "1x_gtceu_advanced_assembly_line", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
-                        "1x_gtceu_advanced_assembly_line"))))), "type", "research"))
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
+                                                "1x_gtceu_advanced_assembly_line"))))),
+                        "type", "research"))
                 .research("1x_gtceu_advanced_assembly_line", "{Count:1b,id:\"gtceu:advanced_assembly_line\"}",
                         "{Count:1b,id:\"gtceu:data_module\"}", 1024000, 491520, 256)
                 .save(sink);
@@ -561,9 +583,10 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 8)
                 .condition(object("research",
                         array(object("researchId", "1x_gtceu_luv_large_miner", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
-                        "1x_gtceu_luv_large_miner"))))), "type", "research"))
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
+                                                "1x_gtceu_luv_large_miner"))))),
+                        "type", "research"))
                 .research("1x_gtceu_luv_large_miner", "{Count:1b,id:\"gtceu:luv_large_miner\"}", "{Count:1b,id:\"gtceu:data_module\"}", 1024000,
                         491520, 256)
                 .save(sink);
@@ -585,9 +608,10 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 6)
                 .condition(object("research",
                         array(object("researchId", "1x_gtceu_gravitation_engine_unit", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
-                        "1x_gtceu_gravitation_engine_unit"))))), "type", "research"))
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
+                                                "1x_gtceu_gravitation_engine_unit"))))),
+                        "type", "research"))
                 .research("1x_gtceu_gravitation_engine_unit", "{Count:1b,id:\"gtceu:gravitation_engine_unit\"}",
                         "{Count:1b,id:\"gtceu:data_module\"}", 256000, 30720, 64)
                 .save(sink);
@@ -607,9 +631,10 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 7)
                 .condition(object("research",
                         array(object("researchId", "1x_gtlcore_power_module", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
-                        "1x_gtlcore_power_module"))))), "type", "research"))
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
+                                                "1x_gtlcore_power_module"))))),
+                        "type", "research"))
                 .research("1x_gtlcore_power_module", "{Count:1b,id:\"gtlcore:power_module\"}", "{Count:1b,id:\"gtceu:data_module\"}", 512000,
                         122880, 128)
                 .save(sink);
@@ -629,9 +654,10 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 8)
                 .condition(object("research",
                         array(object("researchId", "1x_gtlcore_power_module_2", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
-                        "1x_gtlcore_power_module_2"))))), "type", "research"))
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
+                                                "1x_gtlcore_power_module_2"))))),
+                        "type", "research"))
                 .research("1x_gtlcore_power_module_2", "{Count:1b,id:\"gtlcore:power_module_2\"}", "{Count:1b,id:\"gtceu:data_module\"}", 1024000,
                         491520, 256)
                 .save(sink);
@@ -655,9 +681,10 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 9)
                 .condition(object("research",
                         array(object("researchId", "1x_gtlcore_power_module_3", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
-                        "1x_gtlcore_power_module_3"))))), "type", "research"))
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
+                                                "1x_gtlcore_power_module_3"))))),
+                        "type", "research"))
                 .research("1x_gtlcore_power_module_3", "{Count:1b,id:\"gtlcore:power_module_3\"}", "{Count:1b,id:\"gtceu:data_module\"}", 2048000,
                         1966080, 512)
                 .save(sink);
@@ -677,9 +704,10 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 10)
                 .condition(object("research",
                         array(object("researchId", "1x_gtlcore_power_module_4", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
-                        "1x_gtlcore_power_module_4"))))), "type", "research"))
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
+                                                "1x_gtlcore_power_module_4"))))),
+                        "type", "research"))
                 .research("1x_gtlcore_power_module_4", "{Count:1b,id:\"gtlcore:power_module_4\"}", "{Count:1b,id:\"gtceu:data_module\"}", 4096000,
                         7864320, 1024)
                 .save(sink);
@@ -705,9 +733,10 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 9)
                 .condition(object("research",
                         array(object("researchId", "1x_gtlcore_stellar_containment_casing", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
-                        "1x_gtlcore_stellar_containment_casing"))))), "type", "research"))
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
+                                                "1x_gtlcore_stellar_containment_casing"))))),
+                        "type", "research"))
                 .research("1x_gtlcore_stellar_containment_casing", "{Count:1b,id:\"gtlcore:stellar_containment_casing\"}",
                         "{Count:1b,id:\"gtceu:data_module\"}", 1024000, 1966080, 256)
                 .save(sink);
@@ -733,9 +762,10 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 9)
                 .condition(object("research",
                         array(object("researchId", "1x_gtceu_mega_vacuum_freezer", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
-                        "1x_gtceu_mega_vacuum_freezer"))))), "type", "research"))
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
+                                                "1x_gtceu_mega_vacuum_freezer"))))),
+                        "type", "research"))
                 .research("1x_gtceu_mega_vacuum_freezer", "{Count:1b,id:\"gtceu:mega_vacuum_freezer\"}", "{Count:1b,id:\"gtceu:data_module\"}",
                         256000, 1966080, 64)
                 .save(sink);
@@ -756,9 +786,10 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 6)
                 .condition(object("research",
                         array(object("researchId", "1x_gtceu_ev_fluid_drilling_rig", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
-                        "1x_gtceu_ev_fluid_drilling_rig"))))), "type", "research"))
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
+                                                "1x_gtceu_ev_fluid_drilling_rig"))))),
+                        "type", "research"))
                 .research("1x_gtceu_ev_fluid_drilling_rig", "{Count:1b,id:\"gtceu:ev_fluid_drilling_rig\"}", "{Count:1b,id:\"gtceu:data_module\"}",
                         256000, 30720, 64)
                 .save(sink);
@@ -788,8 +819,8 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 7)
                 .condition(object("research",
                         array(object("researchId", "1x_gtceu_void_miner", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id", "1x_gtceu_void_miner"))))),
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id", "1x_gtceu_void_miner"))))),
                         "type", "research"))
                 .research("1x_gtceu_void_miner", "{Count:1b,id:\"gtceu:void_miner\"}", "{Count:1b,id:\"gtceu:data_module\"}", 256000, 122880, 64)
                 .save(sink);
@@ -813,9 +844,10 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 12)
                 .condition(object("research",
                         array(object("researchId", "1x_kubejs_annihilation_constrainer", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
-                        "1x_kubejs_annihilation_constrainer"))))), "type", "research"))
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
+                                                "1x_kubejs_annihilation_constrainer"))))),
+                        "type", "research"))
                 .research("1x_kubejs_annihilation_constrainer", "{Count:1b,id:\"kubejs:annihilation_constrainer\"}",
                         "{Count:1b,id:\"gtceu:data_module\"}", 16384000, 125829120, 4096)
                 .save(sink);
@@ -845,9 +877,10 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 14)
                 .condition(object("research",
                         array(object("researchId", "1x_kubejs_suprachronal_max", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
-                        "1x_kubejs_suprachronal_max"))))), "type", "research"))
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
+                                                "1x_kubejs_suprachronal_max"))))),
+                        "type", "research"))
                 .research("1x_kubejs_suprachronal_max", "{Count:1b,id:\"kubejs:suprachronal_max\"}", "{Count:1b,id:\"gtceu:data_module\"}",
                         32768000, 2013265920, 8192)
                 .save(sink);
@@ -867,9 +900,10 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 6)
                 .condition(object("research",
                         array(object("researchId", "1x_gtceu_large_chemical_reactor", "dataItem",
-                        object("id", "gtceu:data_stick", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
-                        "1x_gtceu_large_chemical_reactor"))))), "type", "research"))
+                                object("id", "gtceu:data_stick", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
+                                                "1x_gtceu_large_chemical_reactor"))))),
+                        "type", "research"))
                 .research("1x_gtceu_large_chemical_reactor", "{Count:1b,id:\"gtceu:large_chemical_reactor\"}", "{Count:1b,id:\"gtceu:data_stick\"}",
                         2400, 7680, 0)
                 .save(sink);
@@ -888,9 +922,10 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 6)
                 .condition(object("research",
                         array(object("researchId", "1x_gtceu_large_scale_assembler_casing", "dataItem",
-                        object("id", "gtceu:data_stick", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
-                        "1x_gtceu_large_scale_assembler_casing"))))), "type", "research"))
+                                object("id", "gtceu:data_stick", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
+                                                "1x_gtceu_large_scale_assembler_casing"))))),
+                        "type", "research"))
                 .research("1x_gtceu_large_scale_assembler_casing", "{Count:1b,id:\"gtceu:large_scale_assembler_casing\"}",
                         "{Count:1b,id:\"gtceu:data_stick\"}", 1200, 30720, 0)
                 .save(sink);
@@ -915,9 +950,10 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 9)
                 .condition(object("research",
                         array(object("researchId", "1x_gtceu_large_naquadah_reactor", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
-                        "1x_gtceu_large_naquadah_reactor"))))), "type", "research"))
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
+                                                "1x_gtceu_large_naquadah_reactor"))))),
+                        "type", "research"))
                 .research("1x_gtceu_large_naquadah_reactor", "{Count:1b,id:\"gtceu:large_naquadah_reactor\"}",
                         "{Count:1b,id:\"gtceu:data_module\"}", 512000, 7864320, 128)
                 .save(sink);
@@ -942,9 +978,10 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 11)
                 .condition(object("research",
                         array(object("researchId", "1x_gtceu_hyper_reactor", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
-                        "1x_gtceu_hyper_reactor"))))), "type", "research"))
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
+                                                "1x_gtceu_hyper_reactor"))))),
+                        "type", "research"))
                 .research("1x_gtceu_hyper_reactor", "{Count:1b,id:\"gtceu:hyper_reactor\"}", "{Count:1b,id:\"gtceu:data_module\"}", 4096000,
                         31457280, 1024)
                 .save(sink);
@@ -971,8 +1008,8 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 9)
                 .condition(object("research",
                         array(object("researchId", "1x_gtceu_max_battery", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id", "1x_gtceu_max_battery"))))),
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id", "1x_gtceu_max_battery"))))),
                         "type", "research"))
                 .research("1x_gtceu_max_battery", "{Count:1b,id:\"gtceu:max_battery\"}", "{Count:1b,id:\"gtceu:data_module\"}", 1152000, 1966080, 288)
                 .save(sink);
@@ -999,9 +1036,10 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 10)
                 .condition(object("research",
                         array(object("researchId", "1x_gtlcore_really_max_battery", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
-                        "1x_gtlcore_really_max_battery"))))), "type", "research"))
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
+                                                "1x_gtlcore_really_max_battery"))))),
+                        "type", "research"))
                 .research("1x_gtlcore_really_max_battery", "{Count:1b,id:\"gtlcore:really_max_battery\"}", "{Count:1b,id:\"gtceu:data_module\"}",
                         2304000, 7864320, 576)
                 .save(sink);
@@ -1028,9 +1066,10 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 11)
                 .condition(object("research",
                         array(object("researchId", "1x_gtlcore_transcendent_max_battery", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
-                        "1x_gtlcore_transcendent_max_battery"))))), "type", "research"))
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
+                                                "1x_gtlcore_transcendent_max_battery"))))),
+                        "type", "research"))
                 .research("1x_gtlcore_transcendent_max_battery", "{Count:1b,id:\"gtlcore:transcendent_max_battery\"}",
                         "{Count:1b,id:\"gtceu:data_module\"}", 4608000, 31457280, 1152)
                 .save(sink);
@@ -1057,9 +1096,10 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 12)
                 .condition(object("research",
                         array(object("researchId", "1x_gtlcore_extremely_max_battery", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
-                        "1x_gtlcore_extremely_max_battery"))))), "type", "research"))
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
+                                                "1x_gtlcore_extremely_max_battery"))))),
+                        "type", "research"))
                 .research("1x_gtlcore_extremely_max_battery", "{Count:1b,id:\"gtlcore:extremely_max_battery\"}",
                         "{Count:1b,id:\"gtceu:data_module\"}", 9216000, 125829120, 2304)
                 .save(sink);
@@ -1086,9 +1126,10 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 13)
                 .condition(object("research",
                         array(object("researchId", "1x_gtlcore_insanely_max_battery", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
-                        "1x_gtlcore_insanely_max_battery"))))), "type", "research"))
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
+                                                "1x_gtlcore_insanely_max_battery"))))),
+                        "type", "research"))
                 .research("1x_gtlcore_insanely_max_battery", "{Count:1b,id:\"gtlcore:insanely_max_battery\"}",
                         "{Count:1b,id:\"gtceu:data_module\"}", 18432000, 503316480, 4608)
                 .save(sink);
@@ -1110,9 +1151,10 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 8)
                 .condition(object("research",
                         array(object("researchId", "1x_gtceu_assembly_line", "dataItem",
-                        object("id", "gtceu:data_orb", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
-                        "1x_gtceu_assembly_line"))))), "type", "research"))
+                                object("id", "gtceu:data_orb", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
+                                                "1x_gtceu_assembly_line"))))),
+                        "type", "research"))
                 .research("1x_gtceu_assembly_line", "{Count:1b,id:\"gtceu:assembly_line\"}", "{Count:1b,id:\"gtceu:data_orb\"}", 128000, 491520, 32)
                 .save(sink);
         recipe(type, "gtceu:space_probe_surface_reception", 400)
@@ -1137,9 +1179,10 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 12)
                 .condition(object("research",
                         array(object("researchId", "1x_gtceu_resource_collection", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
-                        "1x_gtceu_resource_collection"))))), "type", "research"))
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
+                                                "1x_gtceu_resource_collection"))))),
+                        "type", "research"))
                 .research("1x_gtceu_resource_collection", "{Count:1b,id:\"gtceu:resource_collection\"}", "{Count:1b,id:\"gtceu:data_module\"}",
                         2048000, 125829120, 512)
                 .save(sink);
@@ -1169,9 +1212,10 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 14)
                 .condition(object("research",
                         array(object("researchId", "1x_kubejs_recursively_folded_negative_space", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
-                        "1x_kubejs_recursively_folded_negative_space"))))), "type", "research"))
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
+                                                "1x_kubejs_recursively_folded_negative_space"))))),
+                        "type", "research"))
                 .research("1x_kubejs_recursively_folded_negative_space", "{Count:1b,id:\"kubejs:recursively_folded_negative_space\"}",
                         "{Count:1b,id:\"gtceu:data_module\"}", 32768000, 2013265920, 8192)
                 .save(sink);
@@ -1201,9 +1245,10 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 11)
                 .condition(object("research",
                         array(object("researchId", "1x_gtceu_stellar_forge", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
-                        "1x_gtceu_stellar_forge"))))), "type", "research"))
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
+                                                "1x_gtceu_stellar_forge"))))),
+                        "type", "research"))
                 .research("1x_gtceu_stellar_forge", "{Count:1b,id:\"gtceu:stellar_forge\"}", "{Count:1b,id:\"gtceu:data_module\"}", 16384000,
                         31457280, 4096)
                 .save(sink);
@@ -1233,8 +1278,8 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 11)
                 .condition(object("research",
                         array(object("researchId", "1x_gtceu_large_mixer", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id", "1x_gtceu_large_mixer"))))),
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id", "1x_gtceu_large_mixer"))))),
                         "type", "research"))
                 .research("1x_gtceu_large_mixer", "{Count:1b,id:\"gtceu:large_mixer\"}", "{Count:1b,id:\"gtceu:data_module\"}", 2048000, 31457280,
                         512)
@@ -1261,9 +1306,10 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 7)
                 .condition(object("research",
                         array(object("researchId", "1x_gtceu_large_assembler", "dataItem",
-                        object("id", "gtceu:data_orb", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
-                        "1x_gtceu_large_assembler"))))), "type", "research"))
+                                object("id", "gtceu:data_orb", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
+                                                "1x_gtceu_large_assembler"))))),
+                        "type", "research"))
                 .research("1x_gtceu_large_assembler", "{Count:1b,id:\"gtceu:large_assembler\"}", "{Count:1b,id:\"gtceu:data_orb\"}", 192000, 122880,
                         48)
                 .save(sink);
@@ -1281,9 +1327,10 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 8)
                 .condition(object("research",
                         array(object("researchId", "1x_gtceu_zpm_world_accelerator", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
-                        "1x_gtceu_zpm_world_accelerator"))))), "type", "research"))
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
+                                                "1x_gtceu_zpm_world_accelerator"))))),
+                        "type", "research"))
                 .research("1x_gtceu_zpm_world_accelerator", "{Count:1b,id:\"gtceu:zpm_world_accelerator\"}", "{Count:1b,id:\"gtceu:data_module\"}",
                         128000, 491520, 32)
                 .save(sink);
@@ -1309,9 +1356,10 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 11)
                 .condition(object("research",
                         array(object("researchId", "1x_minecraft_reinforced_deepslate", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
-                        "1x_minecraft_reinforced_deepslate"))))), "type", "research"))
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
+                                                "1x_minecraft_reinforced_deepslate"))))),
+                        "type", "research"))
                 .research("1x_minecraft_reinforced_deepslate", "{Count:1b,id:\"minecraft:reinforced_deepslate\"}",
                         "{Count:1b,id:\"gtceu:data_module\"}", 512000, 31457280, 128)
                 .save(sink);
@@ -1330,9 +1378,10 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 10)
                 .condition(object("research",
                         array(object("researchId", "1x_kubejs_empty_laser_cooling_container", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
-                        "1x_kubejs_empty_laser_cooling_container"))))), "type", "research"))
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
+                                                "1x_kubejs_empty_laser_cooling_container"))))),
+                        "type", "research"))
                 .research("1x_kubejs_empty_laser_cooling_container", "{Count:1b,id:\"kubejs:empty_laser_cooling_container\"}",
                         "{Count:1b,id:\"gtceu:data_module\"}", 256000, 31457280, 64)
                 .save(sink);
@@ -1357,9 +1406,10 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 11)
                 .condition(object("research",
                         array(object("researchId", "1x_kubejs_plasma_containment_cell", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
-                        "1x_kubejs_plasma_containment_cell"))))), "type", "research"))
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
+                                                "1x_kubejs_plasma_containment_cell"))))),
+                        "type", "research"))
                 .research("1x_kubejs_plasma_containment_cell", "{Count:1b,id:\"kubejs:plasma_containment_cell\"}",
                         "{Count:1b,id:\"gtceu:data_module\"}", 512000, 125829120, 128)
                 .save(sink);
@@ -1380,9 +1430,10 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 10)
                 .condition(object("research",
                         array(object("researchId", "1x_kubejs_spacetime_assembly_line_casing", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
-                        "1x_kubejs_spacetime_assembly_line_casing"))))), "type", "research"))
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
+                                                "1x_kubejs_spacetime_assembly_line_casing"))))),
+                        "type", "research"))
                 .research("1x_kubejs_spacetime_assembly_line_casing", "{Count:1b,id:\"kubejs:spacetime_assembly_line_casing\"}",
                         "{Count:1b,id:\"gtceu:data_module\"}", 2048000, 7864320, 512)
                 .save(sink);
@@ -1410,9 +1461,10 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 13)
                 .condition(object("research",
                         array(object("researchId", "1x_kubejs_time_dilation_containment_unit", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
-                        "1x_kubejs_time_dilation_containment_unit"))))), "type", "research"))
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
+                                                "1x_kubejs_time_dilation_containment_unit"))))),
+                        "type", "research"))
                 .research("1x_kubejs_time_dilation_containment_unit", "{Count:1b,id:\"kubejs:time_dilation_containment_unit\"}",
                         "{Count:1b,id:\"gtceu:data_module\"}", 4096000, 503316480, 1024)
                 .save(sink);
@@ -1432,9 +1484,10 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 11)
                 .condition(object("research",
                         array(object("researchId", "1x_gtlcore_dimension_injection_casing", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
-                        "1x_gtlcore_dimension_injection_casing"))))), "type", "research"))
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
+                                                "1x_gtlcore_dimension_injection_casing"))))),
+                        "type", "research"))
                 .research("1x_gtlcore_dimension_injection_casing", "{Count:1b,id:\"gtlcore:dimension_injection_casing\"}",
                         "{Count:1b,id:\"gtceu:data_module\"}", 4096000, 31457280, 1024)
                 .save(sink);
@@ -1456,9 +1509,10 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 11)
                 .condition(object("research",
                         array(object("researchId", "1x_gtceu_luv_vanadium_battery", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
-                        "1x_gtceu_luv_vanadium_battery"))))), "type", "research"))
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
+                                                "1x_gtceu_luv_vanadium_battery"))))),
+                        "type", "research"))
                 .research("1x_gtceu_luv_vanadium_battery", "{Count:1b,id:\"gtceu:luv_vanadium_battery\"}", "{Count:1b,id:\"gtceu:data_module\"}",
                         512000, 31457280, 128)
                 .save(sink);
@@ -1488,9 +1542,10 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 14)
                 .condition(object("research",
                         array(object("researchId", "1x_kubejs_space_drone_mk6", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
-                        "1x_kubejs_space_drone_mk6"))))), "type", "research"))
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
+                                                "1x_kubejs_space_drone_mk6"))))),
+                        "type", "research"))
                 .research("1x_kubejs_space_drone_mk6", "{Count:1b,id:\"kubejs:space_drone_mk6\"}", "{Count:1b,id:\"gtceu:data_module\"}", 32768000,
                         2013265920, 8192)
                 .save(sink);
@@ -1515,9 +1570,10 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 11)
                 .condition(object("research",
                         array(object("researchId", "1x_kubejs_naquadria_charge", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
-                        "1x_kubejs_naquadria_charge"))))), "type", "research"))
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
+                                                "1x_kubejs_naquadria_charge"))))),
+                        "type", "research"))
                 .research("1x_kubejs_naquadria_charge", "{Count:1b,id:\"kubejs:naquadria_charge\"}", "{Count:1b,id:\"gtceu:data_module\"}", 256000,
                         31457280, 64)
                 .save(sink);
@@ -1534,9 +1590,10 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 12)
                 .condition(object("research",
                         array(object("researchId", "1x_kubejs_leptonic_charge", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
-                        "1x_kubejs_leptonic_charge"))))), "type", "research"))
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
+                                                "1x_kubejs_leptonic_charge"))))),
+                        "type", "research"))
                 .research("1x_kubejs_leptonic_charge", "{Count:1b,id:\"kubejs:leptonic_charge\"}", "{Count:1b,id:\"gtceu:data_module\"}", 512000,
                         125829120, 128)
                 .save(sink);
@@ -1562,9 +1619,10 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 8)
                 .condition(object("research",
                         array(object("researchId", "1x_gtceu_large_circuit_assembler", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
-                        "1x_gtceu_large_circuit_assembler"))))), "type", "research"))
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
+                                                "1x_gtceu_large_circuit_assembler"))))),
+                        "type", "research"))
                 .research("1x_gtceu_large_circuit_assembler", "{Count:1b,id:\"gtceu:large_circuit_assembler\"}",
                         "{Count:1b,id:\"gtceu:data_module\"}", 256000, 491520, 64)
                 .save(sink);
@@ -1589,9 +1647,10 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 8)
                 .condition(object("research",
                         array(object("researchId", "1x_kubejs_bioware_chip", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
-                        "1x_kubejs_bioware_chip"))))), "type", "research"))
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
+                                                "1x_kubejs_bioware_chip"))))),
+                        "type", "research"))
                 .research("1x_kubejs_bioware_chip", "{Count:1b,id:\"kubejs:bioware_chip\"}", "{Count:1b,id:\"gtceu:data_module\"}", 256000, 491520,
                         64)
                 .save(sink);
@@ -1621,8 +1680,8 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 9)
                 .condition(object("research",
                         array(object("researchId", "1x_kubejs_optical_soc", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id", "1x_kubejs_optical_soc"))))),
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id", "1x_kubejs_optical_soc"))))),
                         "type", "research"))
                 .research("1x_kubejs_optical_soc", "{Count:1b,id:\"kubejs:optical_soc\"}", "{Count:1b,id:\"gtceu:data_module\"}", 512000, 1966080,
                         128)
@@ -1647,8 +1706,8 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 10)
                 .condition(object("research",
                         array(object("researchId", "1x_kubejs_exotic_chip", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id", "1x_kubejs_exotic_chip"))))),
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id", "1x_kubejs_exotic_chip"))))),
                         "type", "research"))
                 .research("1x_kubejs_exotic_chip", "{Count:1b,id:\"kubejs:exotic_chip\"}", "{Count:1b,id:\"gtceu:data_module\"}", 1024000, 7864320,
                         256)
@@ -1676,9 +1735,10 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 11)
                 .condition(object("research",
                         array(object("researchId", "1x_kubejs_cosmic_processing_unit_core", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
-                        "1x_kubejs_cosmic_processing_unit_core"))))), "type", "research"))
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
+                                                "1x_kubejs_cosmic_processing_unit_core"))))),
+                        "type", "research"))
                 .research("1x_kubejs_cosmic_processing_unit_core", "{Count:1b,id:\"kubejs:cosmic_processing_unit_core\"}",
                         "{Count:1b,id:\"gtceu:data_module\"}", 2048000, 31457280, 512)
                 .save(sink);
@@ -1705,9 +1765,10 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 12)
                 .condition(object("research",
                         array(object("researchId", "1x_kubejs_relativistic_spinorial_memory_system", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
-                        "1x_kubejs_relativistic_spinorial_memory_system"))))), "type", "research"))
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
+                                                "1x_kubejs_relativistic_spinorial_memory_system"))))),
+                        "type", "research"))
                 .research("1x_kubejs_relativistic_spinorial_memory_system", "{Count:1b,id:\"kubejs:relativistic_spinorial_memory_system\"}",
                         "{Count:1b,id:\"gtceu:data_module\"}", 4096000, 125829120, 1024)
                 .save(sink);
@@ -1737,8 +1798,8 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 12)
                 .condition(object("research",
                         array(object("researchId", "1x_gtceu_fusion_coil", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id", "1x_gtceu_fusion_coil"))))),
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id", "1x_gtceu_fusion_coil"))))),
                         "type", "research"))
                 .research("1x_gtceu_fusion_coil", "{Count:1b,id:\"gtceu:fusion_coil\"}", "{Count:1b,id:\"gtceu:data_module\"}", 2048000, 125829120,
                         512)
@@ -1761,9 +1822,10 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 12)
                 .condition(object("research",
                         array(object("researchId", "1x_gtlcore_manipulator", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
-                        "1x_gtlcore_manipulator"))))), "type", "research"))
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
+                                                "1x_gtlcore_manipulator"))))),
+                        "type", "research"))
                 .research("1x_gtlcore_manipulator", "{Count:1b,id:\"gtlcore:manipulator\"}", "{Count:1b,id:\"gtceu:data_module\"}", 2048000,
                         125829120, 512)
                 .save(sink);
@@ -1785,9 +1847,10 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 12)
                 .condition(object("research",
                         array(object("researchId", "1x_gtlcore_spacetimecontinuumripper", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
-                        "1x_gtlcore_spacetimecontinuumripper"))))), "type", "research"))
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
+                                                "1x_gtlcore_spacetimecontinuumripper"))))),
+                        "type", "research"))
                 .research("1x_gtlcore_spacetimecontinuumripper", "{Count:1b,id:\"gtlcore:spacetimecontinuumripper\"}",
                         "{Count:1b,id:\"gtceu:data_module\"}", 4096000, 125829120, 1024)
                 .save(sink);
@@ -1815,9 +1878,10 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 11)
                 .condition(object("research",
                         array(object("researchId", "1x_gtceu_mass_fabricator", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
-                        "1x_gtceu_mass_fabricator"))))), "type", "research"))
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
+                                                "1x_gtceu_mass_fabricator"))))),
+                        "type", "research"))
                 .research("1x_gtceu_mass_fabricator", "{Count:1b,id:\"gtceu:mass_fabricator\"}", "{Count:1b,id:\"gtceu:data_module\"}", 4096000,
                         31457280, 1024)
                 .save(sink);
@@ -1847,9 +1911,10 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 9)
                 .condition(object("research",
                         array(object("researchId", "1x_gtceu_precision_assembler", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
-                        "1x_gtceu_precision_assembler"))))), "type", "research"))
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
+                                                "1x_gtceu_precision_assembler"))))),
+                        "type", "research"))
                 .research("1x_gtceu_precision_assembler", "{Count:1b,id:\"gtceu:precision_assembler\"}", "{Count:1b,id:\"gtceu:data_module\"}",
                         512000, 1966080, 128)
                 .save(sink);
@@ -1876,9 +1941,10 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 9)
                 .condition(object("research",
                         array(object("researchId", "1x_gtceu_vacuum_freezer", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
-                        "1x_gtceu_vacuum_freezer"))))), "type", "research"))
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
+                                                "1x_gtceu_vacuum_freezer"))))),
+                        "type", "research"))
                 .research("1x_gtceu_vacuum_freezer", "{Count:1b,id:\"gtceu:vacuum_freezer\"}", "{Count:1b,id:\"gtceu:data_module\"}", 1024000,
                         1966080, 256)
                 .save(sink);
@@ -1905,9 +1971,10 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 10)
                 .condition(object("research",
                         array(object("researchId", "1x_kubejs_bedrock_drill", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
-                        "1x_kubejs_bedrock_drill"))))), "type", "research"))
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
+                                                "1x_kubejs_bedrock_drill"))))),
+                        "type", "research"))
                 .research("1x_kubejs_bedrock_drill", "{Count:1b,id:\"kubejs:bedrock_drill\"}", "{Count:1b,id:\"gtceu:data_module\"}", 1024000,
                         7864320, 256)
                 .save(sink);
@@ -1934,9 +2001,10 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 10)
                 .condition(object("research",
                         array(object("researchId", "1x_gtceu_superconducting_coil", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
-                        "1x_gtceu_superconducting_coil"))))), "type", "research"))
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
+                                                "1x_gtceu_superconducting_coil"))))),
+                        "type", "research"))
                 .research("1x_gtceu_superconducting_coil", "{Count:1b,id:\"gtceu:superconducting_coil\"}", "{Count:1b,id:\"gtceu:data_module\"}",
                         1024000, 7864320, 256)
                 .save(sink);
@@ -1962,9 +2030,10 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 12)
                 .condition(object("research",
                         array(object("researchId", "1x_kubejs_create_aggregatione_core", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
-                        "1x_kubejs_create_aggregatione_core"))))), "type", "research"))
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
+                                                "1x_kubejs_create_aggregatione_core"))))),
+                        "type", "research"))
                 .research("1x_kubejs_create_aggregatione_core", "{Count:1b,id:\"kubejs:create_aggregatione_core\"}",
                         "{Count:1b,id:\"gtceu:data_module\"}", 65536000, 125829120, 16384)
                 .save(sink);
@@ -1990,9 +2059,10 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 8)
                 .condition(object("research",
                         array(object("researchId", "1x_kubejs_dragon_stabilizer_core", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
-                        "1x_kubejs_dragon_stabilizer_core"))))), "type", "research"))
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
+                                                "1x_kubejs_dragon_stabilizer_core"))))),
+                        "type", "research"))
                 .research("1x_kubejs_dragon_stabilizer_core", "{Count:1b,id:\"kubejs:dragon_stabilizer_core\"}",
                         "{Count:1b,id:\"gtceu:data_module\"}", 65536000, 491520, 16384)
                 .save(sink);
@@ -2013,9 +2083,10 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 8)
                 .condition(object("research",
                         array(object("researchId", "1x_gtceu_uv_electric_motor", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
-                        "1x_gtceu_uv_electric_motor"))))), "type", "research"))
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
+                                                "1x_gtceu_uv_electric_motor"))))),
+                        "type", "research"))
                 .research("1x_gtceu_uv_electric_motor", "{Count:1b,id:\"gtceu:uv_electric_motor\"}", "{Count:1b,id:\"gtceu:data_module\"}", 256000,
                         400000, 64)
                 .save(sink);
@@ -2036,9 +2107,10 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 8)
                 .condition(object("research",
                         array(object("researchId", "1x_gtceu_uv_electric_pump", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
-                        "1x_gtceu_uv_electric_pump"))))), "type", "research"))
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
+                                                "1x_gtceu_uv_electric_pump"))))),
+                        "type", "research"))
                 .research("1x_gtceu_uv_electric_pump", "{Count:1b,id:\"gtceu:uv_electric_pump\"}", "{Count:1b,id:\"gtceu:data_module\"}", 256000,
                         400000, 64)
                 .save(sink);
@@ -2059,9 +2131,10 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 8)
                 .condition(object("research",
                         array(object("researchId", "1x_gtceu_uv_conveyor_module", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
-                        "1x_gtceu_uv_conveyor_module"))))), "type", "research"))
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
+                                                "1x_gtceu_uv_conveyor_module"))))),
+                        "type", "research"))
                 .research("1x_gtceu_uv_conveyor_module", "{Count:1b,id:\"gtceu:uv_conveyor_module\"}", "{Count:1b,id:\"gtceu:data_module\"}",
                         256000, 400000, 64)
                 .save(sink);
@@ -2083,9 +2156,10 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 8)
                 .condition(object("research",
                         array(object("researchId", "1x_gtceu_uv_electric_piston", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
-                        "1x_gtceu_uv_electric_piston"))))), "type", "research"))
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
+                                                "1x_gtceu_uv_electric_piston"))))),
+                        "type", "research"))
                 .research("1x_gtceu_uv_electric_piston", "{Count:1b,id:\"gtceu:uv_electric_piston\"}", "{Count:1b,id:\"gtceu:data_module\"}",
                         256000, 400000, 64)
                 .save(sink);
@@ -2108,8 +2182,8 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 8)
                 .condition(object("research",
                         array(object("researchId", "1x_gtceu_uv_robot_arm", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id", "1x_gtceu_uv_robot_arm"))))),
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id", "1x_gtceu_uv_robot_arm"))))),
                         "type", "research"))
                 .research("1x_gtceu_uv_robot_arm", "{Count:1b,id:\"gtceu:uv_robot_arm\"}", "{Count:1b,id:\"gtceu:data_module\"}", 256000, 400000, 64)
                 .save(sink);
@@ -2130,8 +2204,8 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 8)
                 .condition(object("research",
                         array(object("researchId", "1x_gtceu_uv_emitter", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id", "1x_gtceu_uv_emitter"))))),
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id", "1x_gtceu_uv_emitter"))))),
                         "type", "research"))
                 .research("1x_gtceu_uv_emitter", "{Count:1b,id:\"gtceu:uv_emitter\"}", "{Count:1b,id:\"gtceu:data_module\"}", 384000, 400000, 96)
                 .save(sink);
@@ -2156,8 +2230,8 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 8)
                 .condition(object("research",
                         array(object("researchId", "1x_gtceu_uv_sensor", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id", "1x_gtceu_uv_sensor"))))),
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id", "1x_gtceu_uv_sensor"))))),
                         "type", "research"))
                 .research("1x_gtceu_uv_sensor", "{Count:1b,id:\"gtceu:uv_sensor\"}", "{Count:1b,id:\"gtceu:data_module\"}", 384000, 400000, 96)
                 .save(sink);
@@ -2178,9 +2252,10 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 8)
                 .condition(object("research",
                         array(object("researchId", "1x_gtceu_uv_field_generator", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
-                        "1x_gtceu_uv_field_generator"))))), "type", "research"))
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
+                                                "1x_gtceu_uv_field_generator"))))),
+                        "type", "research"))
                 .research("1x_gtceu_uv_field_generator", "{Count:1b,id:\"gtceu:uv_field_generator\"}", "{Count:1b,id:\"gtceu:data_module\"}",
                         384000, 400000, 96)
                 .save(sink);
@@ -2201,9 +2276,10 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 9)
                 .condition(object("research",
                         array(object("researchId", "1x_gtceu_uhv_electric_motor", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
-                        "1x_gtceu_uhv_electric_motor"))))), "type", "research"))
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
+                                                "1x_gtceu_uhv_electric_motor"))))),
+                        "type", "research"))
                 .research("1x_gtceu_uhv_electric_motor", "{Count:1b,id:\"gtceu:uhv_electric_motor\"}", "{Count:1b,id:\"gtceu:data_module\"}",
                         512000, 1600000, 128)
                 .save(sink);
@@ -2224,9 +2300,10 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 9)
                 .condition(object("research",
                         array(object("researchId", "1x_gtceu_uhv_electric_pump", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
-                        "1x_gtceu_uhv_electric_pump"))))), "type", "research"))
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
+                                                "1x_gtceu_uhv_electric_pump"))))),
+                        "type", "research"))
                 .research("1x_gtceu_uhv_electric_pump", "{Count:1b,id:\"gtceu:uhv_electric_pump\"}", "{Count:1b,id:\"gtceu:data_module\"}", 512000,
                         1600000, 128)
                 .save(sink);
@@ -2247,9 +2324,10 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 9)
                 .condition(object("research",
                         array(object("researchId", "1x_gtceu_uhv_conveyor_module", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
-                        "1x_gtceu_uhv_conveyor_module"))))), "type", "research"))
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
+                                                "1x_gtceu_uhv_conveyor_module"))))),
+                        "type", "research"))
                 .research("1x_gtceu_uhv_conveyor_module", "{Count:1b,id:\"gtceu:uhv_conveyor_module\"}", "{Count:1b,id:\"gtceu:data_module\"}",
                         512000, 1600000, 128)
                 .save(sink);
@@ -2271,9 +2349,10 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 9)
                 .condition(object("research",
                         array(object("researchId", "1x_gtceu_uhv_electric_piston", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
-                        "1x_gtceu_uhv_electric_piston"))))), "type", "research"))
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
+                                                "1x_gtceu_uhv_electric_piston"))))),
+                        "type", "research"))
                 .research("1x_gtceu_uhv_electric_piston", "{Count:1b,id:\"gtceu:uhv_electric_piston\"}", "{Count:1b,id:\"gtceu:data_module\"}",
                         512000, 1600000, 128)
                 .save(sink);
@@ -2296,9 +2375,10 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 9)
                 .condition(object("research",
                         array(object("researchId", "1x_gtceu_uhv_robot_arm", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
-                        "1x_gtceu_uhv_robot_arm"))))), "type", "research"))
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
+                                                "1x_gtceu_uhv_robot_arm"))))),
+                        "type", "research"))
                 .research("1x_gtceu_uhv_robot_arm", "{Count:1b,id:\"gtceu:uhv_robot_arm\"}", "{Count:1b,id:\"gtceu:data_module\"}", 512000, 1600000,
                         128)
                 .save(sink);
@@ -2317,8 +2397,8 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 9)
                 .condition(object("research",
                         array(object("researchId", "1x_gtceu_uhv_emitter", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id", "1x_gtceu_uhv_emitter"))))),
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id", "1x_gtceu_uhv_emitter"))))),
                         "type", "research"))
                 .research("1x_gtceu_uhv_emitter", "{Count:1b,id:\"gtceu:uhv_emitter\"}", "{Count:1b,id:\"gtceu:data_module\"}", 768000, 1600000, 192)
                 .save(sink);
@@ -2337,8 +2417,8 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 9)
                 .condition(object("research",
                         array(object("researchId", "1x_gtceu_uhv_sensor", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id", "1x_gtceu_uhv_sensor"))))),
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id", "1x_gtceu_uhv_sensor"))))),
                         "type", "research"))
                 .research("1x_gtceu_uhv_sensor", "{Count:1b,id:\"gtceu:uhv_sensor\"}", "{Count:1b,id:\"gtceu:data_module\"}", 768000, 1600000, 192)
                 .save(sink);
@@ -2357,9 +2437,10 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 9)
                 .condition(object("research",
                         array(object("researchId", "1x_gtceu_uhv_field_generator", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
-                        "1x_gtceu_uhv_field_generator"))))), "type", "research"))
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
+                                                "1x_gtceu_uhv_field_generator"))))),
+                        "type", "research"))
                 .research("1x_gtceu_uhv_field_generator", "{Count:1b,id:\"gtceu:uhv_field_generator\"}", "{Count:1b,id:\"gtceu:data_module\"}",
                         768000, 1600000, 192)
                 .save(sink);
@@ -2380,9 +2461,10 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 10)
                 .condition(object("research",
                         array(object("researchId", "1x_gtceu_uev_electric_motor", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
-                        "1x_gtceu_uev_electric_motor"))))), "type", "research"))
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
+                                                "1x_gtceu_uev_electric_motor"))))),
+                        "type", "research"))
                 .research("1x_gtceu_uev_electric_motor", "{Count:1b,id:\"gtceu:uev_electric_motor\"}", "{Count:1b,id:\"gtceu:data_module\"}",
                         1024000, 6400000, 256)
                 .save(sink);
@@ -2403,9 +2485,10 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 10)
                 .condition(object("research",
                         array(object("researchId", "1x_gtceu_uev_electric_pump", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
-                        "1x_gtceu_uev_electric_pump"))))), "type", "research"))
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
+                                                "1x_gtceu_uev_electric_pump"))))),
+                        "type", "research"))
                 .research("1x_gtceu_uev_electric_pump", "{Count:1b,id:\"gtceu:uev_electric_pump\"}", "{Count:1b,id:\"gtceu:data_module\"}", 1024000,
                         6400000, 256)
                 .save(sink);
@@ -2426,9 +2509,10 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 10)
                 .condition(object("research",
                         array(object("researchId", "1x_gtceu_uev_conveyor_module", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
-                        "1x_gtceu_uev_conveyor_module"))))), "type", "research"))
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
+                                                "1x_gtceu_uev_conveyor_module"))))),
+                        "type", "research"))
                 .research("1x_gtceu_uev_conveyor_module", "{Count:1b,id:\"gtceu:uev_conveyor_module\"}", "{Count:1b,id:\"gtceu:data_module\"}",
                         1024000, 6400000, 256)
                 .save(sink);
@@ -2450,9 +2534,10 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 10)
                 .condition(object("research",
                         array(object("researchId", "1x_gtceu_uev_electric_piston", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
-                        "1x_gtceu_uev_electric_piston"))))), "type", "research"))
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
+                                                "1x_gtceu_uev_electric_piston"))))),
+                        "type", "research"))
                 .research("1x_gtceu_uev_electric_piston", "{Count:1b,id:\"gtceu:uev_electric_piston\"}", "{Count:1b,id:\"gtceu:data_module\"}",
                         1024000, 6400000, 256)
                 .save(sink);
@@ -2475,9 +2560,10 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 10)
                 .condition(object("research",
                         array(object("researchId", "1x_gtceu_uev_robot_arm", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
-                        "1x_gtceu_uev_robot_arm"))))), "type", "research"))
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
+                                                "1x_gtceu_uev_robot_arm"))))),
+                        "type", "research"))
                 .research("1x_gtceu_uev_robot_arm", "{Count:1b,id:\"gtceu:uev_robot_arm\"}", "{Count:1b,id:\"gtceu:data_module\"}", 1024000,
                         6400000, 256)
                 .save(sink);
@@ -2496,8 +2582,8 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 10)
                 .condition(object("research",
                         array(object("researchId", "1x_gtceu_uev_emitter", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id", "1x_gtceu_uev_emitter"))))),
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id", "1x_gtceu_uev_emitter"))))),
                         "type", "research"))
                 .research("1x_gtceu_uev_emitter", "{Count:1b,id:\"gtceu:uev_emitter\"}", "{Count:1b,id:\"gtceu:data_module\"}", 1536000, 6400000, 384)
                 .save(sink);
@@ -2516,8 +2602,8 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 10)
                 .condition(object("research",
                         array(object("researchId", "1x_gtceu_uev_sensor", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id", "1x_gtceu_uev_sensor"))))),
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id", "1x_gtceu_uev_sensor"))))),
                         "type", "research"))
                 .research("1x_gtceu_uev_sensor", "{Count:1b,id:\"gtceu:uev_sensor\"}", "{Count:1b,id:\"gtceu:data_module\"}", 1536000, 6400000, 384)
                 .save(sink);
@@ -2536,9 +2622,10 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 10)
                 .condition(object("research",
                         array(object("researchId", "1x_gtceu_uev_field_generator", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
-                        "1x_gtceu_uev_field_generator"))))), "type", "research"))
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
+                                                "1x_gtceu_uev_field_generator"))))),
+                        "type", "research"))
                 .research("1x_gtceu_uev_field_generator", "{Count:1b,id:\"gtceu:uev_field_generator\"}", "{Count:1b,id:\"gtceu:data_module\"}",
                         1536000, 6400000, 384)
                 .save(sink);
@@ -2559,9 +2646,10 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 11)
                 .condition(object("research",
                         array(object("researchId", "1x_gtceu_uiv_electric_motor", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
-                        "1x_gtceu_uiv_electric_motor"))))), "type", "research"))
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
+                                                "1x_gtceu_uiv_electric_motor"))))),
+                        "type", "research"))
                 .research("1x_gtceu_uiv_electric_motor", "{Count:1b,id:\"gtceu:uiv_electric_motor\"}", "{Count:1b,id:\"gtceu:data_module\"}",
                         2048000, 25600000, 512)
                 .save(sink);
@@ -2582,9 +2670,10 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 11)
                 .condition(object("research",
                         array(object("researchId", "1x_gtceu_uiv_electric_pump", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
-                        "1x_gtceu_uiv_electric_pump"))))), "type", "research"))
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
+                                                "1x_gtceu_uiv_electric_pump"))))),
+                        "type", "research"))
                 .research("1x_gtceu_uiv_electric_pump", "{Count:1b,id:\"gtceu:uiv_electric_pump\"}", "{Count:1b,id:\"gtceu:data_module\"}", 2048000,
                         25600000, 512)
                 .save(sink);
@@ -2605,9 +2694,10 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 11)
                 .condition(object("research",
                         array(object("researchId", "1x_gtceu_uiv_conveyor_module", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
-                        "1x_gtceu_uiv_conveyor_module"))))), "type", "research"))
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
+                                                "1x_gtceu_uiv_conveyor_module"))))),
+                        "type", "research"))
                 .research("1x_gtceu_uiv_conveyor_module", "{Count:1b,id:\"gtceu:uiv_conveyor_module\"}", "{Count:1b,id:\"gtceu:data_module\"}",
                         2048000, 25600000, 512)
                 .save(sink);
@@ -2629,9 +2719,10 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 11)
                 .condition(object("research",
                         array(object("researchId", "1x_gtceu_uiv_electric_piston", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
-                        "1x_gtceu_uiv_electric_piston"))))), "type", "research"))
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
+                                                "1x_gtceu_uiv_electric_piston"))))),
+                        "type", "research"))
                 .research("1x_gtceu_uiv_electric_piston", "{Count:1b,id:\"gtceu:uiv_electric_piston\"}", "{Count:1b,id:\"gtceu:data_module\"}",
                         2048000, 25600000, 512)
                 .save(sink);
@@ -2654,9 +2745,10 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 11)
                 .condition(object("research",
                         array(object("researchId", "1x_gtceu_uiv_robot_arm", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
-                        "1x_gtceu_uiv_robot_arm"))))), "type", "research"))
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
+                                                "1x_gtceu_uiv_robot_arm"))))),
+                        "type", "research"))
                 .research("1x_gtceu_uiv_robot_arm", "{Count:1b,id:\"gtceu:uiv_robot_arm\"}", "{Count:1b,id:\"gtceu:data_module\"}", 2048000,
                         25600000, 512)
                 .save(sink);
@@ -2675,8 +2767,8 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 11)
                 .condition(object("research",
                         array(object("researchId", "1x_gtceu_uiv_emitter", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id", "1x_gtceu_uiv_emitter"))))),
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id", "1x_gtceu_uiv_emitter"))))),
                         "type", "research"))
                 .research("1x_gtceu_uiv_emitter", "{Count:1b,id:\"gtceu:uiv_emitter\"}", "{Count:1b,id:\"gtceu:data_module\"}", 3072000, 25600000,
                         768)
@@ -2696,8 +2788,8 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 11)
                 .condition(object("research",
                         array(object("researchId", "1x_gtceu_uiv_sensor", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id", "1x_gtceu_uiv_sensor"))))),
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id", "1x_gtceu_uiv_sensor"))))),
                         "type", "research"))
                 .research("1x_gtceu_uiv_sensor", "{Count:1b,id:\"gtceu:uiv_sensor\"}", "{Count:1b,id:\"gtceu:data_module\"}", 3072000, 25600000, 768)
                 .save(sink);
@@ -2716,9 +2808,10 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 11)
                 .condition(object("research",
                         array(object("researchId", "1x_gtceu_uiv_field_generator", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
-                        "1x_gtceu_uiv_field_generator"))))), "type", "research"))
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
+                                                "1x_gtceu_uiv_field_generator"))))),
+                        "type", "research"))
                 .research("1x_gtceu_uiv_field_generator", "{Count:1b,id:\"gtceu:uiv_field_generator\"}", "{Count:1b,id:\"gtceu:data_module\"}",
                         3072000, 25600000, 768)
                 .save(sink);
@@ -2739,9 +2832,10 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 12)
                 .condition(object("research",
                         array(object("researchId", "1x_gtceu_uxv_electric_motor", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
-                        "1x_gtceu_uxv_electric_motor"))))), "type", "research"))
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
+                                                "1x_gtceu_uxv_electric_motor"))))),
+                        "type", "research"))
                 .research("1x_gtceu_uxv_electric_motor", "{Count:1b,id:\"gtceu:uxv_electric_motor\"}", "{Count:1b,id:\"gtceu:data_module\"}",
                         4096000, 102400000, 1024)
                 .save(sink);
@@ -2762,9 +2856,10 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 12)
                 .condition(object("research",
                         array(object("researchId", "1x_gtceu_uxv_electric_pump", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
-                        "1x_gtceu_uxv_electric_pump"))))), "type", "research"))
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
+                                                "1x_gtceu_uxv_electric_pump"))))),
+                        "type", "research"))
                 .research("1x_gtceu_uxv_electric_pump", "{Count:1b,id:\"gtceu:uxv_electric_pump\"}", "{Count:1b,id:\"gtceu:data_module\"}", 4096000,
                         102400000, 1024)
                 .save(sink);
@@ -2789,9 +2884,10 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 12)
                 .condition(object("research",
                         array(object("researchId", "1x_gtceu_uxv_conveyor_module", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
-                        "1x_gtceu_uxv_conveyor_module"))))), "type", "research"))
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
+                                                "1x_gtceu_uxv_conveyor_module"))))),
+                        "type", "research"))
                 .research("1x_gtceu_uxv_conveyor_module", "{Count:1b,id:\"gtceu:uxv_conveyor_module\"}", "{Count:1b,id:\"gtceu:data_module\"}",
                         4096000, 102400000, 1024)
                 .save(sink);
@@ -2813,9 +2909,10 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 12)
                 .condition(object("research",
                         array(object("researchId", "1x_gtceu_uxv_electric_piston", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
-                        "1x_gtceu_uxv_electric_piston"))))), "type", "research"))
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
+                                                "1x_gtceu_uxv_electric_piston"))))),
+                        "type", "research"))
                 .research("1x_gtceu_uxv_electric_piston", "{Count:1b,id:\"gtceu:uxv_electric_piston\"}", "{Count:1b,id:\"gtceu:data_module\"}",
                         4096000, 102400000, 1024)
                 .save(sink);
@@ -2838,9 +2935,10 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 12)
                 .condition(object("research",
                         array(object("researchId", "1x_gtceu_uxv_robot_arm", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
-                        "1x_gtceu_uxv_robot_arm"))))), "type", "research"))
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
+                                                "1x_gtceu_uxv_robot_arm"))))),
+                        "type", "research"))
                 .research("1x_gtceu_uxv_robot_arm", "{Count:1b,id:\"gtceu:uxv_robot_arm\"}", "{Count:1b,id:\"gtceu:data_module\"}", 4096000,
                         102400000, 1024)
                 .save(sink);
@@ -2861,8 +2959,8 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 12)
                 .condition(object("research",
                         array(object("researchId", "1x_gtceu_uxv_emitter", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id", "1x_gtceu_uxv_emitter"))))),
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id", "1x_gtceu_uxv_emitter"))))),
                         "type", "research"))
                 .research("1x_gtceu_uxv_emitter", "{Count:1b,id:\"gtceu:uxv_emitter\"}", "{Count:1b,id:\"gtceu:data_module\"}", 6144000, 102400000,
                         1536)
@@ -2884,8 +2982,8 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 12)
                 .condition(object("research",
                         array(object("researchId", "1x_gtceu_uxv_sensor", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id", "1x_gtceu_uxv_sensor"))))),
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id", "1x_gtceu_uxv_sensor"))))),
                         "type", "research"))
                 .research("1x_gtceu_uxv_sensor", "{Count:1b,id:\"gtceu:uxv_sensor\"}", "{Count:1b,id:\"gtceu:data_module\"}", 6144000, 102400000,
                         1536)
@@ -2907,9 +3005,10 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 12)
                 .condition(object("research",
                         array(object("researchId", "1x_gtceu_uxv_field_generator", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
-                        "1x_gtceu_uxv_field_generator"))))), "type", "research"))
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
+                                                "1x_gtceu_uxv_field_generator"))))),
+                        "type", "research"))
                 .research("1x_gtceu_uxv_field_generator", "{Count:1b,id:\"gtceu:uxv_field_generator\"}", "{Count:1b,id:\"gtceu:data_module\"}",
                         6144000, 102400000, 1536)
                 .save(sink);
@@ -2933,9 +3032,10 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 12)
                 .condition(object("research",
                         array(object("researchId", "1x_kubejs_dimensional_bridge_casing", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
-                        "1x_kubejs_dimensional_bridge_casing"))))), "type", "research"))
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
+                                                "1x_kubejs_dimensional_bridge_casing"))))),
+                        "type", "research"))
                 .research("1x_kubejs_dimensional_bridge_casing", "{Count:1b,id:\"kubejs:dimensional_bridge_casing\"}",
                         "{Count:1b,id:\"gtceu:data_module\"}", 4096000, 125829120, 1024)
                 .save(sink);
@@ -2961,9 +3061,10 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 9)
                 .condition(object("research",
                         array(object("researchId", "1x_kubejs_bioware_circuit_board", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
-                        "1x_kubejs_bioware_circuit_board"))))), "type", "research"))
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
+                                                "1x_kubejs_bioware_circuit_board"))))),
+                        "type", "research"))
                 .research("1x_kubejs_bioware_circuit_board", "{Count:1b,id:\"kubejs:bioware_circuit_board\"}",
                         "{Count:1b,id:\"gtceu:data_module\"}", 512000, 1966080, 128)
                 .save(sink);
@@ -2985,9 +3086,10 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 7)
                 .condition(object("research",
                         array(object("researchId", "1x_gtceu_zpm_naquadah_reactor", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
-                        "1x_gtceu_zpm_naquadah_reactor"))))), "type", "research"))
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
+                                                "1x_gtceu_zpm_naquadah_reactor"))))),
+                        "type", "research"))
                 .research("1x_gtceu_zpm_naquadah_reactor", "{Count:1b,id:\"gtceu:zpm_naquadah_reactor\"}", "{Count:1b,id:\"gtceu:data_module\"}",
                         256000, 491520, 64)
                 .save(sink);
@@ -3011,9 +3113,10 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 10)
                 .condition(object("research",
                         array(object("researchId", "1x_kubejs_aggregatione_core", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
-                        "1x_kubejs_aggregatione_core"))))), "type", "research"))
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
+                                                "1x_kubejs_aggregatione_core"))))),
+                        "type", "research"))
                 .research("1x_kubejs_aggregatione_core", "{Count:1b,id:\"kubejs:aggregatione_core\"}", "{Count:1b,id:\"gtceu:data_module\"}",
                         512000, 7864320, 128)
                 .save(sink);
@@ -3037,9 +3140,10 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 7)
                 .condition(object("research",
                         array(object("researchId", "1x_kubejs_accelerated_pipeline", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
-                        "1x_kubejs_accelerated_pipeline"))))), "type", "research"))
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
+                                                "1x_kubejs_accelerated_pipeline"))))),
+                        "type", "research"))
                 .research("1x_kubejs_accelerated_pipeline", "{Count:1b,id:\"kubejs:accelerated_pipeline\"}", "{Count:1b,id:\"gtceu:data_module\"}",
                         128000, 122880, 32)
                 .save(sink);
@@ -3069,9 +3173,10 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 8)
                 .condition(object("research",
                         array(object("researchId", "1x_ad_astra_rocketed_tier_7_rocket", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
-                        "1x_ad_astra_rocketed_tier_7_rocket"))))), "type", "research"))
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
+                                                "1x_ad_astra_rocketed_tier_7_rocket"))))),
+                        "type", "research"))
                 .research("1x_ad_astra_rocketed_tier_7_rocket", "{Count:1b,id:\"ad_astra_rocketed:tier_7_rocket\"}",
                         "{Count:1b,id:\"gtceu:data_module\"}", 256000, 491520, 64)
                 .save(sink);
@@ -3097,9 +3202,10 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 8)
                 .condition(object("research",
                         array(object("researchId", "1x_gtceu_large_engraving_laser", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
-                        "1x_gtceu_large_engraving_laser"))))), "type", "research"))
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
+                                                "1x_gtceu_large_engraving_laser"))))),
+                        "type", "research"))
                 .research("1x_gtceu_large_engraving_laser", "{Count:1b,id:\"gtceu:large_engraving_laser\"}", "{Count:1b,id:\"gtceu:data_module\"}",
                         256000, 491520, 64)
                 .save(sink);
@@ -3125,9 +3231,10 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 12)
                 .condition(object("research",
                         array(object("researchId", "1x_gtlcore_spacetimebendingcore", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
-                        "1x_gtlcore_spacetimebendingcore"))))), "type", "research"))
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
+                                                "1x_gtlcore_spacetimebendingcore"))))),
+                        "type", "research"))
                 .research("1x_gtlcore_spacetimebendingcore", "{Count:1b,id:\"gtlcore:spacetimebendingcore\"}",
                         "{Count:1b,id:\"gtceu:data_module\"}", 8192000, 125829120, 2048)
                 .save(sink);
@@ -3143,9 +3250,10 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 14)
                 .condition(object("research",
                         array(object("researchId", "1x_kubejs_starmetal_coil_block", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
-                        "1x_kubejs_starmetal_coil_block"))))), "type", "research"))
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
+                                                "1x_kubejs_starmetal_coil_block"))))),
+                        "type", "research"))
                 .research("1x_kubejs_starmetal_coil_block", "{Count:1b,id:\"kubejs:starmetal_coil_block\"}", "{Count:1b,id:\"gtceu:data_module\"}",
                         8192000, 2013265920, 2048)
                 .save(sink);
@@ -3161,9 +3269,10 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 14)
                 .condition(object("research",
                         array(object("researchId", "1x_kubejs_infinity_coil_block", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
-                        "1x_kubejs_infinity_coil_block"))))), "type", "research"))
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
+                                                "1x_kubejs_infinity_coil_block"))))),
+                        "type", "research"))
                 .research("1x_kubejs_infinity_coil_block", "{Count:1b,id:\"kubejs:infinity_coil_block\"}", "{Count:1b,id:\"gtceu:data_module\"}",
                         16384000, 2013265920, 4096)
                 .save(sink);
@@ -3182,9 +3291,10 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 14)
                 .condition(object("research",
                         array(object("researchId", "1x_kubejs_hypogen_coil_block", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
-                        "1x_kubejs_hypogen_coil_block"))))), "type", "research"))
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
+                                                "1x_kubejs_hypogen_coil_block"))))),
+                        "type", "research"))
                 .research("1x_kubejs_hypogen_coil_block", "{Count:1b,id:\"kubejs:hypogen_coil_block\"}", "{Count:1b,id:\"gtceu:data_module\"}",
                         32768000, 2013265920, 8192)
                 .save(sink);
@@ -3214,9 +3324,10 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 14)
                 .condition(object("research",
                         array(object("researchId", "1x_gtlcore_dimension_connection_casing", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
-                        "1x_gtlcore_dimension_connection_casing"))))), "type", "research"))
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
+                                                "1x_gtlcore_dimension_connection_casing"))))),
+                        "type", "research"))
                 .research("1x_gtlcore_dimension_connection_casing", "{Count:1b,id:\"gtlcore:dimension_connection_casing\"}",
                         "{Count:1b,id:\"gtceu:data_module\"}", 32768000, 2013265920, 8192)
                 .save(sink);
@@ -3242,9 +3353,10 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 14)
                 .condition(object("research",
                         array(object("researchId", "1x_kubejs_dimension_creation_casing", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
-                        "1x_kubejs_dimension_creation_casing"))))), "type", "research"))
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
+                                                "1x_kubejs_dimension_creation_casing"))))),
+                        "type", "research"))
                 .research("1x_kubejs_dimension_creation_casing", "{Count:1b,id:\"kubejs:dimension_creation_casing\"}",
                         "{Count:1b,id:\"gtceu:data_module\"}", 65536000, 2013265920, 16384)
                 .save(sink);
@@ -3274,9 +3386,10 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 14)
                 .condition(object("research",
                         array(object("researchId", "1x_kubejs_create_ultimate_battery", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
-                        "1x_kubejs_create_ultimate_battery"))))), "type", "research"))
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
+                                                "1x_kubejs_create_ultimate_battery"))))),
+                        "type", "research"))
                 .research("1x_kubejs_create_ultimate_battery", "{Count:1b,id:\"kubejs:create_ultimate_battery\"}",
                         "{Count:1b,id:\"gtceu:data_module\"}", 65536000, 2013265920, 16384)
                 .save(sink);
@@ -3297,9 +3410,10 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 8)
                 .condition(object("research",
                         array(object("researchId", "1x_gtlcore_molecular_casing", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
-                        "1x_gtlcore_molecular_casing"))))), "type", "research"))
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
+                                                "1x_gtlcore_molecular_casing"))))),
+                        "type", "research"))
                 .research("1x_gtlcore_molecular_casing", "{Count:1b,id:\"gtlcore:molecular_casing\"}", "{Count:1b,id:\"gtceu:data_module\"}",
                         512000, 491520, 128)
                 .save(sink);
@@ -3324,9 +3438,10 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 9)
                 .condition(object("research",
                         array(object("researchId", "1x_gtlcore_advanced_assembly_line_unit", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
-                        "1x_gtlcore_advanced_assembly_line_unit"))))), "type", "research"))
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
+                                                "1x_gtlcore_advanced_assembly_line_unit"))))),
+                        "type", "research"))
                 .research("1x_gtlcore_advanced_assembly_line_unit", "{Count:1b,id:\"gtlcore:advanced_assembly_line_unit\"}",
                         "{Count:1b,id:\"gtceu:data_module\"}", 1024000, 1966080, 256)
                 .save(sink);
@@ -3345,9 +3460,10 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 8)
                 .condition(object("research",
                         array(object("researchId", "1x_gtceu_molybdenum_disilicide_coil_block", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
-                        "1x_gtceu_molybdenum_disilicide_coil_block"))))), "type", "research"))
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
+                                                "1x_gtceu_molybdenum_disilicide_coil_block"))))),
+                        "type", "research"))
                 .research("1x_gtceu_molybdenum_disilicide_coil_block", "{Count:1b,id:\"gtceu:molybdenum_disilicide_coil_block\"}",
                         "{Count:1b,id:\"gtceu:data_module\"}", 512000, 491520, 128)
                 .save(sink);
@@ -3368,9 +3484,10 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 8)
                 .condition(object("research",
                         array(object("researchId", "1x_kubejs_force_field_glass", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
-                        "1x_kubejs_force_field_glass"))))), "type", "research"))
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
+                                                "1x_kubejs_force_field_glass"))))),
+                        "type", "research"))
                 .research("1x_kubejs_force_field_glass", "{Count:1b,id:\"kubejs:force_field_glass\"}", "{Count:1b,id:\"gtceu:data_module\"}",
                         512000, 491520, 128)
                 .save(sink);
@@ -3395,9 +3512,10 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 10)
                 .condition(object("research",
                         array(object("researchId", "1x_gtceu_large_autoclave", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
-                        "1x_gtceu_large_autoclave"))))), "type", "research"))
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
+                                                "1x_gtceu_large_autoclave"))))),
+                        "type", "research"))
                 .research("1x_gtceu_large_autoclave", "{Count:1b,id:\"gtceu:large_autoclave\"}", "{Count:1b,id:\"gtceu:data_module\"}", 1024000,
                         7864320, 256)
                 .save(sink);
@@ -3423,9 +3541,10 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 11)
                 .condition(object("research",
                         array(object("researchId", "1x_gtlcore_ultimate_stellar_containment_casing", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
-                        "1x_gtlcore_ultimate_stellar_containment_casing"))))), "type", "research"))
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
+                                                "1x_gtlcore_ultimate_stellar_containment_casing"))))),
+                        "type", "research"))
                 .research("1x_gtlcore_ultimate_stellar_containment_casing", "{Count:1b,id:\"gtlcore:ultimate_stellar_containment_casing\"}",
                         "{Count:1b,id:\"gtceu:data_module\"}", 4096000, 31457280, 1024)
                 .save(sink);
@@ -3451,9 +3570,10 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 10)
                 .condition(object("research",
                         array(object("researchId", "1x_gtceu_assembler_module", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
-                        "1x_gtceu_assembler_module"))))), "type", "research"))
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
+                                                "1x_gtceu_assembler_module"))))),
+                        "type", "research"))
                 .research("1x_gtceu_assembler_module", "{Count:1b,id:\"gtceu:assembler_module\"}", "{Count:1b,id:\"gtceu:data_module\"}", 1024000,
                         7864320, 256)
                 .save(sink);
@@ -3478,8 +3598,8 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 10)
                 .condition(object("research",
                         array(object("researchId", "1x_gtceu_large_cutter", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id", "1x_gtceu_large_cutter"))))),
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id", "1x_gtceu_large_cutter"))))),
                         "type", "research"))
                 .research("1x_gtceu_large_cutter", "{Count:1b,id:\"gtceu:large_cutter\"}", "{Count:1b,id:\"gtceu:data_module\"}", 1024000, 7864320,
                         256)
@@ -3506,8 +3626,8 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 11)
                 .condition(object("research",
                         array(object("researchId", "1x_gtlcore_power_core", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id", "1x_gtlcore_power_core"))))),
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id", "1x_gtlcore_power_core"))))),
                         "type", "research"))
                 .research("1x_gtlcore_power_core", "{Count:1b,id:\"gtlcore:power_core\"}", "{Count:1b,id:\"gtceu:data_module\"}", 2048000, 31457280,
                         512)
@@ -3531,9 +3651,10 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 11)
                 .condition(object("research",
                         array(object("researchId", "1x_kubejs_dyson_receiver_casing", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
-                        "1x_kubejs_dyson_receiver_casing"))))), "type", "research"))
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
+                                                "1x_kubejs_dyson_receiver_casing"))))),
+                        "type", "research"))
                 .research("1x_kubejs_dyson_receiver_casing", "{Count:1b,id:\"kubejs:dyson_receiver_casing\"}",
                         "{Count:1b,id:\"gtceu:data_module\"}", 2048000, 31457280, 512)
                 .save(sink);
@@ -3553,9 +3674,10 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 11)
                 .condition(object("research",
                         array(object("researchId", "1x_kubejs_module_connector", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
-                        "1x_kubejs_module_connector"))))), "type", "research"))
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
+                                                "1x_kubejs_module_connector"))))),
+                        "type", "research"))
                 .research("1x_kubejs_module_connector", "{Count:1b,id:\"kubejs:module_connector\"}", "{Count:1b,id:\"gtceu:data_module\"}", 2048000,
                         31457280, 512)
                 .save(sink);
@@ -3576,9 +3698,10 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 11)
                 .condition(object("research",
                         array(object("researchId", "1x_kubejs_spacetime_assembly_line_unit", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
-                        "1x_kubejs_spacetime_assembly_line_unit"))))), "type", "research"))
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
+                                                "1x_kubejs_spacetime_assembly_line_unit"))))),
+                        "type", "research"))
                 .research("1x_kubejs_spacetime_assembly_line_unit", "{Count:1b,id:\"kubejs:spacetime_assembly_line_unit\"}",
                         "{Count:1b,id:\"gtceu:data_module\"}", 2048000, 31457280, 512)
                 .save(sink);
@@ -3598,9 +3721,10 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 9)
                 .condition(object("research",
                         array(object("researchId", "1x_kubejs_containment_field_generator", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
-                        "1x_kubejs_containment_field_generator"))))), "type", "research"))
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
+                                                "1x_kubejs_containment_field_generator"))))),
+                        "type", "research"))
                 .research("1x_kubejs_containment_field_generator", "{Count:1b,id:\"kubejs:containment_field_generator\"}",
                         "{Count:1b,id:\"gtceu:data_module\"}", 2048000, 1966080, 512)
                 .save(sink);
@@ -3622,9 +3746,10 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 11)
                 .condition(object("research",
                         array(object("researchId", "1x_kubejs_restraint_device", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
-                        "1x_kubejs_restraint_device"))))), "type", "research"))
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
+                                                "1x_kubejs_restraint_device"))))),
+                        "type", "research"))
                 .research("1x_kubejs_restraint_device", "{Count:1b,id:\"kubejs:restraint_device\"}", "{Count:1b,id:\"gtceu:data_module\"}", 2048000,
                         31457280, 512)
                 .save(sink);
@@ -3644,9 +3769,10 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 7)
                 .condition(object("research",
                         array(object("researchId", "1x_gtceu_activated_carbon_dust", "dataItem",
-                        object("id", "gtceu:data_orb", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
-                        "1x_gtceu_activated_carbon_dust"))))), "type", "research"))
+                                object("id", "gtceu:data_orb", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
+                                                "1x_gtceu_activated_carbon_dust"))))),
+                        "type", "research"))
                 .research("1x_gtceu_activated_carbon_dust", "{Count:1b,id:\"gtceu:activated_carbon_dust\"}", "{Count:1b,id:\"gtceu:data_orb\"}",
                         128000, 122880, 32)
                 .save(sink);
@@ -3668,9 +3794,10 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 8)
                 .condition(object("research",
                         array(object("researchId", "1x_gtceu_carbon_nanoswarm", "dataItem",
-                        object("id", "gtceu:data_orb", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
-                        "1x_gtceu_carbon_nanoswarm"))))), "type", "research"))
+                                object("id", "gtceu:data_orb", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
+                                                "1x_gtceu_carbon_nanoswarm"))))),
+                        "type", "research"))
                 .research("1x_gtceu_carbon_nanoswarm", "{Count:1b,id:\"gtceu:carbon_nanoswarm\"}", "{Count:1b,id:\"gtceu:data_orb\"}", 256000,
                         491520, 64)
                 .save(sink);
@@ -3692,8 +3819,8 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 10)
                 .condition(object("research",
                         array(object("researchId", "1x_gtceu_nano_forge_1", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id", "1x_gtceu_nano_forge_1"))))),
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id", "1x_gtceu_nano_forge_1"))))),
                         "type", "research"))
                 .research("1x_gtceu_nano_forge_1", "{Count:1b,id:\"gtceu:nano_forge_1\"}", "{Count:1b,id:\"gtceu:data_module\"}", 1024000, 7864320,
                         256)
@@ -3718,8 +3845,8 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 12)
                 .condition(object("research",
                         array(object("researchId", "1x_gtceu_nano_forge_2", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id", "1x_gtceu_nano_forge_2"))))),
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id", "1x_gtceu_nano_forge_2"))))),
                         "type", "research"))
                 .research("1x_gtceu_nano_forge_2", "{Count:1b,id:\"gtceu:nano_forge_2\"}", "{Count:1b,id:\"gtceu:data_module\"}", 8192000,
                         125829120, 2048)
@@ -3742,9 +3869,10 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 10)
                 .condition(object("research",
                         array(object("researchId", "1x_gtceu_large_extruder", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
-                        "1x_gtceu_large_extruder"))))), "type", "research"))
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
+                                                "1x_gtceu_large_extruder"))))),
+                        "type", "research"))
                 .research("1x_gtceu_large_extruder", "{Count:1b,id:\"gtceu:large_extruder\"}", "{Count:1b,id:\"gtceu:data_module\"}", 1024000,
                         7864320, 256)
                 .save(sink);
@@ -3766,9 +3894,10 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 10)
                 .condition(object("research",
                         array(object("researchId", "1x_gtceu_large_material_press", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
-                        "1x_gtceu_large_material_press"))))), "type", "research"))
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
+                                                "1x_gtceu_large_material_press"))))),
+                        "type", "research"))
                 .research("1x_gtceu_large_material_press", "{Count:1b,id:\"gtceu:large_material_press\"}", "{Count:1b,id:\"gtceu:data_module\"}",
                         1024000, 7864320, 256)
                 .save(sink);
@@ -3789,9 +3918,10 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 10)
                 .condition(object("research",
                         array(object("researchId", "1x_gtceu_large_wiremill", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
-                        "1x_gtceu_large_wiremill"))))), "type", "research"))
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
+                                                "1x_gtceu_large_wiremill"))))),
+                        "type", "research"))
                 .research("1x_gtceu_large_wiremill", "{Count:1b,id:\"gtceu:large_wiremill\"}", "{Count:1b,id:\"gtceu:data_module\"}", 1024000,
                         7864320, 256)
                 .save(sink);
@@ -3813,9 +3943,10 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 10)
                 .condition(object("research",
                         array(object("researchId", "1x_gtceu_engraving_laser_plant", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
-                        "1x_gtceu_engraving_laser_plant"))))), "type", "research"))
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
+                                                "1x_gtceu_engraving_laser_plant"))))),
+                        "type", "research"))
                 .research("1x_gtceu_engraving_laser_plant", "{Count:1b,id:\"gtceu:engraving_laser_plant\"}", "{Count:1b,id:\"gtceu:data_module\"}",
                         1024000, 7864320, 256)
                 .save(sink);
@@ -3837,9 +3968,10 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 10)
                 .condition(object("research",
                         array(object("researchId", "1x_gtceu_large_extractor", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
-                        "1x_gtceu_large_extractor"))))), "type", "research"))
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
+                                                "1x_gtceu_large_extractor"))))),
+                        "type", "research"))
                 .research("1x_gtceu_large_extractor", "{Count:1b,id:\"gtceu:large_extractor\"}", "{Count:1b,id:\"gtceu:data_module\"}", 1024000,
                         7864320, 256)
                 .save(sink);
@@ -3860,9 +3992,10 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 11)
                 .condition(object("research",
                         array(object("researchId", "1x_gtceu_uiv_fluid_heater", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
-                        "1x_gtceu_uiv_fluid_heater"))))), "type", "research"))
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
+                                                "1x_gtceu_uiv_fluid_heater"))))),
+                        "type", "research"))
                 .research("1x_gtceu_uiv_fluid_heater", "{Count:1b,id:\"gtceu:uiv_fluid_heater\"}", "{Count:1b,id:\"gtceu:data_module\"}", 2048000,
                         31457280, 512)
                 .save(sink);
@@ -3883,8 +4016,8 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 10)
                 .condition(object("research",
                         array(object("researchId", "1x_gtceu_uev_canner", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id", "1x_gtceu_uev_canner"))))),
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id", "1x_gtceu_uev_canner"))))),
                         "type", "research"))
                 .research("1x_gtceu_uev_canner", "{Count:1b,id:\"gtceu:uev_canner\"}", "{Count:1b,id:\"gtceu:data_module\"}", 1024000, 7864320, 256)
                 .save(sink);
@@ -3908,9 +4041,10 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 6)
                 .condition(object("research",
                         array(object("researchId", "1x_gtceu_auto_maintenance_hatch", "dataItem",
-                        object("id", "gtceu:data_orb", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
-                        "1x_gtceu_auto_maintenance_hatch"))))), "type", "research"))
+                                object("id", "gtceu:data_orb", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
+                                                "1x_gtceu_auto_maintenance_hatch"))))),
+                        "type", "research"))
                 .research("1x_gtceu_auto_maintenance_hatch", "{Count:1b,id:\"gtceu:auto_maintenance_hatch\"}", "{Count:1b,id:\"gtceu:data_orb\"}",
                         8000, 7680, 0)
                 .save(sink);
@@ -3936,9 +4070,10 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 12)
                 .condition(object("research",
                         array(object("researchId", "1x_gtceu_star_ultimate_material_forge_factory", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
-                        "1x_gtceu_star_ultimate_material_forge_factory"))))), "type", "research"))
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
+                                                "1x_gtceu_star_ultimate_material_forge_factory"))))),
+                        "type", "research"))
                 .research("1x_gtceu_star_ultimate_material_forge_factory", "{Count:1b,id:\"gtceu:star_ultimate_material_forge_factory\"}",
                         "{Count:1b,id:\"gtceu:data_module\"}", 8192000, 125829120, 2048)
                 .save(sink);
@@ -3964,9 +4099,10 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 6)
                 .condition(object("research",
                         array(object("researchId", "1x_gtlcore_component_assembly_line_casing_iv", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
-                        "1x_gtlcore_component_assembly_line_casing_iv"))))), "type", "research"))
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
+                                                "1x_gtlcore_component_assembly_line_casing_iv"))))),
+                        "type", "research"))
                 .research("1x_gtlcore_component_assembly_line_casing_iv", "{Count:1b,id:\"gtlcore:component_assembly_line_casing_iv\"}",
                         "{Count:1b,id:\"gtceu:data_module\"}", 512000, 30720, 128)
                 .save(sink);
@@ -3992,9 +4128,10 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 7)
                 .condition(object("research",
                         array(object("researchId", "1x_gtlcore_component_assembly_line_casing_luv", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
-                        "1x_gtlcore_component_assembly_line_casing_luv"))))), "type", "research"))
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
+                                                "1x_gtlcore_component_assembly_line_casing_luv"))))),
+                        "type", "research"))
                 .research("1x_gtlcore_component_assembly_line_casing_luv", "{Count:1b,id:\"gtlcore:component_assembly_line_casing_luv\"}",
                         "{Count:1b,id:\"gtceu:data_module\"}", 768000, 122880, 192)
                 .save(sink);
@@ -4020,9 +4157,10 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 8)
                 .condition(object("research",
                         array(object("researchId", "1x_gtlcore_component_assembly_line_casing_zpm", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
-                        "1x_gtlcore_component_assembly_line_casing_zpm"))))), "type", "research"))
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
+                                                "1x_gtlcore_component_assembly_line_casing_zpm"))))),
+                        "type", "research"))
                 .research("1x_gtlcore_component_assembly_line_casing_zpm", "{Count:1b,id:\"gtlcore:component_assembly_line_casing_zpm\"}",
                         "{Count:1b,id:\"gtceu:data_module\"}", 1024000, 491520, 256)
                 .save(sink);
@@ -4048,9 +4186,10 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 9)
                 .condition(object("research",
                         array(object("researchId", "1x_gtlcore_component_assembly_line_casing_uv", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
-                        "1x_gtlcore_component_assembly_line_casing_uv"))))), "type", "research"))
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
+                                                "1x_gtlcore_component_assembly_line_casing_uv"))))),
+                        "type", "research"))
                 .research("1x_gtlcore_component_assembly_line_casing_uv", "{Count:1b,id:\"gtlcore:component_assembly_line_casing_uv\"}",
                         "{Count:1b,id:\"gtceu:data_module\"}", 1536000, 1966080, 384)
                 .save(sink);
@@ -4076,9 +4215,10 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 10)
                 .condition(object("research",
                         array(object("researchId", "1x_gtlcore_component_assembly_line_casing_uhv", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
-                        "1x_gtlcore_component_assembly_line_casing_uhv"))))), "type", "research"))
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
+                                                "1x_gtlcore_component_assembly_line_casing_uhv"))))),
+                        "type", "research"))
                 .research("1x_gtlcore_component_assembly_line_casing_uhv", "{Count:1b,id:\"gtlcore:component_assembly_line_casing_uhv\"}",
                         "{Count:1b,id:\"gtceu:data_module\"}", 2048000, 7864320, 512)
                 .save(sink);
@@ -4104,9 +4244,10 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 11)
                 .condition(object("research",
                         array(object("researchId", "1x_gtlcore_component_assembly_line_casing_uev", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
-                        "1x_gtlcore_component_assembly_line_casing_uev"))))), "type", "research"))
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
+                                                "1x_gtlcore_component_assembly_line_casing_uev"))))),
+                        "type", "research"))
                 .research("1x_gtlcore_component_assembly_line_casing_uev", "{Count:1b,id:\"gtlcore:component_assembly_line_casing_uev\"}",
                         "{Count:1b,id:\"gtceu:data_module\"}", 4096000, 31457280, 1024)
                 .save(sink);
@@ -4132,9 +4273,10 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 12)
                 .condition(object("research",
                         array(object("researchId", "1x_gtlcore_component_assembly_line_casing_uiv", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
-                        "1x_gtlcore_component_assembly_line_casing_uiv"))))), "type", "research"))
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
+                                                "1x_gtlcore_component_assembly_line_casing_uiv"))))),
+                        "type", "research"))
                 .research("1x_gtlcore_component_assembly_line_casing_uiv", "{Count:1b,id:\"gtlcore:component_assembly_line_casing_uiv\"}",
                         "{Count:1b,id:\"gtceu:data_module\"}", 8192000, 125829120, 2048)
                 .save(sink);
@@ -4160,9 +4302,10 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 13)
                 .condition(object("research",
                         array(object("researchId", "1x_gtlcore_component_assembly_line_casing_uxv", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
-                        "1x_gtlcore_component_assembly_line_casing_uxv"))))), "type", "research"))
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
+                                                "1x_gtlcore_component_assembly_line_casing_uxv"))))),
+                        "type", "research"))
                 .research("1x_gtlcore_component_assembly_line_casing_uxv", "{Count:1b,id:\"gtlcore:component_assembly_line_casing_uxv\"}",
                         "{Count:1b,id:\"gtceu:data_module\"}", 32768000, 503316480, 8192)
                 .save(sink);
@@ -4187,9 +4330,10 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 14)
                 .condition(object("research",
                         array(object("researchId", "1x_gtlcore_component_assembly_line_casing_opv", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
-                        "1x_gtlcore_component_assembly_line_casing_opv"))))), "type", "research"))
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
+                                                "1x_gtlcore_component_assembly_line_casing_opv"))))),
+                        "type", "research"))
                 .research("1x_gtlcore_component_assembly_line_casing_opv", "{Count:1b,id:\"gtlcore:component_assembly_line_casing_opv\"}",
                         "{Count:1b,id:\"gtceu:data_module\"}", 65536000, 2013265920, 16384)
                 .save(sink);
@@ -4219,9 +4363,10 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 9)
                 .condition(object("research",
                         array(object("researchId", "1x_gtlcore_component_assembly_line_casing_ev", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
-                        "1x_gtlcore_component_assembly_line_casing_ev"))))), "type", "research"))
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
+                                                "1x_gtlcore_component_assembly_line_casing_ev"))))),
+                        "type", "research"))
                 .research("1x_gtlcore_component_assembly_line_casing_ev", "{Count:1b,id:\"gtlcore:component_assembly_line_casing_ev\"}",
                         "{Count:1b,id:\"gtceu:data_module\"}", 2048000, 1966080, 512)
                 .save(sink);
@@ -4242,8 +4387,8 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 6)
                 .condition(object("research",
                         array(object("researchId", "1x_gtceu_iv_macerator", "dataItem",
-                        object("id", "gtceu:data_orb", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id", "1x_gtceu_iv_macerator"))))),
+                                object("id", "gtceu:data_orb", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id", "1x_gtceu_iv_macerator"))))),
                         "type", "research"))
                 .research("1x_gtceu_iv_macerator", "{Count:1b,id:\"gtceu:iv_macerator\"}", "{Count:1b,id:\"gtceu:data_orb\"}", 384000, 7680, 96)
                 .save(sink);
@@ -4264,9 +4409,10 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 6)
                 .condition(object("research",
                         array(object("researchId", "1x_gtceu_iv_ore_washer", "dataItem",
-                        object("id", "gtceu:data_orb", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
-                        "1x_gtceu_iv_ore_washer"))))), "type", "research"))
+                                object("id", "gtceu:data_orb", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
+                                                "1x_gtceu_iv_ore_washer"))))),
+                        "type", "research"))
                 .research("1x_gtceu_iv_ore_washer", "{Count:1b,id:\"gtceu:iv_ore_washer\"}", "{Count:1b,id:\"gtceu:data_orb\"}", 384000, 7680, 96)
                 .save(sink);
         recipe(type, "gtceu:uhv_fusion_reactor", 1000)
@@ -4283,9 +4429,10 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 8)
                 .condition(object("research",
                         array(object("researchId", "1x_gtceu_uv_fusion_reactor", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
-                        "1x_gtceu_uv_fusion_reactor"))))), "type", "research"))
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
+                                                "1x_gtceu_uv_fusion_reactor"))))),
+                        "type", "research"))
                 .research("1x_gtceu_uv_fusion_reactor", "{Count:1b,id:\"gtceu:uv_fusion_reactor\"}", "{Count:1b,id:\"gtceu:data_module\"}", 960000,
                         1966080, 240)
                 .save(sink);
@@ -4304,9 +4451,10 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 9)
                 .condition(object("research",
                         array(object("researchId", "1x_gtceu_uhv_fusion_reactor", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
-                        "1x_gtceu_uhv_fusion_reactor"))))), "type", "research"))
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
+                                                "1x_gtceu_uhv_fusion_reactor"))))),
+                        "type", "research"))
                 .research("1x_gtceu_uhv_fusion_reactor", "{Count:1b,id:\"gtceu:uhv_fusion_reactor\"}", "{Count:1b,id:\"gtceu:data_module\"}",
                         2400000, 7864320, 600)
                 .save(sink);
@@ -4328,9 +4476,10 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 9)
                 .condition(object("research",
                         array(object("researchId", "1x_gtceu_large_distillery", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
-                        "1x_gtceu_large_distillery"))))), "type", "research"))
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
+                                                "1x_gtceu_large_distillery"))))),
+                        "type", "research"))
                 .research("1x_gtceu_large_distillery", "{Count:1b,id:\"gtceu:large_distillery\"}", "{Count:1b,id:\"gtceu:data_module\"}", 2400000,
                         1966080, 600)
                 .save(sink);
@@ -4350,8 +4499,8 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 12)
                 .condition(object("research",
                         array(object("researchId", "1x_gtceu_nano_forge_3", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id", "1x_gtceu_nano_forge_3"))))),
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id", "1x_gtceu_nano_forge_3"))))),
                         "type", "research"))
                 .research("1x_gtceu_nano_forge_3", "{Count:1b,id:\"gtceu:nano_forge_3\"}", "{Count:1b,id:\"gtceu:data_module\"}", 4800000,
                         503316480, 1200)
@@ -4369,9 +4518,10 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 8)
                 .condition(object("research",
                         array(object("researchId", "1x_gtlcore_256m_storage", "dataItem",
-                        object("id", "gtceu:data_stick", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
-                        "1x_gtlcore_256m_storage"))))), "type", "research"))
+                                object("id", "gtceu:data_stick", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
+                                                "1x_gtlcore_256m_storage"))))),
+                        "type", "research"))
                 .research("1x_gtlcore_256m_storage", "{Count:1b,id:\"gtlcore:256m_storage\"}", "{Count:1b,id:\"gtceu:data_stick\"}", 1200, 30720, 0)
                 .save(sink);
         recipe(type, "gtlcore:infinite_cell_component", 2400)
@@ -4388,9 +4538,10 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 9)
                 .condition(object("research",
                         array(object("researchId", "1x_gtlcore_cell_component_256m", "dataItem",
-                        object("id", "gtceu:data_orb", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
-                        "1x_gtlcore_cell_component_256m"))))), "type", "research"))
+                                object("id", "gtceu:data_orb", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
+                                                "1x_gtlcore_cell_component_256m"))))),
+                        "type", "research"))
                 .research("1x_gtlcore_cell_component_256m", "{Count:1b,id:\"gtlcore:cell_component_256m\"}", "{Count:1b,id:\"gtceu:data_orb\"}",
                         2400, 491520, 0)
                 .save(sink);
@@ -4415,9 +4566,10 @@ final class C2AssemblyLineRecipes {
                 .data("euTier", 7)
                 .condition(object("research",
                         array(object("researchId", "1x_ad_astra_rocketed_tier_6_rocket", "dataItem",
-                        object("id", "gtceu:data_orb", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
-                        "1x_ad_astra_rocketed_tier_6_rocket"))))), "type", "research"))
+                                object("id", "gtceu:data_orb", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:assembly_line", "research_id",
+                                                "1x_ad_astra_rocketed_tier_6_rocket"))))),
+                        "type", "research"))
                 .research("1x_ad_astra_rocketed_tier_6_rocket", "{Count:1b,id:\"ad_astra_rocketed:tier_6_rocket\"}",
                         "{Count:1b,id:\"gtceu:data_orb\"}", 192000, 122880, 48)
                 .save(sink);

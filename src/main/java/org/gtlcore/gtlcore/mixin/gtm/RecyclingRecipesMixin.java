@@ -19,9 +19,10 @@ public abstract class RecyclingRecipesMixin {
     // so JVM identity hashes cannot change which materials contribute to the recipe duration.
     @ModifyArg(method = "finalizeOutputs",
                at = @At(value = "INVOKE", target = "Ljava/util/stream/Stream;sorted(Ljava/util/Comparator;)Ljava/util/stream/Stream;"),
-               index = 0, require = 2)
+               index = 0,
+               require = 2)
     private static Comparator<Entry<MaterialStack, ItemStack>> gtlcore$stableOutputOrder(
-            Comparator<Entry<MaterialStack, ItemStack>> original) {
+                                                                                         Comparator<Entry<MaterialStack, ItemStack>> original) {
         return original.thenComparing(entry -> entry.getKey().material().getResourceLocation());
     }
 }

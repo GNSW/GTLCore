@@ -75,9 +75,8 @@ enum C2Armor {
                 player.kill();
                 return;
             }
-            player.level().getEntities(player, player.getBoundingBox().inflate(100), other ->
-                    !(other instanceof ItemEntity) && other.distanceToSqr(player) <= 10000 &&
-                            !other.getName().getString().equals(player.getName().getString())).forEach(entity -> entity.kill());
+            player.level().getEntities(player, player.getBoundingBox().inflate(100), other -> !(other instanceof ItemEntity) && other.distanceToSqr(player) <= 10000 &&
+                    !other.getName().getString().equals(player.getName().getString())).forEach(entity -> entity.kill());
         }
 
         var tag = data(player);

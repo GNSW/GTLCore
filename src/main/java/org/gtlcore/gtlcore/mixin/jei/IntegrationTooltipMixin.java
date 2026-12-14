@@ -23,10 +23,14 @@ public abstract class IntegrationTooltipMixin {
     private List<ForgeConfigSpec.ConfigValue<?>> gtlcore$modes;
 
     @Shadow
-    private static boolean isShiftKeyDown() { throw new AssertionError(); }
+    private static boolean isShiftKeyDown() {
+        throw new AssertionError();
+    }
 
     @Shadow
-    private static boolean isDebugMode() { throw new AssertionError(); }
+    private static boolean isDebugMode() {
+        throw new AssertionError();
+    }
 
     // The optional plugin formats NBT, tags and fuel times for every JEI search
     // entry, then checks visibility. Bind its nine live settings once per handler.

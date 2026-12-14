@@ -43,9 +43,10 @@ final class C2SuprachronalAssemblyLineRecipes {
                 .data("euTier", 14)
                 .condition(object("research",
                         array(object("researchId", "1x_gtlcore_mega_max_battery", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:suprachronal_assembly_line", "research_id",
-                        "1x_gtlcore_mega_max_battery"))))), "type", "research"))
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:suprachronal_assembly_line", "research_id",
+                                                "1x_gtlcore_mega_max_battery"))))),
+                        "type", "research"))
                 .research("1x_gtlcore_mega_max_battery", "{Count:1b,id:\"gtlcore:mega_max_battery\"}", "{Count:1b,id:\"gtceu:data_module\"}",
                         65536000, 2013265920, 16384)
                 .save(sink);
@@ -60,9 +61,10 @@ final class C2SuprachronalAssemblyLineRecipes {
                 .data("euTier", 14)
                 .condition(object("research",
                         array(object("researchId", "1x_kubejs_supracausal_mainframe", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:suprachronal_assembly_line", "research_id",
-                        "1x_kubejs_supracausal_mainframe"))))), "type", "research"))
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:suprachronal_assembly_line", "research_id",
+                                                "1x_kubejs_supracausal_mainframe"))))),
+                        "type", "research"))
                 .research("1x_kubejs_supracausal_mainframe", "{Count:1b,id:\"kubejs:supracausal_mainframe\"}",
                         "{Count:1b,id:\"gtceu:data_module\"}", 32768000, 2013265920, 8192)
                 .save(sink);
@@ -77,9 +79,10 @@ final class C2SuprachronalAssemblyLineRecipes {
                 .data("euTier", 14)
                 .condition(object("research",
                         array(object("researchId", "1x_kubejs_suprachronal_ulv", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:suprachronal_assembly_line", "research_id",
-                        "1x_kubejs_suprachronal_ulv"))))), "type", "research"))
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:suprachronal_assembly_line", "research_id",
+                                                "1x_kubejs_suprachronal_ulv"))))),
+                        "type", "research"))
                 .research("1x_kubejs_suprachronal_ulv", "{Count:1b,id:\"kubejs:suprachronal_ulv\"}", "{Count:1b,id:\"gtceu:data_module\"}",
                         32768000, 2013265920, 8192)
                 .save(sink);
@@ -94,9 +97,10 @@ final class C2SuprachronalAssemblyLineRecipes {
                 .data("euTier", 14)
                 .condition(object("research",
                         array(object("researchId", "1x_kubejs_suprachronal_lv", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:suprachronal_assembly_line", "research_id",
-                        "1x_kubejs_suprachronal_lv"))))), "type", "research"))
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:suprachronal_assembly_line", "research_id",
+                                                "1x_kubejs_suprachronal_lv"))))),
+                        "type", "research"))
                 .research("1x_kubejs_suprachronal_lv", "{Count:1b,id:\"kubejs:suprachronal_lv\"}", "{Count:1b,id:\"gtceu:data_module\"}", 32768000,
                         2013265920, 8192)
                 .save(sink);
@@ -111,9 +115,10 @@ final class C2SuprachronalAssemblyLineRecipes {
                 .data("euTier", 14)
                 .condition(object("research",
                         array(object("researchId", "1x_kubejs_suprachronal_mv", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:suprachronal_assembly_line", "research_id",
-                        "1x_kubejs_suprachronal_mv"))))), "type", "research"))
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:suprachronal_assembly_line", "research_id",
+                                                "1x_kubejs_suprachronal_mv"))))),
+                        "type", "research"))
                 .research("1x_kubejs_suprachronal_mv", "{Count:1b,id:\"kubejs:suprachronal_mv\"}", "{Count:1b,id:\"gtceu:data_module\"}", 32768000,
                         2013265920, 8192)
                 .save(sink);
@@ -128,9 +133,10 @@ final class C2SuprachronalAssemblyLineRecipes {
                 .data("euTier", 14)
                 .condition(object("research",
                         array(object("researchId", "1x_kubejs_suprachronal_hv", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:suprachronal_assembly_line", "research_id",
-                        "1x_kubejs_suprachronal_hv"))))), "type", "research"))
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:suprachronal_assembly_line", "research_id",
+                                                "1x_kubejs_suprachronal_hv"))))),
+                        "type", "research"))
                 .research("1x_kubejs_suprachronal_hv", "{Count:1b,id:\"kubejs:suprachronal_hv\"}", "{Count:1b,id:\"gtceu:data_module\"}", 32768000,
                         2013265920, 8192)
                 .save(sink);
@@ -145,9 +151,10 @@ final class C2SuprachronalAssemblyLineRecipes {
                 .data("euTier", 14)
                 .condition(object("research",
                         array(object("researchId", "1x_kubejs_suprachronal_ev", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:suprachronal_assembly_line", "research_id",
-                        "1x_kubejs_suprachronal_ev"))))), "type", "research"))
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:suprachronal_assembly_line", "research_id",
+                                                "1x_kubejs_suprachronal_ev"))))),
+                        "type", "research"))
                 .research("1x_kubejs_suprachronal_ev", "{Count:1b,id:\"kubejs:suprachronal_ev\"}", "{Count:1b,id:\"gtceu:data_module\"}", 32768000,
                         2013265920, 8192)
                 .save(sink);
@@ -162,9 +169,10 @@ final class C2SuprachronalAssemblyLineRecipes {
                 .data("euTier", 14)
                 .condition(object("research",
                         array(object("researchId", "1x_kubejs_suprachronal_iv", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:suprachronal_assembly_line", "research_id",
-                        "1x_kubejs_suprachronal_iv"))))), "type", "research"))
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:suprachronal_assembly_line", "research_id",
+                                                "1x_kubejs_suprachronal_iv"))))),
+                        "type", "research"))
                 .research("1x_kubejs_suprachronal_iv", "{Count:1b,id:\"kubejs:suprachronal_iv\"}", "{Count:1b,id:\"gtceu:data_module\"}", 32768000,
                         2013265920, 8192)
                 .save(sink);
@@ -179,9 +187,10 @@ final class C2SuprachronalAssemblyLineRecipes {
                 .data("euTier", 14)
                 .condition(object("research",
                         array(object("researchId", "1x_kubejs_suprachronal_luv", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:suprachronal_assembly_line", "research_id",
-                        "1x_kubejs_suprachronal_luv"))))), "type", "research"))
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:suprachronal_assembly_line", "research_id",
+                                                "1x_kubejs_suprachronal_luv"))))),
+                        "type", "research"))
                 .research("1x_kubejs_suprachronal_luv", "{Count:1b,id:\"kubejs:suprachronal_luv\"}", "{Count:1b,id:\"gtceu:data_module\"}",
                         32768000, 2013265920, 8192)
                 .save(sink);
@@ -196,9 +205,10 @@ final class C2SuprachronalAssemblyLineRecipes {
                 .data("euTier", 14)
                 .condition(object("research",
                         array(object("researchId", "1x_kubejs_suprachronal_zpm", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:suprachronal_assembly_line", "research_id",
-                        "1x_kubejs_suprachronal_zpm"))))), "type", "research"))
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:suprachronal_assembly_line", "research_id",
+                                                "1x_kubejs_suprachronal_zpm"))))),
+                        "type", "research"))
                 .research("1x_kubejs_suprachronal_zpm", "{Count:1b,id:\"kubejs:suprachronal_zpm\"}", "{Count:1b,id:\"gtceu:data_module\"}",
                         32768000, 2013265920, 8192)
                 .save(sink);
@@ -213,9 +223,10 @@ final class C2SuprachronalAssemblyLineRecipes {
                 .data("euTier", 14)
                 .condition(object("research",
                         array(object("researchId", "1x_kubejs_suprachronal_uv", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:suprachronal_assembly_line", "research_id",
-                        "1x_kubejs_suprachronal_uv"))))), "type", "research"))
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:suprachronal_assembly_line", "research_id",
+                                                "1x_kubejs_suprachronal_uv"))))),
+                        "type", "research"))
                 .research("1x_kubejs_suprachronal_uv", "{Count:1b,id:\"kubejs:suprachronal_uv\"}", "{Count:1b,id:\"gtceu:data_module\"}", 32768000,
                         2013265920, 8192)
                 .save(sink);
@@ -230,9 +241,10 @@ final class C2SuprachronalAssemblyLineRecipes {
                 .data("euTier", 14)
                 .condition(object("research",
                         array(object("researchId", "1x_kubejs_suprachronal_uhv", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:suprachronal_assembly_line", "research_id",
-                        "1x_kubejs_suprachronal_uhv"))))), "type", "research"))
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:suprachronal_assembly_line", "research_id",
+                                                "1x_kubejs_suprachronal_uhv"))))),
+                        "type", "research"))
                 .research("1x_kubejs_suprachronal_uhv", "{Count:1b,id:\"kubejs:suprachronal_uhv\"}", "{Count:1b,id:\"gtceu:data_module\"}",
                         32768000, 2013265920, 8192)
                 .save(sink);
@@ -247,9 +259,10 @@ final class C2SuprachronalAssemblyLineRecipes {
                 .data("euTier", 14)
                 .condition(object("research",
                         array(object("researchId", "1x_kubejs_suprachronal_uev", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:suprachronal_assembly_line", "research_id",
-                        "1x_kubejs_suprachronal_uev"))))), "type", "research"))
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:suprachronal_assembly_line", "research_id",
+                                                "1x_kubejs_suprachronal_uev"))))),
+                        "type", "research"))
                 .research("1x_kubejs_suprachronal_uev", "{Count:1b,id:\"kubejs:suprachronal_uev\"}", "{Count:1b,id:\"gtceu:data_module\"}",
                         32768000, 2013265920, 8192)
                 .save(sink);
@@ -264,9 +277,10 @@ final class C2SuprachronalAssemblyLineRecipes {
                 .data("euTier", 14)
                 .condition(object("research",
                         array(object("researchId", "1x_kubejs_suprachronal_uiv", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:suprachronal_assembly_line", "research_id",
-                        "1x_kubejs_suprachronal_uiv"))))), "type", "research"))
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:suprachronal_assembly_line", "research_id",
+                                                "1x_kubejs_suprachronal_uiv"))))),
+                        "type", "research"))
                 .research("1x_kubejs_suprachronal_uiv", "{Count:1b,id:\"kubejs:suprachronal_uiv\"}", "{Count:1b,id:\"gtceu:data_module\"}",
                         32768000, 2013265920, 8192)
                 .save(sink);
@@ -281,9 +295,10 @@ final class C2SuprachronalAssemblyLineRecipes {
                 .data("euTier", 14)
                 .condition(object("research",
                         array(object("researchId", "1x_kubejs_suprachronal_uxv", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:suprachronal_assembly_line", "research_id",
-                        "1x_kubejs_suprachronal_uxv"))))), "type", "research"))
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:suprachronal_assembly_line", "research_id",
+                                                "1x_kubejs_suprachronal_uxv"))))),
+                        "type", "research"))
                 .research("1x_kubejs_suprachronal_uxv", "{Count:1b,id:\"kubejs:suprachronal_uxv\"}", "{Count:1b,id:\"gtceu:data_module\"}",
                         32768000, 2013265920, 8192)
                 .save(sink);
@@ -298,9 +313,10 @@ final class C2SuprachronalAssemblyLineRecipes {
                 .data("euTier", 14)
                 .condition(object("research",
                         array(object("researchId", "1x_kubejs_suprachronal_opv", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:suprachronal_assembly_line", "research_id",
-                        "1x_kubejs_suprachronal_opv"))))), "type", "research"))
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:suprachronal_assembly_line", "research_id",
+                                                "1x_kubejs_suprachronal_opv"))))),
+                        "type", "research"))
                 .research("1x_kubejs_suprachronal_opv", "{Count:1b,id:\"kubejs:suprachronal_opv\"}", "{Count:1b,id:\"gtceu:data_module\"}",
                         32768000, 2013265920, 8192)
                 .save(sink);
@@ -323,9 +339,10 @@ final class C2SuprachronalAssemblyLineRecipes {
                 .data("euTier", 14)
                 .condition(object("research",
                         array(object("researchId", "1x_gtceu_opv_electric_motor", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:suprachronal_assembly_line", "research_id",
-                        "1x_gtceu_opv_electric_motor"))))), "type", "research"))
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:suprachronal_assembly_line", "research_id",
+                                                "1x_gtceu_opv_electric_motor"))))),
+                        "type", "research"))
                 .research("1x_gtceu_opv_electric_motor", "{Count:1b,id:\"gtceu:opv_electric_motor\"}", "{Count:1b,id:\"gtceu:data_module\"}",
                         16384000, 2013265920, 4096)
                 .save(sink);
@@ -347,9 +364,10 @@ final class C2SuprachronalAssemblyLineRecipes {
                 .data("euTier", 14)
                 .condition(object("research",
                         array(object("researchId", "1x_gtceu_opv_electric_pump", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:suprachronal_assembly_line", "research_id",
-                        "1x_gtceu_opv_electric_pump"))))), "type", "research"))
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:suprachronal_assembly_line", "research_id",
+                                                "1x_gtceu_opv_electric_pump"))))),
+                        "type", "research"))
                 .research("1x_gtceu_opv_electric_pump", "{Count:1b,id:\"gtceu:opv_electric_pump\"}", "{Count:1b,id:\"gtceu:data_module\"}",
                         16384000, 2013265920, 4096)
                 .save(sink);
@@ -371,9 +389,10 @@ final class C2SuprachronalAssemblyLineRecipes {
                 .data("euTier", 14)
                 .condition(object("research",
                         array(object("researchId", "1x_gtceu_opv_conveyor_module", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:suprachronal_assembly_line", "research_id",
-                        "1x_gtceu_opv_conveyor_module"))))), "type", "research"))
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:suprachronal_assembly_line", "research_id",
+                                                "1x_gtceu_opv_conveyor_module"))))),
+                        "type", "research"))
                 .research("1x_gtceu_opv_conveyor_module", "{Count:1b,id:\"gtceu:opv_conveyor_module\"}", "{Count:1b,id:\"gtceu:data_module\"}",
                         16384000, 2013265920, 4096)
                 .save(sink);
@@ -395,9 +414,10 @@ final class C2SuprachronalAssemblyLineRecipes {
                 .data("euTier", 14)
                 .condition(object("research",
                         array(object("researchId", "1x_gtceu_opv_electric_piston", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:suprachronal_assembly_line", "research_id",
-                        "1x_gtceu_opv_electric_piston"))))), "type", "research"))
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:suprachronal_assembly_line", "research_id",
+                                                "1x_gtceu_opv_electric_piston"))))),
+                        "type", "research"))
                 .research("1x_gtceu_opv_electric_piston", "{Count:1b,id:\"gtceu:opv_electric_piston\"}", "{Count:1b,id:\"gtceu:data_module\"}",
                         16384000, 2013265920, 4096)
                 .save(sink);
@@ -420,9 +440,10 @@ final class C2SuprachronalAssemblyLineRecipes {
                 .data("euTier", 14)
                 .condition(object("research",
                         array(object("researchId", "1x_gtceu_opv_robot_arm", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:suprachronal_assembly_line", "research_id",
-                        "1x_gtceu_opv_robot_arm"))))), "type", "research"))
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:suprachronal_assembly_line", "research_id",
+                                                "1x_gtceu_opv_robot_arm"))))),
+                        "type", "research"))
                 .research("1x_gtceu_opv_robot_arm", "{Count:1b,id:\"gtceu:opv_robot_arm\"}", "{Count:1b,id:\"gtceu:data_module\"}", 16384000,
                         2013265920, 4096)
                 .save(sink);
@@ -443,9 +464,10 @@ final class C2SuprachronalAssemblyLineRecipes {
                 .data("euTier", 14)
                 .condition(object("research",
                         array(object("researchId", "1x_gtceu_opv_emitter", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:suprachronal_assembly_line", "research_id",
-                        "1x_gtceu_opv_emitter"))))), "type", "research"))
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:suprachronal_assembly_line", "research_id",
+                                                "1x_gtceu_opv_emitter"))))),
+                        "type", "research"))
                 .research("1x_gtceu_opv_emitter", "{Count:1b,id:\"gtceu:opv_emitter\"}", "{Count:1b,id:\"gtceu:data_module\"}", 24456000,
                         2013265920, 6114)
                 .save(sink);
@@ -466,9 +488,10 @@ final class C2SuprachronalAssemblyLineRecipes {
                 .data("euTier", 14)
                 .condition(object("research",
                         array(object("researchId", "1x_gtceu_opv_sensor", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:suprachronal_assembly_line", "research_id",
-                        "1x_gtceu_opv_sensor"))))), "type", "research"))
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:suprachronal_assembly_line", "research_id",
+                                                "1x_gtceu_opv_sensor"))))),
+                        "type", "research"))
                 .research("1x_gtceu_opv_sensor", "{Count:1b,id:\"gtceu:opv_sensor\"}", "{Count:1b,id:\"gtceu:data_module\"}", 24456000, 2013265920,
                         6114)
                 .save(sink);
@@ -489,9 +512,10 @@ final class C2SuprachronalAssemblyLineRecipes {
                 .data("euTier", 14)
                 .condition(object("research",
                         array(object("researchId", "1x_gtceu_opv_field_generator", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:suprachronal_assembly_line", "research_id",
-                        "1x_gtceu_opv_field_generator"))))), "type", "research"))
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:suprachronal_assembly_line", "research_id",
+                                                "1x_gtceu_opv_field_generator"))))),
+                        "type", "research"))
                 .research("1x_gtceu_opv_field_generator", "{Count:1b,id:\"gtceu:opv_field_generator\"}", "{Count:1b,id:\"gtceu:data_module\"}",
                         24456000, 2013265920, 6114)
                 .save(sink);

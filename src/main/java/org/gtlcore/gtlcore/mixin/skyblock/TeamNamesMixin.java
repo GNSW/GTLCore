@@ -31,8 +31,9 @@ public abstract class TeamNamesMixin {
     @Unique
     private static final Map<MinecraftServer, Map<UUID, PendingTeamProfile>> gtlcore$pendingNames = new WeakHashMap<>();
 
-    @WrapOperation(method = "getGameProfiles", at = @At(value = "INVOKE",
-            target = "Lde/melanx/skyblockbuilder/util/RandomUtility;fetchProfileOrUnknown(Lnet/minecraft/server/MinecraftServer;Ljava/util/UUID;Z)Lcom/mojang/authlib/GameProfile;"))
+    @WrapOperation(method = "getGameProfiles",
+                   at = @At(value = "INVOKE",
+                            target = "Lde/melanx/skyblockbuilder/util/RandomUtility;fetchProfileOrUnknown(Lnet/minecraft/server/MinecraftServer;Ljava/util/UUID;Z)Lcom/mojang/authlib/GameProfile;"))
     private static GameProfile gtlcore$teamName(MinecraftServer server, UUID id, boolean secure, Operation<GameProfile> lookup) {
         if (!C2Pack.ENABLED || !server.isSameThread()) {
             return lookup.call(server, id, secure);
@@ -65,8 +66,10 @@ public abstract class TeamNamesMixin {
         return pending;
     }
 
-    @WrapOperation(method = "getGameProfiles", at = @At(value = "INVOKE", remap = true,
-            target = "Lnet/minecraft/server/players/GameProfileCache;add(Lcom/mojang/authlib/GameProfile;)V"))
+    @WrapOperation(method = "getGameProfiles",
+                   at = @At(value = "INVOKE",
+                            remap = true,
+                            target = "Lnet/minecraft/server/players/GameProfileCache;add(Lcom/mojang/authlib/GameProfile;)V"))
     private static void gtlcore$doNotPersistPlaceholder(GameProfileCache cache, GameProfile profile, Operation<Void> add) {
         if (!(profile instanceof PendingTeamProfile)) add.call(cache, profile);
     }

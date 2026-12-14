@@ -18,10 +18,12 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 public abstract class RecipeLayoutMixin {
 
     @Inject(method = "setRecipe(Lmezz/jei/api/gui/builder/IRecipeLayoutBuilder;Lcom/lowdragmc/lowdraglib/jei/ModularWrapper;Lmezz/jei/api/recipe/IFocusGroup;)V",
-            at = @At("HEAD"), cancellable = true)
+            at = @At("HEAD"),
+            cancellable = true)
     private void gtlcore$indexGTRecipe(IRecipeLayoutBuilder builder, ModularWrapper<?> wrapper,
-                                      IFocusGroup focuses, CallbackInfo ci) {
+                                       IFocusGroup focuses, CallbackInfo ci) {
         if (wrapper instanceof GTRecipeWrapper && wrapper.getWidget() instanceof DeferredRecipeLayout layout &&
-                layout.gtlcore$indexOrBuild(builder)) ci.cancel();
+                layout.gtlcore$indexOrBuild(builder))
+            ci.cancel();
     }
 }

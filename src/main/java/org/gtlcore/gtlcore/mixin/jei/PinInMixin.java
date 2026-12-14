@@ -19,8 +19,11 @@ public abstract class PinInMixin {
     @Unique
     private final ThreadLocal<Char.Dummy> gtlcore$scratch = ThreadLocal.withInitial(Char.Dummy::new);
 
-    @ModifyExpressionValue(method = "getChar", at = @At(value = "FIELD", opcode = Opcodes.GETFIELD,
-            target = "Lme/towdium/pinin/PinIn;temp:Lme/towdium/pinin/elements/Char$Dummy;"), require = 0)
+    @ModifyExpressionValue(method = "getChar",
+                           at = @At(value = "FIELD",
+                                    opcode = Opcodes.GETFIELD,
+                                    target = "Lme/towdium/pinin/PinIn;temp:Lme/towdium/pinin/elements/Char$Dummy;"),
+                           require = 0)
     private Char.Dummy gtlcore$threadCharacter(Char.Dummy original) {
         return C2Pack.ENABLED ? gtlcore$scratch.get() : original;
     }

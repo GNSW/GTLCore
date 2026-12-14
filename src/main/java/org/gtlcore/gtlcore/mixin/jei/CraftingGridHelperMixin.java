@@ -16,8 +16,9 @@ import org.spongepowered.asm.mixin.injection.At;
 @Mixin(value = CraftingGridHelper.class, remap = false)
 public abstract class CraftingGridHelperMixin {
 
-    @WrapOperation(method = "setIngredients", at = @At(value = "INVOKE",
-            target = "Lmezz/jei/api/gui/builder/IRecipeSlotBuilder;addIngredients(Lnet/minecraft/world/item/crafting/Ingredient;)Lmezz/jei/api/gui/builder/IIngredientAcceptor;"))
+    @WrapOperation(method = "setIngredients",
+                   at = @At(value = "INVOKE",
+                            target = "Lmezz/jei/api/gui/builder/IRecipeSlotBuilder;addIngredients(Lnet/minecraft/world/item/crafting/Ingredient;)Lmezz/jei/api/gui/builder/IIngredientAcceptor;"))
     private IIngredientAcceptor<?> gtlcore$indexTag(IRecipeSlotBuilder slot, Ingredient ingredient, Operation<IIngredientAcceptor<?>> original) {
         var index = CraftingTagIndex.current();
         if (index != null && slot.getClass() == IngredientSlotBuilder.class && index.add((IngredientSlotBuilder) slot, ingredient)) return slot;

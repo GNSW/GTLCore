@@ -85,7 +85,8 @@ public final class RecipeWidgetMetadata implements AutoCloseable {
         if (!cache.standardSlots.computeIfAbsent(recipe.recipeType, type -> hasStandardSlots(recipe, storage))) return false;
         for (var cell : storage.cellSet()) {
             if (cell.getColumnKey() != ItemRecipeCapability.CAP && cell.getColumnKey() != FluidRecipeCapability.CAP &&
-                    cell.getColumnKey().doRenderSlot) return false;
+                    cell.getColumnKey().doRenderSlot)
+                return false;
         }
         var inputs = storage.get(IO.IN, ItemRecipeCapability.CAP);
         int maxItems = recipe.recipeType.getMaxInputs(ItemRecipeCapability.CAP);

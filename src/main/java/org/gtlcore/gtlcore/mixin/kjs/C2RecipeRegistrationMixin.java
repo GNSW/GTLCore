@@ -36,7 +36,7 @@ public abstract class C2RecipeRegistrationMixin {
     // Publish the native recipes before GTCEu rebuilds its lookup and proxy indexes.
     @Inject(method = "injectRuntimeRecipes", at = @At("HEAD"))
     private void gtlcore$publishRecipes(RecipesEventJS event, RecipeManager manager,
-                                         Map<ResourceLocation, Recipe<?>> recipes, CallbackInfo ci) {
+                                        Map<ResourceLocation, Recipe<?>> recipes, CallbackInfo ci) {
         if (C2Pack.ENABLED) C2Recipes.addTo(recipes);
     }
 

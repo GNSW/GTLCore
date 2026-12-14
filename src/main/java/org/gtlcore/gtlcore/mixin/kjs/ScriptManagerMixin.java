@@ -22,9 +22,12 @@ public abstract class ScriptManagerMixin {
     public ScriptType scriptType;
 
     // KubeJS clears listeners on unload. Reattach Java callbacks once in each new registration window.
-    @Inject(method = "load", at = @At(value = "FIELD",
-                                      target = "Ldev/latvian/mods/kubejs/script/ScriptManager;canListenEvents:Z",
-                                      opcode = Opcodes.PUTFIELD, ordinal = 0, shift = At.Shift.AFTER))
+    @Inject(method = "load",
+            at = @At(value = "FIELD",
+                     target = "Ldev/latvian/mods/kubejs/script/ScriptManager;canListenEvents:Z",
+                     opcode = Opcodes.PUTFIELD,
+                     ordinal = 0,
+                     shift = At.Shift.AFTER))
     private void gtlcore$registerC2(CallbackInfo ci) {
         if (C2Pack.ENABLED) C2Pack.register(scriptType);
     }

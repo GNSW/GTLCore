@@ -108,8 +108,8 @@ final class C2Travel {
             message(player, "坐标已保存至该槽位");
         } else if (teleport(player, tag.getString("dim_b" + slot), tag.getDouble("posx" + slot),
                 tag.getDouble("posy" + slot), tag.getDouble("posz" + slot))) {
-            player.playNotifySound(SoundEvents.ENDERMAN_TELEPORT, SoundSource.AMBIENT, 1, 1);
-        }
+                    player.playNotifySound(SoundEvents.ENDERMAN_TELEPORT, SoundSource.AMBIENT, 1, 1);
+                }
     }
 
     private static boolean emptyHands(ServerPlayer player) {

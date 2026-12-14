@@ -20,8 +20,9 @@ import java.util.List;
 @Mixin(value = GrindstoneRecipeMaker.class, remap = false)
 public abstract class GrindstoneRecipeMakerMixin {
 
-    @WrapOperation(method = "getGrindstoneRecipes", at = @At(value = "INVOKE",
-            target = "Lmezz/jei/library/plugins/vanilla/grindstone/GrindstoneHelper;getFakeGrindstoneMenu()Lnet/minecraft/world/inventory/GrindstoneMenu;"))
+    @WrapOperation(method = "getGrindstoneRecipes",
+                   at = @At(value = "INVOKE",
+                            target = "Lmezz/jei/library/plugins/vanilla/grindstone/GrindstoneHelper;getFakeGrindstoneMenu()Lnet/minecraft/world/inventory/GrindstoneMenu;"))
     private static GrindstoneMenu gtlcore$indexMenu(Operation<GrindstoneMenu> original) {
         var player = Minecraft.getInstance().player;
         return C2Pack.ENABLED && player != null ? new IndexGrindstoneMenu(player) : original.call();

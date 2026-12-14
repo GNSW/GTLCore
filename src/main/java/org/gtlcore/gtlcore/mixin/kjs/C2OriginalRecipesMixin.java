@@ -34,8 +34,8 @@ public abstract class C2OriginalRecipesMixin {
     // KubeJS has already installed the world's TagContext at this point.
     @WrapOperation(method = "post", at = @At(value = "INVOKE", target = "Ljava/util/Map;entrySet()Ljava/util/Set;", ordinal = 0))
     private Set<Map.Entry<ResourceLocation, JsonElement>> gtlcore$splitRecipes(Map<ResourceLocation, JsonElement> source,
-                                                                              Operation<Set<Map.Entry<ResourceLocation, JsonElement>>> entries,
-                                                                              @Share("batch") LocalRef<C2OriginalRecipes> batch) {
+                                                                               Operation<Set<Map.Entry<ResourceLocation, JsonElement>>> entries,
+                                                                               @Share("batch") LocalRef<C2OriginalRecipes> batch) {
         if (!C2Pack.ENABLED || !C2OriginalRecipes.nativeEditsOnly()) return entries.call(source);
         var originals = new C2OriginalRecipes(source, PARALLEL_THREAD_POOL);
         batch.set(originals);

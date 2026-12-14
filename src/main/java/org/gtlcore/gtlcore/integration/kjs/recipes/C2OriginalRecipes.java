@@ -57,7 +57,8 @@ public final class C2OriginalRecipes {
             var entry = ordered.get(i);
             var id = entry.getKey();
             if (id == null || id.getPath().startsWith("_") || "laserio".equals(id.getNamespace()) ||
-                    C2Catalog.REMOVED.contains(id) || !(entry.getValue() instanceof JsonObject data)) return;
+                    C2Catalog.REMOVED.contains(id) || !(entry.getValue() instanceof JsonObject data))
+                return;
             var type = data.get("type");
             if (type == null || !type.isJsonPrimitive()) return;
             var serializer = serializers.get(type.getAsString());

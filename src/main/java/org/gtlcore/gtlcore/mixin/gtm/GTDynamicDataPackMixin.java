@@ -26,7 +26,9 @@ import java.util.Set;
 @Mixin(value = GTDynamicDataPack.class, remap = false)
 public abstract class GTDynamicDataPackMixin {
 
-    @Shadow @Final protected static Map<ResourceLocation, byte[]> DATA;
+    @Shadow
+    @Final
+    protected static Map<ResourceLocation, byte[]> DATA;
 
     // GT writes the pack before mounting it. Registry, recipe and advancement readers
     // may enumerate it simultaneously. Publish only the completed index.
@@ -67,7 +69,7 @@ public abstract class GTDynamicDataPackMixin {
 
     @Inject(method = { "listResources", "m_8031_" }, at = @At("HEAD"), cancellable = true)
     private void gtlcore$listDirectory(PackType type, String namespace, String path,
-                                        PackResources.ResourceOutput output, CallbackInfo ci) {
+                                       PackResources.ResourceOutput output, CallbackInfo ci) {
         if (!C2Pack.ENABLED || type != PackType.SERVER_DATA) return;
         ci.cancel();
         var dirs = gtlcore$index().get(namespace);

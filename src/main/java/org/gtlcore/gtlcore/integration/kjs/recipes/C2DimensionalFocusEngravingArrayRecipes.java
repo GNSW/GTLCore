@@ -26,9 +26,10 @@ final class C2DimensionalFocusEngravingArrayRecipes {
                 .data("euTier", 9)
                 .condition(object("research",
                         array(object("researchId", "1x_kubejs_raw_photon_carrying_wafer", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:dimensional_focus_engraving_array", "research_id",
-                        "1x_kubejs_raw_photon_carrying_wafer"))))), "type", "research"))
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:dimensional_focus_engraving_array", "research_id",
+                                                "1x_kubejs_raw_photon_carrying_wafer"))))),
+                        "type", "research"))
                 .research("1x_kubejs_raw_photon_carrying_wafer", "{Count:1b,id:\"kubejs:raw_photon_carrying_wafer\"}",
                         "{Count:1b,id:\"gtceu:data_module\"}", 2400, 1966080, 0)
                 .save(sink);
@@ -41,9 +42,10 @@ final class C2DimensionalFocusEngravingArrayRecipes {
                 .data("euTier", 11)
                 .condition(object("research",
                         array(object("researchId", "1x_kubejs_prepared_cosmic_soc_wafer", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:dimensional_focus_engraving_array", "research_id",
-                        "1x_kubejs_prepared_cosmic_soc_wafer"))))), "type", "research"))
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:dimensional_focus_engraving_array", "research_id",
+                                                "1x_kubejs_prepared_cosmic_soc_wafer"))))),
+                        "type", "research"))
                 .research("1x_kubejs_prepared_cosmic_soc_wafer", "{Count:1b,id:\"kubejs:prepared_cosmic_soc_wafer\"}",
                         "{Count:1b,id:\"gtceu:data_module\"}", 2400, 31457280, 0)
                 .save(sink);
@@ -56,9 +58,10 @@ final class C2DimensionalFocusEngravingArrayRecipes {
                 .data("euTier", 10)
                 .condition(object("research",
                         array(object("researchId", "1x_kubejs_high_precision_crystal_soc", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:dimensional_focus_engraving_array", "research_id",
-                        "1x_kubejs_high_precision_crystal_soc"))))), "type", "research"))
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:dimensional_focus_engraving_array", "research_id",
+                                                "1x_kubejs_high_precision_crystal_soc"))))),
+                        "type", "research"))
                 .research("1x_kubejs_high_precision_crystal_soc", "{Count:1b,id:\"kubejs:high_precision_crystal_soc\"}",
                         "{Count:1b,id:\"gtceu:data_module\"}", 2400, 7864320, 0)
                 .save(sink);
@@ -71,9 +74,10 @@ final class C2DimensionalFocusEngravingArrayRecipes {
                 .data("euTier", 8)
                 .condition(object("research",
                         array(object("researchId", "1x_kubejs_nm_wafer", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:dimensional_focus_engraving_array", "research_id",
-                        "1x_kubejs_nm_wafer"))))), "type", "research"))
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:dimensional_focus_engraving_array", "research_id",
+                                                "1x_kubejs_nm_wafer"))))),
+                        "type", "research"))
                 .research("1x_kubejs_nm_wafer", "{Count:1b,id:\"kubejs:nm_wafer\"}", "{Count:1b,id:\"gtceu:data_module\"}", 2400, 491520, 0)
                 .save(sink);
         recipe(type, "kubejs:pm_wafer", 1800)
@@ -85,9 +89,10 @@ final class C2DimensionalFocusEngravingArrayRecipes {
                 .data("euTier", 9)
                 .condition(object("research",
                         array(object("researchId", "1x_kubejs_pm_wafer", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:dimensional_focus_engraving_array", "research_id",
-                        "1x_kubejs_pm_wafer"))))), "type", "research"))
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:dimensional_focus_engraving_array", "research_id",
+                                                "1x_kubejs_pm_wafer"))))),
+                        "type", "research"))
                 .research("1x_kubejs_pm_wafer", "{Count:1b,id:\"kubejs:pm_wafer\"}", "{Count:1b,id:\"gtceu:data_module\"}", 2400, 1966080, 0)
                 .save(sink);
         recipe(type, "kubejs:fm_wafer", 2700)
@@ -99,9 +104,10 @@ final class C2DimensionalFocusEngravingArrayRecipes {
                 .data("euTier", 10)
                 .condition(object("research",
                         array(object("researchId", "1x_kubejs_fm_wafer", "dataItem",
-                        object("id", "gtceu:data_module", "Count", 1, "tag",
-                        object("assembly_line_research", object("research_type", "gtceu:dimensional_focus_engraving_array", "research_id",
-                        "1x_kubejs_fm_wafer"))))), "type", "research"))
+                                object("id", "gtceu:data_module", "Count", 1, "tag",
+                                        object("assembly_line_research", object("research_type", "gtceu:dimensional_focus_engraving_array", "research_id",
+                                                "1x_kubejs_fm_wafer"))))),
+                        "type", "research"))
                 .research("1x_kubejs_fm_wafer", "{Count:1b,id:\"kubejs:fm_wafer\"}", "{Count:1b,id:\"gtceu:data_module\"}", 2400, 7864320, 0)
                 .save(sink);
         recipe(type, "gtceu:fullerene_dust2", 100)

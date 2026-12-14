@@ -31,14 +31,15 @@ public abstract class RecipeScanMixin {
 
     @Inject(method = "scanDirectory", at = @At("HEAD"))
     private static void gtlcore$claim(ResourceManager manager, String path, Gson gson, Map<ResourceLocation, JsonElement> result,
-                                        CallbackInfo ci, @Share("prepared") LocalRef<PreparedPackRecipes> local) {
+                                      CallbackInfo ci, @Share("prepared") LocalRef<PreparedPackRecipes> local) {
         if (C2Pack.ENABLED && "recipes".equals(path)) local.set(PreparedPackRecipes.claim(gson));
     }
 
     // The pack manager still selects the winning resource and determines encounter order.
     // A slow worker, a pack override, or another reader always uses the original parser.
-    @WrapOperation(method = "scanDirectory", at = @At(value = "INVOKE",
-            target = "Lnet/minecraft/server/packs/resources/Resource;openAsReader()Ljava/io/BufferedReader;"))
+    @WrapOperation(method = "scanDirectory",
+                   at = @At(value = "INVOKE",
+                            target = "Lnet/minecraft/server/packs/resources/Resource;openAsReader()Ljava/io/BufferedReader;"))
     private static BufferedReader gtlcore$reader(Resource resource, Operation<BufferedReader> open,
                                                  @Local(ordinal = 0) ResourceLocation file,
                                                  @Share("prepared") LocalRef<PreparedPackRecipes> local) {
@@ -50,8 +51,9 @@ public abstract class RecipeScanMixin {
         return open.call(resource);
     }
 
-    @WrapOperation(method = "scanDirectory", at = @At(value = "INVOKE",
-            target = "Lnet/minecraft/util/GsonHelper;fromJson(Lcom/google/gson/Gson;Ljava/io/Reader;Ljava/lang/Class;)Ljava/lang/Object;"))
+    @WrapOperation(method = "scanDirectory",
+                   at = @At(value = "INVOKE",
+                            target = "Lnet/minecraft/util/GsonHelper;fromJson(Lcom/google/gson/Gson;Ljava/io/Reader;Ljava/lang/Class;)Ljava/lang/Object;"))
     private static Object gtlcore$read(Gson gson, Reader reader, Class<?> type, Operation<Object> parse) {
         if (type == JsonElement.class && reader instanceof PreparedPackRecipes.DecodedReader prepared) return prepared.json();
         return parse.call(gson, reader, type);

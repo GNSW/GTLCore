@@ -33,9 +33,11 @@ public abstract class ChemicalHelperMixin {
         if (entries.get(key) instanceof UnificationEntry previous && value instanceof UnificationEntry next) {
             if (previous.tagPrefix == TagPrefix.lens && next.tagPrefix == TagPrefix.lens &&
                     previous.material != null && !(previous.material instanceof MarkerMaterial) &&
-                    next.material instanceof MarkerMaterial) return previous;
+                    next.material instanceof MarkerMaterial)
+                return previous;
             if (previous.tagPrefix == TagPrefix.rock && next.tagPrefix == TagPrefix.block &&
-                    previous.material == next.material) return previous;
+                    previous.material == next.material)
+                return previous;
         }
         return put.call(entries, key, value);
     }

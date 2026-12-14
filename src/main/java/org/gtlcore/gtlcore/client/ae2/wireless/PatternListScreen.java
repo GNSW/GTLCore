@@ -40,8 +40,8 @@ abstract class PatternListScreen<T> extends Screen {
         }
 
         boolean matches(String key) {
-            return (name.getString() + " " + detail.getString()).toLowerCase(Locale.ROOT).contains(key) ||
-                    hasType() && type.toString().contains(key);
+            return UniversalSearch.contains(name.getString() + " " + detail.getString(), key) ||
+                    hasType() && UniversalSearch.contains(type.toString(), key);
         }
     }
 

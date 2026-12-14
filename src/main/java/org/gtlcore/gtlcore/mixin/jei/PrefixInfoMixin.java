@@ -17,8 +17,12 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 @Mixin(value = PrefixInfo.class, remap = false)
 public abstract class PrefixInfoMixin {
 
-    @Shadow @Final private ISearchStorageBuilderFactory searchStorageBuilderFactory;
-    @Shadow @Final private String id;
+    @Shadow
+    @Final
+    private ISearchStorageBuilderFactory searchStorageBuilderFactory;
+    @Shadow
+    @Final
+    private String id;
 
     @Inject(method = "createStorageBuilder", at = @At("RETURN"), cancellable = true)
     private void gtlcore$groupPinIn(CallbackInfoReturnable<ISearchStorageBuilder<?>> cir) {

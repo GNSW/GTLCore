@@ -21,7 +21,9 @@ import java.util.Set;
 @Mixin(value = RecipeMap.class, remap = false)
 public abstract class RecipeMapMixin {
 
-    @Shadow @Final private IIngredientManager ingredientManager;
+    @Shadow
+    @Final
+    private IIngredientManager ingredientManager;
 
     // Keep a live view tied to this recipe map. JEI's vanilla contains() uses
     // the base Item as key. The typed stack already has it without creating NBT.

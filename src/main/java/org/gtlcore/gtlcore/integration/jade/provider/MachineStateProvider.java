@@ -4,9 +4,14 @@ import org.gtlcore.gtlcore.GTLCore;
 import org.gtlcore.gtlcore.api.machine.trait.ILockRecipe;
 import org.gtlcore.gtlcore.api.machine.trait.IRecipeCapabilityMachine;
 
+import com.gregtechceu.gtceu.api.capability.IOpticalComputationProvider;
+import com.gregtechceu.gtceu.api.capability.IOpticalComputationReceiver;
+import com.gregtechceu.gtceu.api.gui.fancy.ConfiguratorPanel;
 import com.gregtechceu.gtceu.api.machine.MetaMachine;
 import com.gregtechceu.gtceu.api.machine.feature.IRecipeLogicMachine;
 import com.gregtechceu.gtceu.api.machine.feature.multiblock.IMultiController;
+import com.gregtechceu.gtceu.api.machine.multiblock.WorkableElectricMultiblockMachine;
+import com.gregtechceu.gtceu.common.machine.multiblock.electric.research.DataBankMachine;
 import com.gregtechceu.gtceu.integration.jade.provider.CapabilityBlockProvider;
 
 import net.minecraft.ChatFormatting;
@@ -39,13 +44,37 @@ public final class MachineStateProvider extends CapabilityBlockProvider<IRecipeL
         return MetaMachine.getMachine(level, pos) instanceof IRecipeLogicMachine machine ? machine : null;
     }
 
+    /**
+     * 隔离/锁定按钮挂在 WorkableElectricMultiblockMachineMixin.attachConfigurators 里，只有没被机器覆写时
+     * （直接继承该实现）或覆写后又显式调了 IRecipeCapabilityMachine.attachConfigurators 才有。
+     * 覆写但不调 super 的机器（浮光号那种自绘配置器的）两者都没有，不能按接口是否实现来判断。
+     */
+    private static boolean usesDefaultConfigurators(MetaMachine machine) {
+        if (machine instanceof IOpticalComputationReceiver || machine instanceof IOpticalComputationProvider ||
+                machine instanceof DataBankMachine) {
+            return false;
+        }
+        if (machine instanceof WorkableElectricMultiblockMachine electric && electric.isGenerator()) {
+            return false;
+        }
+        try {
+            var method = machine.getClass().getMethod("attachConfigurators", ConfiguratorPanel.class);
+            return method.getDeclaringClass() == WorkableElectricMultiblockMachine.class;
+        } catch (NoSuchMethodException e) {
+            return false;
+        }
+    }
+
     @Override
     protected void write(CompoundTag data, IRecipeLogicMachine capability) {
         var machine = capability.self();
-        if (machine instanceof IRecipeCapabilityMachine distinctMachine) {
+        boolean byDefault = usesDefaultConfigurators(machine);
+        if (machine instanceof IRecipeCapabilityMachine distinctMachine &&
+                (byDefault || distinctMachine.hasDistinctConfigurator())) {
             data.putBoolean(DISTINCT_TAG, distinctMachine.isDistinct());
         }
-        if (machine instanceof IMultiController && capability.getRecipeLogic() instanceof ILockRecipe lockRecipe) {
+        if (machine instanceof IMultiController && capability.getRecipeLogic() instanceof ILockRecipe lockRecipe &&
+                (byDefault || lockRecipe.hasLockConfigurator())) {
             data.putBoolean(LOCK_TAG, lockRecipe.isLock());
         }
     }

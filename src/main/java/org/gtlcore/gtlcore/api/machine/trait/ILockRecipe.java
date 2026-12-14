@@ -29,8 +29,18 @@ public interface ILockRecipe {
 
     default void setLockRecipe(GTRecipe lockRecipe) {}
 
+    /**
+     * 只有 attachRecipeLockable 真正挂上锁定按钮的 RecipeLogic 才返回 true，Jade 用它决定是否显示锁定状态。
+     */
+    default boolean hasLockConfigurator() {
+        return false;
+    }
+
+    default void markLockConfigurator() {}
+
     static void attachRecipeLockable(ConfiguratorPanel configuratorPanel, RecipeLogic logic) {
         if (logic instanceof ILockRecipe iLockRecipe) {
+            iLockRecipe.markLockConfigurator();
             configuratorPanel.attachConfigurators(new IFancyConfiguratorButton.Toggle(
                     GuiTextures.BUTTON_PUBLIC_PRIVATE.getSubTexture(0, 0, 1, 0.5),
                     GuiTextures.BUTTON_PUBLIC_PRIVATE.getSubTexture(0, 0.5, 1, 0.5),

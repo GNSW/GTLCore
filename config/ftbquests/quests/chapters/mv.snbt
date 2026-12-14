@@ -995,18 +995,11 @@
 				"{gtlcore.quest.gtl.quest.527e9200ecb4a732.description.0004}"
 			]
 			id: "527E9200ECB4A732"
-			rewards: [
-				{
-					id: "291DAFC296389DE5"
-					item: "gtceu:silver_credit"
-					type: "item"
-				}
-				{
-					id: "6B0A7CD24A3CB8AE"
-					item: "gtlcore:debug_pattern_test"
-					type: "item"
-				}
-			]
+			rewards: [{
+				id: "291DAFC296389DE5"
+				item: "gtceu:silver_credit"
+				type: "item"
+			}]
 			subtitle: "{gtlcore.quest.gtl.quest.527e9200ecb4a732.subtitle}"
 			tasks: [
 				{

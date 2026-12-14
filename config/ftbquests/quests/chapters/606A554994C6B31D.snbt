@@ -1008,7 +1008,7 @@
 				type: "item"
 			}]
 			title: "{gtlcore.quest.gtl.quest.0afaba150764064d.title}"
-			x: -6.0d
+			x: -4.5d
 			y: -5.5d
 		}
 		{
@@ -1031,8 +1031,8 @@
 				type: "item"
 			}]
 			title: "{gtlcore.quest.gtl.quest.7ee5da5164bd22a3.title}"
-			x: -4.5d
-			y: -5.5d
+			x: 4.5d
+			y: -4.0d
 		}
 		{
 			dependencies: [
@@ -1107,7 +1107,7 @@
 				type: "item"
 			}]
 			title: "{gtlcore.quest.gtl.quest.5054fd991d1d0b95.title}"
-			x: -5.5d
+			x: -4.0d
 			y: -5.0d
 		}
 		{
@@ -1619,7 +1619,7 @@
 				}
 				type: "item"
 			}]
-			size: 0.5d
+			size: 1.0d
 			subtitle: "{gtlcore.quest.gtl.quest.2652664e1aaf0c54.subtitle}"
 			tasks: [{
 				consume_items: true
@@ -1628,8 +1628,8 @@
 				type: "item"
 			}]
 			title: "{gtlcore.quest.gtl.quest.2652664e1aaf0c54.title}"
-			x: -7.0d
-			y: -5.0d
+			x: -6.0d
+			y: -5.5d
 		}
 		{
 			can_repeat: true

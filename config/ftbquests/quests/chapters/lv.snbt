@@ -995,6 +995,8 @@
 				"{gtlcore.quest.gtl.quest.1715ef3bf00d33b7.description.0004}"
 				""
 				"{gtlcore.quest.gtl.quest.1715ef3bf00d33b7.description.0006}"
+				""
+				"{gtlcore.quest.gtl.quest.1715ef3bf00d33b7.description.0007}"
 			]
 			id: "1715EF3BF00D33B7"
 			tasks: [
@@ -1437,8 +1439,6 @@
 				"{gtlcore.quest.gtl.quest.1204fe9f9747003e.description.0000}"
 				""
 				"{gtlcore.quest.gtl.quest.1204fe9f9747003e.description.0002}"
-				"{gtlcore.quest.gtl.quest.1204fe9f9747003e.description.0003}"
-				"{gtlcore.quest.gtl.quest.1204fe9f9747003e.description.0004}"
 				""
 				"{gtlcore.quest.gtl.quest.1204fe9f9747003e.description.0006}"
 			]
@@ -1448,6 +1448,7 @@
 				id: "4845B54411DEBC85"
 				item: "wildcard_pattern:wildcard_pattern"
 				type: "item"
+				weak_nbt_match: true
 			}]
 			x: 14.0d
 			y: 0.0d

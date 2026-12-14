@@ -108,11 +108,7 @@
 				"347CD713F71D41D0"
 				"0D865B38481F3106"
 			]
-			description: [
-				"{gtlcore.quest.gtl.quest.18a773a6b710c658.description.0000}"
-				""
-				"{gtlcore.quest.gtl.quest.18a773a6b710c658.description.0002}"
-			]
+			description: ["{gtlcore.quest.gtl.quest.18a773a6b710c658.description.0002}"]
 			icon_scale: 2.0d
 			id: "18A773A6B710C658"
 			shape: "rsquare"

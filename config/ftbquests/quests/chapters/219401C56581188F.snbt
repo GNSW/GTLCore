@@ -479,7 +479,7 @@
 			]
 			title: "{gtlcore.quest.gtl.quest.127b8396034c0f34.title}"
 			x: 11.0d
-			y: -3.0d
+			y: -4.0d
 		}
 		{
 			dependencies: [
@@ -1027,8 +1027,8 @@
 				type: "checkmark"
 			}]
 			title: "{gtlcore.quest.gtl.quest.788621675279ac20.title}"
-			x: 10.0d
-			y: -3.25d
+			x: 10.5d
+			y: -3.5d
 		}
 		{
 			dependencies: [

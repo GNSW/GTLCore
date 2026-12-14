@@ -914,8 +914,6 @@
 			description: [
 				"{gtlcore.quest.gtl.quest.688861674cac5315.description.0000}"
 				""
-				"{gtlcore.quest.gtl.quest.688861674cac5315.description.0002}"
-				""
 				"{gtlcore.quest.gtl.quest.688861674cac5315.description.0004}"
 				""
 				"{gtlcore.quest.gtl.quest.688861674cac5315.description.0006}"
@@ -945,6 +943,11 @@
 				{
 					id: "74D22D009867C423"
 					item: "gtlcore:me_pattern_buffer_cut"
+					type: "item"
+				}
+				{
+					id: "0C43D86282F3A606"
+					item: "gtlcore:pattern_tape"
 					type: "item"
 				}
 			]

@@ -1,0 +1,11 @@
+{
+	id: "1FAAD550CF20EF4A"
+	loot_size: 1
+	order_index: 16
+	rewards: [
+		{ count: 25, item: "gtlcore:structure_component_frame_basic" }
+		{ count: 5, item: "gtlcore:structure_component_frame_advanced" }
+		{ item: "gtlcore:structure_component_frame_elite" }
+	]
+	title: "{gtlcore.quest.gtl.reward_table.1faad550cf20ef4a.title}"
+}

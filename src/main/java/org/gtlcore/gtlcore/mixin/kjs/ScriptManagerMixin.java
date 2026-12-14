@@ -2,6 +2,7 @@ package org.gtlcore.gtlcore.mixin.kjs;
 
 import org.gtlcore.gtlcore.integration.kjs.C2Pack;
 
+import dev.latvian.mods.kubejs.KubeJSPaths;
 import dev.latvian.mods.kubejs.script.ScriptManager;
 import dev.latvian.mods.kubejs.script.ScriptType;
 import org.objectweb.asm.Opcodes;
@@ -21,6 +22,12 @@ public abstract class ScriptManagerMixin {
     @Final
     public ScriptType scriptType;
 
+    // A fresh install already has the pack content. Don't generate example.js.
+    @Inject(method = "loadFromDirectory", at = @At("HEAD"))
+    private void gtlcore$prepareScriptDirectory(CallbackInfo ci) {
+        KubeJSPaths.dir(scriptType.path);
+    }
+
     // KubeJS clears listeners on unload. Reattach Java callbacks once in each new registration window.
     @Inject(method = "load",
             at = @At(value = "FIELD",
@@ -29,6 +36,6 @@ public abstract class ScriptManagerMixin {
                      ordinal = 0,
                      shift = At.Shift.AFTER))
     private void gtlcore$registerC2(CallbackInfo ci) {
-        if (C2Pack.ENABLED) C2Pack.register(scriptType);
+        C2Pack.register(scriptType);
     }
 }

@@ -34,12 +34,6 @@ final class C2MaceratorRecipes {
                 .eu(31457280)
                 .data("euTier", 11)
                 .save(sink);
-        recipe(type, "echodustminecraft:echo_shard", 100)
-                .itemsIn(item("minecraft:echo_shard", 1))
-                .itemsOut(item("gtceu:echo_shard_dust", 1))
-                .eu(7)
-                .data("euTier", 0)
-                .save(sink);
         recipe(type, "echodustminecraft:sculk_catalyst", 100)
                 .itemsIn(item("minecraft:sculk_catalyst", 1))
                 .itemsOut(item("gtceu:echo_shard_dust", 1))

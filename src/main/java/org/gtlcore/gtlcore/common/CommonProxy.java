@@ -12,6 +12,7 @@ import org.gtlcore.gtlcore.integration.ae2.wireless.CuriosTerminalLocator;
 import org.gtlcore.gtlcore.integration.ae2.wireless.GTLWirelessAeContent;
 import org.gtlcore.gtlcore.integration.ae2.wireless.WirelessAeNetworkRuntime;
 import org.gtlcore.gtlcore.integration.ae2.wireless.WirelessAePackets;
+import org.gtlcore.gtlcore.integration.ftbquests.BundledQuests;
 import org.gtlcore.gtlcore.integration.ftbu.AreaShape;
 import org.gtlcore.gtlcore.network.GTLNetworkHandler;
 import org.gtlcore.gtlcore.network.InfiniteSprayCanPackets;
@@ -43,6 +44,7 @@ public class CommonProxy {
         CommonProxy.init();
         IEventBus eventBus = FMLJavaModLoadingContext.get().getModEventBus();
         eventBus.addListener((FMLLoadCompleteEvent event) -> {
+            BundledQuests.install();
             if (org.gtlcore.gtlcore.integration.kjs.C2Pack.ENABLED) {
                 event.enqueueWork(org.gtlcore.gtlcore.integration.kjs.recipes.C2Recipes::prepare);
             }

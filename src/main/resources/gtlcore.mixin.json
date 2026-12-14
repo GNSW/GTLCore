@@ -6,6 +6,8 @@
   "refmap": "gtlcore-refmap.json",
   "plugin": "org.gtlcore.gtlcore.client.bloom.BridgeMixinPlugin",
   "client": [
+    "kjs.GeneratedClientResourcePackMixin",
+    "kjs.ClientPropertiesMixin",
     "gtm.gui.PageSwitcherMixin",
     "mc.client.KeyMappingLookupMixin",
     "toolbelt.BeltScreenMixin",
@@ -164,6 +166,8 @@
     "skyblock.TeamProfileCacheAccessor",
     "skyblock.TeamProfileNetworkMixin",
     "kjs.ScriptManagerMixin",
+    "kjs.GeneratedResourcePackMixin",
+    "kjs.CommonPropertiesMixin",
     "gtm.ChemicalHelperMixin",
     "gtm.GTDynamicDataPackMixin",
     "mc.ClimateTreeMixin",

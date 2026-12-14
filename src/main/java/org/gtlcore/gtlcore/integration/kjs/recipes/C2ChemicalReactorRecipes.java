@@ -61,7 +61,7 @@ final class C2ChemicalReactorRecipes {
                 .save(sink);
         recipe(type, "gtceu:benzenediazonium_tetrafluoroborate", 130)
                 .itemsIn(item("gtceu:sodium_nitrite_dust", 4))
-                .fluidsIn(fluid("gtceu:hydrochloric_acid", 1000), fluid("gtceu:fluoroboric_acide", 2000))
+                .fluidsIn(fluid("gtceu:aniline", 1000), fluid("gtceu:hydrochloric_acid", 1000), fluid("gtceu:fluoroboric_acide", 2000))
                 .itemsOut(item("gtceu:salt_dust", 2))
                 .fluidsOut(fluid("gtceu:benzenediazonium_tetrafluoroborate", 1000), fluid("minecraft:water", 2000))
                 .eu(30720)
@@ -170,7 +170,7 @@ final class C2ChemicalReactorRecipes {
                 .save(sink);
         recipe(type, "gtceu:silver_tetrafluoroborate", 200)
                 .itemsIn(item("gtceu:silver_dust", 6))
-                .fluidsIn(fluid("gtceu:boron_fluoride", 2000), fluid("gtceu:oxygen", 3000))
+                .fluidsIn(fluid("gtceu:boron_fluoride", 8000), fluid("gtceu:oxygen", 3000))
                 .itemsOut(item("gtceu:boron_trioxide_dust", 5))
                 .fluidsOut(fluid("gtceu:silver_tetrafluoroborate", 6000))
                 .eu(122880)

@@ -189,6 +189,7 @@ final class C2LargeChemicalReactorRecipes {
                 .data("euTier", 4)
                 .save(sink);
         recipe(type, "gtceu:phenylpentanoic_acid", 200)
+                .itemsIn(item("gtceu:lithium_aluminium_hydride_dust", 6))
                 .fluidsIn(catalyst(fluid("gtceu:trimethyltin_chloride", 1000)),
                         fluid("minecraft:water", 2000),
                         fluid("gtceu:hydroiodic_acid", 1000),
@@ -629,9 +630,10 @@ final class C2LargeChemicalReactorRecipes {
                 .data("euTier", 7)
                 .save(sink);
         recipe(type, "gtceu:terephthaloyl_chloride_dust", 240)
-                .fluidsIn(fluid("gtceu:thionyl_chloride", 20000), fluid("gtceu:dimethylterephthalate", 5000), fluid("gtceu:carbon_dioxide", 6000))
-                .itemsOut(item("gtceu:terephthaloyl_chloride_dust", 64), item("gtceu:terephthaloyl_chloride_dust", 48))
-                .fluidsOut(fluid("gtceu:diluted_hydrochloric_acid", 20000), fluid("gtceu:sulfur_dioxide", 20000))
+                .fluidsIn(catalyst(fluid("gtceu:pyridine", 1000)),
+                        fluid("gtceu:terephthalicacid", 1000), fluid("gtceu:thionyl_chloride", 2000))
+                .itemsOut(item("gtceu:terephthaloyl_chloride_dust", 1))
+                .fluidsOut(fluid("gtceu:sulfur_dioxide", 2000), fluid("gtceu:hydrochloric_acid", 2000))
                 .eu(1920)
                 .data("euTier", 4)
                 .save(sink);

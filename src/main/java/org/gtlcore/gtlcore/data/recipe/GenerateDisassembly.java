@@ -15,13 +15,28 @@ import net.minecraft.data.recipes.FinishedRecipe;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.world.item.ItemStack;
 
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.function.Consumer;
 
 import static org.gtlcore.gtlcore.common.data.GTLRecipeTypes.DISASSEMBLY_RECIPES;
 import static org.gtlcore.gtlcore.common.data.GTLRecipes.DISASSEMBLY_RECORD;
 
 public class GenerateDisassembly {
+
+    // Keep the base catalog read-only when a new world's native recipes are published.
+    public static Consumer<FinishedRecipe> forWorld(Consumer<FinishedRecipe> sink) {
+        return new WorldSink(sink, new HashSet<>(DISASSEMBLY_RECORD));
+    }
+
+    private record WorldSink(Consumer<FinishedRecipe> sink, Set<String> seen) implements Consumer<FinishedRecipe> {
+
+        @Override
+        public void accept(FinishedRecipe recipe) {
+            sink.accept(recipe);
+        }
+    }
 
     private static final String[] inputItem = { "suprachronal_", "_circuit", "_processor", "_assembly",
             "_computer", "_mainframe", "circuit_resonatic_" };
@@ -57,10 +72,8 @@ public class GenerateDisassembly {
                 .inputItems(output)
                 .duration(1)
                 .EUt(1);
-        if (DISASSEMBLY_RECORD.remove(id) && !cal) {
-            DISASSEMBLY_RECORD.add(id);
-        } else {
-            DISASSEMBLY_RECORD.add(id);
+        var seen = p instanceof WorldSink world ? world.seen() : DISASSEMBLY_RECORD;
+        if (seen.add(id) || cal) {
             List<Content> itemList = r.input.getOrDefault(ItemRecipeCapability.CAP, null);
             List<Content> fluidList = r.input.getOrDefault(FluidRecipeCapability.CAP, null);
             if (itemList != null) {

@@ -29,6 +29,7 @@ import net.minecraftforge.common.MinecraftForge;
 import net.minecraftforge.eventbus.api.IEventBus;
 import net.minecraftforge.fml.event.lifecycle.FMLClientSetupEvent;
 import net.minecraftforge.fml.event.lifecycle.FMLCommonSetupEvent;
+import net.minecraftforge.fml.event.lifecycle.FMLLoadCompleteEvent;
 import net.minecraftforge.fml.javafmlmod.FMLJavaModLoadingContext;
 
 import appeng.api.storage.StorageCells;
@@ -41,6 +42,11 @@ public class CommonProxy {
     public CommonProxy() {
         CommonProxy.init();
         IEventBus eventBus = FMLJavaModLoadingContext.get().getModEventBus();
+        eventBus.addListener((FMLLoadCompleteEvent event) -> {
+            if (org.gtlcore.gtlcore.integration.kjs.C2Pack.ENABLED) {
+                event.enqueueWork(org.gtlcore.gtlcore.integration.kjs.recipes.C2Recipes::prepare);
+            }
+        });
         REGISTRATE.registerEventListeners(eventBus);
         GTLStats.register(eventBus);
         GTLRecipes.register(eventBus);

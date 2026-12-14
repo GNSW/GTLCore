@@ -37,6 +37,8 @@ import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.level.block.Block;
 
 import com.hepdd.gtmthings.common.block.machine.multiblock.part.appeng.MEOutputPartMachine;
+import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
+import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import it.unimi.dsi.fastutil.longs.LongSet;
 import it.unimi.dsi.fastutil.objects.*;
 import lombok.Getter;
@@ -81,8 +83,19 @@ public abstract class WorkableMultiblockMachineMixin extends MultiblockControlle
         gtlcore$distinctConfigurator = true;
     }
 
-    @Inject(method = "onStructureFormed", at = @At("TAIL"), remap = false)
-    public void onStructureFormed(CallbackInfo ci) {
+    @Unique
+    private boolean gtlcore$forming;
+
+    @WrapMethod(method = "onStructureFormed", remap = false)
+    private void gtlcore$finishFormation(Operation<Void> original) {
+        boolean nested = gtlcore$forming;
+        gtlcore$forming = true;
+        try {
+            original.call();
+        } finally {
+            gtlcore$forming = nested;
+        }
+        if (nested) return;
         // 预热一次配置器挂载：Jade 靠 attachConfigurators 里打上的标记判断机器有没有隔离/锁定按钮，
         // 不预热的话覆写了 attachConfigurators 的机器要等玩家开过一次 GUI 才认得出
         if (this instanceof IFancyUIMachine fancy) {
@@ -346,7 +359,10 @@ public abstract class WorkableMultiblockMachineMixin extends MultiblockControlle
 
     @Override
     public void upDate() {
-        if (!this.isFormed) return;
+        // A pattern buffer proxy can bind from self() while GT is still streaming the
+        // new parts into partPositions. getParts() would clear that same list using the
+        // previous positions. The refresh after successful formation includes this bind.
+        if (!this.isFormed || gtlcore$forming) return;
         rebuildRecipeHandleParts(traitSubscriptions, getParts(), recipeLogic, isDistinct);
     }
 

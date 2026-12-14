@@ -1,5 +1,6 @@
 package org.gtlcore.gtlcore.mixin.gtm;
 
+import org.gtlcore.gtlcore.api.gui.PatternPreviewWidget;
 import org.gtlcore.gtlcore.integration.jei.PreviewJeiTransfer;
 import org.gtlcore.gtlcore.integration.jei.SlotRecipeWidget;
 
@@ -23,6 +24,7 @@ import mezz.jei.api.recipe.IFocusGroup;
 import mezz.jei.api.recipe.RecipeIngredientRole;
 import mezz.jei.api.registration.IRecipeRegistration;
 import mezz.jei.api.runtime.IClickableIngredient;
+import mezz.jei.library.gui.recipes.supplier.builder.IngredientSupplierBuilder;
 import org.jetbrains.annotations.NotNull;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Unique;
@@ -58,6 +60,16 @@ public abstract class MultiblockInfoCategoryMixin extends ModularUIRecipeCategor
 
     @Override
     public void setRecipe(@NotNull IRecipeLayoutBuilder builder, MultiblockInfoWrapper wrapper, @NotNull IFocusGroup focuses) {
+        Widget root = wrapper.getWidget();
+        if (root instanceof PatternPreviewWidget preview) {
+            if (builder instanceof IngredientSupplierBuilder) {
+                for (var options : preview.indexMaterials()) {
+                    builder.addSlot(RecipeIngredientRole.INPUT).addItemStacks(options);
+                }
+                return;
+            }
+            preview.ensurePreview();
+        }
         wrapper.setRecipeWidget(0, 0);
         PreviewJeiTransfer.bind(wrapper);
         List<Widget> flatVisibleWidgetCollection = wrapper.modularUI.getFlatWidgetCollection();

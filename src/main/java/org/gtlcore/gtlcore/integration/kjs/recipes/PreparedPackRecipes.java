@@ -3,20 +3,23 @@ package org.gtlcore.gtlcore.integration.kjs.recipes;
 import org.gtlcore.gtlcore.GTLCore;
 import org.gtlcore.gtlcore.mixin.mc.RecipeGsonAccessor;
 
-import net.minecraft.Util;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.util.GsonHelper;
 
 import com.google.gson.Gson;
 import com.google.gson.JsonElement;
+import com.google.gson.JsonObject;
 
 import java.io.BufferedReader;
+import java.io.IOException;
+import java.io.Reader;
 import java.io.StringReader;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ForkJoinPool;
 import java.util.concurrent.atomic.AtomicReference;
 
 /** One hand-off from GT pack publication to vanilla's recipe scan. */
@@ -40,12 +43,45 @@ public final class PreparedPackRecipes {
         private final JsonElement json;
 
         private DecodedReader(Entry entry) {
-            super(new StringReader(entry.text), 64);
+            super(entry.text == null ? new SourceReader(entry.source) : new StringReader(entry.text), 1);
             json = entry.result;
         }
 
         public JsonElement json() {
             return json;
+        }
+    }
+
+    // Most consumers take the JSON tree directly. Allocate a String only if another
+    // resource hook actually reads characters from the original pack.
+    private static final class SourceReader extends Reader {
+
+        private byte[] source;
+        private StringReader decoded;
+
+        private SourceReader(byte[] source) {
+            this.source = source;
+        }
+
+        @Override
+        public int read(char[] buffer, int offset, int length) throws IOException {
+            if (decoded == null) {
+                if (source == null) throw new IOException("Stream closed");
+                decoded = new StringReader(new String(source, StandardCharsets.UTF_8));
+                source = null;
+            }
+            return decoded.read(buffer, offset, length);
+        }
+
+        @Override
+        public boolean ready() {
+            return source != null || decoded != null;
+        }
+
+        @Override
+        public void close() {
+            source = null;
+            decoded = null;
         }
     }
 
@@ -61,7 +97,8 @@ public final class PreparedPackRecipes {
     }
 
     /** Build GT's directory listing and start decoding complete batches in a single pass. */
-    public static Map<String, Map<String, List<ResourceLocation>>> indexAndPublish(Map<ResourceLocation, byte[]> files) {
+    public static Map<String, Map<String, List<ResourceLocation>>> indexAndPublish(Map<ResourceLocation, byte[]> files,
+                                                                                Map<byte[], JsonObject> generated) {
         var index = new HashMap<String, Map<String, List<ResourceLocation>>>();
         PreparedPackRecipes prepared = new PreparedPackRecipes(files);
         var batch = new ArrayList<Entry>(BATCH_SIZE);
@@ -79,6 +116,8 @@ public final class PreparedPackRecipes {
             if (!recipe || file.getValue() == null) continue;
             Entry entry = new Entry(file.getValue());
             prepared.entries.put(key, entry);
+            entry.result = generated.get(file.getValue());
+            if (entry.result != null) continue;
             batch.add(entry);
             if (batch.size() == BATCH_SIZE) {
                 submit(batch);
@@ -94,7 +133,7 @@ public final class PreparedPackRecipes {
 
     private static void submit(List<Entry> batch) {
         Gson gson = RecipeGsonAccessor.gtlcore$recipeGson();
-        Util.backgroundExecutor().execute(() -> decode(gson, batch));
+        ForkJoinPool.commonPool().execute(() -> decode(gson, batch));
     }
 
     private static void decode(Gson gson, Iterable<Entry> batch) {

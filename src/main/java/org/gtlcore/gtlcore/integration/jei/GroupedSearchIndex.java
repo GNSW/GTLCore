@@ -1,8 +1,7 @@
 package org.gtlcore.gtlcore.integration.jei;
 
-import net.minecraft.Util;
-
 import it.unimi.dsi.fastutil.ints.IntArrayList;
+import it.unimi.dsi.fastutil.objects.Object2IntLinkedOpenHashMap;
 import mezz.jei.api.search.ISearchStorage;
 import mezz.jei.api.search.ISearchStorageBuilder;
 import mezz.jei.api.search.ISearchStorageBuilderFactory;
@@ -11,11 +10,10 @@ import mezz.jei.common.search.SearchStorageBuilderAdapter;
 import java.util.ArrayList;
 import java.util.BitSet;
 import java.util.Collection;
-import java.util.LinkedHashMap;
 import java.util.List;
-import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.ForkJoinPool;
 import java.util.function.Consumer;
 
 /** Build independent PinIn suffix trees while JEI extracts names and tooltip strings. */
@@ -39,7 +37,7 @@ public final class GroupedSearchIndex<T> implements ISearchStorageBuilder<T>, IS
             // Single writer per tree. Workers never see a JEI element or the mutable postings.
             pending = pending.thenRunAsync(() -> {
                 for (Term term : batch) tree.put(term.text, term.first);
-            }, Util.backgroundExecutor());
+            }, ForkJoinPool.commonPool());
         }
     }
 
@@ -48,12 +46,13 @@ public final class GroupedSearchIndex<T> implements ISearchStorageBuilder<T>, IS
     private final IntArrayList next = new IntArrayList();
     private final String id;
     private ISearchStorageBuilderFactory factory;
-    private Map<String, Integer> groups = new LinkedHashMap<>();
+    private Object2IntLinkedOpenHashMap<String> groups = new Object2IntLinkedOpenHashMap<>();
     private List<Term> batch = new ArrayList<>(BATCH_SIZE);
     private int cursor;
-    private int parallelism = Math.max(1, Math.min(4, Runtime.getRuntime().availableProcessors() - 1));
+    private int parallelism = Math.max(1, Math.min(8, ForkJoinPool.getCommonPoolParallelism()));
 
     private GroupedSearchIndex(ISearchStorage<?> tree, ISearchStorageBuilderFactory factory, String id) {
+        groups.defaultReturnValue(-1);
         shards.add(new Shard(tree));
         this.factory = factory;
         this.id = id;
@@ -73,19 +72,18 @@ public final class GroupedSearchIndex<T> implements ISearchStorageBuilder<T>, IS
             shards.get(0).tree.put(key, index);
             return;
         }
-        Integer first = groups.get(key);
-        if (first != null) {
+        int first = groups.putIfAbsent(key, index);
+        if (first >= 0) {
             // Splice the duplicate immediately after its representative.
-            next.add(next.set(first.intValue(), index));
+            next.add(next.set(first, index));
             return;
         }
         next.add(-1);
-        groups.put(key, index);
         batch.add(new Term(key, index));
         if (batch.size() == BATCH_SIZE) flush();
     }
 
-    private void flush() {
+    public void flush() {
         if (batch.isEmpty()) return;
         if (cursor == shards.size()) {
             // Create the trees on the caller thread. JECharacters tracks their
@@ -125,7 +123,9 @@ public final class GroupedSearchIndex<T> implements ISearchStorageBuilder<T>, IS
             if (tree == null) throw failed;
             shards.clear();
             var replacement = new Shard(tree);
-            groups.forEach(replacement.tree::put);
+            for (var entry : groups.object2IntEntrySet()) {
+                replacement.tree.put(entry.getKey(), entry.getIntValue());
+            }
             shards.add(replacement);
         } finally {
             groups = null;

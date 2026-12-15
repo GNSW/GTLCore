@@ -1,0 +1,12 @@
+{
+  "parent": "minecraft:block/cube",
+  "textures": {
+    "particle": "kubejs:block/variation_wood_top",
+    "up": "kubejs:block/variation_wood_top",
+    "down": "kubejs:block/variation_wood_top",
+    "north": "kubejs:block/variation_wood",
+    "south": "kubejs:block/variation_wood",
+    "east": "kubejs:block/variation_wood",
+    "west": "kubejs:block/variation_wood"
+  }
+}

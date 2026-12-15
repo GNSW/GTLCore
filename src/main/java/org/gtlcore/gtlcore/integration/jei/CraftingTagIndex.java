@@ -1,12 +1,16 @@
 package org.gtlcore.gtlcore.integration.jei;
 
+import org.gtlcore.gtlcore.mixin.mc.client.IndexCompoundTagAccessor;
+
 import com.gregtechceu.gtceu.core.mixins.IngredientAccessor;
 import com.gregtechceu.gtceu.core.mixins.TagValueAccessor;
 
+import net.minecraft.nbt.CompoundTag;
 import net.minecraft.tags.TagKey;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.crafting.Ingredient;
 
+import it.unimi.dsi.fastutil.objects.Object2ObjectOpenHashMap;
 import mezz.jei.api.ingredients.ITypedIngredient;
 import mezz.jei.library.gui.recipes.supplier.builder.IngredientSlotBuilder;
 
@@ -21,6 +25,12 @@ public final class CraftingTagIndex implements AutoCloseable {
 
     private final Map<TagKey<Item>, List<ITypedIngredient<?>>> expanded = new HashMap<>();
     private final CraftingTagIndex previous = ACTIVE.get();
+    private final boolean compactTags = ((IndexCompoundTagAccessor) (Object) new CompoundTag())
+            .gtlcore$entries().getClass() == Object2ObjectOpenHashMap.class;
+
+    public boolean compactTags() {
+        return compactTags;
+    }
 
     public CraftingTagIndex() {
         ACTIVE.set(this);

@@ -7,18 +7,37 @@ import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.world.level.levelgen.structure.BoundingBox;
 
-import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
-import it.unimi.dsi.fastutil.longs.LongSet;
 import org.jetbrains.annotations.Nullable;
+
+import java.util.ArrayList;
+import java.util.function.Predicate;
 
 /** Conservative bounds of every candidate layout, including cells not reached by a failed match. */
 final class PatternRetryBounds {
 
     private PatternRetryBounds() {}
 
-    /** Union of all fixed-layout candidates, not just the prefix visited by the last failed check. */
+    // GT transforms offsets by a signed permutation. Its inverse is its transpose.
+    // Project one changed block into pattern space instead of materializing every
+    // possible world position for each controller as its chunk loads.
+    private record Axes(BlockPos x, BlockPos y, BlockPos z) {
+
+        private static int dot(BlockPos axis, int x, int y, int z) {
+            return axis.getX() * x + axis.getY() * y + axis.getZ() * z;
+        }
+
+        private static int dot(BlockPos a, BlockPos b) {
+            return dot(a, b.getX(), b.getY(), b.getZ());
+        }
+
+        boolean orthonormal() {
+            return dot(x, x) == 1 && dot(y, y) == 1 && dot(z, z) == 1 &&
+                    dot(x, y) == 0 && dot(x, z) == 0 && dot(y, z) == 0;
+        }
+    }
+
     @Nullable
-    static LongSet fixedPositions(IMultiController controller, BlockPattern pattern) {
+    static Predicate<BlockPos> fixedPositions(IMultiController controller, BlockPattern pattern) {
         if (pattern == null) return null;
         int[] repetitions = FixedPatternLayout.repetitions(pattern.aisleRepetitions);
         if (repetitions == null) return null;
@@ -26,31 +45,51 @@ final class PatternRetryBounds {
         var cells = accessor.gtlcore$blockMatches();
         int[] offset = accessor.gtlcore$centerOffset();
         if (repetitions.length != cells.length) return null;
-        BlockPos origin = controller.self().getPos();
-        LongSet positions = new LongOpenHashSet();
-        positions.add(origin.asLong());
+        var groups = accessor.gtlcore$groups();
+        if (groups == null || groups.aisleCount() != cells.length) groups = PatternGroups.identity(pattern.aisleRepetitions);
+        int[] counts = groups.fixedFromAisles(repetitions);
+        if (counts == null) return null;
+        int depth = 0;
+        for (int n : repetitions) depth += n;
+        int[] layers = new int[depth];
+        FixedPatternLayout.match(groups, counts, 0, (aisle, z) -> {
+            layers[z] = aisle;
+            return true;
+        });
+
+        BlockPos origin = controller.self().getPos().immutable();
+        var up = controller.self().getUpwardsFacing();
+        var axes = new ArrayList<Axes>();
         Iterable<Direction> facings = controller.hasFrontFacing() ?
                 java.util.List.of(controller.self().getFrontFacing()) : Direction.Plane.HORIZONTAL;
         for (Direction facing : facings) {
             for (int mirror = 0; mirror <= (controller.self().allowFlip() ? 1 : 0); mirror++) {
-                for (int startZ = -offset[4]; startZ <= -offset[3]; startZ++) {
-                    int z = startZ;
-                    for (int aisle = 0; aisle < cells.length; aisle++) {
-                        for (int repeat = 0; repeat < repetitions[aisle]; repeat++, z++) {
-                            for (int y = 0; y < cells[aisle].length; y++) {
-                                for (int x = 0; x < cells[aisle][y].length; x++) {
-                                    if (cells[aisle][y][x].isAny()) continue;
-                                    positions.add(origin.offset(accessor.gtlcore$setActualRelativeOffset(
-                                            x - offset[0], y - offset[1], z, facing,
-                                            controller.self().getUpwardsFacing(), mirror != 0)).asLong());
-                                }
-                            }
-                        }
-                    }
-                }
+                var basis = new Axes(accessor.gtlcore$setActualRelativeOffset(1, 0, 0, facing, up, mirror != 0),
+                        accessor.gtlcore$setActualRelativeOffset(0, 1, 0, facing, up, mirror != 0),
+                        accessor.gtlcore$setActualRelativeOffset(0, 0, 1, facing, up, mirror != 0));
+                if (!basis.orthonormal()) return null;
+                axes.add(basis);
             }
         }
-        return positions;
+        return pos -> {
+            int dx = pos.getX() - origin.getX();
+            int dy = pos.getY() - origin.getY();
+            int dz = pos.getZ() - origin.getZ();
+            if ((dx | dy | dz) == 0) return true;
+            for (int i = 0; i < axes.size(); i++) {
+                var basis = axes.get(i);
+                int x = Axes.dot(basis.x, dx, dy, dz) + offset[0];
+                int y = Axes.dot(basis.y, dx, dy, dz) + offset[1];
+                int z = Axes.dot(basis.z, dx, dy, dz);
+                if (x < 0 || y < 0) continue;
+                int last = Math.min(layers.length - 1, z + offset[4]);
+                for (int layer = Math.max(0, z + offset[3]); layer <= last; layer++) {
+                    var slice = cells[layers[layer]];
+                    if (y < slice.length && x < slice[y].length && !slice[y][x].isAny()) return true;
+                }
+            }
+            return false;
+        };
     }
 
     static BoundingBox create(IMultiController controller, BlockPattern pattern) {

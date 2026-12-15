@@ -1,0 +1,7 @@
+{
+  "parent": "minecraft:block/cube_all",
+  "textures": {
+    "all": "kubejs:block/force_field_glass"
+  },
+  "render_type": "minecraft:translucent"
+}

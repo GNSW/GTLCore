@@ -29,7 +29,6 @@ public final class CoverRateTooltipHandler {
     private static final String ITEM_RATE_KEY = "gtceu.universal.tooltip.item_transfer_rate_stacks";
     private static final String ITEM_KEY = "gtceu.universal.tooltip.item_transfer_rate";
     private static final String FLUID_RATE_KEY = "gtceu.universal.tooltip.fluid_transfer_rate";
-    private static final Pattern RATE_LABEL = Pattern.compile("传输速率|Transfer Rate|传输速度");
     private static final Pattern BIG_NUMBER = Pattern.compile("\\d{4,}");
 
     private CoverRateTooltipHandler() {}
@@ -37,9 +36,11 @@ public final class CoverRateTooltipHandler {
     @SubscribeEvent(priority = EventPriority.LOWEST)
     public static void onItemTooltip(ItemTooltipEvent event) {
         List<Component> lines = event.getToolTip();
+        var line = new TooltipLine();
         for (int i = 0; i < lines.size(); i++) {
-            String text = lines.get(i).getString();
-            if (!RATE_LABEL.matcher(text).find()) continue;
+            line.read(lines.get(i));
+            if (!line.contains("传输速率") && !line.contains("Transfer Rate") && !line.contains("传输速度")) continue;
+            String text = line.text();
             if (lines.get(i).getContents() instanceof TranslatableContents contents) {
                 String key = contents.getKey();
                 if (FLUID_RATE_KEY.equals(key)) {

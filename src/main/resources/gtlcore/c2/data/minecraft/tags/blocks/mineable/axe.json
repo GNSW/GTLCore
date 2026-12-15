@@ -1,0 +1,13 @@
+{
+  "values": [
+    "kubejs:barnarda_button",
+    "kubejs:barnarda_fence",
+    "kubejs:barnarda_fence_gate",
+    "kubejs:barnarda_log",
+    "kubejs:barnarda_planks",
+    "kubejs:barnarda_pressure_plate",
+    "kubejs:barnarda_slab",
+    "kubejs:barnarda_stairs",
+    "kubejs:barnarda_wood"
+  ]
+}

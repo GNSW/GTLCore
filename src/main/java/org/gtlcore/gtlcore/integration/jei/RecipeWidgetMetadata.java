@@ -1,5 +1,7 @@
 package org.gtlcore.gtlcore.integration.jei;
 
+import org.gtlcore.gtlcore.common.data.GTLRecipeTypes;
+import org.gtlcore.gtlcore.mixin.gtm.gui.RecipeItemMapper;
 import org.gtlcore.gtlcore.mixin.gtm.gui.RecipeUIAccessor;
 
 import com.gregtechceu.gtceu.api.capability.recipe.*;
@@ -7,7 +9,8 @@ import com.gregtechceu.gtceu.api.recipe.GTRecipe;
 import com.gregtechceu.gtceu.api.recipe.GTRecipeType;
 import com.gregtechceu.gtceu.api.recipe.content.Content;
 import com.gregtechceu.gtceu.api.recipe.ui.GTRecipeTypeUI;
-import com.gregtechceu.gtceu.common.recipe.condition.ResearchCondition;
+import com.gregtechceu.gtceu.common.data.GTRecipeTypes;
+import com.gregtechceu.gtceu.common.recipe.condition.DimensionCondition;
 import com.gregtechceu.gtceu.config.ConfigHolder;
 import com.gregtechceu.gtceu.integration.GTRecipeWidget;
 
@@ -15,13 +18,23 @@ import com.lowdragmc.lowdraglib.gui.editor.annotation.ConfigSetter;
 import com.lowdragmc.lowdraglib.gui.ingredient.IRecipeIngredientSlot;
 import com.lowdragmc.lowdraglib.gui.widget.SlotWidget;
 import com.lowdragmc.lowdraglib.gui.widget.TankWidget;
+import com.lowdragmc.lowdraglib.gui.widget.WidgetGroup;
+import com.lowdragmc.lowdraglib.jei.IngredientIO;
+import com.lowdragmc.lowdraglib.side.fluid.FluidStack;
 import com.lowdragmc.lowdraglib.side.fluid.IFluidTransfer;
 import com.lowdragmc.lowdraglib.side.item.IItemTransfer;
 import com.lowdragmc.lowdraglib.utils.TagOrCycleFluidTransfer;
 import com.lowdragmc.lowdraglib.utils.TagOrCycleItemStackTransfer;
 
+import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.tags.TagKey;
+import net.minecraft.world.item.Item;
+import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.level.material.Fluid;
+
 import com.google.common.collect.HashBasedTable;
 import com.google.common.collect.Table;
+import com.mojang.datafixers.util.Pair;
 import mezz.jei.api.gui.builder.IRecipeLayoutBuilder;
 import mezz.jei.api.gui.builder.IRecipeSlotBuilder;
 import mezz.jei.api.recipe.RecipeIngredientRole;
@@ -29,6 +42,7 @@ import mezz.jei.api.runtime.IClickableIngredient;
 
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
@@ -58,25 +72,50 @@ public final class RecipeWidgetMetadata implements AutoCloseable {
 
     public static boolean canIndex(GTRecipe recipe) {
         if (CURRENT.get() == null) return false;
+        // GTRecipeWidget renders ordinary conditions as text. Dimension markers are
+        // searchable ingredient slots, so those still need the full layout.
         for (var condition : recipe.conditions) {
-            if (!(condition instanceof ResearchCondition)) return false;
+            if (condition instanceof DimensionCondition) return false;
         }
-        // Custom layouts can add searchable slots such as coils and dimension markers.
         var ui = recipe.recipeType.getRecipeUI();
-        return ((RecipeUIAccessor) ui).gtlcore$getUiBuilder() == null;
+        var extra = ((RecipeUIAccessor) ui).gtlcore$getUiBuilder();
+        if (extra == null) return true;
+        // Only these builders append a coil slot independently of the existing controls.
+        // Leave third-party replacements and layouts that edit other slots untouched.
+        var owner = extra.getClass().getNestHost();
+        return owner == GTLRecipeTypes.class || (owner == GTRecipeTypes.class && recipe.recipeType == GTRecipeTypes.BLAST_RECIPES);
     }
 
     public static boolean index(GTRecipeWidget widget, GTRecipe recipe, IRecipeLayoutBuilder builder) {
         var cache = CURRENT.get();
         if (cache == null) return false;
-        // Once a type's slot bindings are known, ordinary recipes only need four
-        // transfers. Avoid building two Guava tables and two linked maps per recipe.
-        if (!recipe.recipeType.isHasResearchSlot() && Boolean.TRUE.equals(cache.standardSlots.get(recipe.recipeType)) &&
+        var ui = recipe.recipeType.getRecipeUI();
+        SlotWidget coil = null;
+        if (((RecipeUIAccessor) ui).gtlcore$getUiBuilder() != null) {
+            var size = ui.getJEISize();
+            var extras = new WidgetGroup(0, 0, size.width, size.height);
+            ui.appendJEIUI(recipe, extras);
+            var slots = extras.getContainedWidgets(false);
+            if (slots.size() != 1 || !(slots.get(0) instanceof SlotWidget slot) ||
+                    slot.getIngredientIO() != IngredientIO.RENDER_ONLY) return false;
+            coil = slot;
+        }
+        if (!indexTransfers(widget, recipe, builder, cache)) return false;
+        if (coil != null) addSlot(builder, RecipeIngredientRole.RENDER_ONLY, coil.getXEIIngredients());
+        return true;
+    }
+
+    private static boolean indexTransfers(GTRecipeWidget widget, GTRecipe recipe, IRecipeLayoutBuilder builder,
+                                          RecipeWidgetMetadata cache) {
+        // Only the ingredient index needs this shortcut. Scanner outputs and research
+        // slots depend on the whole recipe and must still use GT's storage builder.
+        if (!recipe.recipeType.isHasResearchSlot() && !recipe.recipeType.isScanner() &&
+                Boolean.TRUE.equals(cache.standardSlots.get(recipe.recipeType)) &&
                 widget.getClass() == GTRecipeWidget.class &&
                 energyOnly(recipe.tickInputs) && energyOnly(recipe.tickOutputs) &&
                 standardContents(recipe.inputs) && standardContents(recipe.outputs)) {
-            addTransfers(builder, recipe, recipe.inputs, IO.IN, RecipeIngredientRole.INPUT);
-            addTransfers(builder, recipe, recipe.outputs, IO.OUT, RecipeIngredientRole.OUTPUT);
+            indexContents(builder, recipe, recipe.inputs, IO.IN, RecipeIngredientRole.INPUT);
+            indexContents(builder, recipe, recipe.outputs, IO.OUT, RecipeIngredientRole.OUTPUT);
             return true;
         }
         // Reuse GT's ingredient expansion and LDLib's exact tag, NBT and fluid conversions.
@@ -119,7 +158,7 @@ public final class RecipeWidgetMetadata implements AutoCloseable {
         return true;
     }
 
-    private static void addTransfers(IRecipeLayoutBuilder builder, GTRecipe recipe, Map<RecipeCapability<?>, List<Content>> contents,
+    private static void indexContents(IRecipeLayoutBuilder builder, GTRecipe recipe, Map<RecipeCapability<?>, List<Content>> contents,
                                      IO io, RecipeIngredientRole role) {
         if (contents.isEmpty()) return;
         var type = recipe.recipeType;
@@ -127,16 +166,74 @@ public final class RecipeWidgetMetadata implements AutoCloseable {
         var fluid = FluidRecipeCapability.CAP;
         int items = io == IO.IN ? type.getMaxInputs(item) : type.getMaxOutputs(item);
         int fluids = io == IO.IN ? type.getMaxInputs(fluid) : type.getMaxOutputs(fluid);
-        add(builder, transfer(recipe, contents.get(item), item, io, items),
-                transfer(recipe, contents.get(fluid), fluid, io, fluids), role, items, fluids);
+        // Map each occupied slot through GT once. An IngredientSupplierBuilder discards
+        // slot coordinates, so no transfer, null padding or widget tree is needed.
+        IRecipeSlotBuilder index = null;
+        var itemContents = contents.get(item);
+        if (itemContents != null) {
+            for (int i = 0, n = Math.min(items, itemContents.size()); i < n; i++) {
+                var mapped = RecipeItemMapper.gtlcore$mapItem(item.of(itemContents.get(i).getContent()));
+                var stacks = mapped.map(RecipeWidgetMetadata::expandItems, Function.identity());
+                index = addItems(builder, role, index, stacks);
+            }
+        }
+        var fluidContents = contents.get(fluid);
+        if (fluidContents != null) {
+            for (int i = 0, n = Math.min(fluids, fluidContents.size()); i < n; i++) {
+                var mapped = FluidRecipeCapability.mapFluid(fluid.of(fluidContents.get(i).getContent()));
+                var stacks = mapped.map(RecipeWidgetMetadata::expandFluids, Function.identity());
+                index = addFluids(builder, role, index, stacks);
+            }
+        }
     }
 
-    private static Object transfer(GTRecipe recipe, List<Content> contents, RecipeCapability<?> capability, IO io, int slots) {
-        if (contents == null || slots == 0) return null;
-        // Match GTRecipeWidget.collectStorage, including its null placeholders.
-        var expanded = capability.createXEIContainerContents(contents, recipe, io);
-        while (expanded.size() < slots) expanded.add(null);
-        return capability.createXEIContainer(expanded);
+    private static IRecipeSlotBuilder addItems(IRecipeLayoutBuilder builder, RecipeIngredientRole role,
+                                               IRecipeSlotBuilder index, List<ItemStack> stacks) {
+        if (stacks == null || stacks.isEmpty() || stacks.get(displayed(stacks.size())).isEmpty()) return index;
+        for (var stack : stacks) {
+            if (stack.isEmpty()) continue;
+            if (index == null) index = builder.addSlot(role);
+            index.addItemStack(stack);
+        }
+        return index;
+    }
+
+    private static IRecipeSlotBuilder addFluids(IRecipeLayoutBuilder builder, RecipeIngredientRole role,
+                                               IRecipeSlotBuilder index, List<FluidStack> stacks) {
+        if (stacks == null || stacks.isEmpty() || stacks.get(displayed(stacks.size())).isEmpty()) return index;
+        for (var stack : stacks) {
+            if (stack.isEmpty()) continue;
+            if (index == null) index = builder.addSlot(role);
+            index.addFluidStack(stack.getFluid(), stack.getAmount(), stack.getTag());
+        }
+        return index;
+    }
+
+    // LDLib tests the visible stack before exposing the full cycle to JEI.
+    private static int displayed(int count) {
+        return count == 1 ? 0 : Math.abs((int) (System.currentTimeMillis() / 1000) % count);
+    }
+
+    private static List<ItemStack> expandItems(List<Pair<TagKey<Item>, Integer>> tags) {
+        var stacks = new ArrayList<ItemStack>();
+        for (var entry : tags) {
+            var members = BuiltInRegistries.ITEM.getTag(entry.getFirst()).orElse(null);
+            if (members != null) {
+                for (var holder : members) stacks.add(new ItemStack(holder.value(), entry.getSecond()));
+            }
+        }
+        return stacks;
+    }
+
+    private static List<FluidStack> expandFluids(List<Pair<TagKey<Fluid>, Long>> tags) {
+        var stacks = new ArrayList<FluidStack>();
+        for (var entry : tags) {
+            var members = BuiltInRegistries.FLUID.getTag(entry.getFirst()).orElse(null);
+            if (members != null) {
+                for (var holder : members) stacks.add(FluidStack.create(holder.value(), entry.getSecond()));
+            }
+        }
+        return stacks;
     }
 
     // An NBT template can move or omit slots. Check the static slot bindings once per type and
@@ -172,12 +269,7 @@ public final class RecipeWidgetMetadata implements AutoCloseable {
             var items = (TagOrCycleItemStackTransfer) item;
             var slots = items.getUnwrapped();
             for (int i = 0, n = Math.min(slots.size(), maxItems); i < n; i++) {
-                if (items.getStackInSlot(i).isEmpty()) continue;
-                for (var stack : slots.get(i)) {
-                    if (stack.isEmpty()) continue;
-                    if (index == null) index = builder.addSlot(role);
-                    index.addItemStack(stack);
-                }
+                index = addItems(builder, role, index, slots.get(i));
             }
         } else if (item instanceof IItemTransfer items) {
             var slot = new SlotWidget();
@@ -190,12 +282,7 @@ public final class RecipeWidgetMetadata implements AutoCloseable {
             var fluids = (TagOrCycleFluidTransfer) fluid;
             var tanks = fluids.getUnwrapped();
             for (int i = 0, n = Math.min(tanks.size(), maxFluids); i < n; i++) {
-                if (fluids.getFluidInTank(i).isEmpty()) continue;
-                for (var stack : tanks.get(i)) {
-                    if (stack.isEmpty()) continue;
-                    if (index == null) index = builder.addSlot(role);
-                    index.addFluidStack(stack.getFluid(), stack.getAmount(), stack.getTag());
-                }
+                index = addFluids(builder, role, index, tanks.get(i));
             }
         } else if (fluid instanceof IFluidTransfer fluids) {
             var slot = new TankWidget().setClientSideWidget();

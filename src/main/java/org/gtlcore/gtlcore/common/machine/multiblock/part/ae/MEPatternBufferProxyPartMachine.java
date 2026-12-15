@@ -83,8 +83,11 @@ public class MEPatternBufferProxyPartMachine extends MultiblockPartMachine imple
     }
 
     public void setBuffer(@Nullable BlockPos pos) {
-        bufferResolved = true;
         var level = getLevel();
+        // The server drains pending load tasks after chunk processing stops. Preserve
+        // the saved link instead of requesting another chunk or clearing its position.
+        if (pos != null && level instanceof ServerLevel serverLevel && serverLevel.getServer().isStopped()) return;
+        bufferResolved = true;
         releaseBuffer();
         if (level != null && pos != null) {
             if (MetaMachine.getMachine(level, pos) instanceof MEPatternBufferPartMachineBase machine) {
@@ -193,7 +196,10 @@ public class MEPatternBufferProxyPartMachine extends MultiblockPartMachine imple
     public void onLoad() {
         super.onLoad();
         if (getLevel() instanceof ServerLevel level) {
-            level.getServer().tell(new TickTask(0, () -> this.setBuffer(bufferPos)));
+            level.getServer().tell(new TickTask(0, () -> {
+                if (level.getServer().isStopped() || isInValid() || getLevel() != level) return;
+                if (buffer == null || buffer.isInValid() || !buffer.getPos().equals(bufferPos)) setBuffer(bufferPos);
+            }));
         }
     }
 

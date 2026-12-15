@@ -7,6 +7,8 @@ import org.gtlcore.gtlcore.api.pattern.PatternCapacityState;
 import org.gtlcore.gtlcore.api.pattern.PatternGroups;
 import org.gtlcore.gtlcore.api.pattern.PatternLayoutSearch;
 import org.gtlcore.gtlcore.api.pattern.PatternMatchLayout;
+import org.gtlcore.gtlcore.api.pattern.PreviewBlockCandidates;
+import org.gtlcore.gtlcore.api.pattern.PreviewMachineIndex;
 import org.gtlcore.gtlcore.api.pattern.PreviewMatcherTiming;
 import org.gtlcore.gtlcore.api.pattern.StructureDetectionScope;
 import org.gtlcore.gtlcore.api.pattern.WorldPatternMatcher;
@@ -17,7 +19,6 @@ import com.gregtechceu.gtceu.api.block.ActiveBlock;
 import com.gregtechceu.gtceu.api.block.MetaMachineBlock;
 import com.gregtechceu.gtceu.api.capability.recipe.IO;
 import com.gregtechceu.gtceu.api.machine.IMachineBlockEntity;
-import com.gregtechceu.gtceu.api.machine.feature.multiblock.IMultiController;
 import com.gregtechceu.gtceu.api.machine.feature.multiblock.IMultiPart;
 import com.gregtechceu.gtceu.api.pattern.*;
 import com.gregtechceu.gtceu.api.pattern.error.*;
@@ -30,6 +31,7 @@ import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.block.state.properties.BlockStateProperties;
 
 import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
@@ -37,7 +39,6 @@ import it.unimi.dsi.fastutil.longs.*;
 import it.unimi.dsi.fastutil.objects.*;
 import org.spongepowered.asm.mixin.*;
 
-import java.lang.reflect.Array;
 import java.util.Arrays;
 import java.util.Map;
 import java.util.Set;
@@ -362,121 +363,100 @@ public abstract class BlockPatternMixin implements BlockPatternAccessor {
     public BlockInfo[][][] getPreview(int[] repetition) {
         Object2IntOpenHashMap<SimplePredicate> cacheGlobal = new Object2IntOpenHashMap<>();
         Long2ObjectOpenHashMap<BlockInfo> blocks = new Long2ObjectOpenHashMap<>();
+        // GT's relative transform is a signed axis permutation. Compute its basis once
+        // for this preview, including custom aisle directions, and keep positions packed.
+        var column = setActualRelativeOffset(1, 0, 0, Direction.NORTH, Direction.UP, false);
+        var row = setActualRelativeOffset(0, 1, 0, Direction.NORTH, Direction.UP, false);
+        var layer = setActualRelativeOffset(0, 0, 1, Direction.NORTH, Direction.UP, false);
+        Object2IntOpenHashMap<SimplePredicate> cacheLayer = new Object2IntOpenHashMap<>();
         int minX = Integer.MAX_VALUE, minY = Integer.MAX_VALUE, minZ = Integer.MAX_VALUE;
         int maxX = Integer.MIN_VALUE, maxY = Integer.MIN_VALUE, maxZ = Integer.MIN_VALUE;
         for (int l = 0, x = 0; l < this.fingerLength; l++) {
             for (int r = 0; r < repetition[l]; r++) {
-                Object2IntOpenHashMap<SimplePredicate> cacheLayer = new Object2IntOpenHashMap<>();
+                cacheLayer.clear();
                 for (int y = 0; y < this.thumbLength; y++) {
+                    int baseX = x * layer.getX() + y * row.getX();
+                    int baseY = x * layer.getY() + y * row.getY();
+                    int baseZ = x * layer.getZ() + y * row.getZ();
                     for (int z = 0; z < this.palmLength; z++) {
                         TraceabilityPredicate predicate = this.blockMatches[l][y][z];
                         if (predicate.isAny()) continue;
-                        boolean find = false;
-                        BlockInfo[] infos = null;
-                        for (SimplePredicate limit : predicate.limited) {
-                            if (limit.minLayerCount > 0) {
-                                if (cacheLayer.getInt(limit) < limit.minLayerCount) {
-                                    cacheLayer.addTo(limit, 1);
-                                } else continue;
-                                if (cacheGlobal.getInt(limit) < limit.previewCount) {
-                                    cacheGlobal.addTo(limit, 1);
-                                } else continue;
-                            } else continue;
-                            infos = limit.candidates == null ? null : limit.candidates.get();
-                            find = true;
-                            break;
+                        int px = baseX + z * column.getX();
+                        int py = baseY + z * column.getY();
+                        int pz = baseZ + z * column.getZ();
+                        BlockInfo info;
+                        if (predicate.limited.isEmpty() && predicate.common.size() == 1 &&
+                                predicate.common.get(0).previewCount == -1) {
+                            info = PreviewBlockCandidates.first(predicate.common.get(0));
+                        } else {
+                            info = gtlcore$selectPreview(predicate, cacheGlobal, cacheLayer);
                         }
-                        if (!find) {
-                            for (SimplePredicate limit : predicate.limited) {
-                                if (limit.minCount == -1 && limit.previewCount == -1) continue;
-                                if (cacheGlobal.getInt(limit) < limit.previewCount) {
-                                    cacheGlobal.addTo(limit, 1);
-                                } else if (limit.minCount > 0) {
-                                    if (cacheGlobal.getInt(limit) < limit.minCount) {
-                                        cacheGlobal.addTo(limit, 1);
-                                    } else continue;
-                                } else continue;
-                                infos = limit.candidates == null ? null : limit.candidates.get();
-                                find = true;
-                                break;
-                            }
-                        }
-                        if (!find) {
-                            for (SimplePredicate common : predicate.common) {
-                                if (common.previewCount > 0) {
-                                    if (cacheGlobal.getInt(common) < common.previewCount) {
-                                        cacheGlobal.addTo(common, 1);
-                                    } else continue;
-                                } else continue;
-                                infos = common.candidates == null ? null : common.candidates.get();
-                                find = true;
-                                break;
-                            }
-                        }
-                        if (!find) {
-                            for (SimplePredicate common : predicate.common) {
-                                if (common.previewCount == -1) {
-                                    infos = common.candidates == null ? null : common.candidates.get();
-                                    find = true;
-                                    break;
-                                }
-                            }
-                        }
-                        if (!find) {
-                            for (SimplePredicate limit : predicate.limited) {
-                                if (limit.previewCount != -1) continue;
-                                if (limit.maxCount != -1 || limit.maxLayerCount != -1) {
-                                    if (cacheGlobal.getOrDefault(limit, 0) < limit.maxCount) {
-                                        cacheGlobal.addTo(limit, 1);
-                                    } else if (cacheLayer.getOrDefault(limit, 0) < limit.maxLayerCount) {
-                                        cacheLayer.addTo(limit, 1);
-                                    } else continue;
-                                }
-                                infos = limit.candidates == null ? null : limit.candidates.get();
-                                break;
-                            }
-                        }
-                        BlockInfo info = infos == null || infos.length == 0 ? BlockInfo.EMPTY : infos[0];
-                        BlockPos pos = setActualRelativeOffset(z, y, x, Direction.NORTH, Direction.UP, false);
-
-                        blocks.put(pos.asLong(), info);
-                        minX = Math.min(pos.getX(), minX);
-                        minY = Math.min(pos.getY(), minY);
-                        minZ = Math.min(pos.getZ(), minZ);
-                        maxX = Math.max(pos.getX(), maxX);
-                        maxY = Math.max(pos.getY(), maxY);
-                        maxZ = Math.max(pos.getZ(), maxZ);
+                        blocks.put(BlockPos.asLong(px, py, pz), info);
+                        minX = Math.min(px, minX);
+                        minY = Math.min(py, minY);
+                        minZ = Math.min(pz, minZ);
+                        maxX = Math.max(px, maxX);
+                        maxY = Math.max(py, maxY);
+                        maxZ = Math.max(pz, maxZ);
                     }
                 }
                 x++;
             }
         }
-
-        BlockInfo[][][] result = (BlockInfo[][][]) Array.newInstance(BlockInfo.class, new int[] { maxX - minX + 1, maxY - minY + 1, maxZ - minZ + 1 });
-        int finalMinX = minX;
-        int finalMinY = minY;
-        int finalMinZ = minZ;
+        var result = new BlockInfo[maxX - minX + 1][maxY - minY + 1][maxZ - minZ + 1];
+        final int x0 = minX, y0 = minY, z0 = minZ;
         blocks.long2ObjectEntrySet().fastForEach(entry -> {
-            var blockPos = entry.getLongKey();
-            var pos = BlockPos.of(blockPos);
+            long packed = entry.getLongKey();
             var info = entry.getValue();
-            resetFacing(pos, info.getBlockState(), null, (p, f) -> {
-                BlockInfo blockInfo = blocks.get(p.relative(f).asLong());
-                if (blockInfo == null || blockInfo.getBlockState().getBlock() == Blocks.AIR) {
-                    if (blocks.get(blockPos).getBlockState().getBlock() instanceof MetaMachineBlock machineBlock) {
-                        if (machineBlock.newBlockEntity(BlockPos.ZERO,
-                                machineBlock.defaultBlockState()) instanceof IMachineBlockEntity machineBlockEntity) {
-                            var machine = machineBlockEntity.getMetaMachine();
-                            if (machine instanceof IMultiController) return false;
-                            else return machine.isFacingValid(f);
-                        }
-                    }
-                    return true;
-                }
-                return false;
-            }, info::setBlockState);
-            result[pos.getX() - finalMinX][pos.getY() - finalMinY][pos.getZ() - finalMinZ] = info;
+            var state = info.getBlockState();
+            if (state.hasProperty(BlockStateProperties.FACING) || state.hasProperty(BlockStateProperties.HORIZONTAL_FACING)) {
+                resetFacing(BlockPos.of(packed), state, null, (p, f) -> {
+                    BlockInfo adjacent = blocks.get(p.relative(f).asLong());
+                    if (adjacent != null && adjacent.getBlockState().getBlock() != Blocks.AIR) return false;
+                    return !(info.getBlockState().getBlock() instanceof MetaMachineBlock machineBlock) ||
+                            PreviewMachineIndex.allows(machineBlock, f);
+                }, info::setBlockState);
+            }
+            result[BlockPos.getX(packed) - x0][BlockPos.getY(packed) - y0][BlockPos.getZ(packed) - z0] = info;
         });
         return result;
+    }
+
+    @Unique
+    private static BlockInfo gtlcore$selectPreview(TraceabilityPredicate predicate,
+                                                     Object2IntOpenHashMap<SimplePredicate> cacheGlobal,
+                                                     Object2IntOpenHashMap<SimplePredicate> cacheLayer) {
+        // A selected predicate with no candidates still consumes its quota.
+        for (var limit : predicate.limited) {
+            if (limit.minLayerCount <= 0 || cacheLayer.getInt(limit) >= limit.minLayerCount) continue;
+            cacheLayer.addTo(limit, 1);
+            if (cacheGlobal.getInt(limit) >= limit.previewCount) continue;
+            cacheGlobal.addTo(limit, 1);
+            return PreviewBlockCandidates.first(limit);
+        }
+        for (var limit : predicate.limited) {
+            int count = cacheGlobal.getInt(limit);
+            if (count >= limit.previewCount && count >= limit.minCount) continue;
+            cacheGlobal.addTo(limit, 1);
+            return PreviewBlockCandidates.first(limit);
+        }
+        for (var common : predicate.common) {
+            if (cacheGlobal.getInt(common) >= common.previewCount) continue;
+            cacheGlobal.addTo(common, 1);
+            return PreviewBlockCandidates.first(common);
+        }
+        for (var common : predicate.common) {
+            if (common.previewCount == -1) return PreviewBlockCandidates.first(common);
+        }
+        for (var limit : predicate.limited) {
+            if (limit.previewCount != -1) continue;
+            if (limit.maxCount != -1 || limit.maxLayerCount != -1) {
+                if (cacheGlobal.getInt(limit) < limit.maxCount) cacheGlobal.addTo(limit, 1);
+                else if (cacheLayer.getInt(limit) < limit.maxLayerCount) cacheLayer.addTo(limit, 1);
+                else continue;
+            }
+            return PreviewBlockCandidates.first(limit);
+        }
+        return BlockInfo.EMPTY;
     }
 }

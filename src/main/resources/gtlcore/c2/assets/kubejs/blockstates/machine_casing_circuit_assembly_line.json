@@ -1,0 +1,7 @@
+{
+  "variants": {
+    "": {
+      "model": "kubejs:block/machine_casing_circuit_assembly_line"
+    }
+  }
+}

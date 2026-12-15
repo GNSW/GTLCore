@@ -1,0 +1,12 @@
+{
+  "parent": "minecraft:block/cube",
+  "textures": {
+    "particle": "kubejs:block/barnarda_log_side",
+    "up": "kubejs:block/barnarda_log_top",
+    "down": "kubejs:block/barnarda_log_top",
+    "north": "kubejs:block/barnarda_log_side",
+    "south": "kubejs:block/barnarda_log_side",
+    "east": "kubejs:block/barnarda_log_side",
+    "west": "kubejs:block/barnarda_log_side"
+  }
+}

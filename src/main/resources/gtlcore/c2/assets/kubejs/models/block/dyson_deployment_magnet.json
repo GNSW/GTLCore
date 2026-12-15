@@ -1,0 +1,12 @@
+{
+  "parent": "minecraft:block/cube",
+  "textures": {
+    "particle": "kubejs:block/dyson_deployment_magnet",
+    "up": "kubejs:block/dyson_deployment_magnet",
+    "down": "kubejs:block/dyson_deployment_magnet",
+    "north": "kubejs:block/dyson_deployment_magnet_side",
+    "south": "kubejs:block/dyson_deployment_magnet_side",
+    "east": "kubejs:block/dyson_deployment_magnet_side",
+    "west": "kubejs:block/dyson_deployment_magnet_side"
+  }
+}

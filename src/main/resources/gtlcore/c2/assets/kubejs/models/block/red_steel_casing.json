@@ -1,0 +1,12 @@
+{
+  "parent": "minecraft:block/cube",
+  "textures": {
+    "particle": "kubejs:block/red_steel_casing_side",
+    "up": "kubejs:block/red_steel_casing_top",
+    "down": "kubejs:block/red_steel_casing_top",
+    "north": "kubejs:block/red_steel_casing_side",
+    "south": "kubejs:block/red_steel_casing_side",
+    "east": "kubejs:block/red_steel_casing_side",
+    "west": "kubejs:block/red_steel_casing_side"
+  }
+}

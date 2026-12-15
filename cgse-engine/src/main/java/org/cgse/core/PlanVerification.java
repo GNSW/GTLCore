@@ -129,6 +129,7 @@ public final class PlanVerification<K> implements AutoCloseable {
             case 1 -> verifyKeys();
             case 2 -> {
                 if (counts.step(budget)) {
+                    if (budget.nextEnabled()) plan.retainCounts(counts);
                     patterns = counts.result().entrySet().iterator();
                     phase = 3;
                 }

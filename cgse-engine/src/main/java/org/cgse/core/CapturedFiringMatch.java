@@ -5,7 +5,9 @@ package org.cgse.core;
 
 import java.math.BigInteger;
 import java.util.*;
+import java.util.function.BiFunction;
 import java.util.function.Function;
+import java.util.function.LongPredicate;
 
 import static java.math.BigInteger.ZERO;
 
@@ -31,7 +33,7 @@ final class CapturedFiringMatch<K> {
 
     private final class Stock {
         final List<Edge> edges = new ArrayList<>();
-        BigInteger unit, room, paid = ZERO;
+        BigInteger unit, room, balance, paid = ZERO;
         Edge via;
         long seen;
     }
@@ -63,88 +65,145 @@ final class CapturedFiringMatch<K> {
     CapturedFiringMatch(PlanningBudget budget) { this.budget = budget; }
 
     /**
-     * One physical firing with no prescribed marginals. A null balance
-     * covers all candidate debits for that key. Keep candidate indices
-     * local to their slot, including equal keys with different returns.
-     * No cut from this probe is exported to the integer model.
+     * One physical firing without prescribed marginals. Pool only identical
+     * slots, then restore their original positions. The pricing callback can
+     * observe every relevant balance before a periodic word is extrapolated.
      */
-    List<Map<Integer, Long>> binding(CapturedRecipe<K> recipe, Map<CapturedRecipe.Input<K>, List<Integer>> groups,
-                                    Map<K, BigInteger> balances) {
-        var capacity = new LinkedHashMap<K, BigInteger>();
-        for (var group : groups.entrySet()) {
+    final class Binding {
+        private record Group<K>(CapturedRecipe.Input<K> input, List<Integer> positions) {}
+        private final CapturedRecipe<K> recipe;
+        private final Map<K, BigInteger> balances;
+        private final BiFunction<K, BigInteger, BigInteger> price;
+        private final LongPredicate reserve;
+        private final Map<CapturedRecipe.Input<K>, Group<K>> index = new LinkedHashMap<>();
+        private final List<Group<K>> groups = new ArrayList<>();
+        private final Map<K, BigInteger> capacity = new LinkedHashMap<>();
+        private final List<Map<Integer, Long>> picks = new ArrayList<>();
+        private int position, group, option, edgeIndex;
+        private Iterator<Map.Entry<K, BigInteger>> keys;
+        private Flow flow;
+        private BigInteger need;
+        private boolean bound, checked, overdrawn, success;
+
+        Binding(CapturedRecipe<K> recipe, Map<K, BigInteger> balances,
+                BiFunction<K, BigInteger, BigInteger> price, LongPredicate reserve) {
+            this.recipe = recipe;
+            this.balances = balances;
+            this.price = price;
+            this.reserve = reserve;
+        }
+
+        boolean step() {
             budget.check();
-            var input = group.getKey();
+            if (position < recipe.inputs().size()) {
+                var input = recipe.inputs().get(position);
+                budget.operations(PlanningBudget.Operation.SCAN, 0, input.candidates().size());
+                var g = index.get(input);
+                if (g == null) {
+                    if (!reserve.test(640L * input.candidates().size())) return true;
+                    g = new Group<>(input, new ArrayList<>());
+                    index.put(input, g);
+                    groups.add(g);
+                }
+                g.positions().add(position++);
+                picks.add(null);
+                return false;
+            }
+            if (!bound) {
+                if (group < groups.size()) return scan(groups.get(group));
+                if (keys == null) keys = balances.entrySet().iterator();
+                if (keys.hasNext()) {
+                    var key = keys.next();
+                    var maximum = key.getValue();
+                    var value = price.apply(key.getKey(), maximum);
+                    // A balance covering every potential debit acts as unlimited.
+                    key.setValue(value == null || value.compareTo(maximum) >= 0 ? null : value);
+                    return false;
+                }
+                bound = true;
+                group = 0;
+            }
+            if (flow == null) {
+                if (group < groups.size()) return scan(groups.get(group));
+                flow = new Flow(capacity::get);
+                group = 0;
+            }
+            if (!flow.step()) return false;
+            if (!complete) return true;
+            if (!uniform && !checked) {
+                if (group < slots.size()) {
+                    var edges = slots.get(group).edges;
+                    if (edgeIndex < edges.size()) {
+                        var edge = edges.get(edgeIndex++);
+                        edge.stock.balance = edge.stock.balance.subtract(edge.price.multiply(edge.used));
+                        if (edge.stock.balance.signum() < 0) return overdrawn = true;
+                    } else { group++; edgeIndex = 0; }
+                    return false;
+                }
+                group = edgeIndex = 0;
+                checked = true;
+            }
+            if (group == groups.size()) return success = true;
+            unpack(groups.get(group));
+            return false;
+        }
+
+        private boolean scan(Group<K> g) {
+            var input = g.input();
             boolean mixed = recipe.mixed(input);
             var copies = BigInteger.valueOf(input.multiplier());
-            var demand = BigInteger.valueOf(group.getValue().size());
-            if (mixed) demand = demand.multiply(copies);
-            slot(demand);
-            for (int i = 0; i < input.candidates().size(); i++) {
-                budget.check();
-                var stack = input.candidates().get(i).stack();
-                K key = stack.what();
+            var count = BigInteger.valueOf(g.positions().size());
+            var demand = mixed ? count.multiply(copies) : count;
+            if (bound && option == 0) slot(demand);
+            if (option == input.candidates().size()) {
+                group++;
+                option = 0;
+                return bound && slots.get(group - 1).edges.isEmpty();
+            }
+            int i = option++;
+            var stack = input.candidates().get(i).stack();
+            if (stack.amount() <= 0) return true;
+            var unit = BigInteger.valueOf(stack.amount());
+            if (!mixed) unit = unit.multiply(copies);
+            K key = stack.what();
+            if (!bound) balances.merge(key, unit.multiply(demand), BigInteger::add);
+            else if (unit.bitLength() <= 63) {
                 var balance = balances.get(key);
-                var unit = BigInteger.valueOf(stack.amount());
-                if (!mixed) unit = unit.multiply(copies);
-                if (unit.bitLength() > 63) continue;
                 if (balance == null) {
                     capacity.merge(key, demand, BigInteger::add);
                     edge(key, BigInteger.ONE, i, demand);
-                } else {
-                    if (balance.compareTo(unit) < 0) continue;
+                } else if (balance.compareTo(unit) >= 0) {
                     capacity.put(key, balance);
                     edge(key, unit, i, demand.min(balance.divide(unit)));
                 }
             }
-            if (slots.get(slots.size() - 1).edges.isEmpty()) return null;
+            return false;
         }
-        if (match(capacity::get) != null) return null;
-        // The flow is exact for equal prices on each key. Otherwise it
-        // may spend the price of a single item on an indivisible stack.
-        if (!uniform && !paid(capacity)) return null;
-        // Split the integral flow back into physical slots. Consume whole
-        // intervals, including groups whose total copies exceed long.
-        var allocation = new ArrayList<Map<Integer, Long>>(Collections.nCopies(recipe.inputs().size(), null));
-        int index = 0;
-        for (var group : groups.entrySet()) {
-            var input = group.getKey();
+
+        // Split whole intervals, even when pooled copies exceed long.
+        private void unpack(Group<K> g) {
+            var input = g.input();
             boolean mixed = recipe.mixed(input);
-            var edges = slots.get(index++).edges;
-            int next = 0;
-            for (int position : group.getValue()) {
-                budget.check();
-                var picks = new LinkedHashMap<Integer, Long>();
-                var need = mixed ? BigInteger.valueOf(input.multiplier()) : BigInteger.ONE;
-                while (need.signum() > 0) {
-                    budget.check();
-                    var edge = edges.get(next);
-                    if (edge.used.signum() == 0) { next++; continue; }
-                    var take = need.min(edge.used);
-                    picks.put(edge.column, mixed ? take.longValueExact() : input.multiplier());
-                    edge.used = edge.used.subtract(take);
-                    need = need.subtract(take);
-                }
-                allocation.set(position, picks);
+            int at = g.positions().get(option);
+            if (need == null) {
+                need = mixed ? BigInteger.valueOf(input.multiplier()) : BigInteger.ONE;
+                picks.set(at, new LinkedHashMap<>());
+            }
+            var edge = slots.get(group).edges.get(edgeIndex);
+            if (edge.used.signum() == 0) { edgeIndex++; return; }
+            var take = need.min(edge.used);
+            picks.get(at).put(edge.column, mixed ? take.longValueExact() : input.multiplier());
+            edge.used = edge.used.subtract(take);
+            need = need.subtract(take);
+            if (need.signum() == 0) {
+                need = null;
+                if (++option == g.positions().size()) { group++; option = edgeIndex = 0; }
             }
         }
-        return allocation;
-    }
 
-    private boolean paid(Map<K, BigInteger> capacity) {
-        for (var entry : stocks.entrySet()) {
-            var left = capacity.get(entry.getKey());
-            for (var edge : entry.getValue().edges) {
-                budget.check();
-                left = left.subtract(edge.price.multiply(edge.used));
-                if (left.signum() < 0) return false;
-            }
-        }
-        return true;
+        List<Map<Integer, Long>> result() { return success ? picks : null; }
+        boolean needsPrices() { return overdrawn; }
     }
-
-    // On a null binding, distinguish an overdrawn but full relaxed match
-    // from a failed flow. An incomplete flow cannot improve at real prices.
-    boolean needsPrices() { return complete && !uniform; }
 
     void slot(BigInteger demand) {
         slots.add(new Slot(demand));
@@ -163,94 +222,130 @@ final class CapturedFiringMatch<K> {
     }
 
     Cut<K> match(Function<K, BigInteger> available) {
-        for (var entry : stocks.entrySet()) {
-            budget.check();
-            var stock = entry.getValue();
-            stock.room = available.apply(entry.getKey()).max(ZERO).divide(stock.unit).subtract(stock.paid);
-        }
-        // Fill cheap direct edges first. A failed residual search must
-        // start from *all* unpaid slots: stopping at the first one can
-        // learn only a tiny prefix of the actual supply requirement.
-        complete = true;
-        for (var slot : slots) {
-            budget.check();
-            if (slot.unpaid.signum() == 0) continue;
-            for (var edge : slot.edges) {
-                budget.check();
-                var delta = slot.unpaid.min(edge.stock.room).min(edge.limit.subtract(edge.used));
-                if (delta.signum() == 0) continue;
-                slot.unpaid = slot.unpaid.subtract(delta);
-                edge.used = edge.used.add(delta);
-                edge.stock.room = edge.stock.room.subtract(delta);
-                edge.stock.paid = edge.stock.paid.add(delta);
-                if (slot.unpaid.signum() == 0) break;
-            }
-            if (slot.unpaid.signum() > 0) complete = false;
-        }
-        while (!complete) {
-            var end = path();
-            if (end == null) {
-                if (!queue.isEmpty()) return cut();
-                complete = true;
-            } else augment(end);
-        }
-        return null;
+        var flow = new Flow(available);
+        while (!flow.step()) { /* The startup separator needs a complete residual cut. */ }
+        return complete ? null : cut();
     }
 
-    private Stock path() {
-        visit++;
-        queue.clear();
-        for (var slot : slots) {
-            budget.check();
-            if (slot.unpaid.signum() == 0) continue;
-            queue.add(slot);
-            slot.seen = visit;
-            slot.via = null;
+    /** The same augmenting paths serve a resumable binding and the synchronous separator. */
+    private final class Flow {
+        private final Function<K, BigInteger> available;
+        private final Iterator<Map.Entry<K, Stock>> entries = stocks.entrySet().iterator();
+        private int direct, seed, head, column, back;
+        private Stock reverse, end;
+        private Edge path;
+        private BigInteger delta;
+        private boolean unpaid, applying, finished;
+
+        Flow(Function<K, BigInteger> available) {
+            this.available = available;
+            complete = false;
         }
-        for (int i = 0; i < queue.size(); i++) {
-            for (var edge : queue.get(i).edges) {
-                budget.check();
+
+        boolean step() {
+            if (finished) return true;
+            budget.check();
+            if (entries.hasNext()) {
+                var entry = entries.next();
+                var stock = entry.getValue();
+                stock.balance = available.apply(entry.getKey()).max(ZERO);
+                stock.room = stock.balance.divide(stock.unit).subtract(stock.paid);
+                return false;
+            }
+            if (direct < slots.size()) {
+                var slot = slots.get(direct);
+                if (slot.unpaid.signum() == 0 || column == slot.edges.size()) {
+                    unpaid |= slot.unpaid.signum() > 0;
+                    column = 0;
+                    if (++direct == slots.size() && unpaid) restart();
+                } else {
+                    var edge = slot.edges.get(column++);
+                    var delta = slot.unpaid.min(edge.stock.room).min(edge.limit.subtract(edge.used));
+                    if (delta.signum() > 0) {
+                        slot.unpaid = slot.unpaid.subtract(delta);
+                        edge.used = edge.used.add(delta);
+                        edge.stock.room = edge.stock.room.subtract(delta);
+                        edge.stock.paid = edge.stock.paid.add(delta);
+                    }
+                }
+                return false;
+            }
+            if (path != null) {
+                augment();
+                return false;
+            }
+            // Seed with *all* unpaid slots, so a failed search retains the full cut.
+            if (unpaid && seed < slots.size()) {
+                var slot = slots.get(seed++);
+                if (slot.unpaid.signum() > 0) {
+                    queue.add(slot);
+                    slot.seen = visit;
+                    slot.via = null;
+                }
+            } else if (!unpaid || head == queue.size()) {
+                complete = !unpaid || queue.isEmpty();
+                finished = true;
+            } else if (reverse != null) {
+                if (back == reverse.edges.size()) { reverse = null; return false; }
+                var edge = reverse.edges.get(back++);
+                if (edge.slot.seen != visit && edge.used.signum() > 0) {
+                    edge.slot.seen = visit;
+                    edge.slot.via = edge;
+                    queue.add(edge.slot);
+                }
+            } else {
+                var edges = queue.get(head).edges;
+                if (column == edges.size()) { head++; column = 0; return false; }
+                var edge = edges.get(column++);
                 var stock = edge.stock;
-                if (stock.seen == visit || edge.used.equals(edge.limit)) continue;
+                if (stock.seen == visit || edge.used.equals(edge.limit)) return false;
                 stock.seen = visit;
                 stock.via = edge;
-                if (stock.room.signum() > 0) return stock;
-                for (var reverse : stock.edges) {
-                    budget.check();
-                    var slot = reverse.slot;
-                    if (slot.seen == visit || reverse.used.signum() == 0) continue;
-                    slot.seen = visit;
-                    slot.via = reverse;
-                    queue.add(slot);
+                if (stock.room.signum() > 0) {
+                    end = stock;
+                    path = stock.via;
+                    delta = stock.room;
+                } else {
+                    reverse = stock;
+                    back = 0;
                 }
             }
+            return finished;
         }
-        return null;
-    }
 
-    private void augment(Stock end) {
-        var delta = end.room;
-        for (var edge = end.via; ; ) {
-            budget.check();
-            delta = delta.min(edge.limit.subtract(edge.used));
-            var reverse = edge.slot.via;
-            if (reverse == null) {
-                delta = delta.min(edge.slot.unpaid);
-                edge.slot.unpaid = edge.slot.unpaid.subtract(delta);
-                break;
+        // Trace back once for the bottleneck, then transfer one edge per step.
+        private void augment() {
+            var previous = path.slot.via;
+            if (!applying) {
+                delta = delta.min(path.limit.subtract(path.used));
+                if (previous != null) {
+                    delta = delta.min(previous.used);
+                    path = previous.stock.via;
+                    return;
+                }
+                delta = delta.min(path.slot.unpaid);
+                path.slot.unpaid = path.slot.unpaid.subtract(delta);
+                end.room = end.room.subtract(delta);
+                end.paid = end.paid.add(delta);
+                path = end.via;
+                applying = true;
+                return;
             }
-            delta = delta.min(reverse.used);
-            edge = reverse.stock.via;
+            path.used = path.used.add(delta);
+            if (previous != null) {
+                previous.used = previous.used.subtract(delta);
+                path = previous.stock.via;
+            } else {
+                path = null;
+                applying = false;
+                restart();
+            }
         }
-        end.room = end.room.subtract(delta);
-        end.paid = end.paid.add(delta);
-        for (var edge = end.via; ; ) {
-            budget.check();
-            edge.used = edge.used.add(delta);
-            var reverse = edge.slot.via;
-            if (reverse == null) break;
-            reverse.used = reverse.used.subtract(delta);
-            edge = reverse.stock.via;
+
+        private void restart() {
+            visit++;
+            queue.clear();
+            seed = head = column = 0;
         }
     }
 

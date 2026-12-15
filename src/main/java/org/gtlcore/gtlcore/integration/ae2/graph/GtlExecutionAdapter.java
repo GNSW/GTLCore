@@ -19,6 +19,7 @@ import org.cgse.core.*;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -33,6 +34,20 @@ public final class GtlExecutionAdapter implements GraphJobRuntime.Adapter<AEKey>
     private final Map<String, IPatternDetails> bindings = new HashMap<>();
     private final Map<String, Integer> rotations = new HashMap<>();
     private final Map<String, ICraftingProvider> lastAccepted = new HashMap<>();
+    private final Map<ICraftingProvider, Pool> pools = new IdentityHashMap<>();
+    private ICraftingProvider busyProvider;
+    private String probedBinding;
+
+    private static final class Pool {
+
+        final String first;
+        boolean shared;
+
+        Pool(String first) {
+            this.first = first;
+        }
+    }
+
     private final BindingProfile profile = Boolean.getBoolean("gtlcore.cgse.profileBindings") ? new BindingProfile() : null;
     private boolean retryOnOutput;
     private boolean singleProvider;
@@ -64,6 +79,7 @@ public final class GtlExecutionAdapter implements GraphJobRuntime.Adapter<AEKey>
             if (profile != null) profile.evicted += bindings.size();
             bindings.clear();
             lastAccepted.clear();
+            pools.clear();
             rotations.clear();
             scannedBindings.clear();
             epoch = version;
@@ -81,6 +97,22 @@ public final class GtlExecutionAdapter implements GraphJobRuntime.Adapter<AEKey>
     @Override
     public boolean retryOnOutput() {
         return retryOnOutput;
+    }
+
+    /** Optional CGSE 0.5 hint. Only the direct provider's own busy signal
+     * covers other bindings. A pattern-specific rejection never does. */
+    public Object providerPool() {
+        if (!singleProvider) return null;
+        ICraftingProvider provider = busyProvider != null ? busyProvider : selectedProvider;
+        if (provider == null) return null;
+        Pool pool = pools.computeIfAbsent(provider, ignored -> new Pool(probedBinding));
+        if (!pool.first.equals(probedBinding)) pool.shared = true;
+        // Record the token on the first success as well. Its return can
+        // release a second binding discovered later in the same epoch.
+        if (busyProvider == null) return pool;
+        if (!pool.shared) return null;
+        retryOnOutput = true;
+        return pool;
     }
 
     public String bindingFailure() {
@@ -243,6 +275,8 @@ public final class GtlExecutionAdapter implements GraphJobRuntime.Adapter<AEKey>
     @Override
     public long capacity(GraphRecipe<AEKey> recipe, long requested) {
         retryOnOutput = false;
+        busyProvider = null;
+        probedBinding = recipe.binding();
         selectedProvider = null;
         selectedReturns = List.of();
         if (profile != null) profile.begin();
@@ -269,6 +303,7 @@ public final class GtlExecutionAdapter implements GraphJobRuntime.Adapter<AEKey>
                 // A zero capacity alone can mean invalid inputs. Only explicit busy
                 // on the same direct provider makes a return worth rechecking.
                 retryOnOutput = singleProvider && lastAccepted.get(recipe.binding()) == provider;
+                if (singleProvider) busyProvider = provider;
                 reason = "PROVIDERS_BUSY";
                 continue;
             }

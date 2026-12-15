@@ -48,6 +48,13 @@ public final class GraphJobRuntime<K> {
          * Hosts that can distinguish energy, offline or ambiguous providers should veto it. */
         default boolean retryOnOutput() { return true; }
 
+        /** Optional identity token for the single direct provider just probed.
+         * Return the same opaque token for bindings sharing its slots, only on
+         * a positive grant or explicit machine busy. Change tokens on rebind.
+         * Null for energy, offline, ambiguous or unsupported providers.
+         * This token stays on the owner thread and never grants capacity. */
+        default Object providerPool() { return null; }
+
         /** Immutable mandatory return alternatives for this exact batch; no callback may sample randomness. */
         default List<OutputObligations.ReturnChoice<K>> returnChoices(GraphRecipe<K> recipe, long runs) { return List.of(); }
 
@@ -64,11 +71,20 @@ public final class GraphJobRuntime<K> {
     private final Backend backend;
     private JitGraphScheduler<K> jit;
     private JitStateChain<K> stateChain;
-    private boolean serialJit, inJitTick;
+    private boolean inJitTick;
     private DagScheduler<K> dag;
     private DependencyScheduler<K> pipeline;
     private final AdaptiveScheduling<K> adaptive = new AdaptiveScheduling<>();
-    private final OutputObligations.ReturnObserver<K> returnObserver = adaptive::returned;
+    private final OutputObligations.ReturnObserver<K> returnObserver = new OutputObligations.ReturnObserver<>() {
+        public void returned(long owner, K key, long amount) {
+            if (adaptive.observing()) adaptive.returned(owner, key, amount);
+        }
+
+        public void completed(long owner, Object pool) {
+            if (jit != null && preparedOutputs == null && state == State.RUNNING && !suspended &&
+                    !replanning && !needsStateReplan && intelligentScheduling()) jit.poolReturned(owner, pool);
+        }
+    };
     private final Map<K, Long> expected = new LinkedHashMap<>();
     private final Map<K, BigInteger> deferredExternal = new LinkedHashMap<>();
     private final OutputObligations<K> obligations;
@@ -119,8 +135,8 @@ public final class GraphJobRuntime<K> {
         this.plan = plan;
         this.owned = new ResourceLedger<>(initial);
         if (backend == Backend.JIT_GRAPH) {
-            serialJit = !deferred.isEmpty();
-            jit = new JitGraphScheduler<>(plan, plan.steps(), serialJit);
+            jit = new JitGraphScheduler<>(plan, plan.steps(), plan.patternTimesExact(),
+                    key -> plan.initial().getOrDefault(key, 0L));
         } else {
             dag = DagScheduler.create(plan, Map.of());
             pipeline = dag == null ? new DependencyScheduler<>(plan, plan.steps(), adaptive) : null;
@@ -185,8 +201,7 @@ public final class GraphJobRuntime<K> {
         if (pending != null && !remainingCounts.equals(PlanCountComputation.of(pending)))
             throw new IllegalArgumentException("Cursor and accepted batch counts disagree");
         if (backend == Backend.JIT_GRAPH) {
-            serialJit = !deferredExternal.isEmpty() || obligations.hasChoices() || saved.needsStateReplan();
-            jit = new JitGraphScheduler<>(plan, pending, serialJit);
+            jit = new JitGraphScheduler<>(plan, pending, remainingCounts, this::forecast);
         } else if (dag == null) pipeline = new DependencyScheduler<>(plan, pending, adaptive);
         remainingDelivery = CheckedAmounts.nonNegative(saved.remainingDelivery());
         if (remainingDelivery > plan.amount()) throw new IllegalArgumentException("Invalid delivery remainder");
@@ -204,7 +219,7 @@ public final class GraphJobRuntime<K> {
     private void initializePending() {
         if (state == State.CANCELLING || finished()) return;
         Map<K, BigInteger> consumed = new LinkedHashMap<>();
-        var funding = jit != null && !serialJit && jit.hasWideRegions()
+        var funding = jit != null && jit.hasWideRegions()
                 ? new java.util.HashMap<K, JitWideAnalysis.Funding>() : null;
         plan.patternTimesExact().forEach((id, count) -> {
             BigInteger remaining = count.subtract(acceptedRuns.getOrDefault(id, BigInteger.ZERO));
@@ -243,7 +258,7 @@ public final class GraphJobRuntime<K> {
             }
         });
         if (funding != null) jit.funding(java.util.Collections.unmodifiableMap(funding));
-        if (jit != null && !serialJit) jit.seedWindows(pendingInputs, pendingOutputs, expected, owned::get);
+        if (jit != null) jit.seedWindows(pendingInputs, pendingOutputs, expected, owned::get);
         changedKeys.addAll(owned.snapshot().keySet());
         changedKeys.addAll(expected.keySet());
     }
@@ -276,7 +291,10 @@ public final class GraphJobRuntime<K> {
     }
 
     /** Live host policy; disabling drops only optional timing observations, never owned work. */
-    public void intelligentScheduling(boolean enabled) { adaptive.enabled(enabled); }
+    public void intelligentScheduling(boolean enabled) {
+        adaptive.enabled(enabled);
+        if (!enabled && jit != null) jit.disableShadow();
+    }
 
     public boolean intelligentScheduling() { return adaptive.enabled(); }
 
@@ -304,7 +322,7 @@ public final class GraphJobRuntime<K> {
 
     private boolean jitAvailable() {
         return jit != null && !inJitTick && state == State.RUNNING && !suspended && !replanning &&
-                !needsStateReplan && !serialJit;
+                !needsStateReplan;
     }
 
     public record JitOptimizationMetrics(long generation, int regions, int conservative, int wide, long slices,
@@ -355,6 +373,25 @@ public final class GraphJobRuntime<K> {
         }
     }
 
+    /**
+     * Advance an uninterrupted span of positive-budget owner ticks in the event simulator.
+     * The caller stops before any receipt, provider event, reload or policy change.
+     * A real host must call tick normally, including after ticks lost to chunk unload.
+     */
+    long skipIdleTicks(long tick, long limitExclusive) {
+        if (tick < 0 || limitExclusive <= tick || limitExclusive - tick <= 1 ||
+                state != State.RUNNING || inJitTick || preparedOutputs != null || settlementEscrow != null ||
+                suspended || replanning || needsStateReplan || expected.isEmpty() && pendingRuns.isEmpty() ||
+                !deferredExternal.isEmpty() || !streamingOutputs.isEmpty()) return 0;
+        long limit = limitExclusive - tick - 1;
+        long skipped = jit != null ? jit.skipIdleTicks(tick, limit) : dag != null ? dag.idleTicks(tick, limit) : 0;
+        if (skipped > 0) {
+            adaptive.advanceIdle(tick + skipped, skipped);
+            checks += skipped; // one empty scheduler poll per owner tick
+        }
+        return skipped;
+    }
+
     private int dispatch(Adapter<K> adapter, long tick, int workBudget, LongSupplier clock) {
         adaptive.tick(tick, state == State.RUNNING && !suspended && !replanning && !needsStateReplan);
         if (state == State.SETTLING || state == State.CANCELLING) {
@@ -363,7 +400,7 @@ public final class GraphJobRuntime<K> {
         }
         if (state != State.RUNNING || suspended || replanning || needsStateReplan) return 0;
         replenishExternal();
-        if (jit != null) jit.timing.tick(tick, intelligentScheduling() && !serialJit);
+        if (jit != null) jit.timing.tick(tick, intelligentScheduling());
         drainSurplus(adapter, workBudget);
         if (state != State.RUNNING) return 0;
         int pushed = 0;
@@ -437,6 +474,11 @@ public final class GraphJobRuntime<K> {
                 continue;
             }
             if (jit != null) {
+                if (batch < step.runs() && jit.gather(recipe, batch, this::forecast)) {
+                    reason = "WAIT_INPUT";
+                    jit.retry(tick + 1);
+                    continue;
+                }
                 batch = jit.limit(batch, this::forecast);
                 if (batch == 0) {
                     reason = "WAIT_JIT_PREFIX";
@@ -470,11 +512,25 @@ public final class GraphJobRuntime<K> {
                 break;
             }
             if (selection != null && staleGrant(selection, grantVersion, tick)) break;
+            Object providerPool = null;
+            boolean probe = true;
+            if (selection != null && intelligentScheduling()) {
+                try {
+                    providerPool = adapter.providerPool();
+                    if (providerPool != null && batch == 0) probe = adapter.retryOnOutput();
+                } catch (RuntimeException unavailable) {
+                    providerPool = null;
+                    probe = false;
+                }
+                if (staleGrant(selection, grantVersion, tick)) break;
+            }
             if (batch == 0) {
                 reason = "WAIT_PROVIDER_OR_ENERGY";
                 adaptive.blocked(recipe.id());
                 long due = tick + PROVIDER_RETRY_TICKS;
                 if (selection == null) retry(due);
+                else if (!probe) selection.retry(due);
+                else if (providerPool != null) selection.retryPool(due, providerPool, requestedCapacity);
                 else {
                     long ticket = retryTicket(recipe, adapter);
                     if (staleGrant(selection, grantVersion, tick)) break;
@@ -488,14 +544,8 @@ public final class GraphJobRuntime<K> {
             try {
                 returns = List.copyOf(adapter.returnChoices(recipe, batch));
                 if (selection != null && staleGrant(selection, grantVersion, tick)) break;
-                if (selection != null && !serialJit && !returns.isEmpty()) {
-                    // State-dependent returns cannot justify linear exchanges.
-                    // Keep the exact residual word and preflight its head afresh.
-                    selection.invalidateTemplate();
-                    jit = new JitGraphScheduler<>(plan, selection.snapshot(), true);
-                    serialJit = true;
-                    continue;
-                }
+                // Variable returns are guarded by their actual domains and space
+                // below. Only a received change invalidates the remaining witness.
                 for (var choice : returns) {
                     boolean found = false;
                     for (int slot = 0; slot < recipe.slots().size(); slot++) {
@@ -594,10 +644,12 @@ public final class GraphJobRuntime<K> {
                 if (preparingReturned) outcome = Outcome.IN_DOUBT;
             }
             if (outcome == Outcome.ACCEPTED) {
-                obligations.confirm(preparingOwner);
+                obligations.confirm(preparingOwner, returns.isEmpty() ? providerPool : null);
                 adaptive.confirm(preparingOwner);
                 recoveryStage = CheckedAmounts.add(recoveryStage, 1);
-                if (selection != null) selection.accepted(batch);
+                if (selection != null) selection.accepted(batch,
+                        key -> CheckedAmounts.add(owned.get(key), synchronousReturns.getOrDefault(key, 0L)),
+                        key -> preparedOutputs.getOrDefault(key, 0L) > 0);
                 else if (dag == null) pipeline.accepted(batch);
                 else dag.accepted(batch);
                 acceptedRuns.merge(recipe.id(), BigInteger.valueOf(batch), BigInteger::add);
@@ -617,7 +669,7 @@ public final class GraphJobRuntime<K> {
                 }
                 commitPreparedOutputs();
                 owned.restore(synchronousReturns);
-                if (selection != null && returns.isEmpty()) selection.timing.confirmed(outputs, expected);
+                if (selection != null && returns.isEmpty()) selection.confirmed(outputs, expected, batch);
                 dispatches++;
                 pushed++;
                 reason = needsStateReplan ? "STATE_RETURN_CHANGED" : "";
@@ -638,6 +690,13 @@ public final class GraphJobRuntime<K> {
                 reason = needsStateReplan ? "STATE_RETURN_CHANGED" : outcome.name();
                 retry(tick + 5);
             }
+            // Older flights may complete during an unrelated push, including
+            // a rejected one. Close their timing interval after committing
+            // (or restoring) the ledger, without promoting speculative retries.
+            if (selection != null && !synchronousExpectedReturns.isEmpty()) {
+                for (var key : synchronousExpectedReturns.keySet())
+                    if (!expected.containsKey(key)) selection.timing.drained(key);
+            }
             preparedOutputs = null;
             preparedInputs = null;
             synchronousReturns = null;
@@ -652,9 +711,18 @@ public final class GraphJobRuntime<K> {
     }
 
     private long retryTicket(GraphRecipe<K> recipe, Adapter<K> adapter) {
-        if (serialJit || !intelligentScheduling() || recipe.executionOutputs().size() != 1) return 0;
-        K key = recipe.executionOutputs().keySet().iterator().next();
-        long ticket = obligations.soleOutputTicket(key, recipe.id());
+        if (!intelligentScheduling() || recipe.executionOutputs().isEmpty()) return 0;
+        long ticket;
+        if (recipe.executionOutputs().size() > 1) {
+            ticket = obligations.multiOutputProbeTicket(recipe, plan.executionGraph());
+        } else {
+            K key = recipe.executionOutputs().keySet().iterator().next();
+            ticket = obligations.outputProbeTicket(key, recipe.id(), Long.MAX_VALUE, plan.executionGraph().singleSource(key));
+            if (ticket == 0) {
+                K sibling = jit.peerReturn(recipe);
+                if (sibling != null) ticket = obligations.outputProbeTicket(sibling, null, Long.MAX_VALUE, true);
+            }
+        }
         if (ticket == 0) return 0;
         try {
             return adapter.retryOnOutput() ? ticket : 0;
@@ -700,8 +768,9 @@ public final class GraphJobRuntime<K> {
         // results and callbacks during a provider handoff cannot wake a retry.
         long ticket = jit != null && preparedOutputs == null && jit.watchingProvider() &&
                 state == State.RUNNING && !suspended && !replanning && !needsStateReplan &&
-                intelligentScheduling() && accepted == waiting(key) ? obligations.soleOutputTicket(key, null) : 0;
-        var receipt = obligations.receive(key, accepted, preparingOwner, adaptive.observing() ? returnObserver : null);
+                intelligentScheduling() ? obligations.outputProbeTicket(key, null, accepted, plan.executionGraph().singleSource(key)) : 0;
+        var receipt = obligations.receive(key, accepted, preparingOwner,
+                adaptive.observing() || jit != null && jit.watchingPools() ? returnObserver : null);
         K predicted = receipt.predicted();
         long left = waiting(predicted) - accepted;
         if (preparedOutputs != null) preparedOutputs.put(predicted, left);
@@ -714,8 +783,8 @@ public final class GraphJobRuntime<K> {
             synchronousExpectedReturns.merge(predicted, accepted, CheckedAmounts::add);
             preparingReturned |= receipt.preparingAmount() > 0;
         }
-        if (jit != null && preparedOutputs == null && left == 0) {
-            jit.timing.drained(predicted);
+        if (jit != null && preparedOutputs == null) {
+            if (left == 0) jit.timing.drained(predicted);
             if (ticket != 0 && !receipt.changed()) jit.providerReturned(ticket);
         }
         if (receipt.changed()) {
@@ -889,6 +958,7 @@ public final class GraphJobRuntime<K> {
 
     public void suspend(boolean value) {
         if (suspended != value) {
+            if (value && jit != null) jit.disableShadow();
             suspended = value;
             changed();
         }
@@ -959,7 +1029,8 @@ public final class GraphJobRuntime<K> {
         acceptedRuns.forEach((id, count) -> history.merge(id, count, BigInteger::add));
         var newDag = jit == null ? DagScheduler.create(replacement, Map.of()) : null;
         var newPipeline = jit == null && newDag == null ? new DependencyScheduler<>(replacement, replacement.steps(), adaptive) : null;
-        var newJit = jit == null ? null : new JitGraphScheduler<>(replacement, replacement.steps(), obligations.hasChoices());
+        var newJit = jit == null ? null : new JitGraphScheduler<>(replacement, replacement.steps(),
+                replacement.patternTimesExact(), key -> projected.getOrDefault(key, 0L));
         owned.restore(extraHeld);
         obligations.addExternal(extraExternal);
         // These were unreceived requests for the old suffix, not held items or
@@ -978,7 +1049,6 @@ public final class GraphJobRuntime<K> {
         dag = newDag;
         pipeline = newPipeline;
         jit = newJit;
-        serialJit = newJit != null && obligations.hasChoices();
         stateChain = null;
         adaptive.reset();
         initializePending();
@@ -1018,14 +1088,14 @@ public final class GraphJobRuntime<K> {
         long epoch = version;
         if (steps.isEmpty() || !live.test(plan.recipes().get(((PlanStep.Batch) steps.get(0)).recipe()))) return false;
         if (version != epoch || !stateReplanReady() || suspended) return false;
-        var next = new JitGraphScheduler<>(replacement, replacement.steps(), true);
+        var next = new JitGraphScheduler<>(replacement, replacement.steps(), replacement.patternTimesExact(), this::forecast);
         jit.invalidateTemplate();
         acceptedRuns.forEach((id, count) -> committedHistory.merge(id, count, BigInteger::add));
         acceptedRuns.clear();
         stateChain.reconcile(plan.target(), steps, pendingRuns, pendingInputs, pendingOutputs, changedKeys);
         plan = replacement;
         jit = next;
-        serialJit = true;
+        next.seedWindows(pendingInputs, pendingOutputs, expected, owned::get);
         needsStateReplan = false;
         reason = "";
         changed();

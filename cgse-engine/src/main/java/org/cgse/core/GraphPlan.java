@@ -27,6 +27,39 @@ public final class GraphPlan<K> {
     private volatile Map<K, Long> initialView, missingView;
     private volatile Map<String, BigInteger> exactTimes;
     private volatile ExecutionDependencies<K> executionDependencies;
+    private volatile JitExecutionGraph<K> jitGraph;
+
+    void retainCounts(PlanCountComputation counts) {
+        exactTimes = counts.result();
+    }
+
+    JitExecutionGraph<K> executionGraph() {
+        var graph = jitGraph;
+        if (graph == null) jitGraph = graph = JitExecutionGraph.compile(this, null);
+        return graph;
+    }
+
+    /** Prepare only the selected plan. A cache miss cannot discard a verified answer. */
+    void prepareExecutionGraph(PlanningBudget budget) {
+        if (jitGraph != null || !feasible() || !budget.nextEnabled()) return;
+        long reserved = 0;
+        try {
+            if (exactTimes == null) {
+                var counts = new PlanCountComputation(steps);
+                do {
+                    if (!budget.tryCacheScan(32) || !budget.tryReserve(32 * 96)) return;
+                    reserved += 32 * 96;
+                } while (!counts.step(null));
+                exactTimes = counts.result();
+            }
+            var compiled = JitExecutionGraph.compile(this, budget);
+            if (compiled != null) jitGraph = compiled;
+        } catch (PlanningBudget.Exhausted exhausted) {
+            // The runtime can reconstruct the graph from the saved plan.
+        } finally {
+            if (reserved != 0) budget.release(reserved);
+        }
+    }
 
     ExecutionDependencies<K> executionDependencies() {
         ExecutionDependencies<K> dependencies = executionDependencies;
@@ -125,6 +158,7 @@ public final class GraphPlan<K> {
         netProductionVerified = original.netProductionVerified;
         initialView = original.initialView; missingView = original.missingView; exactTimes = original.exactTimes;
         executionDependencies = original.executionDependencies;
+        jitGraph = original.jitGraph;
         withMissingSourcesFrom(original);
     }
 
@@ -173,6 +207,8 @@ public final class GraphPlan<K> {
                 searchNodes, planningNanos, proof);
         copy.alternatives = alternatives;
         copy.netProductionVerified = netProductionVerified;
+        copy.exactTimes = exactTimes;
+        copy.jitGraph = jitGraph;
         return copy.withMissingSourcesFrom(this);
     }
 
@@ -278,6 +314,10 @@ public final class GraphPlan<K> {
         // A changed word, bindings or funded prefix must be checked anew.
         this.netProductionVerified = original.netProductionVerified && steps == original.steps &&
                 recipes == original.recipes && initial == original.initial;
+        if (steps == original.steps) {
+            exactTimes = original.exactTimes;
+            if (recipes == original.recipes) jitGraph = original.jitGraph;
+        }
     }
 
     /** Owner-only certificate after funded physical/startup verification and

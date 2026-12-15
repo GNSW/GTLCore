@@ -448,6 +448,7 @@ public final class RequestPlanningWork<K> implements PlanningScheduler.Work<Grap
             selected = selected.restrictedChoice()
                     .withAlternatives(selected.alternatives().stream().map(GraphPlan::restrictedChoice).toList());
         }
+        if ((fallbackBudget == null ? firstLimit : secondLimit) == null) selected.prepareExecutionGraph(activeBudget());
         recordFirst(selected.result());
         completed = true;
         return true;
@@ -573,13 +574,13 @@ public final class RequestPlanningWork<K> implements PlanningScheduler.Work<Grap
             budget.note("fallback", "mode=ACYCLIC; cycle_solving=false; work=" + fallbackBudget.nodes() + "; result=" + selected.result());
             fallbackReporter.accept(new FallbackReport<>(target, amount, fallbackTrigger, selected.result(),
                     fallbackBudget.nodes(), fallbackBudget.elapsedNanos()));
-            releaseFallbackWork();
-            return finish();
+            try { return finish(); }
+            finally { releaseFallbackWork(); }
         }
         budget.note("fallback", "mode=ACYCLIC; restricted_failure=" + (candidate == null ? "UNKNOWN" : candidate.result()));
         if (selected != null && (selected.feasible() || verifiedRefill(selected, selectedIncomplete))) {
-            releaseFallbackWork();
-            return finish();
+            try { return finish(); }
+            finally { releaseFallbackWork(); }
         }
         closeFallback();
         // A failed subset proves nothing about the original domain. Preserve

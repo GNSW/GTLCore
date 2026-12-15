@@ -3,7 +3,8 @@ package org.gtlcore.gtlcore.integration.kjs.recipes;
 import com.gregtechceu.gtceu.data.recipe.builder.GTRecipeBuilder;
 
 import net.minecraft.resources.ResourceLocation;
-import net.minecraft.world.item.crafting.Recipe;
+
+import com.google.gson.JsonElement;
 
 import java.util.List;
 import java.util.Map;
@@ -248,7 +249,7 @@ final class C2Catalog {
             C2DesulfurizerRecipes::register,
             C2FragmentWorldCollectionRecipes::register);
 
-    static void registerCrafting(Map<ResourceLocation, Recipe<?>> recipes) {
+    static void registerCrafting(Map<ResourceLocation, JsonElement> recipes) {
         crafting1(recipes);
         crafting2(recipes);
         crafting3(recipes);
@@ -257,7 +258,7 @@ final class C2Catalog {
         crafting6(recipes);
     }
 
-    private static void crafting1(Map<ResourceLocation, Recipe<?>> recipes) {
+    private static void crafting1(Map<ResourceLocation, JsonElement> recipes) {
         crafting(recipes, "minecraft:kjs/warped_ender_pearl",
                 object("type", "minecraft:crafting_shaped", "result", object("item", "kubejs:warped_ender_pearl", "count", 1), "pattern",
                         array("ABA", "BDB", "ABA"), "key", object("A", object("item", "minecraft:bone_meal"), "B", object("item", "minecraft:blaze_powder"),
@@ -410,7 +411,7 @@ final class C2Catalog {
                                 "E", object("item", "gtceu:uev_emitter"))));
     }
 
-    private static void crafting2(Map<ResourceLocation, Recipe<?>> recipes) {
+    private static void crafting2(Map<ResourceLocation, JsonElement> recipes) {
         crafting(recipes, "minecraft:kjs/gtceu_uiv_parallel_hatch",
                 object("type", "minecraft:crafting_shaped", "result", object("item", "gtceu:uiv_parallel_hatch", "count", 1), "pattern",
                         array("DCE", "CAC", "BCB"), "key", object("A", object("item", "gtceu:uiv_machine_hull"), "B",
@@ -580,7 +581,7 @@ final class C2Catalog {
                                 "C", object("item", "kubejs:precision_steam_mechanism"), "D", object("item", "gtceu:small_iron_gear"))));
     }
 
-    private static void crafting3(Map<ResourceLocation, Recipe<?>> recipes) {
+    private static void crafting3(Map<ResourceLocation, JsonElement> recipes) {
         crafting(recipes, "minecraft:kjs/gtceu_large_steam_bath",
                 object("type", "minecraft:crafting_shaped", "result", object("item", "gtceu:large_steam_bath", "count", 1), "pattern",
                         array("ECE", "DAD", "BCB"), "key", object("A", object("item", "gtceu:steam_bath"), "B", object("item", "gtceu:bronze_block"), "C",
@@ -740,7 +741,7 @@ final class C2Catalog {
                                 "E", object("item", "gtceu:uxv_emitter"))));
     }
 
-    private static void crafting4(Map<ResourceLocation, Recipe<?>> recipes) {
+    private static void crafting4(Map<ResourceLocation, JsonElement> recipes) {
         crafting(recipes, "minecraft:kjs/gtceu_opv_circuit_assembler",
                 object("type", "minecraft:crafting_shaped", "result", object("item", "gtceu:opv_circuit_assembler", "count", 1), "pattern",
                         array("ECF", "DAD", "BCB"), "key", object("A", object("item", "gtceu:opv_machine_hull"), "B",
@@ -893,7 +894,7 @@ final class C2Catalog {
                                 object("item", "ae2:fluix_glass_cable"))));
     }
 
-    private static void crafting5(Map<ResourceLocation, Recipe<?>> recipes) {
+    private static void crafting5(Map<ResourceLocation, JsonElement> recipes) {
         crafting(recipes, "minecraft:kjs/ae2_export_bus",
                 object("type", "minecraft:crafting_shaped", "result", object("item", "ae2:export_bus", "count", 1), "pattern", array("IPC"), "key",
                         object("I", object("item", "ae2:formation_core"), "P", object("item", "gtceu:lv_robot_arm"), "C",
@@ -1048,7 +1049,7 @@ final class C2Catalog {
                                 object("item", "ae2:quartz_glass"), "C", object("item", "minecraft:diamond"), "D", object("item", "ae2:cell_component_16k"))));
     }
 
-    private static void crafting6(Map<ResourceLocation, Recipe<?>> recipes) {
+    private static void crafting6(Map<ResourceLocation, JsonElement> recipes) {
         crafting(recipes, "minecraft:kjs/expatternprovider_infinity_cell_29",
                 object("type", "minecraft:crafting_shaped", "result",
                         object("item", "expatternprovider:infinity_cell", "count", 1, "nbt",

@@ -1,5 +1,7 @@
 package org.gtlcore.gtlcore.integration.kjs.events;
 
+import org.gtlcore.gtlcore.mixin.mc.ServerPlayerGameModeAccessor;
+
 import com.gregtechceu.gtceu.api.capability.GTCapabilityHelper;
 import com.gregtechceu.gtceu.api.machine.feature.IRecipeLogicMachine;
 import com.gregtechceu.gtceu.api.machine.feature.ITieredMachine;
@@ -10,8 +12,10 @@ import com.gregtechceu.gtceu.utils.FormattingUtil;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.world.InteractionHand;
 import net.minecraft.world.entity.item.ItemEntity;
 import net.minecraft.world.item.BlockItem;
+import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
@@ -19,8 +23,6 @@ import net.minecraft.world.phys.BlockHitResult;
 import net.minecraftforge.common.util.FakePlayer;
 
 import com.hepdd.gtmthings.api.misc.WirelessEnergyManager;
-import dev.latvian.mods.kubejs.core.PlayerKJS;
-import dev.latvian.mods.kubejs.item.ItemClickedEventJS;
 
 import java.math.BigInteger;
 
@@ -34,7 +36,7 @@ final class C2Tools {
         return ((BlockHitResult) player.pick(5, 1, false)).getBlockPos();
     }
 
-    static void twist(ServerPlayer player, ItemClickedEventJS event, boolean wireless) {
+    static void twist(ServerPlayer player, Item item, boolean wireless) {
         if (player instanceof FakePlayer || !player.isSteppingCarefully()) return;
         var logic = GTCapabilityHelper.getRecipeLogic(player.level(), target(player), null);
         if (logic == null || !logic.isWorking() || logic.getLastRecipe() == null) return;
@@ -67,19 +69,21 @@ final class C2Tools {
                 } else {
                     return;
                 }
-        ((PlayerKJS) player).kjs$damageHeldItem();
+        var held = player.getMainHandItem();
+        held.hurtAndBreak(1, player, owner -> {});
+        if (held.isEmpty()) player.setItemInHand(InteractionHand.MAIN_HAND, ItemStack.EMPTY);
         var tag = data(player);
         int charges = tag.getInt("tt");
         tag.putInt("tt", charges - 1);
         if (charges > 0) {
             message(player, "可使用次数：" + (charges - 1));
         } else {
-            player.getCooldowns().addCooldown(event.getItem().getItem(), 20);
+            player.getCooldowns().addCooldown(item, 20);
         }
     }
 
     static void changeSpeed(ServerPlayer player) {
-        if (!holds(player, "gtceu:echoite_vajra")) return;
+        if (!is(player.getMainHandItem(), VAJRA)) return;
         var tool = player.getMainHandItem().getOrCreateTagElement("GT.Tool");
         float speed = tool.getFloat("ToolSpeed");
         int step = player.isSteppingCarefully() ? 10 : 1;
@@ -89,7 +93,7 @@ final class C2Tools {
     }
 
     static void toggleMagnet(ServerPlayer player, ItemStack stack) {
-        if (!player.isSteppingCarefully() || ((PlayerKJS) player).kjs$isMiningBlock()) return;
+        if (!player.isSteppingCarefully() || ((ServerPlayerGameModeAccessor) player.gameMode).gtlcore$isDestroyingBlock()) return;
         var tag = stack.getOrCreateTagElement("GT.Behaviours");
         boolean enabled = tag.getByte("RelocateMinedBlocks") == 1;
         if (enabled) tag.remove("RelocateMinedBlocks");

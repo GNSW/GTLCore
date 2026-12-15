@@ -5,29 +5,21 @@ import net.minecraft.client.Minecraft;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.network.chat.Component;
 import net.minecraft.resources.ResourceLocation;
-import net.minecraft.world.item.crafting.Ingredient;
+import net.minecraftforge.client.event.RegisterKeyMappingsEvent;
+import net.minecraftforge.common.MinecraftForge;
+import net.minecraftforge.event.TickEvent;
+import net.minecraftforge.event.entity.player.ItemTooltipEvent;
+import net.minecraftforge.eventbus.api.IEventBus;
 
-import dev.architectury.registry.client.keymappings.KeyMappingRegistry;
-import dev.latvian.mods.kubejs.bindings.event.ClientEvents;
-import dev.latvian.mods.kubejs.bindings.event.ItemEvents;
-import dev.latvian.mods.kubejs.bindings.event.StartupEvents;
-import dev.latvian.mods.kubejs.core.PlayerKJS;
-import dev.latvian.mods.kubejs.item.ItemTooltipEventJS;
-import dev.latvian.mods.kubejs.script.ScriptType;
-import org.lwjgl.glfw.GLFW;
+import com.mojang.blaze3d.platform.InputConstants;
 
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 
-final class C2ClientEvents {
+public final class C2ClientEvents {
 
-    private static final List<String> TOOLTIPS = List.of(
-            "kubejs:basic_control_circuit", "kubejs:advanced_control_circuit", "kubejs:elite_control_circuit",
-            "kubejs:ultimate_control_circuit", "kubejs:ultima_control_circuit", "kubejs:warped_ender_pearl",
-            "kubejs:hyper_stable_self_healing_adhesive", "kubejs:black_body_naquadria_supersolid", "kubejs:command_wand",
-            "kubejs:uruium_coil_block", "kubejs:essence_block", "kubejs:draconium_block_charged",
-            "minecraft:crimson_stem", "minecraft:warped_stem", "minecraft:bone_block", "minecraft:moss_block",
-            "minecraft:sculk", "gtceu:magmatter_block", "minecraft:command_block", "minecraft:chain_command_block",
-            "minecraft:repeating_command_block", "ad_astra:oxygen_loader");
+    private static final Map<ResourceLocation, List<Component>> TOOLTIPS = tooltips();
 
     private static KeyMapping speed;
     private static KeyMapping vision;
@@ -36,51 +28,67 @@ final class C2ClientEvents {
 
     private C2ClientEvents() {}
 
-    static void register(ScriptType type) {
-        if (type == ScriptType.STARTUP) {
-            StartupEvents.INIT.listenJava(type, null, event -> {
-                if (speed == null) {
-                    speed = key("flyingspeed", GLFW.GLFW_KEY_X);
-                    vision = key("nightvision", GLFW.GLFW_KEY_Z);
-                    pearl = key("pearl", GLFW.GLFW_KEY_Y);
-                    vajra = key("vajra", GLFW.GLFW_KEY_J);
-                }
-                return null;
-            });
-            return;
-        }
-
-        ClientEvents.TICK.listenJava(type, null, event -> {
-            var player = Minecraft.getInstance().player;
-            if (speed == null || player == null) return null;
-            var sender = (PlayerKJS) player;
-            if (speed.consumeClick()) sender.kjs$sendData(C2Events.SPEED);
-            if (vision.consumeClick()) sender.kjs$sendData(C2Events.VISION);
-            if (pearl.consumeClick()) sender.kjs$sendData(C2Events.PEARL);
-            if (vajra.consumeClick()) sender.kjs$sendData(C2Events.VAJRA);
-            return null;
-        });
-        ItemEvents.TOOLTIP.listenJava(type, null, event -> {
-            var tooltips = (ItemTooltipEventJS) event;
-            for (String name : TOOLTIPS) {
-                var id = new ResourceLocation(name);
-                var item = BuiltInRegistries.ITEM.getOptional(id);
-                if (item.isEmpty()) continue;
-                var ingredient = Ingredient.of(item.get());
-                String key = "kubejs.tooltip." + id.getPath();
-                if (id.getPath().equals("uruium_coil_block")) {
-                    tooltips.add(ingredient, List.of(Component.translatable(key + ".0"), Component.translatable(key + ".1")));
-                } else {
-                    tooltips.add(ingredient, Component.translatable(key));
-                }
-            }
-            return null;
-        });
+    static void register(IEventBus modBus) {
+        modBus.addListener(C2ClientEvents::registerKeys);
+        MinecraftForge.EVENT_BUS.addListener(C2ClientEvents::tick);
+        MinecraftForge.EVENT_BUS.addListener(C2ClientEvents::tooltip);
     }
 
-    private static KeyMapping key(String name, int key) {
+    private static void registerKeys(RegisterKeyMappingsEvent event) {
+        speed = key(event, "flyingspeed", InputConstants.KEY_X);
+        vision = key(event, "nightvision", InputConstants.KEY_Z);
+        pearl = key(event, "pearl", InputConstants.KEY_Y);
+        vajra = key(event, "vajra", InputConstants.KEY_J);
+    }
+
+    private static KeyMapping key(RegisterKeyMappingsEvent event, String name, int key) {
         var mapping = new KeyMapping("key.kubejs." + name, key, "key.keybinding.kubejs");
-        KeyMappingRegistry.register(mapping);
+        event.register(mapping);
         return mapping;
+    }
+
+    private static void tick(TickEvent.ClientTickEvent event) {
+        if (event.phase != TickEvent.Phase.END || speed == null || Minecraft.getInstance().player == null) return;
+        if (speed.consumeClick()) C2Action.SPEED.send();
+        if (vision.consumeClick()) C2Action.VISION.send();
+        if (pearl.consumeClick()) C2Action.SLOT.send();
+        if (vajra.consumeClick()) C2Action.VAJRA_SPEED.send();
+    }
+
+    public static void firstAttack() {
+        var player = Minecraft.getInstance().player;
+        if (vajra != null && player != null && C2Events.is(player.getMainHandItem(), C2Events.VAJRA)) C2Action.MAGNET.send();
+    }
+
+    public static void firstUse() {
+        var player = Minecraft.getInstance().player;
+        if (pearl != null && player != null && (C2Events.is(player.getMainHandItem(), C2Events.PEARL) ||
+                C2Events.is(player.getOffhandItem(), C2Events.PEARL))) {
+            C2Action.PEARL.send();
+        }
+    }
+
+    private static void tooltip(ItemTooltipEvent event) {
+        var lines = TOOLTIPS.get(BuiltInRegistries.ITEM.getKey(event.getItemStack().getItem()));
+        if (lines != null) event.getToolTip().addAll(lines);
+    }
+
+    private static Map<ResourceLocation, List<Component>> tooltips() {
+        Map<ResourceLocation, List<Component>> result = new HashMap<>();
+        for (var name : List.of(
+                "kubejs:basic_control_circuit", "kubejs:advanced_control_circuit", "kubejs:elite_control_circuit",
+                "kubejs:ultimate_control_circuit", "kubejs:ultima_control_circuit", "kubejs:warped_ender_pearl",
+                "kubejs:hyper_stable_self_healing_adhesive", "kubejs:black_body_naquadria_supersolid", "kubejs:command_wand",
+                "kubejs:uruium_coil_block", "kubejs:essence_block", "kubejs:draconium_block_charged",
+                "minecraft:crimson_stem", "minecraft:warped_stem", "minecraft:bone_block", "minecraft:moss_block",
+                "minecraft:sculk", "gtceu:magmatter_block", "minecraft:command_block", "minecraft:chain_command_block",
+                "minecraft:repeating_command_block", "ad_astra:oxygen_loader")) {
+            var id = new ResourceLocation(name);
+            String key = "kubejs.tooltip." + id.getPath();
+            result.put(id, id.getPath().equals("uruium_coil_block") ?
+                    List.of(Component.translatable(key + ".0"), Component.translatable(key + ".1")) :
+                    List.of(Component.translatable(key)));
+        }
+        return Map.copyOf(result);
     }
 }

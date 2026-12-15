@@ -1,0 +1,7 @@
+{
+  "variants": {
+    "": {
+      "model": "kubejs:block/dimensional_bridge_casing"
+    }
+  }
+}

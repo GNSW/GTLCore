@@ -1,14 +1,20 @@
 package org.gtlcore.gtlcore.mixin.gtm;
 
 import org.gtlcore.gtlcore.integration.kjs.C2Pack;
+import org.gtlcore.gtlcore.integration.kjs.recipes.GeneratedRecipeBatch;
 import org.gtlcore.gtlcore.integration.kjs.recipes.PreparedPackRecipes;
 
 import com.gregtechceu.gtceu.data.pack.GTDynamicDataPack;
 
+import net.minecraft.data.recipes.FinishedRecipe;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.server.packs.PackResources;
 import net.minecraft.server.packs.PackType;
 
+import com.google.gson.JsonObject;
+import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
+import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
+import com.llamalad7.mixinextras.sugar.Local;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
@@ -19,6 +25,7 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -35,6 +42,37 @@ public abstract class GTDynamicDataPackMixin {
     @Unique
     private static volatile Map<String, Map<String, List<ResourceLocation>>> gtlcore$directories;
 
+    // GT owns the byte arrays. Their identity distinguishes a replacement even at the same path.
+    @Unique
+    private static final Map<byte[], JsonObject> gtlcore$generated = new IdentityHashMap<>();
+
+    @Inject(method = "clearServer", at = @At("HEAD"))
+    private static void gtlcore$discardSnapshots(CallbackInfo ci) {
+        gtlcore$generated.clear();
+    }
+
+    @Inject(method = "addRecipe", at = @At("HEAD"), cancellable = true)
+    private static void gtlcore$queueRecipe(FinishedRecipe recipe, CallbackInfo ci) {
+        var batch = GeneratedRecipeBatch.current();
+        if (batch != null) {
+            batch.add(recipe, DATA, gtlcore$generated);
+            ci.cancel();
+        }
+    }
+
+    @WrapOperation(method = "addRecipe", at = @At(value = "INVOKE",
+            target = "Ljava/util/Map;put(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;", ordinal = 0))
+    private static Object gtlcore$captureRecipe(Map<ResourceLocation, byte[]> files, Object key, Object value,
+                                               Operation<Object> put, @Local(ordinal = 0) JsonObject data) {
+        var previous = put.call(files, key, value);
+        if (C2Pack.ENABLED && value instanceof byte[] bytes) {
+            if (previous != null) gtlcore$generated.remove(previous);
+            // Builders can share mutable nested ingredients. Give each recipe its own tree.
+            gtlcore$generated.put(bytes, data.deepCopy());
+        }
+        return previous;
+    }
+
     @Inject(method = { "clearServer", "addRecipe", "addAdvancement" }, at = @At("RETURN"))
     private static void gtlcore$invalidate(CallbackInfo ci) {
         if (gtlcore$directories != null) {
@@ -49,7 +87,8 @@ public abstract class GTDynamicDataPackMixin {
         if (published != null) return published;
         synchronized (DATA) {
             if (gtlcore$directories != null) return gtlcore$directories;
-            var index = PreparedPackRecipes.indexAndPublish(DATA);
+            var index = PreparedPackRecipes.indexAndPublish(DATA, gtlcore$generated);
+            gtlcore$generated.clear();
             gtlcore$directories = index;
             return index;
         }

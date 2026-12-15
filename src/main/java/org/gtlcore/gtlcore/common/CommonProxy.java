@@ -13,6 +13,11 @@ import org.gtlcore.gtlcore.integration.ae2.wireless.GTLWirelessAeContent;
 import org.gtlcore.gtlcore.integration.ae2.wireless.WirelessAeNetworkRuntime;
 import org.gtlcore.gtlcore.integration.ae2.wireless.WirelessAePackets;
 import org.gtlcore.gtlcore.integration.ftbu.AreaShape;
+import org.gtlcore.gtlcore.integration.kjs.C2Pack;
+import org.gtlcore.gtlcore.integration.kjs.content.C2Content;
+import org.gtlcore.gtlcore.integration.kjs.events.C2Events;
+import org.gtlcore.gtlcore.integration.kjs.recipes.C2Recipes;
+import org.gtlcore.gtlcore.integration.kjs.world.C2World;
 import org.gtlcore.gtlcore.network.GTLNetworkHandler;
 import org.gtlcore.gtlcore.network.InfiniteSprayCanPackets;
 
@@ -42,11 +47,13 @@ public class CommonProxy {
     public CommonProxy() {
         CommonProxy.init();
         IEventBus eventBus = FMLJavaModLoadingContext.get().getModEventBus();
-        eventBus.addListener((FMLLoadCompleteEvent event) -> {
-            if (org.gtlcore.gtlcore.integration.kjs.C2Pack.ENABLED) {
-                event.enqueueWork(org.gtlcore.gtlcore.integration.kjs.recipes.C2Recipes::prepare);
-            }
-        });
+        C2World.register(eventBus);
+        if (C2Pack.ENABLED) {
+            eventBus.addListener(C2Pack::addPack);
+            C2Content.register(eventBus);
+            C2Events.register(eventBus);
+            eventBus.addListener((FMLLoadCompleteEvent event) -> event.enqueueWork(C2Recipes::prepare));
+        }
         REGISTRATE.registerEventListeners(eventBus);
         GTLStats.register(eventBus);
         GTLRecipes.register(eventBus);

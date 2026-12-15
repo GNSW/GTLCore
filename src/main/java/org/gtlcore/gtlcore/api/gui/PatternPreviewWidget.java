@@ -2,6 +2,7 @@ package org.gtlcore.gtlcore.api.gui;
 
 import org.gtlcore.gtlcore.api.gui.preview.PreviewBuildTiming;
 import org.gtlcore.gtlcore.api.machine.multiblock.IModularMachineHost;
+import org.gtlcore.gtlcore.api.pattern.PreviewMachineIndex;
 import org.gtlcore.gtlcore.api.pattern.PreviewMatcherTiming;
 import org.gtlcore.gtlcore.client.preview.PreviewCandidatePanel;
 import org.gtlcore.gtlcore.client.preview.PreviewControls;
@@ -48,6 +49,7 @@ import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.network.chat.Component;
 import net.minecraft.util.Mth;
+import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.Block;
@@ -73,6 +75,8 @@ import com.mojang.blaze3d.vertex.Tesselator;
 import com.mojang.blaze3d.vertex.VertexFormat;
 import it.unimi.dsi.fastutil.Pair;
 import it.unimi.dsi.fastutil.longs.*;
+import it.unimi.dsi.fastutil.objects.Object2ObjectMap;
+import it.unimi.dsi.fastutil.objects.Object2ObjectMaps;
 import it.unimi.dsi.fastutil.objects.Object2ObjectOpenHashMap;
 import it.unimi.dsi.fastutil.objects.ObjectArrayList;
 import it.unimi.dsi.fastutil.objects.ObjectOpenHashSet;
@@ -520,18 +524,26 @@ public class PatternPreviewWidget extends WidgetGroup {
     private List<List<ItemStack>> indexFirstController(List<MultiblockShapeInfo> pages) {
         for (var shape : pages) {
             if (shape == null) continue;
-            var sparse = new SparsePreviewShape(shape, controllerDefinition);
-            if (sparse.controller == null) continue;
             if (indexLevel == null) indexLevel = new TrackedDummyWorld();
-            Map<BlockPos, BlockInfo> blocks = new Object2ObjectOpenHashMap<>(sparse.blocks.length);
             try {
-                for (int i = 0; i < sparse.blocks.length; i++) {
-                    var pos = BlockPos.of(sparse.positions[i]).offset(0, 50, 0);
-                    var info = reusableBlockInfo(sparse.blocks[i].getBlockState());
-                    blocks.put(pos, info);
-                    indexLevel.addBlock(pos, info);
+                // This page is consumed once. Build the complete pick-block world in
+                // the same XYZ order without copying the page into sparse arrays first.
+                boolean controller = false;
+                var blocks = shape.getBlocks();
+                for (int x = 0; x < blocks.length; x++) {
+                    for (int y = 0; y < blocks[x].length; y++) {
+                        var row = blocks[x][y];
+                        for (int z = 0; z < row.length; z++) {
+                            var info = row[z];
+                            if (info == null || info.getBlockState().isAir()) continue;
+                            var state = info.getBlockState();
+                            if (state.getBlock() instanceof IMachineBlock machine && machine.getDefinition() == controllerDefinition)
+                                controller = true;
+                            indexLevel.addBlock(new BlockPos(x, y + 50, z), reusableBlockInfo(state));
+                        }
+                    }
                 }
-                return sortedParts(gatherBlockDrops(indexLevel, blocks, null));
+                if (controller) return sortedParts(gatherBlockDrops(indexLevel, indexLevel.renderedBlocks, null));
             } finally {
                 indexLevel.clear();
                 plainBlocks.clear();
@@ -1027,10 +1039,18 @@ public class PatternPreviewWidget extends WidgetGroup {
                                                                 Map<BlockPos, BlockInfo> blocks,
                                                                 @Nullable Map<BlockPos, AEItemKey> materials) {
         Map<ItemStackKey, PartInfo> partsMap = new Object2ObjectOpenHashMap<>();
-        for (Map.Entry<BlockPos, BlockInfo> entry : blocks.entrySet()) {
+        // Most positions in a large shape repeat the same casings. LDLib copies the
+        // stack and builds two streams per key. Reuse a match within this page only.
+        var lastPart = new IdentityHashMap<Item, PartInfo>();
+        // LDLib uses a fastutil map. Consume its reusable entry before advancing.
+        Iterator<? extends Map.Entry<BlockPos, BlockInfo>> entries = blocks instanceof Object2ObjectMap<BlockPos, BlockInfo> fast ?
+                Object2ObjectMaps.fastIterator(fast) : blocks.entrySet().iterator();
+        while (entries.hasNext()) {
+            var entry = entries.next();
             BlockPos pos = entry.getKey();
             BlockState blockState = world.getBlockState(pos);
-            ItemStack itemStack = blockState.getBlock().getCloneItemStack(world, pos, blockState);
+            ItemStack itemStack = materials == null ? PreviewMachineIndex.pick(world, pos, blockState) :
+                    blockState.getBlock().getCloneItemStack(world, pos, blockState);
 
             if (itemStack.isEmpty() && !blockState.getFluidState().isEmpty()) {
                 Fluid fluid = blockState.getFluidState().getType();
@@ -1038,8 +1058,17 @@ public class PatternPreviewWidget extends WidgetGroup {
             }
 
             if (materials != null && !itemStack.isEmpty()) materials.put(pos, AEItemKey.of(itemStack));
-            ItemStackKey itemStackKey = new ItemStackKey(itemStack);
-            partsMap.computeIfAbsent(itemStackKey, key -> new PartInfo(key, entry.getValue())).amount++;
+            var part = lastPart.get(itemStack.getItem());
+            if (part == null || !ItemStack.matches(part.itemStackKey.getItemStack()[0], itemStack)) {
+                var key = new ItemStackKey(itemStack);
+                part = partsMap.get(key);
+                if (part == null) {
+                    part = new PartInfo(key, entry.getValue());
+                    partsMap.put(key, part);
+                }
+                lastPart.put(itemStack.getItem(), part);
+            }
+            part.amount++;
         }
         return partsMap;
     }

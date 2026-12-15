@@ -1,0 +1,12 @@
+{
+  "parent": "minecraft:block/cube",
+  "textures": {
+    "particle": "gtlcore:block/structure",
+    "up": "gtlcore:block/structure",
+    "down": "kubejs:block/high_strength_concrete",
+    "north": "kubejs:block/high_strength_concrete",
+    "south": "kubejs:block/high_strength_concrete",
+    "east": "kubejs:block/high_strength_concrete",
+    "west": "kubejs:block/high_strength_concrete"
+  }
+}

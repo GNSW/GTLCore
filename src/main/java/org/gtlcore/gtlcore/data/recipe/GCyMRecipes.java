@@ -82,11 +82,20 @@ public class GCyMRecipes {
                 FIELD_GENERATOR_ZPM.asStack(), 'P', new UnificationEntry(spring, Naquadah), 'D',
                 new UnificationEntry(plateDense, NaquadahAlloy), 'W',
                 new UnificationEntry(wireGtQuadruple, EnrichedNaquadahTriniumEuropiumDuranide));
-        VanillaRecipeHelper.addShapedRecipe(provider, true, "mega_vacuum_freezer", MEGA_VACUUM_FREEZER.asStack(), "PCP",
-                "FSF", "DWD", 'C', ZPM_CIRCUITS, 'S', VACUUM_FREEZER.asStack(), 'F', FIELD_GENERATOR_ZPM.asStack(), 'P',
-                new UnificationEntry(pipeNormalFluid, EnrichedNaquadahTriniumEuropiumDuranide), 'D',
-                new UnificationEntry(plateDense, RhodiumPlatedPalladium), 'W',
-                new UnificationEntry(wireGtQuadruple, RutheniumTriniumAmericiumNeutronate));
+        // This alloy does not always have a fluid pipe. Never emit an empty ingredient array.
+        var freezerPipe = ChemicalHelper.get(pipeNormalFluid, EnrichedNaquadahTriniumEuropiumDuranide);
+        if (freezerPipe.isEmpty()) {
+            VanillaRecipeHelper.addShapedRecipe(provider, true, "mega_vacuum_freezer", MEGA_VACUUM_FREEZER.asStack(), " C ",
+                    "FSF", "DWD", 'C', ZPM_CIRCUITS, 'S', VACUUM_FREEZER.asStack(), 'F', FIELD_GENERATOR_ZPM.asStack(),
+                    'D', new UnificationEntry(plateDense, RhodiumPlatedPalladium), 'W',
+                    new UnificationEntry(wireGtQuadruple, RutheniumTriniumAmericiumNeutronate));
+        } else {
+            VanillaRecipeHelper.addShapedRecipe(provider, true, "mega_vacuum_freezer", MEGA_VACUUM_FREEZER.asStack(), "PCP",
+                    "FSF", "DWD", 'C', ZPM_CIRCUITS, 'S', VACUUM_FREEZER.asStack(), 'F', FIELD_GENERATOR_ZPM.asStack(),
+                    'P', new UnificationEntry(pipeNormalFluid, EnrichedNaquadahTriniumEuropiumDuranide),
+                    'D', new UnificationEntry(plateDense, RhodiumPlatedPalladium), 'W',
+                    new UnificationEntry(wireGtQuadruple, RutheniumTriniumAmericiumNeutronate));
+        }
         VanillaRecipeHelper.addShapedRecipe(provider, true, "large_autoclave", LARGE_AUTOCLAVE.asStack(), "PCP", "PAP",
                 "BKB", 'C', CustomTags.IV_CIRCUITS, 'A', AUTOCLAVE[IV].asStack(), 'P',
                 new UnificationEntry(plateDouble, HSLASteel), 'B', ELECTRIC_PUMP_IV.asStack(), 'K',

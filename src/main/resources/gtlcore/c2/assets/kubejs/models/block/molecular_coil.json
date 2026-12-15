@@ -1,0 +1,12 @@
+{
+  "parent": "minecraft:block/cube",
+  "textures": {
+    "particle": "kubejs:block/molecular_coil_top",
+    "up": "kubejs:block/molecular_coil_top",
+    "down": "kubejs:block/molecular_coil_top",
+    "north": "kubejs:block/molecular_coil",
+    "south": "kubejs:block/molecular_coil",
+    "east": "kubejs:block/molecular_coil",
+    "west": "kubejs:block/molecular_coil"
+  }
+}

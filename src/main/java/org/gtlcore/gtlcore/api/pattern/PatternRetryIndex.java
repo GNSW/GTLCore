@@ -20,7 +20,6 @@ import net.minecraftforge.eventbus.api.SubscribeEvent;
 import net.minecraftforge.fml.common.Mod;
 
 import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
-import it.unimi.dsi.fastutil.longs.LongSet;
 import it.unimi.dsi.fastutil.objects.ReferenceOpenHashSet;
 
 import java.util.IdentityHashMap;
@@ -29,6 +28,7 @@ import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.LongAdder;
 import java.util.function.LongConsumer;
+import java.util.function.Predicate;
 
 /** Owned by one world's saved data. All index operations run on its server thread. */
 @Mod.EventBusSubscriber(modid = GTLCore.MOD_ID, bus = Mod.EventBusSubscriber.Bus.FORGE)
@@ -85,11 +85,10 @@ public final class PatternRetryIndex {
                 SectionPos.blockToSectionCoord(pos.getZ())));
         if (listeners == null) return;
         boolean logging = ConfigHolder.INSTANCE.diagnostics.multiblockRetryLogging;
-        long position = pos.asLong();
         for (Entry entry : listeners) {
             if (!entry.bounds.isInside(pos)) continue;
             if (logging) counters.boundsHits.increment();
-            if (entry.positions != null && !entry.positions.contains(position)) {
+            if (entry.positions != null && !entry.positions.test(pos)) {
                 if (logging) counters.positionFiltered.increment();
                 continue;
             }
@@ -129,7 +128,7 @@ public final class PatternRetryIndex {
     }
 
     private record Entry(BlockPattern pattern, Direction facing, Direction upwards, BoundingBox bounds,
-                         LongSet positions, PatternRetryState retry) {}
+                         Predicate<BlockPos> positions, PatternRetryState retry) {}
 
     static final class Counters {
 

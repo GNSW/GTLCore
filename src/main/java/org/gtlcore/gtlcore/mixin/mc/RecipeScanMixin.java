@@ -1,6 +1,7 @@
 package org.gtlcore.gtlcore.mixin.mc;
 
 import org.gtlcore.gtlcore.integration.kjs.C2Pack;
+import org.gtlcore.gtlcore.integration.kjs.recipes.C2OriginalRecipes;
 import org.gtlcore.gtlcore.integration.kjs.recipes.PreparedPackRecipes;
 
 import com.gregtechceu.gtceu.data.pack.GTDynamicDataPack;
@@ -9,6 +10,8 @@ import net.minecraft.resources.ResourceLocation;
 import net.minecraft.server.packs.resources.Resource;
 import net.minecraft.server.packs.resources.ResourceManager;
 import net.minecraft.server.packs.resources.SimpleJsonResourceReloadListener;
+import net.minecraft.util.profiling.ProfilerFiller;
+import net.minecraft.world.item.crafting.RecipeManager;
 
 import com.google.gson.Gson;
 import com.google.gson.JsonElement;
@@ -17,17 +20,52 @@ import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import com.llamalad7.mixinextras.sugar.Local;
 import com.llamalad7.mixinextras.sugar.Share;
 import com.llamalad7.mixinextras.sugar.ref.LocalRef;
+import dev.latvian.mods.kubejs.bindings.event.ServerEvents;
 import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
 import java.io.BufferedReader;
 import java.io.Reader;
+import java.util.HashMap;
 import java.util.Map;
+import java.util.concurrent.ForkJoinTask;
 
 @Mixin(SimpleJsonResourceReloadListener.class)
-public abstract class RecipeScanMixin {
+public abstract class RecipeScanMixin implements C2OriginalRecipes.ScanOwner {
+
+    @Unique private ResourceManager gtlcore$scanSource;
+    @Unique private ForkJoinTask<C2OriginalRecipes.Scan> gtlcore$scan;
+
+    @Override
+    public void gtlcore$attachScan(ResourceManager resources, ForkJoinTask<C2OriginalRecipes.Scan> task) {
+        gtlcore$scanSource = resources;
+        gtlcore$scan = task;
+    }
+
+    @Inject(method = "prepare(Lnet/minecraft/server/packs/resources/ResourceManager;Lnet/minecraft/util/profiling/ProfilerFiller;)Ljava/util/Map;",
+            at = @At("HEAD"), cancellable = true)
+    private void gtlcore$useScan(ResourceManager resources, ProfilerFiller profiler,
+                                  CallbackInfoReturnable<Map<ResourceLocation, JsonElement>> cir) {
+        var task = gtlcore$scan;
+        if (task == null) return;
+        boolean same = gtlcore$scanSource == resources;
+        gtlcore$scanSource = null;
+        gtlcore$scan = null;
+        if (same) cir.setReturnValue(task.join());
+    }
+
+    @WrapOperation(method = "prepare(Lnet/minecraft/server/packs/resources/ResourceManager;Lnet/minecraft/util/profiling/ProfilerFiller;)Ljava/util/Map;",
+                   at = @At(value = "NEW", target = "()Ljava/util/HashMap;"))
+    private HashMap<ResourceLocation, JsonElement> gtlcore$startDecode(Operation<HashMap<ResourceLocation, JsonElement>> create) {
+        if (C2Pack.ENABLED && (Object) this instanceof RecipeManager && !ServerEvents.RECIPES.hasListeners()) {
+            return new C2OriginalRecipes.Scan();
+        }
+        return create.call();
+    }
 
     @Inject(method = "scanDirectory", at = @At("HEAD"))
     private static void gtlcore$claim(ResourceManager manager, String path, Gson gson, Map<ResourceLocation, JsonElement> result,
@@ -60,7 +98,9 @@ public abstract class RecipeScanMixin {
     }
 
     @Inject(method = "scanDirectory", at = @At("RETURN"))
-    private static void gtlcore$finish(CallbackInfo ci, @Share("prepared") LocalRef<PreparedPackRecipes> local) {
+    private static void gtlcore$finish(ResourceManager manager, String path, Gson gson, Map<ResourceLocation, JsonElement> result,
+                                      CallbackInfo ci, @Share("prepared") LocalRef<PreparedPackRecipes> local) {
         if (local.get() != null) local.get().finish();
+        if (result instanceof C2OriginalRecipes.Scan scan) scan.finish();
     }
 }

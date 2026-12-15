@@ -54,11 +54,12 @@ public final class ModifiedItemTooltipHandler {
         Markers markers = markers();
         boolean hasAddition = false;
         boolean hasModification = false;
+        var text = new TooltipLine();
         for (Component line : lines) {
             String key = line.getContents() instanceof TranslatableContents contents ? contents.getKey() : null;
-            String text = line.getString();
-            hasAddition |= ADD_KEY.equals(key) || markers.added().equals(text);
-            hasModification |= MODIFY_KEY.equals(key) || markers.modified().equals(text);
+            text.read(line);
+            hasAddition |= ADD_KEY.equals(key) || text.matches(markers.added());
+            hasModification |= MODIFY_KEY.equals(key) || text.matches(markers.modified());
             if (hasAddition && hasModification) break;
         }
         // Additions take precedence, including items registered under an external mod namespace.

@@ -1,80 +1,92 @@
 package org.gtlcore.gtlcore.integration.kjs.content;
 
-import net.minecraft.core.registries.BuiltInRegistries;
+import com.gregtechceu.gtceu.api.item.RendererBlockItem;
+import com.gregtechceu.gtceu.common.block.CoilBlock;
+
+import net.minecraft.core.registries.Registries;
 import net.minecraft.resources.ResourceLocation;
-import net.minecraft.sounds.SoundEvents;
-import net.minecraft.tags.ItemTags;
-import net.minecraft.world.item.crafting.Ingredient;
+import net.minecraft.world.item.BlockItem;
+import net.minecraft.world.item.Item;
+import net.minecraft.world.item.Items;
+import net.minecraft.world.level.block.Block;
+import net.minecraftforge.common.MinecraftForge;
+import net.minecraftforge.event.BuildCreativeModeTabContentsEvent;
+import net.minecraftforge.event.furnace.FurnaceFuelBurnTimeEvent;
+import net.minecraftforge.eventbus.api.EventPriority;
+import net.minecraftforge.eventbus.api.IEventBus;
+import net.minecraftforge.registries.ForgeRegistries;
+import net.minecraftforge.registries.RegisterEvent;
 
-import dev.latvian.mods.kubejs.bindings.event.ItemEvents;
-import dev.latvian.mods.kubejs.bindings.event.StartupEvents;
-import dev.latvian.mods.kubejs.core.ItemKJS;
-import dev.latvian.mods.kubejs.fluid.FluidBuilder;
-import dev.latvian.mods.kubejs.item.ItemModificationEventJS;
-import dev.latvian.mods.kubejs.item.custom.ItemArmorTierRegistryEventJS;
-import dev.latvian.mods.kubejs.registry.RegistryEventJS;
-import dev.latvian.mods.kubejs.script.ScriptType;
-import dev.latvian.mods.rhino.mod.util.color.SimpleColor;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.function.Supplier;
 
-import java.util.function.Consumer;
-
-/** Native c2 registrations keep the pack's original builders, IDs, generated assets and tags. */
+/** Native c2 registrations keep the original registry keys, including the kubejs namespace. */
 public final class C2Content {
 
-    static final String STAR_MATTER = "magnetohydrodynamicallyconstrainedstarmatter";
+    private static final ResourceLocation TAB = id("tab");
+    private static final ResourceLocation RAW_COAL = new ResourceLocation("gtceu", "raw_coal");
+    private static final ResourceLocation COMPRESSED = id("diamond_compressed_block");
+    private static final List<String> BLOCKS = new ArrayList<>();
+    private static final List<Item> ITEMS = new ArrayList<>();
 
     private C2Content() {}
 
-    public static void register() {
-        ItemEvents.ARMOR_TIER_REGISTRY.listenJava(ScriptType.STARTUP, null, event -> {
-            var tiers = (ItemArmorTierRegistryEventJS) event;
-            tier(tiers, STAR_MATTER, 10, 10, true);
-            tier(tiers, "fermium", 10, 1, false);
-            tier(tiers, "space_fermium", 14, 2, false);
-            return null;
-        });
-        registry("item", C2Items::register);
-        registry("block", C2Blocks::register);
-        registry("fluid", registry -> {
-            var fluid = (FluidBuilder) registry.create("gelid_cryotheum");
-            fluid.flowingTexture(new ResourceLocation("kubejs", "block/fluid/gelid_cryotheum_flow"))
-                    .stillTexture(new ResourceLocation("kubejs", "block/fluid/gelid_cryotheum"))
-                    .temperature(10).luminosity(8).bucketColor(new SimpleColor(0x2ab0fa));
-        });
-        ItemEvents.MODIFICATION.listenJava(ScriptType.STARTUP, null, event -> {
-            var items = (ItemModificationEventJS) event;
-            fuel(items, "gtceu:raw_coal", 1600);
-            fuel(items, "minecraft:diamond", 1_280_000);
-            fuel(items, "minecraft:diamond_block", 12_800_000);
-            fuel(items, "kubejs:diamond_compressed_block", 120_000_000);
-            return null;
-        });
+    public static void register(IEventBus modBus) {
+        modBus.addListener(C2Content::registerContent);
+        modBus.addListener(C2Content::creative);
+        C2Fluid.register(modBus);
+        MinecraftForge.EVENT_BUS.addListener(EventPriority.HIGHEST, C2Content::fuel);
     }
 
-    private static void registry(String name, Consumer<RegistryEventJS<?>> register) {
-        StartupEvents.REGISTRY.listenJava(ScriptType.STARTUP, name, event -> {
-            register.accept((RegistryEventJS<?>) event);
-            return null;
-        });
+    static ResourceLocation id(String path) {
+        return new ResourceLocation("kubejs", path);
     }
 
-    private static void tier(ItemArmorTierRegistryEventJS tiers, String name, int enchantment, int knockback,
-                             boolean starMatter) {
-        tiers.add(name, tier -> {
-            tier.setDurabilityMultiplier(-1);
-            tier.setSlotProtections(starMatter ? new int[4] : new int[] { 16, 24, 22, 14 });
-            tier.setEnchantmentValue(enchantment);
-            tier.setEquipSound(SoundEvents.ARMOR_EQUIP_IRON);
-            tier.setToughness(starMatter ? 0 : 10);
-            tier.setKnockbackResistance(knockback);
-            if (starMatter) {
-                tier.setRepairIngredient(Ingredient.of(ItemTags.create(new ResourceLocation("forge", "ingots/" + name))));
+    private static void registerContent(RegisterEvent event) {
+        event.register(Registries.BLOCK, registry -> C2Blocks.register((name, factory) -> {
+            // Core loads after KubeJS. An explicit startup override owns both the block and its item.
+            if (ForgeRegistries.BLOCKS.containsKey(id(name))) return;
+            registry.register(id(name), factory.get());
+            BLOCKS.add(name);
+        }));
+        event.register(Registries.ITEM, registry -> {
+            ItemRegistration items = (name, factory) -> {
+                if (ForgeRegistries.ITEMS.containsKey(id(name))) return;
+                var item = factory.get();
+                registry.register(id(name), item);
+                ITEMS.add(item);
+            };
+            C2Items.register(items);
+            for (String name : BLOCKS) {
+                items.add(name, () -> {
+                    Block block = ForgeRegistries.BLOCKS.getValue(id(name));
+                    return block instanceof CoilBlock ? new RendererBlockItem(block, new Item.Properties()) :
+                            new BlockItem(block, new Item.Properties());
+                });
             }
+            C2Fluid.registerBucket(items);
         });
     }
 
-    private static void fuel(ItemModificationEventJS items, String id, int ticks) {
-        var item = BuiltInRegistries.ITEM.get(new ResourceLocation(id));
-        items.modify(Ingredient.of(item), target -> ((ItemKJS) target).kjs$setBurnTime(ticks));
+    private static void creative(BuildCreativeModeTabContentsEvent event) {
+        if (TAB.equals(event.getTabKey().location())) ITEMS.forEach(event::accept);
+    }
+
+    private static void fuel(FurnaceFuelBurnTimeEvent event) {
+        var item = event.getItemStack().getItem();
+        if (item == Items.DIAMOND) event.setBurnTime(1_280_000);
+        else if (item == Items.DIAMOND_BLOCK) event.setBurnTime(12_800_000);
+        else if (item == ForgeRegistries.ITEMS.getValue(RAW_COAL)) event.setBurnTime(1600);
+        else if (item == ForgeRegistries.ITEMS.getValue(COMPRESSED)) event.setBurnTime(120_000_000);
+    }
+
+    interface ItemRegistration {
+
+        void add(String name, Supplier<Item> factory);
+
+        default void add(String name) {
+            add(name, () -> new Item(new Item.Properties()));
+        }
     }
 }

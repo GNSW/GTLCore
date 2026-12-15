@@ -1,6 +1,7 @@
 package org.gtlcore.gtlcore.mixin.gtm;
 
 import org.gtlcore.gtlcore.api.gui.PatternPreviewWidget;
+import org.gtlcore.gtlcore.api.pattern.PreviewMachineIndex;
 import org.gtlcore.gtlcore.integration.jei.PreviewJeiTransfer;
 import org.gtlcore.gtlcore.integration.jei.SlotRecipeWidget;
 
@@ -53,7 +54,7 @@ public abstract class MultiblockInfoCategoryMixin extends ModularUIRecipeCategor
                 .filter(MultiblockMachineDefinition::isRenderXEIPreview)
                 .map(MultiblockInfoWrapper::new)
                 .toList(), executor).thenAcceptAsync(recipes -> {
-                    registry.addRecipes(RECIPE_TYPE, recipes);
+                    PreviewMachineIndex.run(() -> registry.addRecipes(RECIPE_TYPE, recipes));
                 }, executor);
         ci.cancel();
     }

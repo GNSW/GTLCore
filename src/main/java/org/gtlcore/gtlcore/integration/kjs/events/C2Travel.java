@@ -89,7 +89,7 @@ final class C2Travel {
     }
 
     static void changeSlot(ServerPlayer player) {
-        if (!holds(player, "kubejs:warped_ender_pearl")) return;
+        if (!is(player.getMainHandItem(), PEARL)) return;
         CompoundTag tag = data(player);
         int slot = Math.floorMod(tag.getInt("pearl") + (player.isSteppingCarefully() ? -1 : 1), 11);
         tag.putInt("pearl", slot);

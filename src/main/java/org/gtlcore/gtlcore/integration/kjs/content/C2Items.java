@@ -1,12 +1,16 @@
 package org.gtlcore.gtlcore.integration.kjs.content;
 
-import net.minecraft.network.chat.Component;
-import net.minecraft.resources.ResourceLocation;
-import net.minecraft.world.item.Rarity;
+import org.gtlcore.gtlcore.integration.kjs.content.C2Content.ItemRegistration;
 
-import dev.latvian.mods.kubejs.item.ItemBuilder;
-import dev.latvian.mods.kubejs.item.custom.ArmorItemBuilder;
-import dev.latvian.mods.kubejs.registry.RegistryEventJS;
+import net.minecraft.network.chat.Component;
+import net.minecraft.world.item.ArmorItem;
+import net.minecraft.world.item.Item;
+import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.item.PickaxeItem;
+import net.minecraft.world.item.Rarity;
+import net.minecraft.world.item.Tiers;
+import net.minecraft.world.item.TooltipFlag;
+import net.minecraft.world.level.Level;
 
 import java.util.List;
 
@@ -27,100 +31,114 @@ final class C2Items {
 
     private C2Items() {}
 
-    private static ItemBuilder item(RegistryEventJS<?> registry, String id) {
-        return (ItemBuilder) registry.create(id);
+    private static void single(ItemRegistration registry, String name) {
+        registry.add(name, () -> new Item(new Item.Properties().stacksTo(1)));
     }
 
-    private static void items(RegistryEventJS<?> registry, String... ids) {
-        for (String id : ids) registry.create(id);
+    private static void foil(ItemRegistration registry, String name, Item.Properties properties) {
+        registry.add(name, () -> new Item(properties) {
+
+            @Override
+            public boolean isFoil(ItemStack stack) {
+                return true;
+            }
+        });
     }
 
-    private static void circuits(RegistryEventJS<?> registry) {
+    private static void tooltip(ItemRegistration registry, String name, String key) {
+        registry.add(name, () -> new Item(new Item.Properties()) {
+
+            @Override
+            public void appendHoverText(ItemStack stack, Level level, List<Component> tooltip, TooltipFlag flag) {
+                tooltip.add(Component.translatable("kubejs.tooltip.item." + key));
+            }
+        });
+    }
+
+    private static void items(ItemRegistration registry, String... ids) {
+        for (String id : ids) registry.add(id);
+    }
+
+    private static void circuits(ItemRegistration registry) {
         for (String circuit : CIRCUITS) {
             for (String part : List.of("processor", "assembly", "computer", "mainframe", "circuit_board", "printed_circuit_board")) {
-                registry.create(circuit + "_" + part);
+                registry.add(circuit + "_" + part);
             }
             for (String part : List.of("capacitor", "diode", "resistor", "transistor", "inductor")) {
-                registry.create("smd_" + part + "_" + circuit);
+                registry.add("smd_" + part + "_" + circuit);
             }
         }
         for (String circuit : CIRCUITS.subList(1, CIRCUITS.size())) {
             items(registry, circuit + "_ram_wafer", circuit + "_ram_chip");
         }
         for (String tier : TIERS.subList(9, TIERS.size())) {
-            registry.create(tier + "_voltage_coil");
+            registry.add(tier + "_voltage_coil");
         }
         for (String tier : TIERS) {
-            registry.create("suprachronal_" + tier).tag(new ResourceLocation("gtceu", "circuits/" + tier));
+            registry.add("suprachronal_" + tier);
         }
         for (String tier : TIERS.subList(0, 12)) {
-            registry.create("circuit_resonatic_" + tier).tag(new ResourceLocation("gtceu", "circuits/" + tier));
+            registry.add("circuit_resonatic_" + tier);
         }
         for (String tier : TIERS) {
-            item(registry, tier + "_universal_circuit")
-                    .tooltip(Component.translatable("kubejs.tooltip.item.universal_circuit"))
-                    .tag(new ResourceLocation("gtceu", "circuits/" + tier));
+            tooltip(registry, tier + "_universal_circuit", "universal_circuit");
         }
     }
 
-    private static void armor(RegistryEventJS<?> registry) {
-        for (String tier : List.of(C2Content.STAR_MATTER, "fermium", "space_fermium")) {
-            for (String slot : List.of("helmet", "chestplate", "leggings", "boots")) {
-                var armor = (ArmorItemBuilder) registry.create(tier + "_" + slot, slot);
-                armor.tier(ItemBuilder.toArmorMaterial(tier));
-                if (tier.equals(C2Content.STAR_MATTER)) armor.tag(new ResourceLocation("gtceu", "ppe_armor"));
+    private static void armor(ItemRegistration registry) {
+        for (C2Armor tier : C2Armor.values()) {
+            for (ArmorItem.Type type : ArmorItem.Type.values()) {
+                registry.add(tier.path() + "_" + type.getName(), () -> new ArmorItem(tier, type, new Item.Properties()));
             }
         }
     }
 
-    private static void reactors(RegistryEventJS<?> registry) {
+    private static void reactors(ItemRegistration registry) {
         for (String fuel : List.of("uranium", "thorium", "mox", "naquadah")) {
             for (String prefix : List.of("reactor_", "depleted_reactor_")) {
                 for (String size : List.of("simple", "dual", "quad")) {
-                    registry.create(prefix + fuel + "_" + size);
+                    registry.add(prefix + fuel + "_" + size);
                 }
             }
         }
     }
 
-    static void register(RegistryEventJS<?> registry) {
+    static void register(ItemRegistration registry) {
         circuits(registry);
-        for (int i = 1; i <= 6; i++) registry.create("space_drone_mk" + i);
+        for (int i = 1; i <= 6; i++) registry.add("space_drone_mk" + i);
         for (String vein : VEINS) {
-            // The original tag namespace is spelled "kubjes" in c2.
-            item(registry, vein + "_essence").texture("kubejs:item/" + vein)
-                    .tag(new ResourceLocation("kubjes", "vein_essence"));
+            registry.add(vein + "_essence");
         }
 
-        registry.create("space_essence");
-        registry.create("bedrock_destroyer", "pickaxe");
+        registry.add("space_essence");
+        registry.add("bedrock_destroyer", () -> new PickaxeItem(Tiers.IRON, 1, -2.8f, new Item.Properties()));
         items(registry,
                 "lepton_trap_crystal", "charged_lepton_trap_crystal", "quantum_anomaly", "hassium_seed_crystal",
                 "raw_imprinted_resonatic_circuit_board", "imprinted_resonatic_circuit_board",
                 "rotating_transparent_surface", "electron_source", "essence", "essence_seed", "nuclear_star",
                 "unstable_star");
-        item(registry, "hyperdimensional_drone").unstackable();
+        registry.add("hyperdimensional_drone");
         items(registry,
                 "precision_circuit_assembly_robot_mk1", "precision_circuit_assembly_robot_mk2",
                 "precision_circuit_assembly_robot_mk3", "precision_circuit_assembly_robot_mk4",
                 "precision_circuit_assembly_robot_mk5", "scrap", "scrap_box", "nuclear_waste", "resonating_gem",
                 "echobone", "netherite_rod", "long_netherite_rod", "magnetic_netherite_rod",
                 "magnetic_long_netherite_rod");
-        item(registry, "ingot_field_shape").texture("gtceu:item/ingot_casting_mold").unstackable();
-        item(registry, "ball_field_shape").texture("gtceu:item/ball_casting_mold").unstackable();
+        single(registry, "ingot_field_shape");
+        single(registry, "ball_field_shape");
         items(registry,
                 "plasma_containment_cell", "rhenium_plasma_containment_cell",
                 "actinium_superhydride_plasma_containment_cell");
-        item(registry, "overworld_data").texture("gtceu:item/data_stick");
-        item(registry, "nether_data").texture("gtceu:item/data_stick");
-        item(registry, "end_data").texture("gtceu:item/data_stick");
+        registry.add("overworld_data");
+        registry.add("nether_data");
+        registry.add("end_data");
         items(registry,
                 "dragon_stem_cells", "dragon_cells", "bioware_boule", "bioware_chip", "bioware_processing_core",
                 "biological_cells", "optical_soc", "optical_soc_containment_housing", "optical_slice",
                 "optical_processing_core", "optical_wafer", "photon_carrying_wafer",
                 "raw_photon_carrying_wafer", "exotic_processing_core", "cosmic_processing_core",
                 "supracausal_processing_core");
-        item(registry, "non_linear_optical_lens").texture("gtceu:item/yellow_glass_lens");
+        registry.add("non_linear_optical_lens");
         items(registry,
                 "periodically_poled_lithium_niobate_boule", "highly_reflective_mirror", "low_frequency_laser",
                 "medium_frequency_laser", "high_frequency_laser", "red_halide_lamp", "green_halide_lamp",
@@ -145,30 +163,29 @@ final class C2Items {
                 "eigenfolded_kerr_manifold", "ctc_computational_unit_container", "ctc_computational_unit",
                 "ctc_guidance_unit", "highly_dense_polymer_plate", "space_probe_mk1", "space_probe_mk2",
                 "space_probe_mk3", "hypercube", "annihilation_constrainer");
-        item(registry, "neutronium_antimatter_fuel_rod").texture("kubejs:item/antimatter_fuel_rod");
-        item(registry, "draconium_antimatter_fuel_rod").texture("kubejs:item/antimatter_fuel_rod");
-        item(registry, "cosmicneutronium_antimatter_fuel_rod").texture("kubejs:item/antimatter_fuel_rod");
-        item(registry, "infinity_antimatter_fuel_rod").texture("kubejs:item/antimatter_fuel_rod");
+        registry.add("neutronium_antimatter_fuel_rod");
+        registry.add("draconium_antimatter_fuel_rod");
+        registry.add("cosmicneutronium_antimatter_fuel_rod");
+        registry.add("infinity_antimatter_fuel_rod");
         items(registry,
                 "solar_light_splitter", "create_ultimate_battery", "suprachronal_mainframe_complex",
                 "zero_point_module_fragments", "basic_control_circuit", "advanced_control_circuit",
                 "elite_control_circuit", "ultimate_control_circuit", "ultima_control_circuit",
                 "tcetieseaweedextract", "tcetiedandelions", "woven_kevlar", "kevlar_fiber", "infused_breath",
                 "warped_ender_pearl", "chaos_shard", "cosmic_fabric", "draconic_core", "wyvern_core");
-        item(registry, "awakened_core").glow(true);
-        item(registry, "chaotic_core").glow(true);
+        foil(registry, "awakened_core", new Item.Properties());
+        foil(registry, "chaotic_core", new Item.Properties());
         items(registry, "wyvern_energy_core");
-        item(registry, "draconic_energy_core").glow(true);
-        item(registry, "chaotic_energy_core").glow(true);
+        foil(registry, "draconic_energy_core", new Item.Properties());
+        foil(registry, "chaotic_energy_core", new Item.Properties());
         items(registry, "draconium_dust", "dragon_heart");
-        item(registry, "stabilizer_core").glow(true);
-        item(registry, "dragon_stabilizer_core").glow(true);
+        foil(registry, "stabilizer_core", new Item.Properties());
+        foil(registry, "dragon_stabilizer_core", new Item.Properties());
         items(registry,
                 "rutherfordium_neutronium_boule", "rutherfordium_neutronium_wafer", "taranium_boule",
                 "taranium_wafer", "prepared_cosmic_soc_wafer", "cosmic_soc_wafer", "cosmic_soc");
-        item(registry, "time_twister").maxDamage(2000).unstackable().glow(true);
-        item(registry, "time_twister_wireless")
-                .rarity(Rarity.EPIC).unstackable().glow(true).texture("kubejs:item/time_twister");
+        foil(registry, "time_twister", new Item.Properties().durability(2000));
+        foil(registry, "time_twister_wireless", new Item.Properties().rarity(Rarity.EPIC).stacksTo(1));
         items(registry,
                 "nm_wafer", "nm_chip", "pm_wafer", "pm_chip", "fm_wafer", "fm_chip",
                 "fullerene_polymer_matrix_soft_tubing", "fullerene_polymer_matrix_fine_tubing", "dust_blizz",
@@ -178,7 +195,7 @@ final class C2Items {
                 "reinforced_echo_shard", "bedrock_drill", "memory_foam_block", "graphene_iron_plate",
                 "insulation_wire_assembly", "aerographene", "command_block_core", "chain_command_block_core",
                 "repeating_command_block_core");
-        item(registry, "command_wand").unstackable();
+        single(registry, "command_wand");
         items(registry,
                 "two_way_foil", "hyper_stable_self_healing_adhesive", "black_body_naquadria_supersolid",
                 "heartofthesmogus", "void_matter", "temporal_matter", "proto_matter", "omni_matter",
@@ -186,16 +203,16 @@ final class C2Items {
                 "pellet_antimatter", "dyson_swarm_module", "glacio_spirit", "timepiece",
                 "entangled_singularity", "cosmic_singularity", "spacetime_catalyst", "eternity_catalyst",
                 "precision_steam_mechanism");
-        for (int i = 0; i < 16; i++) registry.create("combined_singularity_" + i);
+        for (int i = 0; i < 16; i++) registry.add("combined_singularity_" + i);
         items(registry, "inverter", "giga_chad", "reactor_fuel_rod", "tungsten_carbide_reactor_fuel_rod");
         reactors(registry);
-        item(registry, "grindball_soapstone").unstackable().maxDamage(50);
-        item(registry, "grindball_aluminium").unstackable().maxDamage(100);
-        item(registry, "hui_circuit_1").tooltip(Component.translatable("kubejs.tooltip.item.hui_circuit_1"));
-        item(registry, "hui_circuit_2").tooltip(Component.translatable("kubejs.tooltip.item.hui_circuit_2"));
-        item(registry, "hui_circuit_3").tooltip(Component.translatable("kubejs.tooltip.item.rsa_module"));
-        item(registry, "hui_circuit_4").tooltip(Component.translatable("kubejs.tooltip.item.mersenne_module"));
-        item(registry, "hui_circuit_5").tooltip(Component.translatable("kubejs.tooltip.item.paradox_module"));
+        registry.add("grindball_soapstone", () -> new Item(new Item.Properties().durability(50)));
+        registry.add("grindball_aluminium", () -> new Item(new Item.Properties().durability(100)));
+        tooltip(registry, "hui_circuit_1", "hui_circuit_1");
+        tooltip(registry, "hui_circuit_2", "hui_circuit_2");
+        tooltip(registry, "hui_circuit_3", "rsa_module");
+        tooltip(registry, "hui_circuit_4", "mersenne_module");
+        tooltip(registry, "hui_circuit_5", "paradox_module");
         items(registry,
                 "special_ceramics", "fishbig_body", "fishbig_hade", "fishbig_hair", "fishbig_lhand",
                 "fishbig_lleg", "fishbig_rhand", "fishbig_rleg", "fishbig_fabric", "fishbig_frame");

@@ -9,7 +9,13 @@ import net.minecraftforge.network.simple.SimpleChannel;
 
 /** Clients send only a key action. The server resolves both the item and its state. */
 enum C2Action {
-    SPEED, VISION, SLOT, VAJRA_SPEED, PEARL, MAGNET;
+
+    SPEED,
+    VISION,
+    SLOT,
+    VAJRA_SPEED,
+    PEARL,
+    MAGNET;
 
     private static final String VERSION = "1";
     private static final SimpleChannel CHANNEL = NetworkRegistry.newSimpleChannel(

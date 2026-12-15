@@ -5,7 +5,6 @@ import com.lowdragmc.lowdraglib.async.IAsyncLogic;
 
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
-
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
@@ -23,8 +22,10 @@ public abstract class AsyncThreadDataMixin {
     @Unique
     private final ArrayList<IAsyncLogic> gtlcore$pending = new ArrayList<>();
 
-    @WrapOperation(method = "addAsyncLogic", remap = false, at = @At(value = "INVOKE",
-            target = "Ljava/util/concurrent/CopyOnWriteArrayList;add(Ljava/lang/Object;)Z"))
+    @WrapOperation(method = "addAsyncLogic",
+                   remap = false,
+                   at = @At(value = "INVOKE",
+                            target = "Ljava/util/concurrent/CopyOnWriteArrayList;add(Ljava/lang/Object;)Z"))
     private boolean gtlcore$enqueue(CopyOnWriteArrayList<IAsyncLogic> listeners, Object entry, Operation<Boolean> add) {
         synchronized (listeners) {
             return gtlcore$pending.add((IAsyncLogic) entry);
@@ -39,18 +40,22 @@ public abstract class AsyncThreadDataMixin {
         }
     }
 
-    @WrapOperation(method = "searchingTask", remap = false, at = @At(value = "INVOKE",
-            target = "Ljava/util/concurrent/CopyOnWriteArrayList;iterator()Ljava/util/Iterator;"))
+    @WrapOperation(method = "searchingTask",
+                   remap = false,
+                   at = @At(value = "INVOKE",
+                            target = "Ljava/util/concurrent/CopyOnWriteArrayList;iterator()Ljava/util/Iterator;"))
     private Iterator<IAsyncLogic> gtlcore$snapshot(CopyOnWriteArrayList<IAsyncLogic> listeners,
-                                                    Operation<Iterator<IAsyncLogic>> iterator) {
+                                                   Operation<Iterator<IAsyncLogic>> iterator) {
         synchronized (listeners) {
             gtlcore$flush(listeners);
             return iterator.call(listeners);
         }
     }
 
-    @WrapOperation(method = "removeAsyncLogic", remap = false, at = @At(value = "INVOKE",
-            target = "Ljava/util/concurrent/CopyOnWriteArrayList;remove(Ljava/lang/Object;)Z"))
+    @WrapOperation(method = "removeAsyncLogic",
+                   remap = false,
+                   at = @At(value = "INVOKE",
+                            target = "Ljava/util/concurrent/CopyOnWriteArrayList;remove(Ljava/lang/Object;)Z"))
     private boolean gtlcore$remove(CopyOnWriteArrayList<IAsyncLogic> listeners, Object entry, Operation<Boolean> remove) {
         synchronized (listeners) {
             gtlcore$flush(listeners);
@@ -58,8 +63,10 @@ public abstract class AsyncThreadDataMixin {
         }
     }
 
-    @WrapOperation(method = "removeAsyncLogic", remap = false, at = @At(value = "INVOKE",
-            target = "Ljava/util/concurrent/CopyOnWriteArrayList;isEmpty()Z"))
+    @WrapOperation(method = "removeAsyncLogic",
+                   remap = false,
+                   at = @At(value = "INVOKE",
+                            target = "Ljava/util/concurrent/CopyOnWriteArrayList;isEmpty()Z"))
     private boolean gtlcore$isEmpty(CopyOnWriteArrayList<IAsyncLogic> listeners, Operation<Boolean> empty) {
         synchronized (listeners) {
             return gtlcore$pending.isEmpty() && empty.call(listeners);

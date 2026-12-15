@@ -36,7 +36,8 @@ public class GenerateDisassembly {
     }
 
     private record WorldSink(Consumer<FinishedRecipe> sink, Set<String> seen,
-                             ICondition.IContext context) implements Consumer<FinishedRecipe> {
+                             ICondition.IContext context)
+            implements Consumer<FinishedRecipe> {
 
         @Override
         public void accept(FinishedRecipe recipe) {

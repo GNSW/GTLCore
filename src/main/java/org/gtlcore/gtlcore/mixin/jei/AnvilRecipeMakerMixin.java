@@ -15,8 +15,9 @@ import org.spongepowered.asm.mixin.injection.At;
 @Mixin(value = AnvilRecipeMaker.class, remap = false)
 public abstract class AnvilRecipeMakerMixin {
 
-    @WrapOperation(method = "getAnvilRecipes", at = @At(value = "INVOKE",
-            target = "Lmezz/jei/library/plugins/vanilla/anvil/AnvilHelper;getFakeAnvilMenu()Lnet/minecraft/world/inventory/AnvilMenu;"))
+    @WrapOperation(method = "getAnvilRecipes",
+                   at = @At(value = "INVOKE",
+                            target = "Lmezz/jei/library/plugins/vanilla/anvil/AnvilHelper;getFakeAnvilMenu()Lnet/minecraft/world/inventory/AnvilMenu;"))
     private static AnvilMenu gtlcore$indexMenu(Operation<AnvilMenu> original) {
         var player = Minecraft.getInstance().player;
         return C2Pack.ENABLED && player != null ? new IndexAnvilMenu(player) : original.call();

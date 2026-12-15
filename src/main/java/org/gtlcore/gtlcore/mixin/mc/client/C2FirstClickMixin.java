@@ -14,14 +14,19 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 @Mixin(Minecraft.class)
 public abstract class C2FirstClickMixin {
 
-    @Inject(method = "startAttack", at = @At(value = "INVOKE",
-            target = "Lnet/minecraft/client/player/LocalPlayer;swing(Lnet/minecraft/world/InteractionHand;)V", shift = At.Shift.AFTER))
+    @Inject(method = "startAttack",
+            at = @At(value = "INVOKE",
+                     target = "Lnet/minecraft/client/player/LocalPlayer;swing(Lnet/minecraft/world/InteractionHand;)V",
+                     shift = At.Shift.AFTER))
     private void gtlcore$firstAttack(CallbackInfoReturnable<Boolean> cir) {
         C2ClientEvents.firstAttack();
     }
 
-    @Inject(method = "handleKeybinds", at = @At(value = "INVOKE",
-            target = "Lnet/minecraft/client/Minecraft;startUseItem()V", ordinal = 0, shift = At.Shift.AFTER))
+    @Inject(method = "handleKeybinds",
+            at = @At(value = "INVOKE",
+                     target = "Lnet/minecraft/client/Minecraft;startUseItem()V",
+                     ordinal = 0,
+                     shift = At.Shift.AFTER))
     private void gtlcore$firstUse(CallbackInfo ci) {
         C2ClientEvents.firstUse();
     }

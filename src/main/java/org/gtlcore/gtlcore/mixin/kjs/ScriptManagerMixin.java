@@ -38,7 +38,8 @@ public abstract class ScriptManagerMixin {
     @Inject(method = "loadFromResources", at = @At("HEAD"))
     private void gtlcore$indexPacks(ResourceManager manager, CallbackInfo ci) {
         if (scriptType != ScriptType.SERVER || !ModList.get().isLoaded("modernfix") ||
-                ForkJoinPool.getCommonPoolParallelism() < 2) return;
+                ForkJoinPool.getCommonPoolParallelism() < 2)
+            return;
         var jars = Collections.newSetFromMap(new IdentityHashMap<PackResources, Boolean>());
         manager.listPacks().flatMap(pack -> pack instanceof DelegatingPackResources group ?
                 group.getChildren().stream() : Stream.of(pack))

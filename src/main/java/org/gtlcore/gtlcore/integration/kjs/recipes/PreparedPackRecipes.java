@@ -98,7 +98,7 @@ public final class PreparedPackRecipes {
 
     /** Build GT's directory listing and start decoding complete batches in a single pass. */
     public static Map<String, Map<String, List<ResourceLocation>>> indexAndPublish(Map<ResourceLocation, byte[]> files,
-                                                                                Map<byte[], JsonObject> generated) {
+                                                                                   Map<byte[], JsonObject> generated) {
         var index = new HashMap<String, Map<String, List<ResourceLocation>>>();
         PreparedPackRecipes prepared = new PreparedPackRecipes(files);
         var batch = new ArrayList<Entry>(BATCH_SIZE);

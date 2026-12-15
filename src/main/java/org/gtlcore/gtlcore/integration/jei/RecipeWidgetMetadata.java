@@ -97,7 +97,8 @@ public final class RecipeWidgetMetadata implements AutoCloseable {
             ui.appendJEIUI(recipe, extras);
             var slots = extras.getContainedWidgets(false);
             if (slots.size() != 1 || !(slots.get(0) instanceof SlotWidget slot) ||
-                    slot.getIngredientIO() != IngredientIO.RENDER_ONLY) return false;
+                    slot.getIngredientIO() != IngredientIO.RENDER_ONLY)
+                return false;
             coil = slot;
         }
         if (!indexTransfers(widget, recipe, builder, cache)) return false;
@@ -159,7 +160,7 @@ public final class RecipeWidgetMetadata implements AutoCloseable {
     }
 
     private static void indexContents(IRecipeLayoutBuilder builder, GTRecipe recipe, Map<RecipeCapability<?>, List<Content>> contents,
-                                     IO io, RecipeIngredientRole role) {
+                                      IO io, RecipeIngredientRole role) {
         if (contents.isEmpty()) return;
         var type = recipe.recipeType;
         var item = ItemRecipeCapability.CAP;
@@ -199,7 +200,7 @@ public final class RecipeWidgetMetadata implements AutoCloseable {
     }
 
     private static IRecipeSlotBuilder addFluids(IRecipeLayoutBuilder builder, RecipeIngredientRole role,
-                                               IRecipeSlotBuilder index, List<FluidStack> stacks) {
+                                                IRecipeSlotBuilder index, List<FluidStack> stacks) {
         if (stacks == null || stacks.isEmpty() || stacks.get(displayed(stacks.size())).isEmpty()) return index;
         for (var stack : stacks) {
             if (stack.isEmpty()) continue;

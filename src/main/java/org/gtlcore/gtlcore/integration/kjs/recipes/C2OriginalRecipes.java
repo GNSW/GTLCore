@@ -5,8 +5,8 @@ import org.gtlcore.gtlcore.GTLCore;
 import com.gregtechceu.gtceu.api.recipe.GTRecipeSerializer;
 
 import net.minecraft.core.registries.BuiltInRegistries;
-import net.minecraft.server.packs.resources.ResourceManager;
 import net.minecraft.resources.ResourceLocation;
+import net.minecraft.server.packs.resources.ResourceManager;
 import net.minecraft.world.item.crafting.Recipe;
 import net.minecraft.world.item.crafting.RecipeType;
 import net.minecraftforge.common.crafting.conditions.ICondition;
@@ -189,7 +189,7 @@ public final class C2OriginalRecipes {
     }
 
     private ForkJoinTask<Recipe<?>[]> split(Map<ResourceLocation, JsonElement> source,
-                                           Map<String, GTRecipeSerializer> serializers) {
+                                            Map<String, GTRecipeSerializer> serializers) {
         var inputs = new ArrayList<Input>();
         source.forEach((id, json) -> {
             if (!id.getPath().startsWith("_") && json instanceof JsonObject data && !data.has("conditions")) {

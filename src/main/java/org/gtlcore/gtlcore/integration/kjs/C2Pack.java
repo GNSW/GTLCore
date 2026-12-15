@@ -24,6 +24,6 @@ public final class C2Pack {
         var title = Component.literal("GregTech Leisure");
         var info = new Pack.Info(title, 15, 15, FeatureFlagSet.of(), true);
         event.addRepositorySource(output -> output.accept(Pack.create("gtlcore:c2", title, true,
-                name -> new PathPackResources(name, root, true), info, type, Pack.Position.TOP, false, PackSource.BUILT_IN)));
+                name -> new PathPackResources(name, root, true), info, type, Pack.Position.BOTTOM, false, PackSource.BUILT_IN)));
     }
 }

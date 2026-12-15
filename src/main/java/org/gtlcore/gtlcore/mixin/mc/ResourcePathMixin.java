@@ -12,8 +12,9 @@ public abstract class ResourcePathMixin {
 
     // In c2 FTB and Iris both install cancellable callbacks on every character.
     // Keep the whole-path hooks and ask the modded validator about every extension.
-    @WrapOperation(method = "isValidPath", at = @At(value = "INVOKE",
-            target = "Lnet/minecraft/resources/ResourceLocation;validPathChar(C)Z"))
+    @WrapOperation(method = "isValidPath",
+                   at = @At(value = "INVOKE",
+                            target = "Lnet/minecraft/resources/ResourceLocation;validPathChar(C)Z"))
     private static boolean gtlcore$pathCharacter(char c, Operation<Boolean> original) {
         return c >= 'a' && c <= 'z' || c >= '0' && c <= '9' ||
                 c == '_' || c == '/' || c == '-' || c == '.' || original.call(c);

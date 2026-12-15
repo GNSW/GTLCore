@@ -14,7 +14,8 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 public abstract class WorldOpenFlowsMixin {
 
     @Inject(method = "doLoadLevel(Lnet/minecraft/client/gui/screens/Screen;Ljava/lang/String;ZZZ)V",
-            at = @At("HEAD"), remap = false)
+            at = @At("HEAD"),
+            remap = false)
     private void gtlcore$prepareEntry(CallbackInfo ci) {
         if (C2Pack.ENABLED) WorldEntryClasses.prepare();
     }

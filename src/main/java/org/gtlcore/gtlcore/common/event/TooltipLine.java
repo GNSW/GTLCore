@@ -6,8 +6,10 @@ import net.minecraft.util.Unit;
 
 import java.util.Optional;
 
-/** Read a tooltip exactly as Component.getString() does, reusing the original text
- * for single fragments and one buffer for styled or translated lines in this event. */
+/**
+ * Read a tooltip exactly as Component.getString() does, reusing the original text
+ * for single fragments and one buffer for styled or translated lines in this event.
+ */
 final class TooltipLine implements FormattedText.ContentConsumer<Unit> {
 
     private String first;

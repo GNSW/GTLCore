@@ -47,7 +47,8 @@ public abstract class GTRecipeBuilderMixin {
 
     // Builders have four chance maps and two tick maps that typically hold zero
     // or one capability. Keep the normal input/output maps and their traversal order.
-    @WrapOperation(method = "<init>", remap = false,
+    @WrapOperation(method = "<init>",
+                   remap = false,
                    at = {
                            @At(value = "NEW", target = "()Ljava/util/IdentityHashMap;", ordinal = 1),
                            @At(value = "NEW", target = "()Ljava/util/IdentityHashMap;", ordinal = 3),
@@ -55,7 +56,8 @@ public abstract class GTRecipeBuilderMixin {
                            @At(value = "NEW", target = "()Ljava/util/IdentityHashMap;", ordinal = 5),
                            @At(value = "NEW", target = "()Ljava/util/IdentityHashMap;", ordinal = 6),
                            @At(value = "NEW", target = "()Ljava/util/IdentityHashMap;", ordinal = 7)
-                   }, require = 0)
+                   },
+                   require = 0)
     private static IdentityHashMap<?, ?> gtlcore$smallMap(Operation<IdentityHashMap<?, ?>> create) {
         return GeneratedRecipeBatch.current() == null ? create.call() : new IdentityHashMap<>(1);
     }

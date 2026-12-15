@@ -20,8 +20,10 @@ public abstract class PreviewReloadMixin {
 
     // The ordinary render task queue only drains after doWorldLoad returns. Use the
     // integrated-server wait directly, once the level progress listener exists.
-    @Inject(method = "doWorldLoad", at = @At(value = "INVOKE", shift = At.Shift.AFTER,
-            target = "Lnet/minecraft/client/Minecraft;setScreen(Lnet/minecraft/client/gui/screens/Screen;)V"))
+    @Inject(method = "doWorldLoad",
+            at = @At(value = "INVOKE",
+                     shift = At.Shift.AFTER,
+                     target = "Lnet/minecraft/client/Minecraft;setScreen(Lnet/minecraft/client/gui/screens/Screen;)V"))
     private void gtlcore$warmPatterns(CallbackInfo ci) {
         if (!C2Pack.ENABLED) return;
         PreviewLifecycle.preparePatterns();

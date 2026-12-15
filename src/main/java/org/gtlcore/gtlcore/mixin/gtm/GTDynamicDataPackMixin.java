@@ -60,10 +60,12 @@ public abstract class GTDynamicDataPackMixin {
         }
     }
 
-    @WrapOperation(method = "addRecipe", at = @At(value = "INVOKE",
-            target = "Ljava/util/Map;put(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;", ordinal = 0))
+    @WrapOperation(method = "addRecipe",
+                   at = @At(value = "INVOKE",
+                            target = "Ljava/util/Map;put(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
+                            ordinal = 0))
     private static Object gtlcore$captureRecipe(Map<ResourceLocation, byte[]> files, Object key, Object value,
-                                               Operation<Object> put, @Local(ordinal = 0) JsonObject data) {
+                                                Operation<Object> put, @Local(ordinal = 0) JsonObject data) {
         var previous = put.call(files, key, value);
         if (C2Pack.ENABLED && value instanceof byte[] bytes) {
             if (previous != null) gtlcore$generated.remove(previous);

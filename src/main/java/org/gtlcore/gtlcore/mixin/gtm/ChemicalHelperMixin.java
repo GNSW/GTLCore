@@ -24,7 +24,8 @@ public abstract class ChemicalHelperMixin {
     // TagPrefix handlers repeatedly ask for a single representative. Resolve a sole
     // supplier on every call, without copying its list or sharing a mutable stack.
     @Inject(method = "get(Lcom/gregtechceu/gtceu/api/data/chemical/material/stack/UnificationEntry;I)Lnet/minecraft/world/item/ItemStack;",
-            at = @At("HEAD"), cancellable = true)
+            at = @At("HEAD"),
+            cancellable = true)
     private static void gtlcore$representative(UnificationEntry entry, int count, CallbackInfoReturnable<ItemStack> cir) {
         var suppliers = ChemicalHelper.UNIFICATION_ENTRY_ITEM.get(entry);
         if (suppliers == null || suppliers.size() > 1) return;

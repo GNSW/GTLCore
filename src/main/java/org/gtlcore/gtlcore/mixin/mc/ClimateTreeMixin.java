@@ -56,11 +56,13 @@ public abstract class ClimateTreeMixin {
     // nodes compare equal in one trial iff they tie in all trials. Stable sorting
     // independent copies therefore keeps exactly the same ties as sequential sorts.
     // Vanilla still chooses the winning split and builds the children in order.
-    @WrapOperation(method = "build", at = @At(value = "INVOKE", ordinal = 0,
-            target = "Lnet/minecraft/world/level/biome/Climate$RTree;sort(Ljava/util/List;IIZ)V"))
+    @WrapOperation(method = "build",
+                   at = @At(value = "INVOKE",
+                            ordinal = 0,
+                            target = "Lnet/minecraft/world/level/biome/Climate$RTree;sort(Ljava/util/List;IIZ)V"))
     private static void gtlcore$trialSort(List<Object> nodes, int dimensions, int first, boolean absolute,
-                                           Operation<Void> sort,
-                                           @Share("orders") LocalRef<List<ForkJoinTask<List<Object>>>> orders) {
+                                          Operation<Void> sort,
+                                          @Share("orders") LocalRef<List<ForkJoinTask<List<Object>>>> orders) {
         if (!C2Pack.ENABLED || absolute || nodes.size() < 256 || ForkJoinPool.getCommonPoolParallelism() < 2) {
             sort.call(nodes, dimensions, first, absolute);
             return;

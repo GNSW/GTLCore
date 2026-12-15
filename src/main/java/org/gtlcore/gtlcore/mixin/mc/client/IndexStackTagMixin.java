@@ -8,8 +8,8 @@ import net.minecraft.world.item.ItemStack;
 
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
-import it.unimi.dsi.fastutil.objects.Object2ObjectOpenHashMap;
 import it.unimi.dsi.fastutil.objects.Object2ObjectMaps;
+import it.unimi.dsi.fastutil.objects.Object2ObjectOpenHashMap;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
@@ -17,8 +17,9 @@ import org.spongepowered.asm.mixin.injection.At;
 @Mixin(ItemStack.class)
 public abstract class IndexStackTagMixin {
 
-    @WrapOperation(method = "copy", at = @At(value = "INVOKE",
-            target = "Lnet/minecraft/nbt/CompoundTag;copy()Lnet/minecraft/nbt/CompoundTag;"))
+    @WrapOperation(method = "copy",
+                   at = @At(value = "INVOKE",
+                            target = "Lnet/minecraft/nbt/CompoundTag;copy()Lnet/minecraft/nbt/CompoundTag;"))
     private CompoundTag gtlcore$copyIndexTag(CompoundTag source, Operation<CompoundTag> copy) {
         var index = CraftingTagIndex.current();
         if (index == null || !index.compactTags()) return copy.call(source);

@@ -37,8 +37,10 @@ import java.util.concurrent.ForkJoinTask;
 @Mixin(SimpleJsonResourceReloadListener.class)
 public abstract class RecipeScanMixin implements C2OriginalRecipes.ScanOwner {
 
-    @Unique private ResourceManager gtlcore$scanSource;
-    @Unique private ForkJoinTask<C2OriginalRecipes.Scan> gtlcore$scan;
+    @Unique
+    private ResourceManager gtlcore$scanSource;
+    @Unique
+    private ForkJoinTask<C2OriginalRecipes.Scan> gtlcore$scan;
 
     @Override
     public void gtlcore$attachScan(ResourceManager resources, ForkJoinTask<C2OriginalRecipes.Scan> task) {
@@ -47,9 +49,10 @@ public abstract class RecipeScanMixin implements C2OriginalRecipes.ScanOwner {
     }
 
     @Inject(method = "prepare(Lnet/minecraft/server/packs/resources/ResourceManager;Lnet/minecraft/util/profiling/ProfilerFiller;)Ljava/util/Map;",
-            at = @At("HEAD"), cancellable = true)
+            at = @At("HEAD"),
+            cancellable = true)
     private void gtlcore$useScan(ResourceManager resources, ProfilerFiller profiler,
-                                  CallbackInfoReturnable<Map<ResourceLocation, JsonElement>> cir) {
+                                 CallbackInfoReturnable<Map<ResourceLocation, JsonElement>> cir) {
         var task = gtlcore$scan;
         if (task == null) return;
         boolean same = gtlcore$scanSource == resources;
@@ -99,7 +102,7 @@ public abstract class RecipeScanMixin implements C2OriginalRecipes.ScanOwner {
 
     @Inject(method = "scanDirectory", at = @At("RETURN"))
     private static void gtlcore$finish(ResourceManager manager, String path, Gson gson, Map<ResourceLocation, JsonElement> result,
-                                      CallbackInfo ci, @Share("prepared") LocalRef<PreparedPackRecipes> local) {
+                                       CallbackInfo ci, @Share("prepared") LocalRef<PreparedPackRecipes> local) {
         if (local.get() != null) local.get().finish();
         if (result instanceof C2OriginalRecipes.Scan scan) scan.finish();
     }

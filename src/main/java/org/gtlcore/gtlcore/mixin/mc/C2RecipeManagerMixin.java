@@ -31,8 +31,8 @@ public abstract class C2RecipeManagerMixin {
     @WrapOperation(method = "apply(Ljava/util/Map;Lnet/minecraft/server/packs/resources/ResourceManager;Lnet/minecraft/util/profiling/ProfilerFiller;)V",
                    at = @At(value = "INVOKE", target = "Ljava/util/Map;entrySet()Ljava/util/Set;", ordinal = 0))
     private Set<Map.Entry<ResourceLocation, JsonElement>> gtlcore$prepare(Map<ResourceLocation, JsonElement> source,
-                                                                         Operation<Set<Map.Entry<ResourceLocation, JsonElement>>> entries,
-                                                                         @Share("batch") LocalRef<C2OriginalRecipes> batch) {
+                                                                          Operation<Set<Map.Entry<ResourceLocation, JsonElement>>> entries,
+                                                                          @Share("batch") LocalRef<C2OriginalRecipes> batch) {
         if (!C2Pack.ENABLED) return entries.call(source);
         var originals = new C2OriginalRecipes(source, ((RecipeGsonAccessor) this).gtlcore$conditions());
         batch.set(originals);
@@ -40,7 +40,8 @@ public abstract class C2RecipeManagerMixin {
     }
 
     @ModifyExpressionValue(method = "apply(Ljava/util/Map;Lnet/minecraft/server/packs/resources/ResourceManager;Lnet/minecraft/util/profiling/ProfilerFiller;)V",
-                           at = @At(value = "INVOKE", remap = false,
+                           at = @At(value = "INVOKE",
+                                    remap = false,
                                     target = "Lnet/minecraft/world/item/crafting/RecipeManager;fromJson(Lnet/minecraft/resources/ResourceLocation;Lcom/google/gson/JsonObject;Lnet/minecraftforge/common/crafting/conditions/ICondition$IContext;)Lnet/minecraft/world/item/crafting/Recipe;"))
     private Recipe<?> gtlcore$applyPackEdits(Recipe<?> recipe, @Share("batch") LocalRef<C2OriginalRecipes> batch) {
         if (batch.get() == null || recipe == null) return recipe;
@@ -53,8 +54,8 @@ public abstract class C2RecipeManagerMixin {
     @WrapOperation(method = "apply(Ljava/util/Map;Lnet/minecraft/server/packs/resources/ResourceManager;Lnet/minecraft/util/profiling/ProfilerFiller;)V",
                    at = @At(value = "INVOKE", target = "Ljava/util/Map;entrySet()Ljava/util/Set;", ordinal = 1))
     private Set<?> gtlcore$publish(Map<RecipeType<?>, ImmutableMap.Builder<ResourceLocation, Recipe<?>>> byType,
-                                  Operation<Set<?>> entries, @Local ImmutableMap.Builder<ResourceLocation, Recipe<?>> byId,
-                                  @Share("batch") LocalRef<C2OriginalRecipes> batch) {
+                                   Operation<Set<?>> entries, @Local ImmutableMap.Builder<ResourceLocation, Recipe<?>> byId,
+                                   @Share("batch") LocalRef<C2OriginalRecipes> batch) {
         if (batch.get() != null) batch.get().publish(byType, byId);
         return entries.call(byType);
     }

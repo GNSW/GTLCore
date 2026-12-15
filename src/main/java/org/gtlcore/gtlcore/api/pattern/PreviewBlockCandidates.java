@@ -7,8 +7,10 @@ import com.lowdragmc.lowdraglib.utils.BlockInfo;
 
 import java.util.function.Supplier;
 
-/** The preview places only the first candidate. Other callers still get the
- * complete ordered array. Each placement owns its mutable BlockInfo. */
+/**
+ * The preview places only the first candidate. Other callers still get the
+ * complete ordered array. Each placement owns its mutable BlockInfo.
+ */
 public final class PreviewBlockCandidates implements Supplier<BlockInfo[]> {
 
     private final PredicateBlocks predicate;

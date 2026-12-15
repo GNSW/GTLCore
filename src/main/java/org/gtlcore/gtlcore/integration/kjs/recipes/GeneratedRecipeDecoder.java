@@ -39,7 +39,8 @@ final class GeneratedRecipeDecoder {
                 !empty(json.get("inputChanceLogics")) || !empty(json.get("outputChanceLogics")) ||
                 !empty(json.get("tickInputChanceLogics")) || !empty(json.get("tickOutputChanceLogics")) ||
                 !(json.get("type") instanceof JsonPrimitive name) || !name.isString() ||
-                fuel && (!(json.get("isFuel") instanceof JsonPrimitive flag) || !flag.isBoolean())) return null;
+                fuel && (!(json.get("isFuel") instanceof JsonPrimitive flag) || !flag.isBoolean()))
+            return null;
         int duration = integer(json.get("duration"));
         if (duration < 0) return null;
         var type = GTRegistries.RECIPE_TYPES.get(new ResourceLocation(name.getAsString()));
@@ -72,7 +73,8 @@ final class GeneratedRecipeDecoder {
         for (var field : object.entrySet()) {
             var cap = GTRegistries.RECIPE_CAPABILITIES.get(field.getKey());
             if (cap == null || (cap != ItemRecipeCapability.CAP && cap != FluidRecipeCapability.CAP &&
-                    cap != EURecipeCapability.CAP && cap != CWURecipeCapability.CAP)) return null;
+                    cap != EURecipeCapability.CAP && cap != CWURecipeCapability.CAP))
+                return null;
             if (!(field.getValue() instanceof JsonArray array)) return null;
             var codec = cap.serializer.codec();
             var list = ImmutableList.<Content>builderWithExpectedSize(array.size());

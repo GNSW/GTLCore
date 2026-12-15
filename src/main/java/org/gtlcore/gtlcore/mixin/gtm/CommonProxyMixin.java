@@ -24,8 +24,10 @@ import java.util.function.Consumer;
 @Mixin(CommonProxy.class)
 public abstract class CommonProxyMixin {
 
-    @WrapOperation(method = "registerPackFinders", remap = false, at = @At(value = "INVOKE",
-            target = "Lcom/gregtechceu/gtceu/common/data/GTRecipes;recipeAddition(Ljava/util/function/Consumer;)V"))
+    @WrapOperation(method = "registerPackFinders",
+                   remap = false,
+                   at = @At(value = "INVOKE",
+                            target = "Lcom/gregtechceu/gtceu/common/data/GTRecipes;recipeAddition(Ljava/util/function/Consumer;)V"))
     private void gtlcore$generatePack(Consumer<FinishedRecipe> sink, Operation<Void> generate) {
         if (!C2Pack.ENABLED || ConfigHolder.INSTANCE.dev.dumpRecipes) {
             generate.call(sink);

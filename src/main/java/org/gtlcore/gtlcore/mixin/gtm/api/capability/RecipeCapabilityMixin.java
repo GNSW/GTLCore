@@ -28,7 +28,7 @@ public abstract class RecipeCapabilityMixin {
     // Only cache GT's fixed serializers. Their optional chance fields capture the configured default.
     @WrapMethod(method = "contentCodec")
     private static Codec<List<Content>> gtlcore$reuseCodec(RecipeCapability<?> capability,
-                                                          Operation<Codec<List<Content>>> original) {
+                                                           Operation<Codec<List<Content>>> original) {
         var type = capability.getClass();
         if (type != ItemRecipeCapability.class && type != FluidRecipeCapability.class &&
                 type != EURecipeCapability.class && type != CWURecipeCapability.class) {

@@ -424,8 +424,8 @@ public abstract class BlockPatternMixin implements BlockPatternAccessor {
 
     @Unique
     private static BlockInfo gtlcore$selectPreview(TraceabilityPredicate predicate,
-                                                     Object2IntOpenHashMap<SimplePredicate> cacheGlobal,
-                                                     Object2IntOpenHashMap<SimplePredicate> cacheLayer) {
+                                                   Object2IntOpenHashMap<SimplePredicate> cacheGlobal,
+                                                   Object2IntOpenHashMap<SimplePredicate> cacheLayer) {
         // A selected predicate with no candidates still consumes its quota.
         for (var limit : predicate.limited) {
             if (limit.minLayerCount <= 0 || cacheLayer.getInt(limit) >= limit.minLayerCount) continue;

@@ -31,8 +31,9 @@ public abstract class C2OriginalRecipesMixin {
         if (C2Pack.ENABLED) additions.set(C2Recipes.apply(recipes, ((RecipeGsonAccessor) manager).gtlcore$conditions()));
     }
 
-    @Inject(method = "post", at = @At(value = "FIELD",
-                                      target = "Ldev/latvian/mods/kubejs/bindings/event/ServerEvents;RECIPES:Ldev/latvian/mods/kubejs/event/EventHandler;"))
+    @Inject(method = "post",
+            at = @At(value = "FIELD",
+                     target = "Ldev/latvian/mods/kubejs/bindings/event/ServerEvents;RECIPES:Ldev/latvian/mods/kubejs/event/EventHandler;"))
     private void gtlcore$beforeEdits(CallbackInfo ci, @Share("additions") LocalRef<Set<ResourceLocation>> additions) {
         var added = additions.get();
         if (added == null) return;

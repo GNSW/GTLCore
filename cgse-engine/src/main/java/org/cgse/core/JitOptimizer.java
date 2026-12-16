@@ -20,7 +20,7 @@ import java.util.concurrent.atomic.AtomicLong;
  */
 final class JitOptimizer<K> {
     private static final AtomicLong GENERATIONS = new AtomicLong();
-    private static final long SLICE_NANOS = 2_000_000L;
+    static final long SLICE_NANOS = 2_000_000L;
 
     static final class Slot<K> {
         final PlanStep.Sequence body;
@@ -41,11 +41,13 @@ final class JitOptimizer<K> {
 
     // The shared estimate covers installed, queued and resumable work together.
     // A dead owner releases even if its host drops it without an unload event.
-    private static final class Budget implements Runnable {
+    static final class Budget implements Runnable {
         private static final long LIMIT = 64L << 20;
         private static final AtomicLong TOTAL = new AtomicLong();
-        private static final Cleaner CLEANER = Cleaner.create();
+        static final Cleaner CLEANER = Cleaner.create();
         private final AtomicLong charged = new AtomicLong();
+
+        static boolean available(long n) { return n <= LIMIT - TOTAL.get(); }
 
         boolean reserve(long n) {
             for (;;) {
@@ -289,6 +291,10 @@ final class JitOptimizer<K> {
 
     void onPoll() {
         if (installOnPoll) harvest();
+    }
+
+    boolean idle() {
+        return pending.isEmpty() && resume.isEmpty() && narrow.isEmpty() && wide.isEmpty();
     }
 
     private void harvest() {

@@ -47,6 +47,9 @@ public final class OutputObligations<K> {
     private final Map<K, Long> external = new LinkedHashMap<>();
     private final Map<Long, Ticket<K>> flights = new LinkedHashMap<>();
     private final Map<K, Deque<Ticket<K>>> byKey = new HashMap<>();
+    // Only a homogeneous set of outstanding providers can give a useful
+    // machine availability hint. Forget mixed keys until the queue drains.
+    private final Map<K, Object> providers = new HashMap<>();
     private final Map<K, Deque<ChoiceOwner<K>>> alternatives = new HashMap<>();
     private long nextId = 1;
 
@@ -138,7 +141,10 @@ public final class OutputObligations<K> {
         return receive(key, amount, preparingId, null);
     }
 
-    interface ReturnObserver<K> { void returned(long owner, K key, long amount); }
+    interface ReturnObserver<K> {
+        void returned(long owner, K key, long amount);
+        default void completed(long owner, Object pool) {}
+    }
 
     Receipt<K> receive(K key, long amount, long preparingId, ReturnObserver<K> observer) {
         CheckedAmounts.nonNegative(amount);
@@ -179,15 +185,20 @@ public final class OutputObligations<K> {
             Ticket<K> ticket = queue.peek();
             long returned = Math.min(amount, ticket.remaining.getOrDefault(key, 0L));
             if (ticket.id == preparingId) preparing = CheckedAmounts.add(preparing, returned);
+            if (ticket.pool != null && ticket.pool != providers.get(key)) ticket.pool = null;
             reduce(ticket.remaining, key, returned);
             amount -= returned;
             if (observer != null) observer.returned(ticket.id, key, returned);
             if (!ticket.remaining.containsKey(key)) queue.removeFirst();
             if (ticket.remaining.isEmpty()) {
                 flights.remove(ticket.id);
+                if (ticket.pool != null && observer != null) observer.completed(ticket.id, ticket.pool);
             }
         }
-        if (queue != null && queue.isEmpty()) byKey.remove(key);
+        if (queue != null && queue.isEmpty()) {
+            byKey.remove(key);
+            if (!providers.isEmpty()) providers.remove(key);
+        }
         if (amount != 0) throw new IllegalStateException("Return has no output owner");
         return new Receipt<>(key, original, preparing, false);
     }
@@ -214,8 +225,20 @@ public final class OutputObligations<K> {
 
     /** Commit a successful handoff. A synchronous receipt may already have retired this owner. */
     public void confirm(long id) {
+        confirm(id, null);
+    }
+
+    void confirm(long id, Object pool) {
         Ticket<K> ticket = flights.get(id);
-        if (ticket != null) ticket.ambiguous = false;
+        if (ticket != null) {
+            ticket.ambiguous = false;
+            ticket.pool = pool;
+            if (pool != null || !providers.isEmpty()) for (K key : ticket.remaining.keySet()) {
+                if (pool != null && byKey.get(key).size() == 1 && !external.containsKey(key))
+                    providers.put(key, pool);
+                else if (providers.get(key) != pool) providers.remove(key);
+            }
+        }
     }
 
     /** Only the runtime's no-receipts rejection path may discard a prepared owner. */
@@ -247,6 +270,7 @@ public final class OutputObligations<K> {
 
     public void addExternal(Map<K, Long> additional) {
         for (K key : additional.keySet()) if (alternatives.containsKey(key)) throw new IllegalStateException("External supply overlaps return domain");
+        if (!providers.isEmpty()) for (K key : additional.keySet()) providers.remove(key);
         additional.forEach((key, count) -> external.merge(key, CheckedAmounts.nonNegative(count), CheckedAmounts::add));
     }
 
@@ -259,12 +283,29 @@ public final class OutputObligations<K> {
         return external.getOrDefault(key, 0L);
     }
 
-    // A hint must refer to one confirmed physical dispatch. FIFO accounting
-    // alone cannot attribute a shared output pool to a particular machine.
-    long soleOutputTicket(K key, String recipe) {
+    // A key already returned in full may be absent or point at a newer dispatch.
+    // The oldest unfinished dispatch must head at least one remaining FIFO.
+    // Inspect only this recipe's outputs, never the full in-flight ledger.
+    long multiOutputProbeTicket(GraphRecipe<K> recipe, JitExecutionGraph<K> graph) {
+        long oldest = Long.MAX_VALUE;
+        for (K key : recipe.executionOutputs().keySet()) {
+            if (!graph.singleSource(key) || external.containsKey(key)) return 0;
+            var queue = byKey.get(key);
+            if (queue == null) continue;
+            var ticket = queue.getFirst();
+            if (ticket.ambiguous || !ticket.choices.isEmpty() || !recipe.id().equals(ticket.recipe)) return 0;
+            oldest = Math.min(oldest, ticket.id);
+        }
+        return oldest == Long.MAX_VALUE ? 0 : oldest;
+    }
+
+    // A single-source pool may free one slot before the entire pool drains.
+    // Only the final key of a complete ledger entry warrants a fresh probe.
+    long outputProbeTicket(K key, String recipe, long receipt, boolean singleSource) {
         var queue = byKey.get(key);
-        if (queue == null || queue.size() != 1 || external.containsKey(key)) return 0;
+        if (queue == null || !singleSource && queue.size() != 1 || external.containsKey(key)) return 0;
         var ticket = queue.getFirst();
+        if (ticket.remaining.size() != 1 || receipt < ticket.remaining.get(key)) return 0;
         if (ticket.ambiguous || !ticket.choices.isEmpty() || recipe != null && !recipe.equals(ticket.recipe)) return 0;
         return ticket.id;
     }
@@ -304,6 +345,7 @@ public final class OutputObligations<K> {
         external.clear();
         flights.clear();
         byKey.clear();
+        providers.clear();
         alternatives.clear();
     }
 
@@ -317,6 +359,7 @@ public final class OutputObligations<K> {
         final long id, runs;
         final String recipe;
         boolean ambiguous;
+        Object pool;
         final Map<K, Long> remaining;
         final List<ChoiceOwner<K>> choices;
 

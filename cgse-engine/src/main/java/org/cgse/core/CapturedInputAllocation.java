@@ -60,57 +60,31 @@ final class CapturedInputAllocation<K> implements AutoCloseable {
         this.firings = firings;
     }
 
-    // Repair a single greedy firing. A flow with correct payments is
-    // sufficient. Only an overdrawn relaxation needs the integer model.
+    // A rematch owns its scratch until close, including when the caller yields
+    // mid-flow. Only an overdrawn, full heterogeneous flow needs integer pricing.
+    private CapturedFiringMatch<K>.Binding binding;
+
     static <K> CapturedInputAllocation<K> rematch(CapturedRecipe<K> recipe, CapturedRecipeDomain<K> domain,
             BiFunction<K, BigInteger, BigInteger> capacity, PlanningBudget budget) {
         var balances = new LinkedHashMap<K, BigInteger>();
         var work = new CapturedInputAllocation<>(recipe, domain, balances::get, 1, budget);
         try {
-            work.done = true;
-            if (!work.reserve(1024L + 512L * recipe.inputs().size())) return work;
-            // Only pool identical input definitions. The list order, mode,
-            // prices, tags and returns are part of the equality check. Keep
-            // the original slot coordinates for the physical binding.
-            var groups = new LinkedHashMap<CapturedRecipe.Input<K>, List<Integer>>();
-            for (int i = 0; i < recipe.inputs().size(); i++) {
-                budget.check();
-                var input = recipe.inputs().get(i);
-                budget.operations(PlanningBudget.Operation.SCAN, 0, input.candidates().size());
-                groups.computeIfAbsent(input, k -> new ArrayList<>()).add(i);
-            }
-            for (var group : groups.entrySet()) {
-                var input = group.getKey();
-                if (!work.reserve(640L * input.candidates().size())) return work;
-                var copies = BigInteger.valueOf(input.multiplier()).multiply(BigInteger.valueOf(group.getValue().size()));
-                for (var option : input.candidates()) {
-                    budget.check();
-                    var stack = option.stack();
-                    if (stack.amount() <= 0) return work;
-                    var debit = BigInteger.valueOf(stack.amount()).multiply(copies);
-                    balances.merge(stack.what(), debit, BigInteger::add);
-                }
-            }
-            // No return can fund a sibling slot. A balance covering all
-            // potential debits is indistinguishable from unlimited supply.
-            balances.replaceAll((key, maximum) -> {
-                budget.check();
-                var value = capacity.apply(key, maximum);
-                return value == null || value.compareTo(maximum) >= 0 ? null : value;
-            });
-            var match = new CapturedFiringMatch<K>(budget);
-            var allocation = match.binding(recipe, groups, balances);
-            if (allocation != null) work.results = List.of(domain.ordinal(allocation));
-            else if (match.needsPrices()) {
-                work.done = false;
-                work.repricing = true;
-            }
+            if (!work.reserve(1536L + 512L * recipe.inputs().size())) work.done = true;
+            else work.binding = new CapturedFiringMatch<K>(budget).new Binding(recipe, balances, capacity, work::reserve);
             return work;
         } catch (RuntimeException | Error failure) { work.close(); throw failure; }
     }
 
     boolean step() {
         if (done) return true;
+        if (binding != null) {
+            if (!binding.step()) return false;
+            var allocation = binding.result();
+            if (allocation != null) results = List.of(domain.ordinal(allocation));
+            repricing = binding.needsPrices();
+            binding = null;
+            return done = !repricing;
+        }
         if (recovery != null) {
             if (recovery.step()) {
                 results = recovery.results(); recovery.close(); recovery = null; done = true;
@@ -199,6 +173,7 @@ final class CapturedInputAllocation<K> implements AutoCloseable {
 
     @Override
     public void close() {
+        binding = null;
         if (search != null) search.close();
         search = null;
         if (recovery != null) recovery.close();

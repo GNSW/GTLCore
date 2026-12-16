@@ -153,6 +153,13 @@ final class DagScheduler<K> {
         return unfinished == 0;
     }
 
+    long idleTicks(long tick, long limit) {
+        if (!ready.isEmpty() || !awakened.isEmpty()) return 0;
+        if (retries.isEmpty()) return limit;
+        long due = retries.peek().tick;
+        return due <= tick ? 0 : Math.min(limit, due - tick - 1);
+    }
+
     private record Retry(int index, long tick, long generation) {}
 
     /** Intrusive indexed FIFO: O(1) dedup/removal/promotion, no stale queue nodes. */

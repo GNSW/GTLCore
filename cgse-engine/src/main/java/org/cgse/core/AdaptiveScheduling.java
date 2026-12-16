@@ -48,6 +48,13 @@ final class AdaptiveScheduling<K> {
         work = WORK_PER_TICK;
     }
 
+    void advanceIdle(long last, long count) {
+        if (!enabled) return;
+        hostTick = last;
+        clock += Math.min(Long.MAX_VALUE - clock, count);
+        work = WORK_PER_TICK;
+    }
+
     boolean spend(int amount) {
         if (!enabled || amount < 0 || amount > work) return false;
         work -= amount;

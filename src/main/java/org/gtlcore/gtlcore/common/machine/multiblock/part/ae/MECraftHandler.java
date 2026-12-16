@@ -1,5 +1,6 @@
 package org.gtlcore.gtlcore.common.machine.multiblock.part.ae;
 
+import org.gtlcore.gtlcore.api.recipe.IGTRecipe;
 import org.gtlcore.gtlcore.api.recipe.ingredient.LongIngredient;
 
 import com.gregtechceu.gtceu.api.capability.recipe.ItemRecipeCapability;
@@ -64,6 +65,7 @@ public class MECraftHandler extends NotifiableMAHandlerTrait {
         }
         if (outputList.isEmpty()) return null;
         else {
+            IGTRecipe.of(output).setRealParallels(parallelAmount - remain);
             output.duration = tickDuration;
             return output;
         }

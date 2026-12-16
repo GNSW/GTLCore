@@ -41,6 +41,8 @@ public class MultipleRecipesLogic extends RecipeLogic implements ILockRecipe, IR
 
     private static final int MAX_THREADS = 64;
 
+    public static final String ACTUAL_PARALLELS_KEY = "gtlcore:actual_parallels";
+
     @Override
     public ListTag monitorInputs() {
         GTRecipe recipe = getLastRecipe();
@@ -115,6 +117,7 @@ public class MultipleRecipesLogic extends RecipeLogic implements ILockRecipe, IR
         output.outputs.put(ItemRecipeCapability.CAP, new ObjectArrayList<>());
         output.outputs.put(FluidRecipeCapability.CAP, new ObjectArrayList<>());
         double totalEu = 0;
+        long usedParallels = 0;
         long remain = (long) this.parallel.getMaxParallel() * MAX_THREADS;
         double euMultiplier = getEuMultiplier();
 
@@ -131,6 +134,7 @@ public class MultipleRecipesLogic extends RecipeLogic implements ILockRecipe, IR
             match = getRecipeOutputChance(machine, match);
             if (input.consume(match)) {
                 monitorInputs.addAll(MachineMonitorEntries.inputs(match));
+                usedParallels += p;
                 remain -= p;
                 totalEu += getTotalEuOfRecipe(match) * euMultiplier;
                 var item = match.outputs.get(ItemRecipeCapability.CAP);
@@ -153,6 +157,7 @@ public class MultipleRecipesLogic extends RecipeLogic implements ILockRecipe, IR
         IGTRecipe.of(output).setHasTick(true);
         // Display metadata only: never add already-consumed inputs to the executable task.
         output.data.put(MachineMonitorEntries.BATCH_INPUTS, MachineMonitorEntries.merge(monitorInputs));
+        output.data.putLong(ACTUAL_PARALLELS_KEY, usedParallels);
         return output;
     }
 

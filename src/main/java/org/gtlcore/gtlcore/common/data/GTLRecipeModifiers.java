@@ -3,6 +3,7 @@ package org.gtlcore.gtlcore.common.data;
 import org.gtlcore.gtlcore.api.machine.trait.IRecipeCapabilityMachine;
 import org.gtlcore.gtlcore.api.machine.trait.MEPatternRecipeHandlePart;
 import org.gtlcore.gtlcore.api.machine.trait.RecipeHandlePart;
+import org.gtlcore.gtlcore.api.recipe.RecipeExtensionCopier;
 import org.gtlcore.gtlcore.api.recipe.RecipeMultiplierTracker;
 import org.gtlcore.gtlcore.api.recipe.RecipeResult;
 import org.gtlcore.gtlcore.common.machine.multiblock.electric.StorageMachine;
@@ -140,6 +141,7 @@ public class GTLRecipeModifiers {
                 return null;
             }
             GTRecipe recipe1 = recipe.copy();
+            RecipeExtensionCopier.copy(recipe, recipe1);
             if (reductionEUt != 1) {
                 recipe1.tickInputs.put(EURecipeCapability.CAP,
                         List.of(new Content((long) Math.max(1, RecipeHelper.getInputEUt(recipe) * reductionEUt),
@@ -182,6 +184,7 @@ public class GTLRecipeModifiers {
             resultVoltage = potentialVoltage;
         }
         GTRecipe recipe1 = recipe.copy();
+        RecipeExtensionCopier.copy(recipe, recipe1);
         recipe1.duration = (int) resultDuration;
         recipe1.tickOutputs.put(EURecipeCapability.CAP,
                 List.of(new Content((long) resultVoltage, ChanceLogic.getMaxChancedValue(), ChanceLogic.getMaxChancedValue(), 0, null, null)));

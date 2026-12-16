@@ -1,10 +1,14 @@
 package org.gtlcore.gtlcore.mixin.gtm.api.machine;
 
 import org.gtlcore.gtlcore.api.machine.computation.ComputationNetwork;
+import org.gtlcore.gtlcore.api.machine.multiblock.IParallelInfo;
+import org.gtlcore.gtlcore.api.machine.multiblock.ParallelMachine;
 import org.gtlcore.gtlcore.api.machine.trait.*;
 import org.gtlcore.gtlcore.api.machine.trait.MEPart.IMEFilterIOPartMachine;
 import org.gtlcore.gtlcore.api.machine.trait.MEPart.IMEPatternPartMachine;
+import org.gtlcore.gtlcore.api.recipe.IGTRecipe;
 import org.gtlcore.gtlcore.api.recipe.RecipeResult;
+import org.gtlcore.gtlcore.common.machine.trait.MultipleRecipesLogic;
 import org.gtlcore.gtlcore.mixin.gtm.cover.MachineControllerCoverAccessorMixin;
 import org.gtlcore.gtlcore.utils.datastructure.FirstFlagRecipePartSet;
 
@@ -54,7 +58,7 @@ import java.util.*;
 
 @SuppressWarnings({ "AddedMixinMembersNamePattern", "MissingUnique" })
 @Mixin(WorkableMultiblockMachine.class)
-public abstract class WorkableMultiblockMachineMixin extends MultiblockControllerMachine implements IRecipeCapabilityMachine, IRecipeLogicMachine {
+public abstract class WorkableMultiblockMachineMixin extends MultiblockControllerMachine implements IRecipeCapabilityMachine, IRecipeLogicMachine, IParallelInfo {
 
     @Shadow(remap = false)
     @Final
@@ -86,10 +90,15 @@ public abstract class WorkableMultiblockMachineMixin extends MultiblockControlle
     @Unique
     private boolean gtlcore$forming;
 
+    // 没有并行仓的机器由配方修改链写入理论并行，空闲时沿用最后一次值。
+    @Unique
+    private long gtlcore$theoreticalParallel;
+
     @WrapMethod(method = "onStructureFormed", remap = false)
     private void gtlcore$finishFormation(Operation<Void> original) {
         boolean nested = gtlcore$forming;
         gtlcore$forming = true;
+        if (!nested) gtlcore$theoreticalParallel = 0;
         try {
             original.call();
         } finally {
@@ -118,16 +127,19 @@ public abstract class WorkableMultiblockMachineMixin extends MultiblockControlle
         clear();
         RecipeResult.of(this, null);
         RecipeResult.ofWorking(this, null);
+        gtlcore$theoreticalParallel = 0;
     }
 
     @Inject(method = "onPartUnload", at = @At("TAIL"), remap = false)
     public void onPartUnload(CallbackInfo ci) {
         clear();
+        gtlcore$theoreticalParallel = 0;
     }
 
     @Inject(method = "setActiveRecipeType", at = @At("TAIL"), remap = false)
     public void afterSetActiveRecipeType(int activeRecipeType, CallbackInfo ci) {
         if (!isRemote()) recipeLogic.updateTickSubscription();
+        gtlcore$theoreticalParallel = 0;
     }
 
     /**
@@ -369,6 +381,45 @@ public abstract class WorkableMultiblockMachineMixin extends MultiblockControlle
     @Override
     public @Nullable IParallelHatch getParallelHatch() {
         return parallelHatch;
+    }
+
+    @Override
+    public long getTheoreticalParallel() {
+        if (!this.isFormed) return 0;
+        if (this instanceof ParallelMachine parallel) {
+            long max = parallel.getMaxParallel();
+            if (max > 0) return max;
+        }
+        IParallelHatch hatch = getParallelHatch();
+        if (hatch != null) return hatch.getCurrentParallel();
+        GTRecipe recipe = recipeLogic.getLastRecipe();
+        if (recipe != null) {
+            long theoretical = IGTRecipe.of(recipe).getTheoreticalParallels();
+            if (theoretical > 0) {
+                gtlcore$theoreticalParallel = theoretical;
+                return theoretical;
+            }
+        }
+        return gtlcore$theoreticalParallel;
+    }
+
+    @Override
+    public long getActualParallel() {
+        if (!recipeLogic.isWorking()) return 0;
+        GTRecipe recipe = recipeLogic.getLastRecipe();
+        if (recipe == null) return 0;
+        long displayParallel = recipe.data.getLong(MultipleRecipesLogic.ACTUAL_PARALLELS_KEY);
+        if (recipeLogic instanceof MultipleRecipesLogic) {
+            if (recipe.data.contains(MultipleRecipesLogic.ACTUAL_PARALLELS_KEY)) return Math.max(0, displayParallel);
+            long real = IGTRecipe.of(recipe).getRealParallels();
+            return real > 1 ? real : 0;
+        }
+        return Math.max(displayParallel, IGTRecipe.of(recipe).getRealParallels());
+    }
+
+    @Override
+    public void updateTheoreticalParallel(long parallel) {
+        gtlcore$theoreticalParallel = Math.max(0, parallel);
     }
 
     @Override

@@ -2,6 +2,7 @@ package org.gtlcore.gtlcore.api.machine.multiblock;
 
 import org.gtlcore.gtlcore.api.machine.trait.AECraft.*;
 import org.gtlcore.gtlcore.api.machine.trait.IMolecularAssemblerMachine;
+import org.gtlcore.gtlcore.api.recipe.IGTRecipe;
 import org.gtlcore.gtlcore.api.recipe.RecipeResult;
 import org.gtlcore.gtlcore.common.machine.trait.MolecularAssemblerRecipesLogic;
 
@@ -86,6 +87,13 @@ public abstract class MolecularAssemblerMultiblockMachineBase extends Multiblock
 
     protected RecipeLogic createRecipeLogic(Object... args) {
         return new MolecularAssemblerRecipesLogic(this);
+    }
+
+    @Override
+    public long getActualParallel() {
+        if (!recipeLogic.isWorking()) return 0;
+        GTRecipe recipe = recipeLogic.getLastRecipe();
+        return recipe == null ? 0 : IGTRecipe.of(recipe).getRealParallels();
     }
 
     @Override

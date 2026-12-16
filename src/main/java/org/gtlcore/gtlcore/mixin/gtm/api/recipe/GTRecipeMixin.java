@@ -38,6 +38,10 @@ public abstract class GTRecipeMixin implements IGTRecipe {
     @Unique
     @Getter
     @Setter
+    private long theoreticalParallels;
+    @Unique
+    @Getter
+    @Setter
     private int batchSize = 1;
     @Unique
     @Getter

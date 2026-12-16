@@ -1214,6 +1214,7 @@
   "tooltip.gtlcore.wireless_ae.core_connected": "Wireless ME network: %s (attached to an ME network)",
   "tooltip.gtlcore.wireless_ae.target_connected": "Wireless ME network: %s (connected)",
   "tooltip.gtlcore.me_network_inventory": "ME Network Inventory: %s",
+  "tooltip.gtlcore.parallel.actual_limit": "Actual/max parallel: %s / %s recipes",
   "item.gtlcore.me_pattern_relay": "ME Pattern Relay",
   "message.gtlcore.me_pattern_relay.mode_supplier": "ME Pattern Relay mode: Supplier End",
   "message.gtlcore.me_pattern_relay.mode_access": "ME Pattern Relay mode: Access End",

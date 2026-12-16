@@ -295,6 +295,7 @@
     "gtm.MultiblockInfoEmiRecipeMixin",
     "gtm.OverclockingLogicMixin",
     "gtm.MultiblockStructureProviderMixin",
+    "gtm.ParallelProviderMixin",
     "gtm.RecipeLogicProviderMixin",
     "gtm.jade.MonitorProviderInvoker",
     "gtm.RecipeOutputProviderMixin",

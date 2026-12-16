@@ -675,7 +675,7 @@ public final class CapturedCatalog<K> {
          * the immutable domains into a disposable physical verification trial.
          */
         private final class Symbolic implements AutoCloseable {
-            private enum Stage { TERMINAL, FLOW, RESTORE, CHECK_DOMAIN, VERIFY, FORWARD, SUPPORT, DELIVER }
+            private enum Stage { TERMINAL, FLOW, RESTORE, CHECK_DOMAIN, VERIFY, STARTUP, FORWARD, SUPPORT, DELIVER }
             private Stage stage;
             private GraphPlan<K> verified;
             private GraphPlan.Result verdict;
@@ -686,6 +686,7 @@ public final class CapturedCatalog<K> {
             private CapturedTerminalMatching<K> terminal;
             private CapturedFlowAllocation<K> counts;
             private CapturedFlowWitness<K> witness;
+            private CapturedStartupPath<K> startup;
             private List<CapturedFlowAllocation.Variant> selected = List.of();
             private Map<K, BigInteger> loans = Map.of();
             private int at;
@@ -696,7 +697,7 @@ public final class CapturedCatalog<K> {
             private boolean haveFingerprint;
             private final boolean previews = conditionalPreviews || !previewConfigured && captureComplete;
             private boolean stockRejected, stockUnresolved, forwardTried, supplying;
-            private boolean coldFlow, startupTried;
+            private boolean coldFlow, startupTried, advancing;
             // A verified preview owns its exact bindings until a fully
             // checked, stock-funded plan can replace it.
             private GraphPlan<K> savedPreview;
@@ -737,8 +738,29 @@ public final class CapturedCatalog<K> {
 
             private void startSupply() {
                 supplying = true;
+                // A cold flow can have no first firing despite a balanced
+                // return chain. Try a single advance before opening raw credit.
+                // Only fixed bindings are known at this point. Keep the later
+                // selected-binding pass for routes involving substitutions.
+                if (coldFlow && canProbeStartup()) {
+                    var fixed = sourceOrder.stream().map(index -> {
+                        var state = active.get(index);
+                        return state.singleton() ? state.recipes.get(0) : null;
+                    });
+                    startup = new CapturedStartupPath<>(fixed.iterator(), sourceOrder.size(), stock, external, target, budget);
+                    stage = Stage.STARTUP;
+                } else openCredit();
+            }
+
+            private void openCredit() {
+                advancing = false;
                 counts = allocationModel().symbolicSupply(graphMode);
                 stage = Stage.FLOW;
+            }
+
+            private boolean canProbeStartup() {
+                return graphMode == GraphMode.FULL && budget.nextEnabled() && !stateFamilies
+                        && budget.proofJournal() == null;
             }
 
             private void endFlow() {
@@ -748,6 +770,10 @@ public final class CapturedCatalog<K> {
                 }
                 counts.close();
                 counts = null;
+                if (advancing) {
+                    openCredit();
+                    return;
+                }
                 // A failed physical pairing says nothing about other orders.
                 // Finish stock-only retries and try one forward execution before
                 // introducing credit. Ordinary shortages go straight to supply.
@@ -808,18 +834,35 @@ public final class CapturedCatalog<K> {
                         witness.close();
                         witness = null;
                         if (orderRejected && supplying && coldFlow && !startupTried && loans.isEmpty() &&
-                                graphMode == GraphMode.FULL && budget.nextEnabled() && !stateFamilies) {
+                                canProbeStartup()) {
                             startupTried = true;
-                            loans = trial.startup(stock, external, target);
-                            if (!loans.isEmpty()) {
-                                budget.note("candidate_refill", "checking one circulating input");
-                                verify();
-                                return;
-                            }
+                            startup = new CapturedStartupPath<>(trial.recipes().iterator(), trial.size(), stock,
+                                    external, target, budget);
+                            stage = Stage.STARTUP;
+                            return;
                         }
                         if (plan != null && !loans.isEmpty()) plan = trial.bill(plan, stock, external, loans);
                         if (plan == null) reject(orderRejected ? "physical_order" : "inconclusive", orderRejected);
                         else publish(plan);
+                    }
+                    case STARTUP -> {
+                        if (!startup.step()) return;
+                        var proposed = startup.loan();
+                        startup.close();
+                        startup = null;
+                        if (trial == null) {
+                            if (proposed.isEmpty()) openCredit();
+                            else {
+                                advancing = true;
+                                counts = allocationModel().symbolicStartup(proposed);
+                                stage = Stage.FLOW;
+                            }
+                        } else if (proposed.isEmpty()) reject("physical_order", true);
+                        else {
+                            loans = proposed;
+                            budget.note("candidate_refill", "checking one circulating input");
+                            verify();
+                        }
                     }
                     case FORWARD -> forward();
                     case SUPPORT -> support();
@@ -836,6 +879,7 @@ public final class CapturedCatalog<K> {
                 selected = variants;
                 loans = bill;
                 trial = new CapturedBindingTrial<>(budget);
+                if (counts != null && counts.hasPhysicalOrder()) trial.retainOrder();
                 trials++;
                 at = 0;
                 stage = Stage.RESTORE;
@@ -854,7 +898,7 @@ public final class CapturedCatalog<K> {
                 var funded = trial.funded(stock, loans, target, requiredSeeds.keySet());
                 peakBytes = Math.max(peakBytes, trial.bytes());
                 witness = new CapturedFlowWitness<>(trial.recipes(), trial.counts(), target, amount, funded, external,
-                        requiredSeeds, preserve, forceCraft, budget, graphMode);
+                        requiredSeeds, preserve, forceCraft, budget, graphMode, trial.order());
                 if (!loans.isEmpty()) witness.fundedPreview();
                 stage = Stage.VERIFY;
             }
@@ -876,7 +920,7 @@ public final class CapturedCatalog<K> {
                 if (terminal != null) startFlow();
                 else if (counts != null) {
                     if (!supplying) stockRejected = true;
-                    if (counts.retry(orderRejected)) {
+                    if (!advancing && counts.retry(orderRejected)) {
                         retries++;
                         stage = Stage.FLOW;
                     } else endFlow();
@@ -1123,6 +1167,7 @@ public final class CapturedCatalog<K> {
             @Override public void close() {
                 if (terminal != null) terminal.close();
                 if (witness != null) witness.close();
+                if (startup != null) startup.close();
                 if (counts != null) counts.close();
                 if (trial != null) trial.close();
                 if (savedBindings != null) savedBindings.close();

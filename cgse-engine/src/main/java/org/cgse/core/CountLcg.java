@@ -278,6 +278,7 @@ final class CountLcg implements AutoCloseable {
     private final List<CountProof.Combination> derivedRows = new ArrayList<>();
     private final Set<ExactLinearProgram.Constraint> cycleRows = new HashSet<>();
     private int cycleDecisions = -1, cycleConflicts = -1;
+    private static final int PROPAGATION_STALL = 128;
     private long cycleNext, cycleWork, cycleStallStart;
     private int propagationDecisions = -1, propagationConflicts = -1;
     private long propagationStart;
@@ -706,7 +707,7 @@ final class CountLcg implements AutoCloseable {
         if (cycleDecisions != decisions || cycleConflicts != conflicts) {
             cycleDecisions = decisions;
             cycleConflicts = conflicts;
-            cycleNext = lazyReasons + 128;
+            cycleNext = lazyReasons + PROPAGATION_STALL;
             cycleStallStart = lazyReasons;
         }
         if (lazyReasons < cycleNext || cycleRows.size() >= 64 || cycleWork >= 32768 ||
@@ -1946,6 +1947,18 @@ final class CountLcg implements AutoCloseable {
 
     boolean paused() {
         return paused;
+    }
+
+    /** A hint to try a different physical witness, never a conflict or a cutoff. */
+    boolean stalledFlow() {
+        return paused || conflicts > 0 && decisions >= low.length ||
+                lazyReasons - cycleStallStart >= PROPAGATION_STALL;
+    }
+
+    /** A physical probe shares this slice. Its operations have already been
+     * debited from the request, so only adjust the local handoff point. */
+    void shareFlowWork(long spent) {
+        allowance = Math.max(0, allowance - spent);
     }
 
     void resume(long quantum) {

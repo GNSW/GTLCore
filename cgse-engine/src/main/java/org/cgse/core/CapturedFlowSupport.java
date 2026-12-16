@@ -25,6 +25,7 @@ final class CapturedFlowSupport<K> implements AutoCloseable {
     private final Map<K, List<Integer>> producers;
     private final Map<K, Long> stock;
     private final Set<K> external;
+    private Set<K> advances = Set.of();
     private final PlanningBudget budget;
     private final Map<Integer, Rule<K>> rules = new HashMap<>();
     private final Map<K, ArrayDeque<Edge<K>>> consumers = new HashMap<>();
@@ -54,11 +55,14 @@ final class CapturedFlowSupport<K> implements AutoCloseable {
         this.budget = budget;
     }
 
+    void advances(Set<K> keys) { advances = keys; }
+
     void root(K key) {
         if (consumers.containsKey(key) || !reserve(320)) return;
         consumers.put(key, new ArrayDeque<>());
         needed.addLast(key);
-        if (external.contains(key) || PlanningInventory.exactAmount(stock, key).signum() > 0) publish(key, 0);
+        if (external.contains(key) || advances.contains(key) || PlanningInventory.exactAmount(stock, key).signum() > 0)
+            publish(key, 0);
     }
 
     private boolean reserve(long bytes) {

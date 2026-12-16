@@ -57,6 +57,7 @@ final class CapturedPoolBounds<K> implements AutoCloseable {
     private record Arc(int from, int to) {}
     private final Map<Arc, List<Integer>> conversions = new HashMap<>();
     private final List<Integer> reversible = new ArrayList<>();
+    private Map<K, Long> units;
     private final List<ExactLinearProgram.Constraint> cuts = new ArrayList<>();
     private final ArrayDeque<Integer> empty = new ArrayDeque<>();
     private final Map<Integer, BigInteger> frontier = new TreeMap<>();
@@ -292,6 +293,12 @@ final class CapturedPoolBounds<K> implements AutoCloseable {
         var numerator = m.price.numerator().abs();
         m.weight = numerator.signum() == 0 ? scale : scale.divide(m.price.denominator()).multiply(numerator);
         var capacity = available.apply(key);
+        // Preserve the physical quantum while the projection already has it.
+        // The stock walk only uses whole multiples and checks each port again.
+        if (materials.size() < Long.SIZE && m.step.compareTo(BigInteger.ONE) > 0 && m.step.bitLength() < Long.SIZE) {
+            if (units == null) units = new HashMap<>();
+            units.put(key, m.step.longValue());
+        }
         var layer = layers.get(m.depth);
         layer.upper = layer.upper.add(capacity.multiply(m.weight));
         Integer credit = supplies.get(key);
@@ -468,9 +475,13 @@ final class CapturedPoolBounds<K> implements AutoCloseable {
                 need - (memory - keep) <= budget.availableBytes();
     }
 
-    private long preferenceBytes() { return reversible.isEmpty() ? 0 : 64L + 32L * reversible.size(); }
+    private long preferenceBytes() {
+        return (reversible.isEmpty() ? 0 : 64L + 32L * reversible.size()) +
+                (units == null ? 0 : 128L + 128L * units.size());
+    }
 
     List<Integer> reversible() { return reversible; }
+    Map<K, Long> units() { return units == null ? Map.of() : units; }
 
     long admit(List<ExactLinearProgram.Constraint> rows) {
         if (cuts.isEmpty()) return 0;

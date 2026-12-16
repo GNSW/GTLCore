@@ -20,6 +20,7 @@ final class CapturedBindingTrial<K> implements AutoCloseable {
     private final List<GraphRecipe<K>> recipes = new ArrayList<>();
     private final Map<String, BigInteger> counts = new LinkedHashMap<>();
     private final Map<Integer, List<BigInteger>> ordinals = new LinkedHashMap<>();
+    private List<PlanStep> ordered;
     private CatalogIndex<K> indexing;
     private GraphDomainCompilation<K> domain;
     private boolean checked;
@@ -42,6 +43,8 @@ final class CapturedBindingTrial<K> implements AutoCloseable {
     List<BigInteger> selected(int index) { return ordinals.getOrDefault(index, List.of()); }
     List<GraphRecipe<K>> recipes() { return recipes; }
     Map<String, BigInteger> counts() { return counts; }
+    void retainOrder() { ordered = new ArrayList<>(); }
+    PlanStep order() { return ordered == null ? null : new PlanStep.Sequence(ordered); }
 
     // A null count is a structural candidate for the ordinary physical
     // planner. Counted witnesses always contain strictly positive runs.
@@ -51,6 +54,10 @@ final class CapturedBindingTrial<K> implements AutoCloseable {
         budget.compilationCheck();
         reserve(384L + 2L * source.id().length() + ordinal.bitLength());
         String id = source.id() + "#" + ordinal;
+        if (ordered != null) {
+            reserve(128);
+            ordered.add(PlanStep.batch(id, runs));
+        }
         var existing = counts.putIfAbsent(id, runs == null ? BigInteger.ZERO : runs);
         if (existing != null) {
             if (runs != null) counts.put(id, existing.add(runs));
@@ -98,50 +105,6 @@ final class CapturedBindingTrial<K> implements AutoCloseable {
     }
 
     boolean admitted() { return checked; }
-
-    /**
-     * A balanced count vector can still lack the first copy of a circulating
-     * input. Look for one funded conversion and a selected return path for
-     * its sole missing input. This proposes one firing's debit, never a loan
-     * of all repeated uses. The caller must schedule again and recompute the
-     * exact deficit from the physical order against the original stock.
-     */
-    Map<K, BigInteger> startup(Map<K, Long> stock, Set<K> external, K target) {
-        long scratch = 256L + 128L * recipes.size();
-        if (!budget.tryReserve(scratch)) return Map.of();
-        try {
-            var returns = new LinkedHashMap<K, GraphRecipe<K>>();
-            for (var recipe : recipes) {
-                budget.compilationCheck();
-                if (recipe.inputs().size() == 1)
-                    returns.putIfAbsent(recipe.inputs().keySet().iterator().next(), recipe);
-            }
-            for (var recipe : recipes) {
-                budget.compilationCheck();
-                if (recipe.inputs().size() < 2) continue;
-                K missing = null;
-                BigInteger amount = BigInteger.ZERO;
-                for (var in : recipe.inputs().entrySet()) {
-                    budget.compilationCheck();
-                    if (external.contains(in.getKey())) continue;
-                    var gap = BigInteger.valueOf(in.getValue()).subtract(PlanningInventory.exactAmount(stock, in.getKey()));
-                    if (gap.signum() <= 0) continue;
-                    if (missing != null || in.getKey().equals(target)) { missing = null; break; }
-                    missing = in.getKey();
-                    amount = gap;
-                }
-                if (missing == null) continue;
-                for (var output : recipe.outputs().entrySet()) {
-                    budget.compilationCheck();
-                    var back = returns.get(output.getKey());
-                    if (back != null && back.inputs().get(output.getKey()) <= output.getValue() &&
-                            BigInteger.valueOf(back.outputs().getOrDefault(missing, 0L)).compareTo(amount) >= 0)
-                        return Map.of(missing, amount);
-                }
-            }
-            return Map.of();
-        } finally { budget.release(scratch); }
-    }
 
     /** Credit only the proposed loans. Do not copy unrelated network stock. */
     Map<K, Long> funded(Map<K, Long> stock, Map<K, BigInteger> loans, K target, Set<K> seeds) {
@@ -191,6 +154,7 @@ final class CapturedBindingTrial<K> implements AutoCloseable {
         domain = null;
         indexing = null;
         recipes.clear();
+        ordered = null;
         counts.clear();
         ordinals.clear();
         budget.release(bytes);

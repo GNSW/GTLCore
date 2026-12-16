@@ -55,6 +55,17 @@ final class JitFlowQueue {
         if (fifo.putIfAbsent(node, entry) == null && useRanks) ranked.add(entry);
     }
 
+    // Same selection as poll, without consuming an age or fairness turn.
+    int peek(boolean intelligent) {
+        if (single >= 0) return single;
+        if (fifo == null || fifo.isEmpty()) return -1;
+        return select(intelligent, fifo.values().iterator().next()).node;
+    }
+
+    private Entry select(boolean intelligent, Entry oldest) {
+        return useRanks && intelligent && !preferFifo ? ranked.first() : oldest;
+    }
+
     int poll(boolean intelligent) {
         return poll(intelligent, false);
     }
@@ -72,7 +83,7 @@ final class JitFlowQueue {
             return node;
         }
         var oldest = fifo.values().iterator().next();
-        var selected = useRanks && intelligent && !preferFifo ? ranked.first() : oldest;
+        var selected = select(intelligent, oldest);
         // Balance the number of ranked turns and the share reserved for
         // old waiters at a shared slot. Serve the oldest after ceil(sqrt(n))
         // bypasses. Ordinary arrival queues still alternate one for one.

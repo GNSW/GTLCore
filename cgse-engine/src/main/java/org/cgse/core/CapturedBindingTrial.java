@@ -20,6 +20,7 @@ final class CapturedBindingTrial<K> implements AutoCloseable {
     private final List<GraphRecipe<K>> recipes = new ArrayList<>();
     private final Map<String, BigInteger> counts = new LinkedHashMap<>();
     private final Map<Integer, List<BigInteger>> ordinals = new LinkedHashMap<>();
+    private List<PlanStep> ordered;
     private CatalogIndex<K> indexing;
     private GraphDomainCompilation<K> domain;
     private boolean checked;
@@ -42,6 +43,8 @@ final class CapturedBindingTrial<K> implements AutoCloseable {
     List<BigInteger> selected(int index) { return ordinals.getOrDefault(index, List.of()); }
     List<GraphRecipe<K>> recipes() { return recipes; }
     Map<String, BigInteger> counts() { return counts; }
+    void retainOrder() { ordered = new ArrayList<>(); }
+    PlanStep order() { return ordered == null ? null : new PlanStep.Sequence(ordered); }
 
     // A null count is a structural candidate for the ordinary physical
     // planner. Counted witnesses always contain strictly positive runs.
@@ -51,6 +54,10 @@ final class CapturedBindingTrial<K> implements AutoCloseable {
         budget.compilationCheck();
         reserve(384L + 2L * source.id().length() + ordinal.bitLength());
         String id = source.id() + "#" + ordinal;
+        if (ordered != null) {
+            reserve(128);
+            ordered.add(PlanStep.batch(id, runs));
+        }
         var existing = counts.putIfAbsent(id, runs == null ? BigInteger.ZERO : runs);
         if (existing != null) {
             if (runs != null) counts.put(id, existing.add(runs));
@@ -147,6 +154,7 @@ final class CapturedBindingTrial<K> implements AutoCloseable {
         domain = null;
         indexing = null;
         recipes.clear();
+        ordered = null;
         counts.clear();
         ordinals.clear();
         budget.release(bytes);

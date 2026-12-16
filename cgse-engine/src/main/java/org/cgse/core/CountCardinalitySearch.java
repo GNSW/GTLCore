@@ -26,11 +26,13 @@ final class CountCardinalitySearch implements AutoCloseable {
 
     private static final class CliqueNode {
 
+        final long[] compatible;
         long available, chosen;
         int[] order, colors;
         int cursor;
 
-        CliqueNode(long available, long chosen) {
+        CliqueNode(long available, long chosen, long[] compatible) {
+            this.compatible = compatible;
             this.available = available;
             this.chosen = chosen;
         }
@@ -45,11 +47,11 @@ final class CountCardinalitySearch implements AutoCloseable {
     private final Deque<Node> open = new ArrayDeque<>();
     private final Deque<CliqueNode> cliques = new ArrayDeque<>();
     private int[] variables;
-    private long[] compatible;
+    private long[][] triples;
     private long[] conditionalConflicts;
     private long boundVariables;
     private int boundRequired;
-    private boolean boundOnes;
+    private boolean boundOnes, coloring;
     private long coloringPrunes;
     private long all, memory, work, nodes;
     private int goal;
@@ -147,7 +149,7 @@ final class CountCardinalitySearch implements AutoCloseable {
                 this.rows.add(new Row(positive, negative, capacity.intValueExact()));
             }
             this.rows.sort(Comparator.comparingInt(r -> Long.bitCount(r.positive | r.negative)));
-            compatible = new long[variables.length];
+            long[] compatible = new long[variables.length];
             for (int i = 0; i < compatible.length; i++) compatible[i] = all & ~(1L << i);
             int edges = 0;
             long goalVariables = 0;
@@ -169,12 +171,13 @@ final class CountCardinalitySearch implements AutoCloseable {
                     edges++;
                 }
             }
-            if (goal > 0 && edges > 0) cliques.push(new CliqueNode(goalVariables, 0));
+            if (goal > 0 && edges > 0) cliques.push(new CliqueNode(goalVariables, 0, compatible));
             else {
-                compatible = null;
                 prepareConditionalBound();
-                open.push(new Node(0, 0));
+                if (conditionalConflicts != null && budget.nextEnabled()) prepareTripleSearch(compatible);
+                if (cliques.isEmpty()) open.push(new Node(0, 0));
             }
+            coloring = !cliques.isEmpty();
         } catch (Stop stopped) {
             finish(false, "local_limit");
         } catch (RuntimeException | Error failure) {
@@ -188,7 +191,7 @@ final class CountCardinalitySearch implements AutoCloseable {
         if (retaining && work >= allowance) return paused = true;
         try {
             charge();
-            return compatible == null ? cardinalityStep() : cliqueStep();
+            return coloring ? cliqueStep() : cardinalityStep();
         } catch (Stop stopped) {
             return finish(false, "local_limit");
         }
@@ -305,6 +308,43 @@ final class CountCardinalitySearch implements AutoCloseable {
         if (best > 0) conditionalConflicts = new long[variables.length];
     }
 
+    /**
+     * For a goal of k equal-polarity literals, a capacity-two row forbids
+     * selecting all three of its goal literals together. Selecting i turns
+     * (i,j,k) into a pair conflict for this branch only. The relaxation is
+     * downward closed, so every feasible assignment contains a size-k subset
+     * surviving this search. Only exhausting the subsets can prove a conflict.
+     */
+    private void prepareTripleSearch(long[] compatible) {
+        for (Row row : rows) {
+            charge();
+            long members = boundVariables & (boundOnes ? row.positive : row.negative);
+            if (row.capacity == 1) {
+                for (long rest = members; rest != 0; rest &= rest - 1) {
+                    charge();
+                    compatible[Long.numberOfTrailingZeros(rest)] &= ~members;
+                }
+            } else if (row.capacity == 2 && Long.bitCount(members) == 3) {
+                if (triples == null) triples = new long[variables.length][variables.length];
+                for (long rest = members; rest != 0; rest &= rest - 1) {
+                    charge();
+                    int i = Long.numberOfTrailingZeros(rest);
+                    long pair = members ^ (1L << i);
+                    int j = Long.numberOfTrailingZeros(pair);
+                    int k = Long.numberOfTrailingZeros(pair & (pair - 1));
+                    triples[i][j] |= 1L << k;
+                    triples[i][k] |= 1L << j;
+                }
+            }
+        }
+        if (triples != null) {
+            budget.note("count_cardinality_triples", "members=" + Long.bitCount(boundVariables) +
+                    "; required=" + boundRequired + "; ones=" + boundOnes);
+            goal = boundRequired;
+            cliques.push(new CliqueNode(boundVariables, 0, compatible));
+        }
+    }
+
     private boolean conditionalBound(long one, long zero) {
         int required = boundRequired - Long.bitCount(boundVariables & (boundOnes ? one : zero));
         if (required <= 1) return false;
@@ -358,7 +398,7 @@ final class CountCardinalitySearch implements AutoCloseable {
                     order[next] = id;
                     colors[next++] = color;
                     left &= ~bit;
-                    rest &= ~bit & ~compatible[id];
+                    rest &= ~bit & ~node.compatible[id];
                 }
             }
             node.order = order;
@@ -368,15 +408,27 @@ final class CountCardinalitySearch implements AutoCloseable {
         }
         int selected = Long.bitCount(node.chosen);
         if (node.cursor < 0 || selected + node.colors[node.cursor] < goal) {
+            if (node.cursor >= 0) coloringPrunes++;
             cliques.pop();
             return false;
         }
         int id = node.order[node.cursor--];
         long bit = 1L << id, chosen = node.chosen | bit;
-        if (selected + 1 >= goal) return witness(chosen);
-        long next = node.available & compatible[id];
+        if (selected + 1 >= goal)
+            return witness(triples != null && !boundOnes ? boundVariables & ~chosen : chosen);
+        long next = node.available & node.compatible[id];
         node.available &= ~bit;
-        cliques.push(new CliqueNode(next, chosen));
+        if (selected + 1 + Long.bitCount(next) < goal) return false;
+        long[] neighbors = node.compatible;
+        if (triples != null) {
+            neighbors = neighbors.clone();
+            for (long rest = next; rest != 0; rest &= rest - 1) {
+                charge();
+                int other = Long.numberOfTrailingZeros(rest);
+                neighbors[other] &= ~triples[id][other];
+            }
+        }
+        cliques.push(new CliqueNode(next, chosen, neighbors));
         return false;
     }
 
@@ -394,8 +446,9 @@ final class CountCardinalitySearch implements AutoCloseable {
                 // A relaxed graph witness may violate additional cardinality
                 // or weighted rows. Retain the same total quota and enumerate
                 // the full cardinality space before making a negative claim.
-                if (compatible != null) {
-                    compatible = null;
+                if (coloring) {
+                    coloring = false;
+                    triples = null;
                     cliques.clear();
                     open.push(new Node(0, 0));
                 } else open.pop();

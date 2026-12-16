@@ -254,6 +254,9 @@ final class CountLcg implements AutoCloseable {
     private CountProof.Certificate differenceProof;
     private boolean lockBranching;
     private int lowFirstStart, lowFirstColumns;
+    private List<Integer> zeroPreferences = List.of();
+    private int nextPreference;
+    private boolean cycleRestart;
     private CountLockBranch.Session lockScores;
     private boolean lockVisited;
     private BigInteger[] savedValues;
@@ -275,6 +278,7 @@ final class CountLcg implements AutoCloseable {
     private final List<CountProof.Combination> derivedRows = new ArrayList<>();
     private final Set<ExactLinearProgram.Constraint> cycleRows = new HashSet<>();
     private int cycleDecisions = -1, cycleConflicts = -1;
+    private static final int PROPAGATION_STALL = 128;
     private long cycleNext, cycleWork, cycleStallStart;
     private int propagationDecisions = -1, propagationConflicts = -1;
     private long propagationStart;
@@ -372,6 +376,12 @@ final class CountLcg implements AutoCloseable {
         return this;
     }
 
+    /** After a propagation stall, try omitting neutral conversions before
+     * assigning substitutions. These are reversible decisions, never cuts. */
+    void preferZeroOnStall(List<Integer> columns) {
+        zeroPreferences = columns;
+    }
+
     /** Search finite prefix domains from below before applying activity or rounding hints. */
     CountLcg lowFirstColumns(int count) {
         return lowFirstRange(0, count);
@@ -417,6 +427,10 @@ final class CountLcg implements AutoCloseable {
         this(rows, lower, upper, budget, maximumWork, retainProof, false);
     }
 
+    static long workspaceBytes(int variables, int rows, long terms) {
+        return 2112 + 552L * variables + 112L * terms + 256L * rows;
+    }
+
     static CountLcg capturedFlow(List<ExactLinearProgram.Constraint> rows, BigInteger[] lower, BigInteger[] upper,
                                  PlanningBudget budget, long maximumWork) {
         return new CountLcg(rows, lower, upper, budget, maximumWork, false, true);
@@ -436,7 +450,7 @@ final class CountLcg implements AutoCloseable {
         boolean fits = capturedFlow && allowance > lower.length + (long) rows.size() + terms;
         boolean admitted = (fits || allowance >= 1024) &&
                 CountModelViews.admissible(lower.length, rows.size(), terms, budget);
-        long bytes = admitted ? 2112 + 552L * lower.length + 112L * terms + 256L * rows.size() : 0;
+        long bytes = admitted ? workspaceBytes(lower.length, rows.size(), terms) : 0;
         admitted = admitted && budget.tryReserve(bytes);
         memory = admitted ? bytes : 0;
         try {
@@ -559,6 +573,15 @@ final class CountLcg implements AutoCloseable {
                 level++;
                 decisions++;
                 tighten(new Literal(i, false, low[i].add(high[i]).shiftRight(1)), null);
+                return false;
+            }
+            while (cycleRestart && nextPreference < zeroPreferences.size()) {
+                charge();
+                int id = zeroPreferences.get(nextPreference++);
+                if (low[id].signum() != 0 || high[id] != null) continue;
+                level++;
+                decisions++;
+                tighten(new Literal(id, false, BigInteger.ZERO), null);
                 return false;
             }
             if (integerRelaxation && integerLpSession.pending()) {
@@ -684,13 +707,27 @@ final class CountLcg implements AutoCloseable {
         if (cycleDecisions != decisions || cycleConflicts != conflicts) {
             cycleDecisions = decisions;
             cycleConflicts = conflicts;
-            cycleNext = lazyReasons + 128;
+            cycleNext = lazyReasons + PROPAGATION_STALL;
             cycleStallStart = lazyReasons;
         }
         if (lazyReasons < cycleNext || cycleRows.size() >= 64 || cycleWork >= 32768 ||
                 learnedRelaxation && rows.size() >= rowActivity.length)
             return false;
         cycleNext = lazyReasons + 256;
+        // Repeatedly raising an unbounded exchange can make both sides
+        // chase each other. Restart once with the original root domains,
+        // preserving every learned clause and the ordinary conflict path.
+        if (level > 0 && !cycleRestart && !zeroPreferences.isEmpty()) {
+            for (int id : zeroPreferences) {
+                charge();
+                if (high[id] != null || low[id].equals(levelZeroLow[id])) continue;
+                cycleRestart = true;
+                backtrack(0);
+                restarts++;
+                budget.note("count_flow_restart", "rising_conversion=" + id);
+                return true;
+            }
+        }
         long scratch = 32768;
         if (scratch > budget.availableBytes() / 8 || !budget.tryReserve(scratch)) return false;
         long started = work;
@@ -1910,6 +1947,18 @@ final class CountLcg implements AutoCloseable {
 
     boolean paused() {
         return paused;
+    }
+
+    /** A hint to try a different physical witness, never a conflict or a cutoff. */
+    boolean stalledFlow() {
+        return paused || conflicts > 0 && decisions >= low.length ||
+                lazyReasons - cycleStallStart >= PROPAGATION_STALL;
+    }
+
+    /** A physical probe shares this slice. Its operations have already been
+     * debited from the request, so only adjust the local handoff point. */
+    void shareFlowWork(long spent) {
+        allowance = Math.max(0, allowance - spent);
     }
 
     void resume(long quantum) {

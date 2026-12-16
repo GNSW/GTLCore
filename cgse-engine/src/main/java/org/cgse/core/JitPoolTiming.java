@@ -96,6 +96,12 @@ final class JitPoolTiming<K> {
         }
     }
 
+    // Overlapping pushes give no evidence that a single grant covered the lot.
+    boolean completedLot(K output, int ordinal, long runs) {
+        var pool = pools.get(output);
+        return pool != null && pool.single && pool.ordinal == ordinal && pool.start < 0 && pool.runs >= runs;
+    }
+
     boolean gather(K output, K input, long batch, long left, long unit, ToLongFunction<K> forecast) {
         var own = pools.get(output);
         if (own == null || !own.single || own.samples < 2 || own.start >= 0 ||

@@ -88,6 +88,10 @@ final class CountJump implements AutoCloseable {
         this(rows, lower, upper, budget, allowance, initial, false);
     }
 
+    static boolean supportsSize(int variables, int rows, long entries) {
+        return variables <= 1024 && rows <= 4096 && entries <= 65536;
+    }
+
     private CountJump(List<ExactLinearProgram.Constraint> rows, BigInteger[] lower, BigInteger[] upper,
                       PlanningBudget budget, long allowance, BigInteger[] initial, boolean transferScout) {
         if (initial != null && initial.length != lower.length) throw new IllegalArgumentException("Initial point dimensions");
@@ -98,7 +102,7 @@ final class CountJump implements AutoCloseable {
         pairAfter = this.allowance * 3 / 4;
         long entries = rows.stream().mapToLong(row -> row.terms().size()).sum();
         long bytes = 2048 + 260L * lower.length + 288L * rows.size() + 112L * entries;
-        boolean admitted = lower.length <= 1024 && rows.size() <= 4096 && entries <= 65536 &&
+        boolean admitted = supportsSize(lower.length, rows.size(), entries) &&
                 this.allowance >= 1024 && CountModelViews.admissible(lower.length, rows.size(), entries, budget) &&
                 budget.tryReserve(bytes);
         memory = admitted ? bytes : 0;

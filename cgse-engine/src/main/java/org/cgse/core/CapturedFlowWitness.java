@@ -43,6 +43,12 @@ final class CapturedFlowWitness<K> implements AutoCloseable {
     CapturedFlowWitness(List<GraphRecipe<K>> recipes, Map<String, BigInteger> counts, K target, long amount,
                         Map<K, Long> stock, Set<K> external, Map<K, Long> seeds, boolean preserve, boolean force,
                         PlanningBudget budget, GraphMode mode) {
+        this(recipes, counts, target, amount, stock, external, seeds, preserve, force, budget, mode, null);
+    }
+
+    CapturedFlowWitness(List<GraphRecipe<K>> recipes, Map<String, BigInteger> counts, K target, long amount,
+                        Map<K, Long> stock, Set<K> external, Map<K, Long> seeds, boolean preserve, boolean force,
+                        PlanningBudget budget, GraphMode mode, PlanStep order) {
         this.mode = mode;
         this.target = target; this.amount = amount; this.stock = stock; this.external = external;
         this.seeds = seeds; this.preserve = preserve; this.force = force; this.budget = budget;
@@ -64,6 +70,17 @@ final class CapturedFlowWitness<K> implements AutoCloseable {
         if (allowance < (budget.nextEnabled() ? 1 : 1024) || !budget.tryReserve(bytes)) { done = true; return; }
         memory = bytes;
         try (var costs = budget.trace(PlanningCostTrace.Origin.ALLOCATION, PlanningCostTrace.Stage.PREPARE)) {
+            // A stock walk has already paid the slots in order. Reordering
+            // its counts can lose that witness. Keep the same assembly,
+            // physical replay and forced-production proof as counted plans.
+            if (order != null) {
+                for (var recipe : recipes) {
+                    budget.compilationCheck();
+                    this.recipes.put(recipe.id(), recipe);
+                }
+                assemble(order);
+                return;
+            }
             Map<K, BigInteger> goals = new LinkedHashMap<>();
             seeds.forEach((key, value) -> { budget.compilationCheck(); goals.put(key, BigInteger.valueOf(value)); });
             goals.merge(target, BigInteger.valueOf(amount), BigInteger::add);
@@ -113,16 +130,18 @@ final class CapturedFlowWitness<K> implements AutoCloseable {
             else verification = new PlanVerification<>(assembly.plan, budget, assembly);
         } else if (schedule.step()) {
             if (schedule.witness() == null) orderRejected = done = true;
-            else {
-                if (!fundedPreview) observation = budget.observeCandidate(PlanningBudget.CandidateOrigin.ALLOCATION);
-                long work = budget.threadWork(), nanos = System.nanoTime();
-                try {
-                    assembly = new AllocationSearch.Candidate<>(schedule.witness(), recipes, target, amount, stock,
-                            seeds, external, preserve, force, false, budget, started, mode);
-                } finally { if (observation != null) observation.step(work, nanos); }
-            }
+            else assemble(schedule.witness());
         }
         return done;
+    }
+
+    private void assemble(PlanStep order) {
+        if (!fundedPreview) observation = budget.observeCandidate(PlanningBudget.CandidateOrigin.ALLOCATION);
+        long work = budget.threadWork(), nanos = System.nanoTime();
+        try {
+            assembly = new AllocationSearch.Candidate<>(order, recipes, target, amount, stock,
+                    seeds, external, preserve, force, false, budget, started, mode);
+        } finally { if (observation != null) observation.step(work, nanos); }
     }
 
     private void rejectOrder() {
@@ -130,7 +149,7 @@ final class CapturedFlowWitness<K> implements AutoCloseable {
         if (production != null) production.close(); production = null;
         if (verification != null) verification.close(); verification = null;
         assembly.close(); assembly = null;
-        orderRejected = done = !schedule.retryAfterRejectedWitness();
+        orderRejected = done = schedule == null || !schedule.retryAfterRejectedWitness();
     }
 
     boolean orderRejected() { return orderRejected; }

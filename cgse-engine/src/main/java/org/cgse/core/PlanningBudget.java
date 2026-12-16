@@ -590,6 +590,10 @@ public final class PlanningBudget {
         return units(compilationNodes.get());
     }
 
+    long remainingCompilationWork() {
+        return Math.max(0, maxCompilationNodes - compilationWork());
+    }
+
     long remainingWork() {
         long ticks = nodes.get();
         return ticks == Long.MAX_VALUE ? 0 : Math.max(0, maxNodes - units(ticks));

@@ -1343,7 +1343,7 @@ final class IntegerCountBranch<K> implements AutoCloseable {
             modelViews.addReduced(reduction);
             viewSearch.commonWork(budget.threadWork() - compilationStarted);
             if (!CountBoolean.preferred(reduction.rows(), reduction.lower(), reduction.upper(), budget)) {
-                viewSearch.resume(262144);
+                viewSearch.resumeCompiled(262144);
                 viewStage = 2;
                 return;
             }

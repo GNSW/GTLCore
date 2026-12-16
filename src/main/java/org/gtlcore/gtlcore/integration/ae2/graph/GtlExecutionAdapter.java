@@ -99,8 +99,10 @@ public final class GtlExecutionAdapter implements GraphJobRuntime.Adapter<AEKey>
         return retryOnOutput;
     }
 
-    /** Optional CGSE 0.5 hint. Only the direct provider's own busy signal
-     * covers other bindings. A pattern-specific rejection never does. */
+    /**
+     * Optional CGSE 0.5 hint. Only the direct provider's own busy signal
+     * covers other bindings. A pattern-specific rejection never does.
+     */
     public Object providerPool() {
         if (!singleProvider) return null;
         ICraftingProvider provider = busyProvider != null ? busyProvider : selectedProvider;

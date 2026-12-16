@@ -25,7 +25,7 @@ final class CountHall implements AutoCloseable {
     private int[] owner, resource, matched, covering, mates, components;
     private int[] nonnegativeAxioms, zeroAxioms;
     private BitSet reachesFree;
-    private final long allowance;
+    private long allowance;
     private long work, memory;
     private long matchingBuilds, augmentations, proofWork, supported, repairs;
     private int group, edge, attempts;
@@ -154,6 +154,16 @@ final class CountHall implements AutoCloseable {
     private void prepareMatching() {
         Arrays.fill(matched, -1);
         matchingBuilds++;
+        // The full left side can itself be a deficient Hall set. Sum its
+        // certified demands and capacities directly before looking for a
+        // smaller alternating-tree obstruction.
+        if (graph.size() > matched.length) {
+            BitSet all = new BitSet(), resources = new BitSet();
+            all.set(0, graph.size());
+            resources.set(0, matched.length);
+            certifyMeasured(null, all, resources);
+            if (!cuts.isEmpty()) { finish(); return; }
+        }
         for (int g = 0; g < graph.size(); g++) {
             BitSet left = new BitSet(), right = new BitSet();
             if (!augment(g, -1, left, right)) {
@@ -228,10 +238,14 @@ final class CountHall implements AutoCloseable {
 
     private void prepare() {
         var indices = new HashMap<ExactLinearProgram.Constraint, Integer>();
+        int pairs = 0;
         for (int r = 0; r < rows.size(); r++) {
             charge();
-            indices.put(rows.get(r), r);
-            axioms.add(CountProof.row(rows.get(r)));
+            var candidate = rows.get(r);
+            indices.put(candidate, r);
+            if (candidate.terms().size() == 2 && candidate.upper().equals(BigInteger.ONE) &&
+                    candidate.terms().values().stream().allMatch(BigInteger.ONE::equals)) pairs++;
+            axioms.add(CountProof.row(candidate));
         }
         owner = new int[lower.length];
         resource = new int[lower.length];
@@ -255,6 +269,11 @@ final class CountHall implements AutoCloseable {
             finish();
             return;
         }
+        // A pair expansion costs two visits per edge and eight checks
+        // per pair in its clique certificate. Price that work from actual
+        // unit rows, within the existing Hall and request ceilings.
+        if (pairs > 0) allowance = Math.max(allowance, Math.min(32768L,
+                Math.min(budget.remainingWork(), allowance + 10L * pairs + 4L * lower.length + 128L * demands.size())));
         compilePairCapacities();
         for (int r = 0; r < rows.size(); r++) {
             charge();
@@ -306,7 +325,7 @@ final class CountHall implements AutoCloseable {
         int n = localSupport ? active.length : lower.length;
         long bytes = 1024L + 96L * n + 5L * n * n;
         // Leave room for the original matching and its row-sum certificate.
-        // The request and this propagator's existing allowance do not increase.
+        // The pair allowance is shared with the matching and proof phases.
         long remainingProof = 512L + rows.size() + 4L * n +
                 2L * rows.stream().mapToLong(row -> row.terms().size()).sum();
         long capacityLimit = Math.max(0, allowance - remainingProof);
@@ -360,8 +379,8 @@ final class CountHall implements AutoCloseable {
         long pairs = (long) component.size() * (component.size() - 1) / 2;
         // Account for the compact pair premises, domain axioms and independent
         // replay. Do not charge a copy of the unrelated full row catalog here.
-        long checks = 128L + 4L * (localSupport ? component.size() : lower.length) + 8L * pairs;
-        long bytes = 1024L + 16L * lower.length + 496L * (localSupport ? component.size() : lower.length) + 512L * pairs;
+        long checks = 128L + 4L * component.size() + 8L * pairs;
+        long bytes = 1024L + 16L * lower.length + 496L * component.size() + 512L * pairs;
         if (work + checks > capacityLimit || !budget.tryReserve(bytes)) return;
         try {
             var premises = new ArrayList<CountProof.Row>();
@@ -371,8 +390,7 @@ final class CountHall implements AutoCloseable {
                 premises.add(axioms.get(reasons[component.get(i)][component.get(j)]));
             }
             var members = localSupport ? component.stream().map(id -> active[id]).toList() : component;
-            for (int index = 0; index < (localSupport ? members.size() : lower.length); index++) {
-                int id = localSupport ? members.get(index) : index;
+            for (int id : members) {
                 premises.add(new CountProof.Row(Map.of(id, BigInteger.ONE.negate()), lower[id].negate()));
                 premises.add(new CountProof.Row(Map.of(id, BigInteger.ONE), upper[id]));
             }

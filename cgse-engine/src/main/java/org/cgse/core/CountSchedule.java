@@ -55,6 +55,7 @@ final class CountSchedule<K> implements AutoCloseable {
     private long memory, labelMemory, programMemory;
     private CountScheduleOrder<K> guidedOrder;
     private CountScheduleWord<K> word;
+    private final BitSet fired;
     private boolean wordApplied, wordDisabled;
     private final BitSet visited = new BitSet();
     private boolean guidedTried, guiding;
@@ -86,6 +87,7 @@ final class CountSchedule<K> implements AutoCloseable {
             this.model = model;
             this.budget = budget;
             this.balancedFirst = balancedFirst;
+            fired = budget.nextEnabled() && model.graphMode == GraphMode.FULL ? new BitSet() : null;
             original = counts.clone();
             long incidences = model.recipes.stream().mapToLong(r -> r.inputs().size() + r.outputs().size()).sum();
             long bytes = 4096 + 512L * model.recipes.size() + 640L * incidences + 128L * model.keys.size();
@@ -259,7 +261,7 @@ final class CountSchedule<K> implements AutoCloseable {
             // several passes. Join only witnessed passes, then check the full
             // prefix and remaining multiset before skipping any future work.
             if (extra.signum() == 0 && countExtra.signum() > 0 && !rejectedWitness && !wordDisabled) {
-                if (word == null) word = new CountScheduleWord<>(summaries, original, budget);
+                if (word == null) word = new CountScheduleWord<>(summaries, original, budget, fired);
                 var jump = word.observe(passBody, summary, used, remaining, held, model.external);
                 if (jump != null) {
                     long bytes = 128L + 8L * jump.passes() + 16L * ((jump.copies().bitLength() + 62L) / 63);
@@ -267,7 +269,7 @@ final class CountSchedule<K> implements AutoCloseable {
                     else {
                         memory += bytes; programMemory += bytes;
                         apply(jump.summary(), jump.copies());
-                        for (int i = 0; i < remaining.length; i++) {
+                        for (int i = word.nextActive(0); i < remaining.length; i = word.nextActive(i + 1)) {
                             budget.check();
                             remaining[i] = remaining[i].subtract(jump.counts()[i].multiply(jump.copies()));
                         }
@@ -280,6 +282,7 @@ final class CountSchedule<K> implements AutoCloseable {
             } else if (word != null) word.reset();
             pass.clear();
             Arrays.fill(used, BigInteger.ZERO);
+            if (fired != null) fired.clear();
             cursor = 0;
             visited.clear();
             if (readyOrder != null) readyOrder.reset(remaining);
@@ -344,6 +347,7 @@ final class CountSchedule<K> implements AutoCloseable {
                 remaining[recipe] = remaining[recipe].subtract(runs);
                 if (readyOrder != null) readyOrder.consumed(recipe, remaining[recipe]);
                 used[recipe] = used[recipe].add(runs);
+                if (fired != null) fired.set(recipe);
                 pass.add(PlanStep.batch(model.recipes.get(recipe).id(), runs));
             }
             return false;
@@ -421,6 +425,7 @@ final class CountSchedule<K> implements AutoCloseable {
     private void reset() {
         if (word != null) word.reset();
         wordApplied = false;
+        if (fired != null) fired.clear();
         remaining = original.clone();
         used = new BigInteger[original.length];
         Arrays.fill(used, BigInteger.ZERO);

@@ -696,6 +696,7 @@ public final class CapturedCatalog<K> {
             private boolean haveFingerprint;
             private final boolean previews = conditionalPreviews || !previewConfigured && captureComplete;
             private boolean stockRejected, stockUnresolved, forwardTried, supplying;
+            private boolean coldFlow, startupTried;
             // A verified preview owns its exact bindings until a fully
             // checked, stock-funded plan can replace it.
             private GraphPlan<K> savedPreview;
@@ -741,7 +742,10 @@ public final class CapturedCatalog<K> {
             }
 
             private void endFlow() {
-                if (!supplying) stockUnresolved = counts.stockUnresolved();
+                if (!supplying) {
+                    stockUnresolved = counts.stockUnresolved();
+                    coldFlow = counts.unreachable();
+                }
                 counts.close();
                 counts = null;
                 // A failed physical pairing says nothing about other orders.
@@ -803,6 +807,16 @@ public final class CapturedCatalog<K> {
                         boolean orderRejected = witness.orderRejected();
                         witness.close();
                         witness = null;
+                        if (orderRejected && supplying && coldFlow && !startupTried && loans.isEmpty() &&
+                                graphMode == GraphMode.FULL && budget.nextEnabled() && !stateFamilies) {
+                            startupTried = true;
+                            loans = trial.startup(stock, external, target);
+                            if (!loans.isEmpty()) {
+                                budget.note("candidate_refill", "checking one circulating input");
+                                verify();
+                                return;
+                            }
+                        }
                         if (plan != null && !loans.isEmpty()) plan = trial.bill(plan, stock, external, loans);
                         if (plan == null) reject(orderRejected ? "physical_order" : "inconclusive", orderRejected);
                         else publish(plan);

@@ -13,7 +13,6 @@ import java.util.*;
 final class CountAffineLattice implements AutoCloseable {
 
     private static final long ENUMERATION_WORK = 262144;
-    private static final ExactRational HALF = new ExactRational(BigInteger.ONE, BigInteger.TWO);
     private static final ExactRational LOVASZ = new ExactRational(BigInteger.valueOf(3), BigInteger.valueOf(4));
 
     private final List<ExactLinearProgram.Constraint> rows;
@@ -320,7 +319,31 @@ final class CountAffineLattice implements AutoCloseable {
         intersectExpanded = false;
         intersectRhs = row.upper().subtract(dot(row, point));
         var values = new BigInteger[basis.size()];
-        for (int j = 0; j < values.length; j++) values[j] = dot(row, basis.get(j));
+        if (budget.nextEnabled()) {
+            // Intersect a sparse equation with the current basis. A zero
+            // coordinate contributes nothing, including on a shifted box.
+            var mask = new long[(point.length + 63) >>> 6];
+            for (int i : row.terms().keySet()) {
+                charge();
+                mask[i >>> 6] |= 1L << (i & 63);
+            }
+            for (int j = 0; j < values.length; j++) {
+                var support = supports.get(j);
+                var vector = basis.get(j);
+                BigInteger sum = BigInteger.ZERO;
+                for (int w = 0; w < mask.length; w++) {
+                    charge();
+                    for (long bits = mask[w] & support[w]; bits != 0; bits &= bits - 1) {
+                        charge();
+                        int i = (w << 6) + Long.numberOfTrailingZeros(bits);
+                        sum = bounded(sum.add(row.terms().get(i).multiply(vector[i])));
+                    }
+                }
+                values[j] = sum;
+            }
+        } else {
+            for (int j = 0; j < values.length; j++) values[j] = dot(row, basis.get(j));
+        }
         int first = -1;
         for (int j = 0; j < values.length; j++)
             if (values[j].signum() != 0 && (first < 0 || values[j].abs().compareTo(values[first].abs()) < 0)) first = j;
@@ -393,12 +416,7 @@ final class CountAffineLattice implements AutoCloseable {
             finish();
             return;
         }
-        var fixed = basis.remove(0);
-        supports.remove(0);
-        for (int i = 0; i < point.length; i++) {
-            charge();
-            point[i] = bounded(point[i].add(fixed[i].multiply(qr[0])));
-        }
+        addMultiple(point, basis.remove(0), supports.remove(0), qr[0]);
         intersectRow = null;
         intersectValues = null;
         equation++;
@@ -434,8 +452,8 @@ final class CountAffineLattice implements AutoCloseable {
 
     private void beginGram(int continuation) {
         // Workspace is covered by the lattice reservation before any basis or
-        // factor allocation. The basis cannot change during this phase.
-        gram = new CountGramSchmidt(basis, this::charge);
+        // factor allocation. Only a fully projected prefix can be reduced.
+        gram = new CountGramSchmidt(basis, supports, this::charge);
         mu = gram.mu();
         norms = gram.norms();
         gramReturn = continuation;
@@ -445,6 +463,13 @@ final class CountAffineLattice implements AutoCloseable {
     /** One complete projection is a checkpoint: the next turn never repeats it. */
     private void gramStep() {
         int before = gram.completedRows();
+        // The Lovasz test and size reduction at k depend only on rows
+        // 0..k. Project the suffix onto the already reduced basis instead
+        // of rewriting every future projection on each adjacent swap.
+        if (budget.nextEnabled() && pivot < before) {
+            reduce();
+            return;
+        }
         boolean done = gram.step();
         if (gram.dependent()) throw new LocalLimit();
         checkpoints += gram.completedRows() - before;
@@ -457,45 +482,49 @@ final class CountAffineLattice implements AutoCloseable {
     private void reduce() {
         int k = pivot;
         if (reductionColumn == -1) reductionColumn = k - 1;
-        if (reductionColumn >= 0) {
+        while (reductionColumn >= 0) {
             int j = reductionColumn--;
             charge();
             BigInteger q = nearestInteger(mu[k][j]);
-            if (q.signum() == 0) {
-                if (reductionColumn < 0) reductionColumn = -2;
-                return;
+            if (q.signum() != 0) {
+                subtractBasis(k, j, q);
+                ExactRational multiple = ExactRational.of(q);
+                for (int i = 0; i < j; i++) {
+                    charge();
+                    mu[k][i] = mu[k][i].subtract(multiple.multiply(mu[j][i]));
+                }
+                mu[k][j] = mu[k][j].subtract(multiple);
+                if (gram != null) gram.changedFrom(k);
+                checkpoints++;
             }
-            subtractBasis(k, j, q);
-            ExactRational multiple = null;
-            for (int i = 0; i < j; i++) {
-                charge();
-                if (multiple == null) multiple = ExactRational.of(q);
-                mu[k][i] = mu[k][i].subtract(multiple.multiply(mu[j][i]));
-            }
-            mu[k][j] = mu[k][j].subtract(multiple == null ? ExactRational.of(q) : multiple);
-            // A completed nonzero size reduction is paid numeric progress.
-            // Counting only equations and Gram rows made long retained LLL
-            // phases appear idle to the portfolio while their basis improved.
-            checkpoints++;
+            // Reductions by columns before k-1 leave both the orthogonal
+            // norms and mu[k][k-1] unchanged. Decide the swap now. If the
+            // vector moves left, the next pivot reduces its shorter prefix.
+            if (j == k - 1 && budget.nextEnabled() && swapIfNeeded(k)) return;
             if (reductionColumn < 0) reductionColumn = -2;
-            return;
+            // Scan an already reduced prefix in one pass. Each coefficient
+            // is still charged and at most one basis update happens per step.
+            if (q.signum() != 0 || !budget.nextEnabled()) return;
         }
         reductionColumn = -1;
+        if (!budget.nextEnabled() && swapIfNeeded(k)) return;
+        if (deep) {
+            if (potentialWorkspace == null) potentialWorkspace = new CountLatticePotential.Workspace(norms, budget);
+            potential = new CountLatticePotential(mu, norms, k, budget, potentialWorkspace);
+            phase = 7;
+        } else pivot++;
+    }
+
+    private boolean swapIfNeeded(int k) {
         ExactRational m = mu[k][k - 1];
         ExactRational square = m.multiply(m);
-        if (norms[k].compareTo(LOVASZ.subtract(square).multiply(norms[k - 1])) >= 0) {
-            if (deep) {
-                if (potentialWorkspace == null) potentialWorkspace = new CountLatticePotential.Workspace(norms, budget);
-                potential = new CountLatticePotential(mu, norms, k, budget, potentialWorkspace);
-                phase = 7;
-            } else pivot++;
-            return;
-        }
+        if (norms[k].compareTo(LOVASZ.subtract(square).multiply(norms[k - 1])) >= 0) return false;
         swap(k, m, square);
-        // A Lovasz swap strictly decreases the lattice potential. Empty scans,
-        // zero reductions and polling a paused search never earn this feedback.
+        // Only a strict decrease in potential earns portfolio progress.
         checkpoints++;
-        pivot = Math.max(1, pivot - 1);
+        reductionColumn = -1;
+        pivot = Math.max(1, k - 1);
+        return true;
     }
 
     private void swap(int k) {
@@ -509,14 +538,18 @@ final class CountAffineLattice implements AutoCloseable {
         ExactRational next = m.multiply(norms[k - 1]).divide(combined);
         norms[k] = norms[k].multiply(norms[k - 1]).divide(combined);
         norms[k - 1] = combined;
+        // The strict lower triangle is the only populated part. Exchange
+        // its common prefixes in O(1) and clear the old coefficient that
+        // would otherwise land on the diagonal.
+        charge();
+        ExactRational[] previous = mu[k - 1];
+        mu[k - 1] = mu[k];
+        mu[k] = previous;
+        mu[k - 1][k - 1] = ExactRational.ZERO;
         mu[k][k - 1] = next;
-        for (int i = 0; i < k - 1; i++) {
-            charge();
-            var value = mu[k][i];
-            mu[k][i] = mu[k - 1][i];
-            mu[k - 1][i] = value;
-        }
-        for (int i = k + 1; i < basis.size(); i++) {
+        if (gram != null) gram.changedFrom(k - 1);
+        int projected = gram == null ? basis.size() : gram.completedRows();
+        for (int i = k + 1; i < projected; i++) {
             charge();
             var value = mu[i][k];
             mu[i][k] = mu[i][k - 1].subtract(m.multiply(value));
@@ -619,6 +652,25 @@ final class CountAffineLattice implements AutoCloseable {
         repairPoint = candidate;
     }
 
+    private void addMultiple(BigInteger[] target, BigInteger[] source, long[] support, BigInteger q) {
+        if (!budget.nextEnabled()) {
+            for (int i = 0; i < target.length; i++) {
+                charge();
+                target[i] = bounded(target[i].add(source[i].multiply(q)));
+            }
+            return;
+        }
+        if (q.signum() == 0) return;
+        for (int w = 0; w < support.length; w++) {
+            charge();
+            for (long bits = support[w]; bits != 0; bits &= bits - 1) {
+                charge();
+                int i = (w << 6) + Long.numberOfTrailingZeros(bits);
+                target[i] = bounded(target[i].add(source[i].multiply(q)));
+            }
+        }
+    }
+
     private BigInteger[] nearestPoint() {
         var candidate = point.clone();
         var residual = new ExactRational[point.length];
@@ -656,11 +708,8 @@ final class CountAffineLattice implements AutoCloseable {
         }
         for (int j = basis.size() - 1; j >= 0; j--) {
             var q = nearestInteger(projection[j].divide(norms[j]));
-            for (int i = 0; i < point.length; i++) {
-                charge();
-                var change = basis.get(j)[i].multiply(q);
-                candidate[i] = bounded(candidate[i].add(change));
-            }
+            if (budget.nextEnabled() && q.signum() == 0) continue;
+            addMultiple(candidate, basis.get(j), supports.get(j), q);
             ExactRational multiple = null;
             for (int i = 0; i < j; i++) {
                 charge();
@@ -751,7 +800,16 @@ final class CountAffineLattice implements AutoCloseable {
     }
 
     private static BigInteger nearestInteger(ExactRational value) {
-        return value.add(HALF).floor();
+        // floor(n/d + 1/2), including negative ties. Most LLL projections
+        // are already reduced, so avoid constructing a second rational.
+        BigInteger n = value.numerator(), d = value.denominator();
+        if (n.signum() == 0 || d.equals(BigInteger.ONE)) return n;
+        int half = n.abs().shiftLeft(1).compareTo(d);
+        if (half < 0 || half == 0 && n.signum() < 0) return BigInteger.ZERO;
+        BigInteger[] qr = n.divideAndRemainder(d);
+        int cmp = qr[1].abs().shiftLeft(1).compareTo(d);
+        if (n.signum() > 0) return cmp >= 0 ? qr[0].add(BigInteger.ONE) : qr[0];
+        return cmp > 0 ? qr[0].subtract(BigInteger.ONE) : qr[0];
     }
 
     private static BigInteger bounded(BigInteger value) {

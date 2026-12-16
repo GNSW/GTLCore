@@ -614,13 +614,15 @@ final class JitGraphScheduler<K> {
         }
         // Drain a bounded share of each event source per poll, even with a busy ready queue.
         int due = retries.due(tick);
-        if (due >= 0) enqueue(due);
+        boolean fork = !forks.isEmpty() && (preferFork || waking.isEmpty());
         boolean idle = ready.isEmpty() && flow.isEmpty();
-        boolean wake = (!waking.isEmpty() || !forks.isEmpty()) && (idle || preferWake);
+        int producer = idle && !fork && !waking.isEmpty() && timing.enabled() && available != null
+                ? pollProducer(due, available) : -1;
+        if (due >= 0) enqueue(due);
+        boolean wake = producer >= 0 || (fork || !waking.isEmpty()) && (preferWake || (idle && due < 0));
         if (wake) {
-            boolean fork = !forks.isEmpty() && (preferFork || waking.isEmpty());
             var group = fork ? forks.removeFirst() : waking;
-            active = group.poll(timing.enabled());
+            active = producer >= 0 ? producer : group.poll(timing.enabled());
             if (fork && !group.isEmpty()) forks.addLast(group);
             preferFork = !fork;
         } else if (!flow.isEmpty() && (preferFlow || ready.isEmpty())) {
@@ -660,6 +662,71 @@ final class JitGraphScheduler<K> {
             advancing = true;
         }
         return offered;
+    }
+
+    // Only arbitrate an otherwise empty ready queue. A producer wins
+    // a preflight, never a grant. The join stays runnable even on refusal.
+    private int pollProducer(int due, ToLongFunction<K> available) {
+        if (due >= 0) {
+            // A return selected a producer, but the same alarm just put
+            // its consumer on the ordinary queue ahead of it.
+            if (preferWake || due < flowStart) return -1;
+            int producer = waking.peek(true);
+            if (retries.releasedOnDuePool(producer) && feedsJoin(due, producer, available, false))
+                return waking.poll(true);
+        } else if (retries.watchingPools()) {
+            // A return selected the join first. Let the next binding finish
+            // its private feed if this can save a split of a known final lot.
+            int join = waking.peek(true);
+            if (join < flowStart) return -1;
+            int producer = retries.nextOnReleasedPool(join);
+            if (feedsJoin(join, producer, available, true)) return retries.promoteNext(join);
+        }
+        return -1;
+    }
+
+    private boolean feedsJoin(int consumer, int producer, ToLongFunction<K> available, boolean finish) {
+        if (producer < flowStart) return false;
+        var target = stages.get(consumer - flowStart);
+        if (target.ordinal() < 0 || target.depth() != 1 || stages.get(producer - flowStart).ordinal() < 0) return false;
+        var pending = leaves.get(consumer);
+        if (pending.runs() < 2) return false;
+        var join = recipes.get(pending.recipe());
+        var next = leaves.get(producer);
+        var source = recipes.get(next.recipe());
+        if (join.inputs().size() < 2 || !join.configurationInputs().isEmpty() ||
+                !source.configurationInputs().isEmpty() || source.executionOutputs().size() != 1) return false;
+        K feed = source.executionOutputs().keySet().iterator().next();
+        if (!join.inputs().containsKey(feed) || !graph.singleSource(feed) || graph.sharedFeed(feed)) return false;
+        if (finish && (next.runs() != 1 || join.executionOutputs().size() != 1 ||
+                !timing.completedLot(join.executionOutputs().keySet().iterator().next(), target.ordinal(), pending.runs())))
+            return false;
+        return growsJoin(source, next.runs(), join, pending.runs(), feed, available, finish);
+    }
+
+    // A single producer run must fit and increase the payable lot.
+    static <K> boolean growsJoin(GraphRecipe<K> source, long left, GraphRecipe<K> join, long remaining,
+                                 K feed, ToLongFunction<K> available, boolean finish) {
+        long unit = join.inputs().get(feed);
+        long held = available.applyAsLong(feed);
+        long funded = held / unit;
+        if (funded <= 0 || funded >= remaining) return false;
+        long goal = finish ? remaining : funded + 1;
+        long produced = source.executionOutputs().get(feed);
+        if (held > Long.MAX_VALUE - produced || (held + produced) / unit < goal) return false;
+        // Moving a partial payment upstream can split the producer's own lot.
+        for (var input : source.inputs().entrySet()) {
+            if (available.applyAsLong(input.getKey()) / input.getValue() < left) return false;
+        }
+        // Even after paying the producer, every other input must cover the
+        // larger lot. The division above ensures each product fits in a long.
+        for (var input : join.inputs().entrySet()) {
+            K key = input.getKey();
+            if (key.equals(feed)) continue;
+            long stock = available.applyAsLong(key) - source.inputs().getOrDefault(key, 0L) * left;
+            if (stock / input.getValue() < goal) return false;
+        }
+        return true;
     }
 
     // Only defer a partial lot on a private leg of a join. There is no

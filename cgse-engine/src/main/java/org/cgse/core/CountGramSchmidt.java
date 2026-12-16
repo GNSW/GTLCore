@@ -7,25 +7,36 @@ import java.math.BigInteger;
 import java.util.Arrays;
 import java.util.List;
 
-/** Exact Gram factors from integer inner products; the caller owns the frozen basis and workspace. */
+/** Exact Gram factors from integer inner products, one prefix at a time. */
 final class CountGramSchmidt {
     private final List<BigInteger[]> basis;
     private final Runnable charge;
     private final ExactRational[][] mu;
     private final ExactRational[] norms;
-    private final int[][] support, factorSupport;
-    private final int[] factorSize;
-    private int row, column, indexed;
+    private final long[][] support, factorSupport;
+    private int row, column, indexed, refresh;
+    private final List<long[]> knownSupport;
     private boolean dependent;
 
     CountGramSchmidt(List<BigInteger[]> basis, Runnable charge) {
+        this(basis, null, charge);
+    }
+
+    CountGramSchmidt(List<BigInteger[]> basis, List<long[]> knownSupport, Runnable charge) {
         this.basis = basis;
         this.charge = charge;
         mu = new ExactRational[basis.size()][basis.size()];
         norms = new ExactRational[basis.size()];
-        support = new int[basis.size()][];
-        factorSupport = new int[basis.size()][basis.size()];
-        factorSize = new int[basis.size()];
+        // The owner may reduce a completed prefix between projections.
+        // Refresh only its changed rows before projecting the next vector.
+        this.knownSupport = knownSupport;
+        refresh = basis.size();
+        if (knownSupport == null) support = new long[basis.size()][];
+        else {
+            support = knownSupport.toArray(long[][]::new);
+            indexed = basis.size();
+        }
+        factorSupport = new long[basis.size()][(basis.size() + 63) >>> 6];
     }
 
     /** Each completed projection is retained; local scheduling cannot restart a row. */
@@ -35,38 +46,50 @@ final class CountGramSchmidt {
         // contain many untouched unit columns between dense eliminated ones.
         if (indexed < basis.size()) {
             BigInteger[] vector = basis.get(indexed);
-            int[] indices = new int[vector.length];
-            int size = 0;
+            long[] indices = new long[(vector.length + 63) >>> 6];
             for (int i = 0; i < vector.length; i++) {
                 charge.run();
-                if (vector[i].signum() != 0) indices[size++] = i;
+                if (vector[i].signum() != 0) indices[i >>> 6] |= 1L << (i & 63);
             }
-            support[indexed++] = Arrays.copyOf(indices, size);
+            support[indexed++] = indices;
+            return false;
+        }
+        if (refresh < row) {
+            int i = refresh++;
+            support[i] = knownSupport.get(i);
+            Arrays.fill(factorSupport[i], 0);
+            for (int j = 0; j < i; j++) {
+                charge.run();
+                if (mu[i][j].signum() != 0) factorSupport[i][j >>> 6] |= 1L << (j & 63);
+            }
+            if (refresh == row) refresh = basis.size();
             return false;
         }
         if (column == 0) Arrays.fill(mu[row], ExactRational.ZERO);
         BigInteger product = BigInteger.ZERO;
         BigInteger[] left = basis.get(row), right = basis.get(column);
-        for (int i : support[row].length <= support[column].length ? support[row] : support[column]) {
+        for (int w = 0; w < support[row].length; w++) {
             charge.run();
-            product = product.add(left[i].multiply(right[i]));
+            for (long bits = support[row][w] & support[column][w]; bits != 0; bits &= bits - 1) {
+                charge.run();
+                int i = (w << 6) + Long.numberOfTrailingZeros(bits);
+                product = product.add(left[i].multiply(right[i]));
+            }
         }
         ExactRational value = ExactRational.of(product);
-        // G = L D L^T. Integer dot products avoid constructing and repeatedly
-        // updating rational vectors in the larger ambient coordinate space.
-        // Both supports contain only completed factors before this column.
-        // Visiting the shorter support includes every possible nonzero product,
-        // even when cancellation made a previously dense projection exactly zero.
-        int[] common = factorSize[row] <= factorSize[column] ? factorSupport[row] : factorSupport[column];
-        int count = Math.min(factorSize[row], factorSize[column]);
-        for (int at = 0; at < count; at++) {
-            int i = common[at];
+        // G = L D L^T. Only common nonzero factors contribute. An exact
+        // cancellation must never introduce a support bit for later rows.
+        for (int w = 0; (w << 6) < column; w++) {
             charge.run();
-            value = value.subtract(mu[row][i].multiply(mu[column][i]).multiply(norms[i]));
+            for (long bits = factorSupport[row][w] & factorSupport[column][w]; bits != 0; bits &= bits - 1) {
+                charge.run();
+                int i = (w << 6) + Long.numberOfTrailingZeros(bits);
+                value = value.subtract(mu[row][i].multiply(mu[column][i]).multiply(norms[i]));
+            }
         }
         if (column < row) {
             mu[row][column] = value.divide(norms[column]);
-            if (mu[row][column].signum() != 0) factorSupport[row][factorSize[row]++] = column;
+            if (mu[row][column].signum() != 0) factorSupport[row][column >>> 6] |= 1L << (column & 63);
             column++;
         } else {
             if (value.signum() <= 0) return dependent = true;
@@ -74,6 +97,13 @@ final class CountGramSchmidt {
             column = 0;
         }
         return row == basis.size();
+    }
+
+    /** The caller updates mu and norms exactly while reducing the prefix. */
+    void changedFrom(int first) {
+        if (column != 0 || knownSupport == null || first < 0 || first >= row)
+            throw new IllegalStateException("Gram projection in progress or missing prefix");
+        refresh = Math.min(first, refresh);
     }
 
     boolean dependent() { return dependent; }

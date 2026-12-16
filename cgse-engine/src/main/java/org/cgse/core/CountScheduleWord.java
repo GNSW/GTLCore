@@ -13,21 +13,28 @@ final class CountScheduleWord<K> implements AutoCloseable {
     private final PlanningBudget budget;
     private final long allowance;
     private final int maxPasses;
+    private final BitSet fired, active;
     private final List<PlanStep> bodies = new ArrayList<>();
     private BigInteger[] counts;
     private SequenceSummary<K> summary = SequenceSummary.empty();
     private long work, memory;
 
     CountScheduleWord(List<SequenceSummary<K>> actions, BigInteger[] original, PlanningBudget budget) {
+        this(actions, original, budget, null);
+    }
+
+    CountScheduleWord(List<SequenceSummary<K>> actions, BigInteger[] original, PlanningBudget budget, BitSet fired) {
         this.budget = budget;
-        allowance = Math.min(16_384, budget.remainingWork() / 16);
-        maxPasses = Math.min(64, original.length);
+        this.fired = fired;
+        active = fired == null ? null : new BitSet();
+        allowance = fired == null ? Math.min(16_384, budget.remainingWork() / 16) : budget.remainingWork() / 16;
+        maxPasses = fired == null ? Math.min(64, original.length) : original.length;
         // Optional working set, not a domain restriction. The ordinary passes,
         // ordering repairs and exact continuations remain available on refusal.
-        if (original.length > 128 || maxPasses < 2 || allowance < 512) return;
+        if ((fired == null && original.length > 128) || maxPasses < 2 || allowance < 512) return;
         // Count every actual port, including coproducts outside the count rows.
         long ports = actions.stream().mapToLong(a -> a.required().size() + a.delta().size()).sum();
-        if (ports > 2048) return;
+        if (fired == null && ports > 2048) return;
         long bits = 80;
         for (BigInteger count : original) bits = Math.max(bits, count.bitLength() + 80L);
         long bytes = 2048 + 256L * original.length + 64L * maxPasses +
@@ -46,12 +53,17 @@ final class CountScheduleWord<K> implements AutoCloseable {
         if (bodies.size() >= maxPasses) reset();
         // A startup action or exhausted branch cannot occur in another copy.
         // Keep only the current pass if an older part has become unrepeatable.
-        for (int i = 0; i < counts.length; i++) {
+        if (active != null) active.or(fired);
+        for (int i = nextActive(0); i < counts.length; i = nextActive(i + 1)) {
             if (!tick()) return null;
-            if (counts[i].add(used[i]).compareTo(remaining[i]) > 0) { reset(); break; }
+            if (counts[i].add(used[i]).compareTo(remaining[i]) > 0) {
+                reset();
+                if (active != null) active.or(fired);
+                break;
+            }
         }
         BigInteger copies = null;
-        for (int i = 0; i < counts.length; i++) {
+        for (int i = nextActive(0); i < counts.length; i = nextActive(i + 1)) {
             if (!tick()) return null;
             counts[i] = counts[i].add(used[i]);
             if (counts[i].signum() > 0) {
@@ -83,6 +95,14 @@ final class CountScheduleWord<K> implements AutoCloseable {
         return new Jump<>(new PlanStep.Sequence(bodies), summary, counts.clone(), copies, bodies.size());
     }
 
+    // NEXT supplies the executed support of this pass. The accumulated
+    // union must retain earlier-only actions when checking another copy.
+    int nextActive(int from) {
+        if (active == null) return from;
+        int id = active.nextSetBit(from);
+        return id < 0 ? counts.length : id;
+    }
+
     private boolean tick() {
         if (work >= allowance) { close(); return false; }
         budget.check(); work++; return true;
@@ -90,7 +110,13 @@ final class CountScheduleWord<K> implements AutoCloseable {
 
     void reset() {
         bodies.clear(); summary = SequenceSummary.empty();
-        if (counts != null) Arrays.fill(counts, BigInteger.ZERO);
+        if (counts != null) {
+            if (active == null) Arrays.fill(counts, BigInteger.ZERO);
+            else {
+                for (int i = nextActive(0); i < counts.length; i = nextActive(i + 1)) counts[i] = BigInteger.ZERO;
+                active.clear();
+            }
+        }
     }
 
     @Override public void close() {

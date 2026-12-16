@@ -6,7 +6,7 @@ package org.cgse.core;
 import java.math.BigInteger;
 import java.util.List;
 
-/** Bounded exact structural searches before generic multidimensional enumeration. */
+/** Structural proofs and verified candidate proposals before generic enumeration. */
 final class CountStructureSearch implements AutoCloseable {
 
     private final List<ExactLinearProgram.Constraint> rows;
@@ -15,6 +15,8 @@ final class CountStructureSearch implements AutoCloseable {
     private long allowance;
     private CountCardinalitySearch cardinality;
     private CountBinPackingSearch packing;
+    private CountCoverSearch cover;
+    private CountResidualFit fit;
     private long work;
     private int stage;
     private boolean complete, infeasible;
@@ -52,7 +54,7 @@ final class CountStructureSearch implements AutoCloseable {
                 cardinality.close();
                 cardinality = null;
                 stage++;
-            } else {
+            } else if (stage == 1) {
                 if (packing == null) {
                     packing = new CountBinPackingSearch(rows, lower, upper, budget, allowance - work);
                     if (retaining) packing.retained();
@@ -64,8 +66,27 @@ final class CountStructureSearch implements AutoCloseable {
                 packing.close();
                 packing = null;
                 stage++;
+            } else if (stage == 2) {
+                if (cover == null) cover = CountCoverSearch.create(rows, lower, upper, budget);
+                if (cover != null) {
+                    if (!cover.step()) return false;
+                    counts = cover.counts();
+                    infeasible = cover.infeasible();
+                    cover.close();
+                    cover = null;
+                    return complete = true;
+                }
+                stage++;
+            } else {
+                if (fit == null) fit = CountResidualFit.create(rows, lower, upper, budget);
+                if (fit == null) return complete = true;
+                if (!fit.step()) return false;
+                counts = fit.counts();
+                fit.close();
+                fit = null;
+                return complete = true;
             }
-            return complete = counts != null || infeasible || stage == 2;
+            return complete = counts != null || infeasible || stage == 2 && (!retaining || !budget.nextEnabled());
         } finally {
             work += budget.threadWork() - before;
         }
@@ -100,6 +121,10 @@ final class CountStructureSearch implements AutoCloseable {
 
     @Override
     public void close() {
+        if (cover != null) cover.close();
+        cover = null;
+        if (fit != null) fit.close();
+        fit = null;
         if (cardinality != null) cardinality.close();
         if (packing != null) packing.close();
         cardinality = null;

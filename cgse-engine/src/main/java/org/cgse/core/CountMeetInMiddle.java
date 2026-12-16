@@ -94,6 +94,9 @@ final class CountMeetInMiddle implements CountContinuation {
     private ScalarTable scalar;
     private CountResidueJoin residueJoin;
     private CountSubsetLattice subsetLattice;
+    private CountSubsetClosest closest;
+    private long closestTurn;
+    private int coefficientBits;
     private CountResidueJoin.Shape residueShape;
     private long[] residueValues;
     private long latticeProgress;
@@ -107,9 +110,41 @@ final class CountMeetInMiddle implements CountContinuation {
     private int pointStates, pointCursor;
     private long memory, work, signatures, probes;
     private int phase, rowIndex, split, leftStates, rightStates, trials, rangeCursor = -1;
-    private boolean complete, infeasible, equalities;
+    private boolean complete, infeasible, equalities, packedCovers;
 
-    /** A cheap upper estimate for a bounded, weighted scalar-domain scout. */
+    // Generate and insert each complementary pair, then one lookup per right mask and
+    // expected bucket length 1/4. Collisions are charged as they happen.
+    private static long scalarWork(long left, long right) {
+        long operations = left + right + right / 4;
+        return operations + (operations + 15) / 16;
+    }
+
+    private static long scalarBytes(long left) {
+        return 320 + 14 * left;
+    }
+
+    // A rank-one reduction takes roughly n^2 times the input bit length.
+    // A full scalar table can decide the model when it fits. Beyond that
+    // range the join estimate covers just one residue class. A larger
+    // budget should not drop the closest-vector attempt in favor of that
+    // partial search. Price its turn against the competing join, leaving
+    // the remaining grant for the existing lattice and table strategies.
+    private static long closestWork(int n, long span, long left, long right, PlanningBudget budget) {
+        if (!budget.nextEnabled() || span <= left + right || CountSubsetClosest.bytes(n) > budget.availableBytes())
+            return 0;
+        var shape = CountResidueJoin.Shape.create(n, span);
+        if (shape == null) return 0;
+        long table = shape.work();
+        if (left <= MAX_STATES && right <= MAX_STATES) {
+            long scalar = scalarWork(left, right);
+            if (scalar <= budget.remainingWork() / 3 * 2 && scalarBytes(left) <= budget.availableBytes() / 4) return 0;
+            table = Math.min(scalar, table);
+        }
+        long estimate = 6L * n * n * (Long.SIZE - Long.numberOfLeadingZeros(span));
+        return estimate < table ? table : 0;
+    }
+
+    /** Expected work for a bounded, weighted scalar-domain scout. */
     static long scoutWork(List<ExactLinearProgram.Constraint> rows, BigInteger[] lower,
                           BigInteger[] upper, PlanningBudget budget) {
         if (lower.length > 128 || rows.size() > 256) return 0;
@@ -185,6 +220,7 @@ final class CountMeetInMiddle implements CountContinuation {
             // Small reachable ranges favor propagation/merged-state strategies.
             // This controls scout priority only; it never removes domain values.
             long scalarSpan = activeRows == 1 && sizes[count - 1] == 2 ? scalarSpan(rows, lower, upper, budget) : 0;
+            long closest = closestWork(count, scalarSpan, left, right, budget);
             if (scalarSpan > left + right && (left > MAX_STATES || right > MAX_STATES)) {
                 var shape = CountResidueJoin.Shape.create(count, scalarSpan);
                 if (shape != null && shape.bytes() <= budget.availableBytes() / 4 && shape.work() <= budget.remainingWork() / 2) {
@@ -194,17 +230,22 @@ final class CountMeetInMiddle implements CountContinuation {
                         // end the scout before its original matcher ever ran.
                         long lattice = latticeWork(shape, budget.remainingWork());
                         return Math.min(budget.remainingWork() / 3 * 2,
-                                shape.work() + lattice + Math.max(262144, lattice / 4));
+                                closest + shape.work() + lattice + Math.max(262144, lattice / 4));
                     }
-                    return shape.work();
+                    return Math.min(budget.remainingWork() / 3 * 2, closest + shape.work());
                 }
             }
+            if (closest > 0) return Math.min(budget.remainingWork() / 3 * 2, closest);
             if (left > MAX_STATES || right > MAX_STATES) return 0;
             if (scalarSpan > left + right) {
-                long scalarBytes = 256 + 24 * left;
-                long scalarWork = Math.max(1024, 4 * (left + right) + 8 * terms);
-                if (scalarBytes <= budget.availableBytes() / 4 && scalarWork <= budget.remainingWork() / 2)
+                // Complementary masks share one slot. Only masks with the
+                // highest left bit clear need to be generated.
+                long scalarBytes = scalarBytes(left);
+                long scalarWork = Math.max(1024, scalarWork(left, right) + 8 * terms);
+                if (scalarBytes <= budget.availableBytes() / 4 && scalarWork <= budget.remainingWork() / 3 * 2)
                     return scalarWork;
+                var shape = CountResidueJoin.Shape.create(count, scalarSpan);
+                if (useResidues(shape, scalarWork, budget)) return shape.work();
             }
             // No exponential work is admitted just because the variable count
             // is small. Include signature dimension, integer payload and both
@@ -226,6 +267,13 @@ final class CountMeetInMiddle implements CountContinuation {
         // Preserve most of the owner's grant for the existing exact matcher.
         // Division before multiplication also keeps oversized user caps safe.
         return Math.min(shape.work() / 2, remaining / 4);
+    }
+
+    // If the whole table does not fit a scout, a high-density equality
+    // can still yield a witness by joining just one pair of residue classes.
+    private static boolean useResidues(CountResidueJoin.Shape shape, long full, PlanningBudget budget) {
+        return shape != null && shape.work() < full && shape.work() <= budget.remainingWork() / 2 &&
+                shape.bytes() <= budget.availableBytes() / 4;
     }
 
     private static long scalarSpan(List<ExactLinearProgram.Constraint> rows, BigInteger[] lower,
@@ -291,6 +339,20 @@ final class CountMeetInMiddle implements CountContinuation {
         }
         try {
             charge();
+            if (closest != null) {
+                long started = closest.work();
+                boolean done;
+                try { done = closest.step(); }
+                finally { work += closest.work() - started; }
+                if (!done && closest.work() < closestTurn) return false;
+                long candidate = closest.candidate();
+                latticeProgress += closest.progress();
+                closest.close();
+                closest = null;
+                if (candidate < 0) return beginTables(leftStates > MAX_STATES || rightStates > MAX_STATES);
+                decodeBinary(candidate);
+                return false;
+            }
             if (subsetLattice != null && phase == 1) {
                 long started = subsetLattice.work();
                 boolean done;
@@ -302,13 +364,7 @@ final class CountMeetInMiddle implements CountContinuation {
                 subsetLattice.close();
                 subsetLattice = null;
                 if (candidate < 0) residueJoin = new CountResidueJoin(residueValues, compactGoalHigh[0], budget, residueShape);
-                else {
-                    counts = lower.clone();
-                    decode((int) (candidate & ((1L << split) - 1)), 0, split);
-                    decode((int) (candidate >>> split), split, domains.size());
-                    rowIndex = 0;
-                    phase = 3;
-                }
+                else decodeBinary(candidate);
                 residueValues = null;
                 return false;
             }
@@ -320,11 +376,7 @@ final class CountMeetInMiddle implements CountContinuation {
                 if (!done) return false;
                 long candidate = residueJoin.candidate();
                 if (candidate < 0) return finish(false, "residue_candidate_exhausted");
-                counts = lower.clone();
-                decode((int) (candidate & ((1L << split) - 1)), 0, split);
-                decode((int) (candidate >>> split), split, domains.size());
-                rowIndex = 0;
-                phase = 3;
+                decodeBinary(candidate);
                 return false;
             }
             if (scalar != null && (phase == 1 || phase == 2)) return scalar.step();
@@ -623,12 +675,12 @@ final class CountMeetInMiddle implements CountContinuation {
             phase = 3;
             return false;
         }
+        if (!largeBinary) packCovers(dimensions, lows, highs, width);
         int dims = dimensions.size(), bits = 1;
         if (dims > 128) return finish(false, "dimension_workspace_limit");
         for (var dimension : dimensions) for (BigInteger value : dimension) bits = Math.max(bits, value.abs().bitLength());
         entryBytes = 160L + dims * (80L + (bits + 31L) / 8);
-        long estimatedBytes = entryBytes * leftStates;
-        long estimatedWork = ((long) leftStates + rightStates) * dims;
+        coefficientBits = bits;
         // Prefix snapshots retain each depth's partial sums. Restoring the
         // parent then needs no inverse BigInteger arithmetic on every row.
         long prefixBytes = (domains.size() + 2L) * (32L + dims * (88L + (bits + 31L) / 8));
@@ -647,6 +699,39 @@ final class CountMeetInMiddle implements CountContinuation {
         if (largeBinary && (!equalities || dims != 1)) return finish(false, "residue_requires_scalar_equality");
         if (!equalities) preparePointRange();
         prepareCompact();
+        if (retaining && budget.nextEnabled() && !packedCovers && equalities && dims == 1 &&
+                compactCoefficients != null && domains.stream().allMatch(domain -> domain.size == 2)) {
+            long span = 0;
+            for (var pair : compactCoefficients) {
+                charge();
+                span += Math.abs(pair[1][0]);
+            }
+            closestTurn = closestWork(domains.size(), span, leftStates, rightStates, budget);
+            if (closestTurn > 0) {
+                long[] weights = new long[domains.size()];
+                for (int i = 0; i < weights.length; i++) weights[i] = compactCoefficients[i][1][0];
+                closest = CountSubsetClosest.create(weights, compactGoalHigh[0], budget);
+                if (closest != null) {
+                    phase = 1;
+                    return false;
+                }
+            }
+        }
+        return beginTables(largeBinary);
+    }
+
+    private void decodeBinary(long candidate) {
+        counts = lower.clone();
+        decode((int) (candidate & ((1L << split) - 1)), 0, split);
+        decode((int) (candidate >>> split), split, domains.size());
+        rowIndex = 0;
+        phase = 3;
+    }
+
+    private boolean beginTables(boolean largeBinary) {
+        int dims = goalHigh.length;
+        long estimatedBytes = entryBytes * leftStates;
+        long estimatedWork = ((long) leftStates + rightStates) * dims;
         if (largeBinary) {
             if (compactCoefficients == null) return finish(false, "residue_arithmetic_limit");
             long[] values = new long[domains.size()];
@@ -673,14 +758,32 @@ final class CountMeetInMiddle implements CountContinuation {
             phase = 1;
             return false;
         }
-        if (equalities && compactCoefficients != null && dims == 1 &&
+        if (!packedCovers && equalities && compactCoefficients != null && dims == 1 &&
                 domains.stream().allMatch(domain -> domain.size == 2)) {
-            long scalarBytes = 256L + 24L * leftStates;
+            long scalarBytes = scalarBytes(leftStates);
+            long full = scalarWork(leftStates, rightStates);
+            // A retained scout can return to the portfolio after a miss.
+            // Keep the direct exact matcher exhaustive whenever it fits.
+            if (retaining && (full > budget.remainingWork() / 3 * 2 || scalarBytes > budget.availableBytes() / 4)) {
+                long[] values = new long[domains.size()];
+                long span = 0;
+                for (int i = 0; i < values.length; i++) {
+                    charge();
+                    values[i] = compactCoefficients[i][1][0];
+                    span += Math.abs(values[i]);
+                }
+                var shape = CountResidueJoin.Shape.create(values.length, span);
+                if (span > leftStates + rightStates && useResidues(shape, full, budget)) {
+                    residueJoin = new CountResidueJoin(values, compactGoalHigh[0], budget, shape);
+                    phase = 1;
+                    return false;
+                }
+            }
             if (budget.tryReserve(scalarBytes)) {
                 memory += scalarBytes;
                 scalar = new ScalarTable();
                 budget.note("count_match_scalar", "gray_binary; table_bytes=" + scalarBytes +
-                        "; left=" + leftStates + "; right=" + rightStates);
+                        "; left=" + leftStates + "; right=" + rightStates + "; representatives=" + scalar.buildSize);
                 phase = 1;
                 return false;
             }
@@ -694,7 +797,7 @@ final class CountMeetInMiddle implements CountContinuation {
             costProbe = true;
         }
         budget.note("count_match_admission", "left=" + leftStates + "; right=" + rightStates +
-                "; dimensions=" + dims + "; coefficient_bits=" + bits + "; estimated_bytes=" + estimatedBytes +
+                "; dimensions=" + dims + "; coefficient_bits=" + coefficientBits + "; estimated_bytes=" + estimatedBytes +
                 "; estimated_work=" + estimatedWork + "; allowance=" + allowance + "; scout=" + costProbe);
         sum = new BigInteger[dims];
         Arrays.fill(sum, BigInteger.ZERO);
@@ -705,69 +808,170 @@ final class CountMeetInMiddle implements CountContinuation {
     }
 
     /**
+     * Combine unit-cover equalities into one signature. After shifting by
+     * each domain's minimum (or reflecting at its maximum), every option
+     * contributes a bit and each row requires exactly one set bit. Reject
+     * overlap within a half before adding. The complementary half then
+     * needs exactly allBits - mask, with neither carries nor borrows.
+     */
+    private void packCovers(List<List<BigInteger>> dimensions, List<BigInteger> lows,
+                            List<BigInteger> highs, int width) {
+        if (dimensions.size() < 2 || domains.isEmpty() || !lows.equals(highs)) return;
+        // Keep the summed mass inside prepareCompact's signed-long bound.
+        int maxBits = 61 - (Integer.SIZE - Integer.numberOfLeadingZeros(domains.size() - 1));
+        long bytes = 256L + 80L * width + 8L * domains.size();
+        if (!budget.tryReserve(bytes)) return;
+        memory += bytes;
+        long[] masks = new long[width];
+        int[] minima = new int[domains.size()], maxima = new int[domains.size()];
+        BitSet selected = new BitSet();
+        int bits = 0;
+        for (int d = 0; d < dimensions.size() && bits < maxBits; d++) {
+            var row = dimensions.get(d);
+            int min = 0, max = 0, pos = 0;
+            // Option zero was normalized to zero in every domain.
+            boolean unit = true;
+            for (int i = 0; i < domains.size() && unit; i++) {
+                int lo = 0, hi = 0;
+                for (int j = 0; j < domains.get(i).size; j++) {
+                    charge();
+                    var value = row.get(pos++);
+                    if (value.abs().bitLength() > 1) { unit = false; break; }
+                    lo = Math.min(lo, value.signum());
+                    hi = Math.max(hi, value.signum());
+                }
+                if (hi - lo > 1) unit = false;
+                minima[i] = lo;
+                maxima[i] = hi;
+                min += lo;
+                max += hi;
+            }
+            if (!unit) continue;
+            boolean forward = highs.get(d).equals(BigInteger.valueOf(min + 1));
+            if (!forward && !highs.get(d).equals(BigInteger.valueOf(max - 1))) continue;
+            pos = 0;
+            for (int i = 0; i < domains.size(); i++) {
+                int base = forward ? minima[i] : maxima[i];
+                for (int j = 0; j < domains.get(i).size; j++, pos++) {
+                    charge();
+                    if (row.get(pos).signum() != base) masks[pos] |= 1L << bits;
+                }
+            }
+            selected.set(d);
+            bits++;
+        }
+        if (bits < 2) {
+            budget.release(bytes);
+            memory -= bytes;
+            return;
+        }
+        for (int d = selected.length() - 1; d >= 0; d = selected.previousSetBit(d - 1)) {
+            dimensions.remove(d);
+            lows.remove(d);
+            highs.remove(d);
+        }
+        dimensions.add(0, Arrays.stream(masks).mapToObj(BigInteger::valueOf).toList());
+        var target = BigInteger.valueOf((1L << bits) - 1);
+        lows.add(0, target);
+        highs.add(0, target);
+        packedCovers = true;
+        budget.note("count_match_covers", "bits=" + bits + "; dimensions=" + dimensions.size());
+    }
+
+    /**
      * One certified-long equality: one sum update per Gray-code assignment and
-     * primitive open addressing. Occupancy is separate from the key, so zero
+     * a primitive chained index. Occupancy is separate from the key, so zero
      * and negative sums are ordinary states. A stored code is interchangeable
      * only because ALL surviving constraints use this one signature.
+     *
+     * For a binary half of total weight L the complement of a mask for s
+     * realizes L-s, including for signed weights. Store the mask for the
+     * smaller sum, and flip it back when the query asks for the larger one.
+     * The compact prefix bound also covers L-(target-right).
      */
     private final class ScalarTable {
 
-        final long[] keys = new long[leftStates * 2];
-        final int[] codes = new int[leftStates * 2];
-        final int mask = keys.length - 1;
-        int cursor, code, slot;
+        final int buildSize = leftStates >>> 1;
+        final long[] keys = new long[buildSize];
+        final int[] heads = new int[2 * leftStates];
+        final int[] links = new int[buildSize];
+        final int mask = leftStates - 1;
+        final long leftTotal;
+        final int probeSize;
+        int cursor, code, slot, flip;
         long value, key;
-        boolean pending;
+
+        ScalarTable() {
+            long left = 0, right = 0;
+            for (int i = 0; i < domains.size(); i++) {
+                charge();
+                if (i < split) left += compactCoefficients[i][1][0];
+                else right += compactCoefficients[i][1][0];
+            }
+            leftTotal = left;
+            // At the midpoint of the full box every solution's global
+            // complement is also a solution, so halve the probes too.
+            probeSize = rightStates > 1 && left + right == 2 * compactGoalHigh[0]
+                    ? rightStates >>> 1 : rightStates;
+        }
 
         boolean step() {
             for (int quantum = 0; quantum < 16; quantum++) {
-                if (!pending) {
-                    if (cursor == (phase == 1 ? leftStates : rightStates)) {
-                        if (phase == 2) return finish(true, "exhaustive_infeasible");
-                        phase = 2;
-                        cursor = code = 0;
-                        value = 0;
-                        return false;
-                    }
+                if (slot != 0) {
+                    // The sign of the link records which member realizes
+                    // the canonical sum. Zero is the empty bucket.
                     charge();
-                    code = cursor ^ (cursor >>> 1);
-                    if (cursor != 0) {
-                        int bit = Integer.numberOfTrailingZeros(cursor);
-                        long coefficient = compactCoefficients[(phase == 1 ? 0 : split) + bit][1][0];
-                        value += (code & (1 << bit)) == 0 ? -coefficient : coefficient;
-                    }
-                    key = phase == 1 ? value : compactGoalHigh[0] - value;
-                    long hash = key;
-                    hash = (hash ^ (hash >>> 33)) * 0xff51afd7ed558ccdL;
-                    hash = (hash ^ (hash >>> 33)) * 0xc4ceb9fe1a85ec53L;
-                    slot = (int) (hash ^ (hash >>> 33)) & mask;
-                    pending = true;
-                }
-                // A collision chain is itself resumable. Charge every slot;
-                // neither duplicate signatures nor unlucky hashes bypass the
-                // request cap, cancellation or the worker's bounded turn.
-                charge();
-                if (codes[slot] == 0) {
-                    if (phase == 1) {
-                        keys[slot] = key;
-                        codes[slot] = code + 1;
-                        signatures++;
-                    }
-                } else if (keys[slot] == key) {
-                    if (phase == 2) {
+                    int entry = Math.abs(slot) - 1;
+                    if (keys[entry] == key) {
+                        int left = slot < 0 ? entry ^ mask : entry;
                         counts = lower.clone();
-                        decode(codes[slot] - 1, 0, split);
+                        decode(left ^ flip, 0, split);
                         decode(code, split, domains.size());
                         rowIndex = 0;
                         phase = 3;
                         return false;
                     }
-                } else {
-                    slot = (slot + 1) & mask;
+                    slot = links[entry];
                     continue;
                 }
-                if (phase == 2) probes++;
-                pending = false;
+                if (cursor == (phase == 1 ? buildSize : probeSize)) {
+                    if (phase == 2) return finish(true, "exhaustive_infeasible");
+                    phase = 2;
+                    cursor = code = 0;
+                    value = 0;
+                    return false;
+                }
+                charge();
+                code = cursor ^ (cursor >>> 1);
+                if (cursor != 0) {
+                    int bit = Integer.numberOfTrailingZeros(cursor);
+                    long coefficient = compactCoefficients[(phase == 1 ? 0 : split) + bit][1][0];
+                    value += (code & (1 << bit)) == 0 ? -coefficient : coefficient;
+                }
+                key = phase == 1 ? value : compactGoalHigh[0] - value;
+                long reflected = leftTotal - key;
+                flip = reflected < key ? mask : 0;
+                key = Math.min(key, reflected);
+                long hash = key;
+                hash = (hash ^ (hash >>> 33)) * 0xff51afd7ed558ccdL;
+                hash = (hash ^ (hash >>> 33)) * 0xc4ceb9fe1a85ec53L;
+                int bucket = (int) (hash ^ (hash >>> 33)) & (heads.length - 1);
+                if (phase == 1) {
+                    // Charge the insertion separately. Equal signatures
+                    // are interchangeable, so avoid building long chains
+                    // of identical sums when many weights repeat.
+                    charge();
+                    int head = heads[bucket];
+                    if (head == 0 || keys[Math.abs(head) - 1] != key) {
+                        keys[code] = key;
+                        links[code] = head;
+                        heads[bucket] = flip == 0 ? code + 1 : -(code + 1);
+                        signatures++;
+                    }
+                } else {
+                    slot = heads[bucket];
+                    probes++;
+                }
                 cursor++;
             }
             return false;
@@ -899,6 +1103,7 @@ final class CountMeetInMiddle implements CountContinuation {
             }
             if (equalities && domains.stream().allMatch(domain -> domain.size <= 16)) {
                 for (int d = 0; d < values.length; d++) {
+                    if (packedCovers && d == 0) continue;
                     BigInteger width = high[0][d].subtract(low[0][d]);
                     if (width.compareTo(BigInteger.valueOf(32768)) > 0) continue;
                     long bytes = (size + 1L) * (64 + (width.longValueExact() + 8) / 8);
@@ -978,6 +1183,12 @@ final class CountMeetInMiddle implements CountContinuation {
                 BigInteger[] child = prefixes[depth + 1];
                 for (int d = 0; d < values.length; d++) {
                     charge();
+                    if (packedCovers && d == 0) {
+                        BigInteger mask = coefficients[start + depth][option][d];
+                        if (values[d].and(mask).signum() != 0) { viable = false; break; }
+                        child[d] = values[d].or(mask);
+                        continue;
+                    }
                     child[d] = values[d].add(coefficients[start + depth][option][d]);
                     BigInteger suffix = reachable[depth + 1][d];
                     if (suffix != null) {
@@ -1027,6 +1238,12 @@ final class CountMeetInMiddle implements CountContinuation {
                 long[] child = compactPrefixes[depth + 1];
                 for (int d = 0; d < child.length; d++) {
                     charge();
+                    if (packedCovers && d == 0) {
+                        long mask = compactCoefficients[start + depth][option][d];
+                        if ((compactValues[d] & mask) != 0) { viable = false; break; }
+                        child[d] = compactValues[d] | mask;
+                        continue;
+                    }
                     child[d] = compactValues[d] + compactCoefficients[start + depth][option][d];
                     BigInteger suffix = reachable[depth + 1][d];
                     if (suffix != null) {
@@ -1134,8 +1351,9 @@ final class CountMeetInMiddle implements CountContinuation {
         return complete && counts != null ? counts.clone() : null;
     }
 
-    /** Setup is paid; bounded hash probes or original-row validation are live. */
+    /** Setup is paid and probing, enumeration or original-row validation is live. */
     boolean probing() {
+        if (closest != null && !complete) return closest.enumerating();
         if (subsetLattice != null && !complete && phase == 1) return subsetLattice.progress() > 0;
         if (residueJoin != null && !complete && phase == 1) return residueJoin.probing();
         return !complete && phase >= 2 && phase <= 3 && (equalities || pointWidths != null);
@@ -1144,6 +1362,7 @@ final class CountMeetInMiddle implements CountContinuation {
     /** Scheduling estimate for an admitted equality table, never a proof bound. */
     long continuationWork() {
         if (complete || costProbe || !equalities || phase < 1 || phase > 2) return 0;
+        if (closest != null) return Math.max(0, closestTurn - closest.work());
         if (subsetLattice != null) return subsetLattice.remainingWork();
         if (residueJoin != null) return residueJoin.continuationWork();
         // Signature generation and complement lookup both scale with the
@@ -1162,7 +1381,8 @@ final class CountMeetInMiddle implements CountContinuation {
     public boolean paused() { return paused; }
     public long work() { return work; }
     public long progress() {
-        return signatures + probes + latticeProgress + (subsetLattice == null ? 0 : subsetLattice.progress()) +
+        return signatures + probes + latticeProgress + (closest == null ? 0 : closest.progress()) +
+                (subsetLattice == null ? 0 : subsetLattice.progress()) +
                 (residueJoin == null ? 0 : residueJoin.progress());
     }
     public boolean matches(List<ExactLinearProgram.Constraint> rows, BigInteger[] low, BigInteger[] high) {
@@ -1185,6 +1405,8 @@ final class CountMeetInMiddle implements CountContinuation {
         scalar = null;
         if (residueJoin != null) residueJoin.close();
         residueJoin = null;
+        if (closest != null) closest.close();
+        closest = null;
         if (subsetLattice != null) subsetLattice.close();
         subsetLattice = null;
         residueValues = null;

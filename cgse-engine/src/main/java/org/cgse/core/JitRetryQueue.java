@@ -33,7 +33,10 @@ final class JitRetryQueue {
     private final Map<Long, Retry> watching = new HashMap<>();
     private final Map<Object, Provider> pools = new IdentityHashMap<>();
     private long sequence = Integer.MAX_VALUE;
-    private final Map<Integer, Long> promoted = new HashMap<>();
+    // Preserve the issuing pool through one selection. Both individual
+    // tickets and shared releases still require a fresh capacity check.
+    private final Map<Integer, Retry> promoted = new HashMap<>();
+    private Retry dueAlarm;
     private final Map<Integer, Cooldown> cooldowns = new HashMap<>();
     private long early, misses;
     private long firstDue = Long.MAX_VALUE;
@@ -53,13 +56,13 @@ final class JitRetryQueue {
     }
 
     void schedule(int node, long now, long due, long ticket, Object pool, long score) {
-        Long original = promoted.isEmpty() ? null : promoted.remove(node);
-        if (original != null && now < original) {
+        Retry original = promoted.isEmpty() ? null : promoted.remove(node);
+        if (original != null && now < original.due) {
             // A return can precede real provider readiness. Honor the old
             // timer, and throttle only further speculative probes.
             misses++;
-            cooldowns.computeIfAbsent(node, ignored -> new Cooldown()).miss(original);
-            due = Math.min(original, due);
+            cooldowns.computeIfAbsent(node, ignored -> new Cooldown()).miss(original.due);
+            due = Math.min(original.due, due);
             ticket = 0;
             pool = null;
         }
@@ -90,9 +93,17 @@ final class JitRetryQueue {
         firstDue = timers.first().due;
     }
 
+    // Match the exact shared alarm. A renewed deadline on the same
+    // provider is a different decision and must not inherit the old rank.
+    boolean releasedOnDuePool(int node) {
+        return dueAlarm != null && promoted.get(node) == dueAlarm;
+    }
+
     int due(long tick) {
+        dueAlarm = null;
         if (tick < firstDue || timers.isEmpty()) return -1;
         var retry = timers.pollFirst();
+        if (retry.pool != null) dueAlarm = retry;
         int node = retry.pool == null ? retry.node : take(retry.pool);
         firstDue = timers.isEmpty() ? Long.MAX_VALUE : timers.first().due;
         if (retry.ticket != 0) watching.remove(retry.ticket);
@@ -114,9 +125,25 @@ final class JitRetryQueue {
         // individual retry. That exact ticket still has first call.
         if (watching.containsKey(owner)) return -1;
         var group = pools.get(pool);
-        if (group == null) return -1;
+        return group == null ? -1 : promote(group);
+    }
+
+    // Only inspect the next binding of this release. No other pool or
+    // waiter is scanned, and the original candidate keeps its own turn.
+    int nextOnReleasedPool(int node) {
+        if (promoted.isEmpty()) return -1;
+        var release = promoted.get(node);
+        if (release == null || release.pool == null || release.pool.alarm != release) return -1;
+        return release.pool.waiters.peek(true);
+    }
+
+    int promoteNext(int node) {
+        return promote(promoted.get(node).pool);
+    }
+
+    private int promote(Provider group) {
         int node = take(group);
-        promoted.put(node, group.alarm.due);
+        promoted.put(node, group.alarm);
         return node;
     }
 
@@ -133,15 +160,16 @@ final class JitRetryQueue {
     private int promote(Retry retry) {
         if (retry == null || !timers.remove(retry)) return -1;
         if (retry.due == firstDue) firstDue = timers.isEmpty() ? Long.MAX_VALUE : timers.first().due;
-        promoted.put(retry.node, retry.due);
+        promoted.put(retry.node, retry);
         return retry.node;
     }
 
     void selected(int node, long now) {
+        dueAlarm = null;
         if (promoted.isEmpty()) return;
-        var due = promoted.get(node);
-        if (due == null) return;
-        if (now >= due) promoted.remove(node);
+        var retry = promoted.get(node);
+        if (retry == null) return;
+        if (now >= retry.due) promoted.remove(node);
         else early++;
     }
 

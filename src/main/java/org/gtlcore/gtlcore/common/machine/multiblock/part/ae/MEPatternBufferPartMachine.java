@@ -333,6 +333,7 @@ public class MEPatternBufferPartMachine extends MEPatternBufferPartMachineBase {
                 fluidCatalystInventory.mergeLong(AEFluidKey.of(stack.getFluid()), stack.getAmount(), Long::sum);
             }
         }
+        removeSlotFromGTRecipeCache(slot);
         internalInventory[slot].getOnContentsChanged().run();
     }
 

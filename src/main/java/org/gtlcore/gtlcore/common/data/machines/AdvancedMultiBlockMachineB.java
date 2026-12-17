@@ -73,12 +73,17 @@ public class AdvancedMultiBlockMachineB {
             .recipeType(GTRecipeTypes.POLARIZER_RECIPES)
             .recipeType(GTRecipeTypes.LASER_ENGRAVER_RECIPES)
             .recipeType(GTRecipeTypes.FLUID_SOLIDFICATION_RECIPES)
+            .recipeType(GTRecipeTypes.ARC_FURNACE_RECIPES)
+            .recipeType(GTRecipeTypes.FLUID_HEATER_RECIPES)
+            .recipeType(GTLRecipeTypes.LIGHTNING_PROCESSOR_RECIPES)
+            .recipeType(GTRecipeTypes.AUTOCLAVE_RECIPES)
+            .recipeType(GTRecipeTypes.PACKER_RECIPES)
             .tooltips(Component.translatable("gtceu.machine.eut_multiplier.tooltip", 0.9))
             .tooltips(Component.translatable("gtceu.machine.duration_multiplier.tooltip", 0.6))
             .tooltips(Component.translatable("gtceu.machine.processing_plant.tooltip.0"))
             .tooltips(Component.translatable("gtceu.machine.processing_plant.tooltip.1"))
             .tooltips(Component.translatable("tooltip.gtlcore.structure.source", "GTNH"))
-            .tooltips(Component.translatable("gtceu.machine.available_recipe_map_11.tooltip",
+            .tooltips(Component.translatable("gtceu.machine.available_recipe_map_16.tooltip",
                     Component.translatable("gtceu.bender"),
                     Component.translatable("gtceu.compressor"),
                     Component.translatable("gtceu.forge_hammer"),
@@ -89,7 +94,12 @@ public class AdvancedMultiBlockMachineB {
                     Component.translatable("gtceu.forming_press"),
                     Component.translatable("gtceu.polarizer"),
                     Component.translatable("gtceu.laser_engraver"),
-                    Component.translatable("gtceu.fluid_solidifier")))
+                    Component.translatable("gtceu.fluid_solidifier"),
+                    Component.translatable("gtceu.arc_furnace"),
+                    Component.translatable("gtceu.fluid_heater"),
+                    Component.translatable("gtceu.lightning_processor"),
+                    Component.translatable("gtceu.autoclave"),
+                    Component.translatable("gtceu.packer")))
             .tooltipBuilder(GTLMachines.GTL_ADD)
             .recipeModifiers(GTLRecipeModifiers::processingPlantOverclock)
             .appearanceBlock(GTLBlocks.MULTI_FUNCTIONAL_CASING)
@@ -132,6 +142,16 @@ public class AdvancedMultiBlockMachineB {
                         isrecipe = Objects.equals(Registries.getItemId(storageMachine.getMachineStorageItem()), "gtceu:" + GTValues.VN[tier].toLowerCase() + "_fluid_solidifier");
                     } else if (recipeType.equals(GTRecipeTypes.LASER_ENGRAVER_RECIPES)) {
                         isrecipe = Objects.equals(Registries.getItemId(storageMachine.getMachineStorageItem()), "gtceu:" + GTValues.VN[tier].toLowerCase() + "_laser_engraver");
+                    } else if (recipeType.equals(GTRecipeTypes.ARC_FURNACE_RECIPES)) {
+                        isrecipe = Objects.equals(Registries.getItemId(storageMachine.getMachineStorageItem()), "gtceu:" + GTValues.VN[tier].toLowerCase() + "_arc_furnace");
+                    } else if (recipeType.equals(GTRecipeTypes.FLUID_HEATER_RECIPES)) {
+                        isrecipe = Objects.equals(Registries.getItemId(storageMachine.getMachineStorageItem()), "gtceu:" + GTValues.VN[tier].toLowerCase() + "_fluid_heater");
+                    } else if (recipeType.equals(GTLRecipeTypes.LIGHTNING_PROCESSOR_RECIPES)) {
+                        isrecipe = Objects.equals(Registries.getItemId(storageMachine.getMachineStorageItem()), "gtceu:" + GTValues.VN[tier].toLowerCase() + "_lightning_processor");
+                    } else if (recipeType.equals(GTRecipeTypes.AUTOCLAVE_RECIPES)) {
+                        isrecipe = Objects.equals(Registries.getItemId(storageMachine.getMachineStorageItem()), "gtceu:" + GTValues.VN[tier].toLowerCase() + "_autoclave");
+                    } else if (recipeType.equals(GTRecipeTypes.PACKER_RECIPES)) {
+                        isrecipe = Objects.equals(Registries.getItemId(storageMachine.getMachineStorageItem()), "gtceu:" + GTValues.VN[tier].toLowerCase() + "_packer");
                     }
                     if (!isrecipe) {
                         RecipeResult.of(machine, RecipeResult.FAIL_PROCESSING_PLANT_WRONG_INPUT);
@@ -148,13 +168,15 @@ public class AdvancedMultiBlockMachineB {
             .rotationState(RotationState.ALL)
             .recipeType(GTRecipeTypes.ASSEMBLER_RECIPES)
             .recipeType(GTRecipeTypes.CIRCUIT_ASSEMBLER_RECIPES)
+            .recipeType(GTRecipeTypes.CANNER_RECIPES)
             .tooltips(Component.translatable("gtceu.machine.eut_multiplier.tooltip", 0.9))
             .tooltips(Component.translatable("gtceu.machine.duration_multiplier.tooltip", 0.6))
             .tooltips(Component.translatable("gtceu.machine.processing_plant.tooltip.0"))
             .tooltips(Component.translatable("gtceu.machine.processing_plant.tooltip.1"))
             .tooltips(Component.translatable("tooltip.gtlcore.structure.source", "GTNH"))
-            .tooltips(Component.translatable("gtceu.machine.available_recipe_map_2.tooltip",
-                    Component.translatable("gtceu.assembler"), Component.translatable("gtceu.circuit_assembler")))
+            .tooltips(Component.translatable("gtceu.machine.available_recipe_map_3.tooltip",
+                    Component.translatable("gtceu.assembler"), Component.translatable("gtceu.circuit_assembler"),
+                    Component.translatable("gtceu.canner")))
             .tooltipBuilder(GTLMachines.GTL_ADD)
             .recipeModifiers(GTLRecipeModifiers::processingPlantOverclock)
             .appearanceBlock(GTLBlocks.MULTI_FUNCTIONAL_CASING)
@@ -179,6 +201,8 @@ public class AdvancedMultiBlockMachineB {
                         isrecipe = Objects.equals(Registries.getItemId(storageMachine.getMachineStorageItem()), "gtceu:" + GTValues.VN[tier].toLowerCase() + "_assembler");
                     } else if (recipeType.equals(GTRecipeTypes.CIRCUIT_ASSEMBLER_RECIPES)) {
                         isrecipe = Objects.equals(Registries.getItemId(storageMachine.getMachineStorageItem()), "gtceu:" + GTValues.VN[tier].toLowerCase() + "_circuit_assembler");
+                    } else if (recipeType.equals(GTRecipeTypes.CANNER_RECIPES)) {
+                        isrecipe = Objects.equals(Registries.getItemId(storageMachine.getMachineStorageItem()), "gtceu:" + GTValues.VN[tier].toLowerCase() + "_canner");
                     }
                     if (!isrecipe) {
                         RecipeResult.of(machine, RecipeResult.FAIL_PROCESSING_PLANT_WRONG_INPUT);
@@ -200,19 +224,23 @@ public class AdvancedMultiBlockMachineB {
             .recipeType(GTRecipeTypes.MACERATOR_RECIPES)
             .recipeType(GTRecipeTypes.EXTRACTOR_RECIPES)
             .recipeType(GTLRecipeTypes.DEHYDRATOR_RECIPES)
+            .recipeType(GTRecipeTypes.ELECTROMAGNETIC_SEPARATOR_RECIPES)
+            .recipeType(GTRecipeTypes.ORE_WASHER_RECIPES)
             .tooltips(Component.translatable("gtceu.machine.eut_multiplier.tooltip", 0.9))
             .tooltips(Component.translatable("gtceu.machine.duration_multiplier.tooltip", 0.6))
             .tooltips(Component.translatable("gtceu.machine.processing_plant.tooltip.0"))
             .tooltips(Component.translatable("gtceu.machine.processing_plant.tooltip.1"))
             .tooltips(Component.translatable("tooltip.gtlcore.structure.source", "GTNH"))
-            .tooltips(Component.translatable("gtceu.machine.available_recipe_map_7.tooltip",
+            .tooltips(Component.translatable("gtceu.machine.available_recipe_map_9.tooltip",
                     Component.translatable("gtceu.centrifuge"),
                     Component.translatable("gtceu.thermal_centrifuge"),
                     Component.translatable("gtceu.electrolyzer"),
                     Component.translatable("gtceu.sifter"),
                     Component.translatable("gtceu.macerator"),
                     Component.translatable("gtceu.extractor"),
-                    Component.translatable("gtceu.dehydrator")))
+                    Component.translatable("gtceu.dehydrator"),
+                    Component.translatable("gtceu.electromagnetic_separator"),
+                    Component.translatable("gtceu.ore_washer")))
             .tooltipBuilder(GTLMachines.GTL_ADD)
             .recipeModifiers(GTLRecipeModifiers::processingPlantOverclock)
             .appearanceBlock(GTLBlocks.MULTI_FUNCTIONAL_CASING)
@@ -247,6 +275,10 @@ public class AdvancedMultiBlockMachineB {
                         isrecipe = Objects.equals(Registries.getItemId(storageMachine.getMachineStorageItem()), "gtceu:" + GTValues.VN[tier].toLowerCase() + "_extractor");
                     } else if (recipeType.equals(GTLRecipeTypes.DEHYDRATOR_RECIPES)) {
                         isrecipe = Objects.equals(Registries.getItemId(storageMachine.getMachineStorageItem()), "gtceu:" + GTValues.VN[tier].toLowerCase() + "_dehydrator");
+                    } else if (recipeType.equals(GTRecipeTypes.ELECTROMAGNETIC_SEPARATOR_RECIPES)) {
+                        isrecipe = Objects.equals(Registries.getItemId(storageMachine.getMachineStorageItem()), "gtceu:" + GTValues.VN[tier].toLowerCase() + "_electromagnetic_separator");
+                    } else if (recipeType.equals(GTRecipeTypes.ORE_WASHER_RECIPES)) {
+                        isrecipe = Objects.equals(Registries.getItemId(storageMachine.getMachineStorageItem()), "gtceu:" + GTValues.VN[tier].toLowerCase() + "_ore_washer");
                     }
                     if (!isrecipe) {
                         RecipeResult.of(machine, RecipeResult.FAIL_PROCESSING_PLANT_WRONG_INPUT);
@@ -264,17 +296,19 @@ public class AdvancedMultiBlockMachineB {
             .recipeType(GTRecipeTypes.CHEMICAL_RECIPES)
             .recipeType(GTRecipeTypes.MIXER_RECIPES)
             .recipeType(GTRecipeTypes.CHEMICAL_BATH_RECIPES)
-            .recipeType(GTRecipeTypes.ORE_WASHER_RECIPES)
+            .recipeType(GTRecipeTypes.BREWING_RECIPES)
+            .recipeType(GTRecipeTypes.FERMENTING_RECIPES)
             .tooltips(Component.translatable("gtceu.machine.eut_multiplier.tooltip", 0.9))
             .tooltips(Component.translatable("gtceu.machine.duration_multiplier.tooltip", 0.6))
             .tooltips(Component.translatable("gtceu.machine.processing_plant.tooltip.0"))
             .tooltips(Component.translatable("gtceu.machine.processing_plant.tooltip.1"))
             .tooltips(Component.translatable("tooltip.gtlcore.structure.source", "GTNH"))
-            .tooltips(Component.translatable("gtceu.machine.available_recipe_map_4.tooltip",
+            .tooltips(Component.translatable("gtceu.machine.available_recipe_map_5.tooltip",
                     Component.translatable("gtceu.chemical_reactor"),
                     Component.translatable("gtceu.mixer"),
                     Component.translatable("gtceu.chemical_bath"),
-                    Component.translatable("gtceu.ore_washer")))
+                    Component.translatable("gtceu.brewery"),
+                    Component.translatable("gtceu.fermenter")))
             .tooltipBuilder(GTLMachines.GTL_ADD)
             .recipeModifiers(GTLRecipeModifiers::processingPlantOverclock)
             .appearanceBlock(GTLBlocks.MULTI_FUNCTIONAL_CASING)
@@ -301,8 +335,10 @@ public class AdvancedMultiBlockMachineB {
                         isrecipe = Objects.equals(Registries.getItemId(storageMachine.getMachineStorageItem()), "gtceu:" + GTValues.VN[tier].toLowerCase() + "_mixer");
                     } else if (recipeType.equals(GTRecipeTypes.CHEMICAL_BATH_RECIPES)) {
                         isrecipe = Objects.equals(Registries.getItemId(storageMachine.getMachineStorageItem()), "gtceu:" + GTValues.VN[tier].toLowerCase() + "_chemical_bath");
-                    } else if (recipeType.equals(GTRecipeTypes.ORE_WASHER_RECIPES)) {
-                        isrecipe = Objects.equals(Registries.getItemId(storageMachine.getMachineStorageItem()), "gtceu:" + GTValues.VN[tier].toLowerCase() + "_ore_washer");
+                    } else if (recipeType.equals(GTRecipeTypes.BREWING_RECIPES)) {
+                        isrecipe = Objects.equals(Registries.getItemId(storageMachine.getMachineStorageItem()), "gtceu:" + GTValues.VN[tier].toLowerCase() + "_brewery");
+                    } else if (recipeType.equals(GTRecipeTypes.FERMENTING_RECIPES)) {
+                        isrecipe = Objects.equals(Registries.getItemId(storageMachine.getMachineStorageItem()), "gtceu:" + GTValues.VN[tier].toLowerCase() + "_fermenter");
                     }
                     if (!isrecipe) {
                         RecipeResult.of(machine, RecipeResult.FAIL_PROCESSING_PLANT_WRONG_INPUT);

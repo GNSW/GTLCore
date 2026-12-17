@@ -42,6 +42,7 @@ import appeng.api.storage.MEStorage;
 import appeng.crafting.pattern.EncodedPatternItem;
 import it.unimi.dsi.fastutil.ints.IntArrayList;
 import it.unimi.dsi.fastutil.objects.*;
+import lombok.Getter;
 import lombok.Setter;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
@@ -67,6 +68,7 @@ public class MEStockingPatternBufferPartMachine extends MEPatternBufferPartMachi
     private int syncOffset;
 
     @DescSynced
+    @Getter
     @Setter
     protected int page = 1;
 

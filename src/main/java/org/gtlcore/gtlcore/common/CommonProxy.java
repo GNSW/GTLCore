@@ -3,6 +3,7 @@ package org.gtlcore.gtlcore.common;
 import org.gtlcore.gtlcore.GTLCore;
 import org.gtlcore.gtlcore.common.data.*;
 import org.gtlcore.gtlcore.common.data.machines.GeneratorMachine;
+import org.gtlcore.gtlcore.common.machine.multiblock.part.ae.PatternBufferProxyUIFactory;
 import org.gtlcore.gtlcore.config.ConfigHolder;
 import org.gtlcore.gtlcore.integration.ae2.InfinityCellGuiHandler;
 import org.gtlcore.gtlcore.integration.ae2.storage.CircuitInfinityCellHandler;
@@ -28,6 +29,8 @@ import com.gregtechceu.gtceu.api.data.chemical.material.event.PostMaterialEvent;
 import com.gregtechceu.gtceu.api.machine.MachineDefinition;
 import com.gregtechceu.gtceu.api.recipe.GTRecipeType;
 import com.gregtechceu.gtceu.api.recipe.condition.RecipeConditionType;
+
+import com.lowdragmc.lowdraglib.gui.factory.UIFactory;
 
 import net.minecraft.resources.ResourceLocation;
 import net.minecraftforge.common.MinecraftForge;
@@ -85,6 +88,7 @@ public class CommonProxy {
         GTLCreativeModeTabs.init();
         ConfigHolder.init();
         AreaShape.register();
+        UIFactory.register(PatternBufferProxyUIFactory.INSTANCE);
         // 触发内置结构预设加载（读取 classpath 下的 platforms/*.mbs）
         org.gtlcore.gtlcore.common.structure.registry.StructureTemplateRegistry.presetCount();
     }

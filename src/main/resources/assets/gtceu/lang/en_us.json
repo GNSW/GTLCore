@@ -668,6 +668,7 @@
   "gtceu.machine.assembly_line.tooltip.0": "Each assembly line unit increases speed by 1%",
   "gtceu.machine.available_recipe_map_10.tooltip": "Available Recipe Types: %s, %s, %s, %s, %s, %s, %s, %s, %s, %s",
   "gtceu.machine.available_recipe_map_11.tooltip": "Available Recipe Types: %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s",
+  "gtceu.machine.available_recipe_map_16.tooltip": "Available Recipe Types: %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s",
   "gtceu.machine.available_recipe_map_5.tooltip": "Available Recipe Types: %s, %s, %s, %s, %s",
   "gtceu.machine.available_recipe_map_6.tooltip": "Available Recipe Types: %s, %s, %s, %s, %s, %s",
   "gtceu.machine.available_recipe_map_7.tooltip": "Available Recipe Types: %s, %s, %s, %s, %s, %s, %s",

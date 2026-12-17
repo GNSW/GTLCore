@@ -668,6 +668,7 @@
   "gtceu.machine.assembly_line.tooltip.0": "每个装配线单元可使速度提升1%",
   "gtceu.machine.available_recipe_map_10.tooltip": "可用配方类型：%s，%s，%s，%s，%s，%s，%s，%s，%s，%s",
   "gtceu.machine.available_recipe_map_11.tooltip": "可用配方类型：%s，%s，%s，%s，%s，%s，%s，%s，%s，%s，%s",
+  "gtceu.machine.available_recipe_map_16.tooltip": "可用配方类型：%s，%s，%s，%s，%s，%s，%s，%s，%s，%s，%s，%s，%s，%s，%s，%s",
   "gtceu.machine.available_recipe_map_5.tooltip": "可用配方类型：%s，%s，%s，%s，%s",
   "gtceu.machine.available_recipe_map_6.tooltip": "可用配方类型：%s，%s，%s，%s，%s，%s",
   "gtceu.machine.available_recipe_map_7.tooltip": "可用配方类型：%s，%s，%s，%s，%s，%s，%s",

@@ -9,6 +9,7 @@ import appeng.api.stacks.GenericStack;
 import it.unimi.dsi.fastutil.objects.ObjectArrayList;
 
 import java.util.Arrays;
+import java.util.BitSet;
 import java.util.List;
 
 import static org.gtlcore.gtlcore.config.ConfigHolder.INSTANCE;
@@ -32,9 +33,19 @@ public final class MultiblockPatternEncoding {
     }
 
     public static List<GenericStack> outputs(MultiblockMachineDefinition definition) {
-        var book = GenericStack.fromItemStack(Items.WRITTEN_BOOK.getDefaultInstance()
-                .kjs$withName(Component.translatable(definition.getId().toLanguageKey("block"))
-                        .withStyle(style -> style.withColor(16536828))));
+        return outputs(definition, true, new BitSet());
+    }
+
+    public static List<GenericStack> outputs(MultiblockMachineDefinition definition, boolean includeHost, BitSet selectedModules) {
+        var name = Component.translatable(definition.getId().toLanguageKey("block"));
+        if (!selectedModules.isEmpty()) {
+            name = Component.translatable(includeHost ? "gui.gtlcore.preview.host_module_count" :
+                    "gui.gtlcore.preview.module_count_only", name, selectedModules.cardinality());
+        }
+        var output = Items.WRITTEN_BOOK.getDefaultInstance().kjs$withName(name.withStyle(style -> style.withColor(16536828)));
+        // AE2 keys include NBT. Keep different selections distinct even when their displayed counts match.
+        if (!selectedModules.isEmpty()) output.getOrCreateTag().putLongArray("gtlcore:module_slots", selectedModules.toLongArray());
+        var book = GenericStack.fromItemStack(output);
         return book == null ? List.of() : List.of(book);
     }
 }

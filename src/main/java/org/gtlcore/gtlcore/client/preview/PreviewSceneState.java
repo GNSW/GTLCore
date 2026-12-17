@@ -37,7 +37,7 @@ public final class PreviewSceneState {
         if (fallback) return false;
         if (requested.generation() != PreviewScenes.generation()) {
             requested = new PreviewScenes.Key(PreviewScenes.generation(), requested.world(), requested.machine(),
-                    requested.page(), requested.layer(), requested.modules());
+                    requested.page(), requested.layer(), requested.modules(), requested.filtered());
         }
         if (!requested.equals(key)) {
             release();

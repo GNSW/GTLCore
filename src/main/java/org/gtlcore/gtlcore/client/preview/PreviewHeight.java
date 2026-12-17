@@ -3,22 +3,26 @@ package org.gtlcore.gtlcore.client.preview;
 /** Bounds of occupied positions, independent of camera, visible layer and render masks. */
 public final class PreviewHeight {
 
-    private final Bounds host = new Bounds();
-    private final Bounds combined = new Bounds();
+    private final Bounds bounds = new Bounds();
 
-    public void include(int x, int y, int z, boolean moduleOnly) {
-        combined.include(x, y, z);
-        if (!moduleOnly) host.include(x, y, z);
+    Bounds bounds() {
+        return bounds;
     }
 
-    public int aboveBottom(int controllerY, boolean modules) {
-        Bounds bounds = modules ? combined : host;
+    public void include(int x, int y, int z) {
+        bounds.include(x, y, z);
+    }
+
+    public int bottom() {
+        return bounds.minY;
+    }
+
+    public int aboveBottom(int controllerY) {
         long distance = (long) controllerY - bounds.minY;
         return bounds.empty || distance < 0 || distance > Integer.MAX_VALUE ? -1 : (int) distance;
     }
 
-    public Dimensions dimensions(boolean modules) {
-        Bounds bounds = modules ? combined : host;
+    public Dimensions dimensions() {
         return bounds.empty ? Dimensions.UNKNOWN : new Dimensions(
                 (long) bounds.maxX - bounds.minX + 1,
                 (long) bounds.maxZ - bounds.minZ + 1,
@@ -34,11 +38,11 @@ public final class PreviewHeight {
         }
     }
 
-    private static final class Bounds {
+    static final class Bounds {
 
-        private int minX = Integer.MAX_VALUE, minY = Integer.MAX_VALUE, minZ = Integer.MAX_VALUE;
-        private int maxX = Integer.MIN_VALUE, maxY = Integer.MIN_VALUE, maxZ = Integer.MIN_VALUE;
-        private boolean empty = true;
+        int minX = Integer.MAX_VALUE, minY = Integer.MAX_VALUE, minZ = Integer.MAX_VALUE;
+        int maxX = Integer.MIN_VALUE, maxY = Integer.MIN_VALUE, maxZ = Integer.MIN_VALUE;
+        boolean empty = true;
 
         void include(int x, int y, int z) {
             empty = false;

@@ -56,7 +56,6 @@ public final class FullscreenPreviewScreen extends Screen {
         try {
             widget.drawInBackground(graphics, mouseX, mouseY, partialTick);
             widget.drawInForeground(graphics, mouseX, mouseY, partialTick);
-            controls.drawRotationOrigin(graphics);
             RenderSystem.depthMask(true);
             RenderSystem.enableDepthTest();
             if (gui.tooltipTexts != null && !gui.tooltipTexts.isEmpty()) {
@@ -85,7 +84,7 @@ public final class FullscreenPreviewScreen extends Screen {
 
     @Override
     public boolean mouseClicked(double x, double y, int button) {
-        if (navigating) return true;
+        if (navigating || controls.minimap().dragging()) return true;
         boolean overScene = controls.canNavigate(x, y);
         if (overScene && button == GLFW.GLFW_MOUSE_BUTTON_MIDDLE) {
             ((PreviewSceneAccessor) controls.scene()).gtlcore$clickPosFace(null);
@@ -101,6 +100,7 @@ public final class FullscreenPreviewScreen extends Screen {
 
     @Override
     public boolean mouseReleased(double x, double y, int button) {
+        if (controls.minimap().mouseReleased(x, y, button)) return true;
         if (navigating) {
             if (button == GLFW.GLFW_MOUSE_BUTTON_MIDDLE) navigating = false;
             return true;
@@ -111,8 +111,11 @@ public final class FullscreenPreviewScreen extends Screen {
 
     @Override
     public boolean mouseDragged(double x, double y, int button, double dx, double dy) {
+        // Keep the minimap's pointer capture when the cursor crosses another panel or the scene.
+        if (controls.minimap().mouseDragged(x, y, button, dx, dy)) return true;
         if (navigating) {
             if (button == GLFW.GLFW_MOUSE_BUTTON_MIDDLE) {
+                controls.manualView();
                 if (hasShiftDown()) navigation.pan(dx, dy);
                 else navigation.rotate(dx, dy);
             }
@@ -127,7 +130,9 @@ public final class FullscreenPreviewScreen extends Screen {
 
     @Override
     public boolean mouseScrolled(double x, double y, double delta) {
+        if (controls.scrollLayer(x, y, delta)) return true;
         if (controls.canNavigate(x, y)) {
+            controls.manualView();
             navigation.zoom(delta);
             return true;
         }

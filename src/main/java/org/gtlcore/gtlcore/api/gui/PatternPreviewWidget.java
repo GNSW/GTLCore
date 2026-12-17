@@ -49,8 +49,10 @@ import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.network.chat.Component;
 import net.minecraft.util.Mth;
+import net.minecraft.world.item.BlockItem;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.level.BlockAndTintGetter;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
@@ -65,6 +67,7 @@ import net.minecraftforge.api.distmarker.Dist;
 import net.minecraftforge.api.distmarker.OnlyIn;
 
 import appeng.api.stacks.AEItemKey;
+import appeng.api.stacks.AEKey;
 import appeng.api.stacks.GenericStack;
 import com.mojang.blaze3d.platform.GlStateManager;
 import com.mojang.blaze3d.systems.RenderSystem;
@@ -79,12 +82,12 @@ import it.unimi.dsi.fastutil.objects.Object2ObjectMap;
 import it.unimi.dsi.fastutil.objects.Object2ObjectMaps;
 import it.unimi.dsi.fastutil.objects.Object2ObjectOpenHashMap;
 import it.unimi.dsi.fastutil.objects.ObjectArrayList;
-import it.unimi.dsi.fastutil.objects.ObjectOpenHashSet;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 import org.joml.Vector3f;
 
 import java.util.*;
+import java.util.function.Consumer;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
@@ -114,11 +117,17 @@ public class PatternPreviewWidget extends WidgetGroup {
     private int layer;
     private final List<SlotWidget> slotWidgets;
     private final List<SlotWidget> candidates;
-    private boolean showModules = false;
+    // Page data is shared by JEI widgets. Each widget owns its selection.
+    private MBPattern activePattern;
+    private boolean includeHost = true;
+    private final BitSet selectedModules = new BitSet();
     private PreviewControls previewControls;
     private final Map<BlockState, BlockInfo> plainBlocks = new IdentityHashMap<>();
     private final Map<BlockPos, AEItemKey> materialReplacements = new HashMap<>();
     private BlockPos selectedMaterialPos;
+    private AEKey highlightedMaterial;
+    private AEKey isolatedMaterial;
+    private List<BlockPos> highlightedPositions = List.of();
     private List<BlockPos> replaceablePositions = List.of();
     private boolean replaceablePositionsDirty = true;
 
@@ -143,15 +152,24 @@ public class PatternPreviewWidget extends WidgetGroup {
             addWidget(sceneWidget = new SceneWidget(3, 3, 150, 150, LEVEL) {
 
                 @Override
+                public boolean isMouseOverElement(double x, double y) {
+                    return super.isMouseOverElement(x, y) && (previewControls == null || !previewControls.overPanel(x, y));
+                }
+
+                @Override
                 public void drawInBackground(@NotNull GuiGraphics graphics, int mouseX, int mouseY, float partialTicks) {
+                    currentMouseX = mouseX;
+                    currentMouseY = mouseY;
                     // GUI and scene rendering share buffers but use different projection matrices.
                     graphics.flush();
                     super.drawInBackground(graphics, mouseX, mouseY, partialTicks);
+                    if (previewControls != null) previewControls.drawRotationOrigin(graphics);
                 }
 
                 @Override
                 public void renderBlockOverLay(WorldSceneRenderer renderer) {
                     PoseStack poseStack = new PoseStack();
+                    if (selectedPosFace != null && !core.contains(selectedPosFace.pos)) selectedPosFace = null;
                     hoverPosFace = null;
                     hoverItem = null;
                     if (isMouseOverElement(currentMouseX, currentMouseY)) {
@@ -198,10 +216,12 @@ public class PatternPreviewWidget extends WidgetGroup {
                             drawFacingBorder(poseStack, tmp, 0xffffffff);
                         }
                     }
-                    var materialPos = selectedMaterialPos != null ? selectedMaterialPos :
-                            selectedPosFace == null ? null : selectedPosFace.pos;
+                    var materialPos = selectedMaterialPos;
                     if (previewControls != null && previewControls.highlightingReplaceable()) {
                         renderReplaceableHighlights(poseStack, renderSelect ? materialPos : null);
+                    }
+                    if (!highlightedPositions.isEmpty()) {
+                        renderHighlights(poseStack, highlightedPositions, materialPos, HIGHLIGHT_INTENSITY);
                     }
                     if (materialPos != null && renderSelect) {
                         RenderUtils.renderBlockOverLay(poseStack, materialPos, HIGHLIGHT_INTENSITY, 0, 0, HIGHLIGHT_SCALE);
@@ -213,7 +233,6 @@ public class PatternPreviewWidget extends WidgetGroup {
                 }
             }
                     .setOnSelected(this::onPosSelected)
-                    .setRenderFacing(false)
                     .setRenderFacing(false));
 
             refreshScrollableWidget();
@@ -242,19 +261,18 @@ public class PatternPreviewWidget extends WidgetGroup {
                     (x) -> setPage((index + 1 >= patterns.length) ? 0 : index + 1, x))
                     .setHoverBorderTexture(1, -1));
 
-            addWidget(new ButtonWidget(138, 50, 18, 18, controlTexture(() -> layer >= 0 ? "L:" + layer : "ALL"),
-                    this::updateLayer)
-                    .setHoverBorderTexture(1, -1));
+            var layerButton = new ButtonWidget(138, 50, 18, 18, controlTexture(this::layerLabel), this::updateLayer);
+            addWidget(layerButton.setHoverBorderTexture(1, -1));
 
-            if (this.patterns.length != 0 && this.patterns[0].hasModule) {
-                addWidget(new ButtonWidget(138, 70, 18, 18, controlTexture(() -> showModules ? "M:ON" : "M:OFF"),
+            if (Arrays.stream(patterns).anyMatch(page -> !page.modules.isEmpty())) {
+                addWidget(new ButtonWidget(138, 70, 18, 18, controlTexture(this::moduleLabel),
                         (x) -> toggleModules())
                         .setHoverBorderTexture(1, -1)
-                        .setHoverTooltips(Component.translatable("gui.gtlcore.module.show")));
+                        .setHoverTooltips(Component.translatable("gui.gtlcore.preview.module_hint")));
             }
             setPage(0, null);
-            previewControls = new PreviewControls(this, sceneWidget, controllerDefinition, this::controllerHeight, this::dimensions,
-                    () -> patterns[index].controllerBase.self().getPos(), this::focusController, this::patternInputs,
+            previewControls = new PreviewControls(this, sceneWidget, layerButton, controllerDefinition, this::controllerHeight, this::previewHeight,
+                    () -> activePattern.controllerBase.self().getPos(), this::focusController, this::patternInputs,
                     this::selectPatternMaterial, this::replacePatternMaterial);
         } catch (Exception e) {
             throw new IllegalStateException("The jei preview creation for the Multi Block Machine [" + controllerDefinition.getId().toString() + "] failed! ", e);
@@ -268,13 +286,13 @@ public class PatternPreviewWidget extends WidgetGroup {
     private void renderReplaceableHighlights(PoseStack poseStack, @Nullable BlockPos selectedPos) {
         if (index < 0 || index >= patterns.length) return;
         if (replaceablePositionsDirty) {
-            var pattern = patterns[index];
+            var pattern = activePattern;
             var candidatesByPredicate = new IdentityHashMap<TraceabilityPredicate, Set<AEItemKey>>();
             replaceablePositions = sceneWidget.getCore().stream().filter(pos -> {
                 var predicate = pattern.predicateMap.get(pos);
                 if (predicate == null) return false;
                 var material = patternMaterial(pos);
-                // Module-only positions are absent from the host material bill.
+                // Some positions have a pick-block stack but no material entry.
                 if (material == null) {
                     var state = LEVEL.getBlockState(pos);
                     material = AEItemKey.of(state.getBlock().getCloneItemStack(LEVEL, pos, state));
@@ -290,22 +308,25 @@ public class PatternPreviewWidget extends WidgetGroup {
             }).toList();
             replaceablePositionsDirty = false;
         }
-        if (replaceablePositions.isEmpty()) return;
+        renderHighlights(poseStack, replaceablePositions, selectedPos, 0);
+    }
 
-        // Submit all green overlays together instead of issuing one draw call per block.
+    private static void renderHighlights(PoseStack poseStack, List<BlockPos> positions, @Nullable BlockPos selectedPos, float blue) {
+        if (positions.isEmpty()) return;
+        // Batch green replaceable blocks and cyan material matches separately.
         RenderSystem.enableBlend();
         RenderSystem.blendFunc(GlStateManager.SourceFactor.SRC_ALPHA, GlStateManager.DestFactor.ONE);
         RenderSystem.setShader(GameRenderer::getPositionColorShader);
         var tessellator = Tesselator.getInstance();
         BufferBuilder buffer = tessellator.getBuilder();
         buffer.begin(VertexFormat.Mode.QUADS, DefaultVertexFormat.POSITION_COLOR);
-        for (var pos : replaceablePositions) {
+        for (var pos : positions) {
             if (pos.equals(selectedPos)) continue;
             poseStack.pushPose();
             poseStack.translate(pos.getX() + 0.5, pos.getY() + 0.5, pos.getZ() + 0.5);
             poseStack.scale(HIGHLIGHT_SCALE, HIGHLIGHT_SCALE, HIGHLIGHT_SCALE);
             RenderUtils.renderCubeFace(poseStack, buffer, -0.5f, -0.5f, -0.5f, 0.5f, 0.5f, 0.5f,
-                    0, HIGHLIGHT_INTENSITY, 0, 1);
+                    0, HIGHLIGHT_INTENSITY, blue, 1);
             poseStack.popPose();
         }
         tessellator.end();
@@ -323,14 +344,30 @@ public class PatternPreviewWidget extends WidgetGroup {
 
     private int controllerHeight() {
         if (index < 0 || index >= patterns.length) return -1;
-        var pattern = patterns[index];
-        return pattern.controllerBase == null ? -1 :
-                pattern.bounds.aboveBottom(pattern.controllerBase.self().getPos().getY(), showModules);
+        return activePattern.bounds.aboveBottom(activePattern.controllerBase.self().getPos().getY());
     }
 
-    private PreviewHeight.Dimensions dimensions() {
-        return index < 0 || index >= patterns.length ? PreviewHeight.Dimensions.UNKNOWN :
-                patterns[index].bounds.dimensions(showModules);
+    private PreviewHeight previewHeight() {
+        return activePattern == null ? new PreviewHeight() : activePattern.bounds;
+    }
+
+    /** SceneWidget's render filter hides other layers. Model data and tints need the unfiltered level. */
+    public BlockAndTintGetter previewLevel() {
+        return LEVEL;
+    }
+
+    public void forEachPreviewPosition(Consumer<BlockPos> visitor) {
+        activePattern.blockMap.forEach((pos, info) -> {
+            if (!info.getBlockState().isAir()) visitor.accept(pos);
+        });
+    }
+
+    public BlockState previewBlockState(BlockPos pos) {
+        var info = activePattern.blockMap.get(pos);
+        if (info == null || info.getBlockState().isAir()) return Blocks.AIR.defaultBlockState();
+        var replacement = materialReplacements.get(pos);
+        return replacement != null && replacement.getItem() instanceof BlockItem block ?
+                block.getBlock().defaultBlockState() : info.getBlockState();
     }
 
     public List<List<GenericStack>> patternInputs() {
@@ -344,7 +381,7 @@ public class PatternPreviewWidget extends WidgetGroup {
 
     private List<List<GenericStack>> patternIngredients(boolean filterDefaults) {
         if (index < 0 || index >= patterns.length) return List.of();
-        var pattern = patterns[index];
+        var pattern = activePattern;
         var inputs = pattern.parts.stream()
                 .map(options -> options.stream().map(GenericStack::fromItemStack).toList())
                 .toList();
@@ -354,7 +391,10 @@ public class PatternPreviewWidget extends WidgetGroup {
             var stack = options.get(0);
             amounts.merge((AEItemKey) stack.what(), stack.amount(), Long::sum);
         }
-        for (var pos : materialReplacements.keySet()) amounts.merge(pattern.materials.get(pos), -1L, Long::sum);
+        for (var pos : materialReplacements.keySet()) {
+            var original = pattern.materials.get(pos);
+            if (original != null) amounts.merge(original, -1L, Long::sum);
+        }
         if (filterDefaults) {
             var remaining = amounts.entrySet().stream()
                     .filter(entry -> entry.getValue() > 0)
@@ -367,7 +407,9 @@ public class PatternPreviewWidget extends WidgetGroup {
             }
         }
         // The hatch filter applies to the default bill; explicit choices are always inputs.
-        for (var replacement : materialReplacements.values()) amounts.merge(replacement, 1L, Long::sum);
+        materialReplacements.forEach((pos, replacement) -> {
+            if (pattern.materials.containsKey(pos)) amounts.merge(replacement, 1L, Long::sum);
+        });
         return amounts.entrySet().stream()
                 .filter(entry -> entry.getValue() > 0)
                 .map(entry -> List.of(new GenericStack(entry.getKey(), entry.getValue())))
@@ -375,32 +417,73 @@ public class PatternPreviewWidget extends WidgetGroup {
     }
 
     private AEItemKey patternMaterial(BlockPos pos) {
-        return materialReplacements.getOrDefault(pos, patterns[index].materials.get(pos));
+        return materialReplacements.getOrDefault(pos, activePattern.materials.get(pos));
     }
 
-    private void selectPatternMaterial(GenericStack stack) {
-        if (selectedMaterialPos == null || !stack.what().equals(patternMaterial(selectedMaterialPos))) {
-            selectedMaterialPos = patterns[index].materials.keySet().stream()
-                    .filter(pos -> stack.what().equals(patternMaterial(pos)))
-                    .findFirst().orElse(null);
+    private void selectPatternMaterial(GenericStack stack, boolean isolate) {
+        var key = stack.what();
+        if (isolate && key.equals(isolatedMaterial)) {
+            clearMaterialView();
+            return;
+        }
+        // The bill covers the whole machine. Restore all layers when the requested material is elsewhere.
+        if (isolatedMaterial != null && !key.equals(isolatedMaterial)) clearMaterialView();
+        if (layer >= 0 && sceneWidget.getCore().stream().noneMatch(pos -> key.equals(patternMaterial(pos)))) {
+            changeLayer(-1);
+        }
+        highlightedMaterial = key;
+        if (isolate) {
+            isolatedMaterial = key;
+            setupScene(activePattern, true);
+        } else {
+            updateHighlights();
+        }
+        if (selectedMaterialPos == null || !key.equals(patternMaterial(selectedMaterialPos)) || !sceneWidget.getCore().contains(selectedMaterialPos)) {
+            selectedMaterialPos = highlightedPositions.isEmpty() ? null : highlightedPositions.get(0);
         }
         if (selectedMaterialPos != null) onPosSelected(selectedMaterialPos, Direction.UP);
-        previewControls.showCandidates();
+        else {
+            clearCandidates();
+            previewControls.selectPatternMaterial(null);
+            previewControls.layout();
+        }
+    }
+
+    private void updateHighlights() {
+        highlightedPositions = highlightedMaterial == null ? List.of() : sceneWidget.getCore().stream()
+                .filter(pos -> highlightedMaterial.equals(patternMaterial(pos))).toList();
+    }
+
+    public void clearMaterialView() {
+        highlightedMaterial = null;
+        highlightedPositions = List.of();
+        if (isolatedMaterial != null) {
+            isolatedMaterial = null;
+            setupScene(activePattern, true);
+        }
     }
 
     private void replacePatternMaterial(ItemStack replacement) {
         var key = AEItemKey.of(replacement);
-        if (selectedMaterialPos == null || key == null) return;
+        if (selectedMaterialPos == null || key == null || !activePattern.materials.containsKey(selectedMaterialPos)) return;
         materialReplacements.put(selectedMaterialPos, key);
+        if (highlightedMaterial != null) highlightedMaterial = key;
+        if (isolatedMaterial != null) {
+            isolatedMaterial = key;
+            setupScene(activePattern, true);
+        } else {
+            updateHighlights();
+        }
         replaceablePositionsDirty = true;
         refreshMaterialSlots();
-        previewControls.refreshPatternInputs();
+        previewControls.materialReplaced();
         previewControls.selectPatternMaterial(key);
     }
 
     private void focusController() {
         if (index < 0 || index >= patterns.length) return;
-        var pattern = patterns[index];
+        clearMaterialView();
+        var pattern = activePattern;
         if (layer != -1) {
             onFormedSwitch(true);
             setupScene(pattern);
@@ -428,28 +511,49 @@ public class PatternPreviewWidget extends WidgetGroup {
         LAST_OFFSET_INDEX = 0;
     }
 
+    public int layerCount() {
+        return (int) previewHeight().dimensions().height();
+    }
+
+    private String layerLabel() {
+        if (previewControls == null || !previewControls.fullscreen()) return layer >= 0 ? "L:" + layer : "ALL";
+        return layer < 0 ? Component.translatable("gui.gtlcore.preview.all_layers").getString() :
+                (layer + 1) + "/" + layerCount();
+    }
+
     private void updateLayer(ClickData cd) {
-        if (index < 0 || index >= patterns.length) return;
-        var pattern = patterns[index];
-        if (layer + 1 >= -1 && layer + 1 <= pattern.maxY - pattern.minY && !cd.isShiftClick) {
-            layer += 1;
-            if (pattern.controllerBase.isFormed()) {
-                onFormedSwitch(false);
-            }
-        } else {
-            layer = -1;
-            if (!pattern.controllerBase.isFormed()) {
-                onFormedSwitch(true);
-            }
-        }
-        setupScene(pattern);
+        if (cd.isShiftClick || previewControls != null && previewControls.fullscreen()) changeLayer(-1);
+        else stepLayer(1);
+    }
+
+    public void stepLayer(int direction) {
+        changeLayer(Math.floorMod(layer + 1 + direction, layerCount() + 1) - 1);
+    }
+
+    private void changeLayer(int next) {
+        if (next == layer || patterns.length == 0) return;
+        var pattern = activePattern;
+        isolatedMaterial = null;
+        layer = next;
+        if (pattern.controllerBase.isFormed() != (layer == -1)) onFormedSwitch(layer == -1);
+        setupScene(pattern, true);
     }
 
     private void setupScene(MBPattern pattern) {
-        PreviewScenes.configure(sceneWidget, controllerDefinition, index, layer, showModules);
-        var stream = pattern.blockMap.keySet().stream()
-                .filter(pos -> (layer == -1 || layer + pattern.minY == pos.getY()) && (showModules || !pattern.moduleOnlyBlocks.contains(pos)));
-        if (pattern.controllerBase.isFormed()) {
+        setupScene(pattern, false);
+    }
+
+    private void setupScene(MBPattern pattern, boolean preserveView) {
+        boolean keepCamera = preserveView && previewControls != null && previewControls.fullscreen();
+        var previousCenter = keepCamera ? sceneWidget.getCenter() : null;
+        float previousZoom = sceneWidget.getZoom();
+        // Custom module sets, like filtered materials, must never populate the complete scene cache.
+        boolean partial = !selectedModules.isEmpty() && !allModulesSelected();
+        PreviewScenes.configure(sceneWidget, controllerDefinition, index, layer, !selectedModules.isEmpty(), partial || isolatedMaterial != null);
+        int bottom = pattern.bounds.bottom();
+        var stream = pattern.blockMap.keySet().stream().filter(pos -> layer == -1 || layer + bottom == pos.getY());
+        // A formed machine may normally hide the internal blocks the player wants to inspect.
+        if (isolatedMaterial == null && pattern.controllerBase.isFormed()) {
             LongSet modelDisabled = pattern.controllerBase.getMultiblockState().getMatchContext().getOrDefault(
                     "renderMask",
                     LongSets.EMPTY_SET);
@@ -457,9 +561,20 @@ public class PatternPreviewWidget extends WidgetGroup {
                 stream = stream.filter(pos -> !modelDisabled.contains(pos.asLong()));
             }
         }
+        if (isolatedMaterial != null) stream = stream.filter(pos -> isolatedMaterial.equals(patternMaterial(pos)));
         sceneWidget.setRenderedCore(stream.toList(), null);
+        if (selectedMaterialPos != null && !sceneWidget.getCore().contains(selectedMaterialPos)) {
+            selectedMaterialPos = null;
+            clearCandidates();
+            previewControls.selectPatternMaterial(null);
+        }
+        updateHighlights();
         replaceablePositionsDirty = true;
-        if (previewControls != null) previewControls.sceneChanged();
+        if (previewControls != null) previewControls.sceneChanged(!preserveView, isolatedMaterial != null);
+        if (keepCamera) {
+            sceneWidget.setCenter(previousCenter);
+            sceneWidget.setZoom(previousZoom);
+        }
     }
 
     private static void ensureLevel() {
@@ -558,14 +673,21 @@ public class PatternPreviewWidget extends WidgetGroup {
             else if (x.isCtrlClick) index = patterns.length - 1;
         }
         if (index >= patterns.length || index < 0) return;
+        if (layer >= 0) onFormedSwitch(true);
         clearCandidates();
-        if (this.index != index) materialReplacements.clear();
+        if (this.index != index) {
+            materialReplacements.clear();
+            includeHost = true;
+            selectedModules.clear();
+        }
         selectedMaterialPos = null;
         if (previewControls != null) previewControls.selectPatternMaterial(null);
         this.index = index;
         this.layer = -1;
-        MBPattern pattern = patterns[index];
-        setupScene(pattern);
+        isolatedMaterial = null;
+        highlightedMaterial = null;
+        activePattern = selectedModules.isEmpty() ? patterns[index] : composeSelection(patterns[index]);
+        setupScene(activePattern);
 
         refreshMaterialSlots();
     }
@@ -604,17 +726,103 @@ public class PatternPreviewWidget extends WidgetGroup {
         addWidget(scrollableWidgetGroup);
     }
 
+    private String moduleLabel() {
+        if (previewControls != null && previewControls.fullscreen()) {
+            return "M:" + selectedModules.cardinality() + "/" + moduleCount();
+        }
+        return selectedModules.isEmpty() ? "M:OFF" : "M:ON";
+    }
+
     private void toggleModules() {
-        showModules = !showModules;
+        if (previewControls != null && previewControls.fullscreen()) previewControls.toggleModules();
+        else selectAllModules();
+    }
+
+    public int previewPage() {
+        return index;
+    }
+
+    public boolean allModulesSelected() {
+        return includeHost && selectedModules.cardinality() == moduleCount();
+    }
+
+    public int moduleCount() {
+        return activePattern == null ? 0 : activePattern.modules.size();
+    }
+
+    public boolean hostIncluded() {
+        return includeHost;
+    }
+
+    public boolean moduleSelected(int slot) {
+        return selectedModules.get(slot);
+    }
+
+    public MultiblockMachineDefinition moduleDefinition(int slot) {
+        return activePattern.modules.get(slot).definition;
+    }
+
+    public BlockPos moduleOffset(int slot) {
+        return activePattern.modules.get(slot).controller.self().getPos().subtract(patterns[index].controllerBase.self().getPos());
+    }
+
+    public void selectAllModules() {
+        boolean all = allModulesSelected();
+        includeHost = true;
+        selectedModules.set(0, moduleCount(), !all);
         setPage(index, null);
     }
 
+    public void toggleHost(boolean solo) {
+        if (solo) selectedModules.clear();
+        includeHost = selectedModules.isEmpty() || !includeHost;
+        setPage(index, null);
+    }
+
+    public void toggleModule(int slot, boolean solo) {
+        if (solo) {
+            selectedModules.clear();
+            selectedModules.set(slot);
+            includeHost = false;
+        } else {
+            selectedModules.flip(slot);
+            if (selectedModules.isEmpty()) includeHost = true;
+        }
+        setPage(index, null);
+    }
+
+    public List<GenericStack> patternOutputs() {
+        return MultiblockPatternEncoding.outputs(controllerDefinition, includeHost, selectedModules);
+    }
+
+    private MBPattern composeSelection(MBPattern host) {
+        Map<BlockPos, BlockInfo> blocks = new Object2ObjectOpenHashMap<>();
+        Map<BlockPos, TraceabilityPredicate> predicates = new Object2ObjectOpenHashMap<>();
+        if (includeHost) {
+            blocks.putAll(host.blockMap);
+            host.predicateMap.forEach((pos, predicate) -> {
+                if (host.blockMap.containsKey(pos)) predicates.put(pos, predicate);
+            });
+        }
+        // Count a shared connector once, with the host taking precedence when included.
+        for (int slot = selectedModules.nextSetBit(0); slot >= 0; slot = selectedModules.nextSetBit(slot + 1)) {
+            var module = host.modules.get(slot);
+            module.blocks.forEach(blocks::putIfAbsent);
+            module.predicates.forEach((pos, predicate) -> {
+                if (module.blocks.containsKey(pos)) predicates.putIfAbsent(pos, predicate);
+            });
+        }
+        var controller = includeHost ? host.controllerBase : host.modules.get(selectedModules.nextSetBit(0)).controller;
+        return new MBPattern(blocks, predicates, controller, host.modules);
+    }
+
     private void onFormedSwitch(boolean isFormed) {
-        var pattern = patterns[index];
+        var pattern = activePattern;
         var controllerBase = pattern.controllerBase;
         if (isFormed) {
             this.layer = -1;
-            loadControllerFormed(pattern.blockMap.keySet(), controllerBase);
+            if (controllerBase == patterns[index].controllerBase) loadControllerFormed(pattern.blockMap.keySet(), controllerBase);
+            else loadModuleFormed(controllerBase);
         } else {
             sceneWidget.setRenderedCore(pattern.blockMap.keySet(), null);
             controllerBase.onStructureInvalid();
@@ -625,10 +833,14 @@ public class PatternPreviewWidget extends WidgetGroup {
         if (index >= patterns.length || index < 0) return;
 
         clearCandidates();
-        var pattern = patterns[index];
-        selectedMaterialPos = pattern.materials.containsKey(pos) ? pos.immutable() : null;
+        var pattern = activePattern;
+        selectedMaterialPos = pos.immutable();
+        if (highlightedMaterial != null && !highlightedMaterial.equals(patternMaterial(pos))) {
+            highlightedMaterial = null;
+            highlightedPositions = List.of();
+        }
         if (previewControls != null) {
-            previewControls.selectPatternMaterial(selectedMaterialPos == null ? null : patternMaterial(pos));
+            previewControls.selectPatternMaterial(patternMaterial(pos));
         }
         var predicate = pattern.predicateMap.get(pos);
 
@@ -728,7 +940,7 @@ public class PatternPreviewWidget extends WidgetGroup {
         if (shapeInfo == null) return null;
 
         Map<BlockPos, BlockInfo> blockMap = new Object2ObjectOpenHashMap<>();
-        Set<BlockPos> moduleOnlyBlocks = new ObjectOpenHashSet<>();
+        List<Module> modules = List.of();
         IMultiController controllerBase = null;
         BlockPos controllerPosInShape = null;
         var multiPos = locateNextRegion();
@@ -758,11 +970,8 @@ public class PatternPreviewWidget extends WidgetGroup {
 
         LEVEL.addBlocks(blockMap);
 
-        Map<BlockPos, BlockInfo> hostBlockMap = new Object2ObjectOpenHashMap<>(blockMap);
         BlockPos controllerWorldPos = multiPos;
         Map<BlockPos, TraceabilityPredicate> predicateMap = new Object2ObjectOpenHashMap<>();
-        Map<ItemStackKey, PartInfo> partsMap = new Object2ObjectOpenHashMap<>();
-        Map<BlockPos, AEItemKey> materials = new Object2ObjectOpenHashMap<>();
 
         if (controllerBase != null) {
             LEVEL.setInnerBlockEntity(controllerBase.self().holder.getSelf());
@@ -780,39 +989,24 @@ public class PatternPreviewWidget extends WidgetGroup {
                 predicateMap = new Object2ObjectOpenHashMap<>(hostPredicates);
             }
 
-            partsMap = gatherBlockDrops(LEVEL, blockMap, materials);
-
-            // Form each module pattern and merge their predicateMaps
             if (controllerBase instanceof IModularMachineHost<?> host) {
-                List<IMultiController> moduleControllers = initializeModules(host, controllerWorldPos,
-                        blockMap, hostBlockMap, moduleOnlyBlocks);
-
-                Set<BlockPos> modulePos = new ObjectOpenHashSet<>();
-
-                for (IMultiController moduleController : moduleControllers) {
-                    try {
-                        modulePos.add(moduleController.self().getPos());
-                        mergeModulePredicates(moduleController, predicateMap);
-                    } catch (Exception e) {
-                        GTCEu.LOGGER.warn("Failed to merge module predicates in pattern preview", e);
-                    }
-                }
-
-                hostBlockMap.forEach((pos, block) -> {
-                    if (!modulePos.contains(pos)) LEVEL.addBlock(pos, block);
+                blockMap.values().removeIf(info -> info.getBlockState().isAir());
+                modules = initializeModules(host, controllerWorldPos);
+                var controllers = new HashSet<BlockPos>();
+                for (var module : modules) controllers.add(module.controller.self().getPos());
+                blockMap.forEach((pos, block) -> {
+                    if (!controllers.contains(pos) && LEVEL.renderedBlocks.get(pos) != block) LEVEL.addBlock(pos, block);
                 });
             }
         }
 
-        return controllerBase == null ? null :
-                new MBPattern(blockMap, moduleOnlyBlocks, sortedParts(partsMap), predicateMap, controllerBase, materials);
+        return controllerBase == null ? null : new MBPattern(blockMap, predicateMap, controllerBase, modules);
     }
 
     private static List<List<ItemStack>> sortedParts(Map<ItemStackKey, PartInfo> partsMap) {
         return partsMap.values().stream()
                 .sorted((one, two) -> {
-                    if (one.isController) return -1;
-                    if (two.isController) return +1;
+                    if (one.isController != two.isController) return one.isController ? -1 : 1;
                     if (one.isTile && !two.isTile) return -1;
                     if (two.isTile && !one.isTile) return +1;
                     if (one.blockId != two.blockId) return two.blockId - one.blockId;
@@ -880,15 +1074,14 @@ public class PatternPreviewWidget extends WidgetGroup {
         }
     }
 
-    private static List<IMultiController> initializeModules(IModularMachineHost<?> host,
-                                                            BlockPos hostControllerPos,
-                                                            Map<BlockPos, BlockInfo> blockMap,
-                                                            Map<BlockPos, BlockInfo> hostBlockMap,
-                                                            Set<BlockPos> moduleBlocks) {
+    private record Module(MultiblockMachineDefinition definition, IMultiController controller, Map<BlockPos, BlockInfo> blocks,
+                          Map<BlockPos, TraceabilityPredicate> predicates) {}
+
+    private static List<Module> initializeModules(IModularMachineHost<?> host, BlockPos hostControllerPos) {
         List<ModuleRenderInfo> modules = host.getModulesForRendering();
         if (modules.isEmpty()) return List.of();
 
-        List<IMultiController> moduleControllers = new ObjectArrayList<>();
+        List<Module> moduleControllers = new ObjectArrayList<>();
 
         // Get host's current facing from world
         Direction hostFront = Direction.NORTH;
@@ -914,7 +1107,7 @@ public class PatternPreviewWidget extends WidgetGroup {
                 Direction moduleUp = moduleInfo.calculateModuleUp(hostFront, hostUp);
 
                 var result = initializeModule(moduleDef, moduleShapeInfo, moduleWorldPos,
-                        moduleFront, moduleUp, moduleInfo.flipped(), blockMap, hostBlockMap, moduleBlocks);
+                        moduleFront, moduleUp, moduleInfo.flipped());
 
                 if (result != null) {
                     moduleControllers.add(result);
@@ -928,15 +1121,12 @@ public class PatternPreviewWidget extends WidgetGroup {
         return moduleControllers;
     }
 
-    private static @Nullable IMultiController initializeModule(MultiblockMachineDefinition moduleDefinition,
-                                                               MultiblockShapeInfo moduleShapeInfo,
-                                                               BlockPos moduleControllerWorldPos,
-                                                               Direction moduleFront,
-                                                               Direction moduleUp,
-                                                               boolean flipped,
-                                                               Map<BlockPos, BlockInfo> blockMap,
-                                                               Map<BlockPos, BlockInfo> hostBlockMap,
-                                                               Set<BlockPos> moduleOnlyBlocks) {
+    private static @Nullable Module initializeModule(MultiblockMachineDefinition moduleDefinition,
+                                                     MultiblockShapeInfo moduleShapeInfo,
+                                                     BlockPos moduleControllerWorldPos,
+                                                     Direction moduleFront,
+                                                     Direction moduleUp,
+                                                     boolean flipped) {
         var blocks = moduleShapeInfo.getBlocks();
         BlockPos moduleControllerPosInShape = null;
         List<Pair<BlockPos, BlockInfo>> pairs = new ObjectArrayList<>();
@@ -947,7 +1137,7 @@ public class PatternPreviewWidget extends WidgetGroup {
                 BlockInfo[] column = aisle[y];
                 for (int z = 0; z < column.length; z++) {
                     var info = column[z];
-                    if (info == null) continue;
+                    if (info == null || info.getBlockState().isAir()) continue;
 
                     BlockPos localPos = new BlockPos(x, y, z);
                     pairs.add(Pair.of(localPos, info));
@@ -1006,33 +1196,16 @@ public class PatternPreviewWidget extends WidgetGroup {
                     moduleController = controller;
             }
 
-            final var blockInfo = BlockInfo.fromBlockState(blockState);
-            moduleBlockMap.put(worldPos, blockInfo);
-
-            if (!hostBlockMap.containsKey(worldPos)) {
-                moduleOnlyBlocks.add(worldPos);
-                blockMap.put(worldPos, blockInfo);
-            }
+            moduleBlockMap.put(worldPos, BlockInfo.fromBlockState(blockState));
         }
 
+        if (moduleController == null) return null;
         LEVEL.addBlocks(moduleBlockMap);
-
-        if (moduleController != null) {
-            LEVEL.setInnerBlockEntity(moduleController.self().holder.getSelf());
-            loadModuleFormed(moduleController);
-        }
-
-        return moduleController;
-    }
-
-    private void mergeModulePredicates(IMultiController moduleController,
-                                       Map<BlockPos, TraceabilityPredicate> hostPredicateMap) {
-        Map<BlockPos, TraceabilityPredicate> modulePredicateMap = moduleController.getMultiblockState().getMatchContext().get("predicates");
-        if (modulePredicateMap == null || modulePredicateMap.isEmpty()) return;
-
-        for (Map.Entry<BlockPos, TraceabilityPredicate> entry : modulePredicateMap.entrySet()) {
-            hostPredicateMap.putIfAbsent(entry.getKey(), entry.getValue());
-        }
+        LEVEL.setInnerBlockEntity(moduleController.self().holder.getSelf());
+        loadModuleFormed(moduleController);
+        Map<BlockPos, TraceabilityPredicate> predicates = moduleController.getMultiblockState().getMatchContext().get("predicates");
+        return new Module(moduleDefinition, moduleController, moduleBlockMap,
+                predicates == null ? Map.of() : new Object2ObjectOpenHashMap<>(predicates));
     }
 
     private static Map<ItemStackKey, PartInfo> gatherBlockDrops(TrackedDummyWorld world,
@@ -1048,7 +1221,7 @@ public class PatternPreviewWidget extends WidgetGroup {
         while (entries.hasNext()) {
             var entry = entries.next();
             BlockPos pos = entry.getKey();
-            BlockState blockState = world.getBlockState(pos);
+            BlockState blockState = materials == null ? world.getBlockState(pos) : entry.getValue().getBlockState();
             ItemStack itemStack = materials == null ? PreviewMachineIndex.pick(world, pos, blockState) :
                     blockState.getBlock().getCloneItemStack(world, pos, blockState);
 
@@ -1102,44 +1275,25 @@ public class PatternPreviewWidget extends WidgetGroup {
         }
     }
 
-    private static class MBPattern {
+    private static final class MBPattern {
 
-        @NotNull
         final List<List<ItemStack>> parts;
-        final Map<BlockPos, AEItemKey> materials;
-        @NotNull
+        final Map<BlockPos, AEItemKey> materials = new Object2ObjectOpenHashMap<>();
         final Map<BlockPos, TraceabilityPredicate> predicateMap;
-        @NotNull
         final Map<BlockPos, BlockInfo> blockMap;
-        @NotNull
-        final Set<BlockPos> moduleOnlyBlocks;
-        @NotNull
         final IMultiController controllerBase;
-        final int maxY, minY;
-        final boolean hasModule;
+        final List<Module> modules;
         final PreviewHeight bounds = new PreviewHeight();
 
-        public MBPattern(@NotNull Map<BlockPos, BlockInfo> blockMap, @NotNull Set<BlockPos> moduleOnlyBlocks, @NotNull List<List<ItemStack>> parts,
-                         @NotNull Map<BlockPos, TraceabilityPredicate> predicateMap,
-                         @NotNull IMultiController controllerBase, Map<BlockPos, AEItemKey> materials) {
-            this.parts = parts;
-            this.materials = materials;
+        MBPattern(Map<BlockPos, BlockInfo> blockMap, Map<BlockPos, TraceabilityPredicate> predicateMap,
+                  IMultiController controllerBase, List<Module> modules) {
             this.blockMap = blockMap;
             this.predicateMap = predicateMap;
             this.controllerBase = controllerBase;
-            this.moduleOnlyBlocks = moduleOnlyBlocks;
-            int min = Integer.MAX_VALUE, max = Integer.MIN_VALUE;
-            for (BlockPos pos : blockMap.keySet()) {
-                min = Math.min(min, pos.getY());
-                max = Math.max(max, pos.getY());
-            }
-            minY = min;
-            maxY = max;
-            hasModule = controllerBase instanceof IModularMachineHost<?>;
+            this.modules = modules;
+            parts = sortedParts(gatherBlockDrops(LEVEL, blockMap, materials));
             blockMap.forEach((pos, info) -> {
-                if (info != null && !info.getBlockState().isAir()) {
-                    bounds.include(pos.getX(), pos.getY(), pos.getZ(), moduleOnlyBlocks.contains(pos));
-                }
+                if (!info.getBlockState().isAir()) bounds.include(pos.getX(), pos.getY(), pos.getZ());
             });
         }
     }

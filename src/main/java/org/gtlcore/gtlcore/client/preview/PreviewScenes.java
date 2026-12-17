@@ -18,10 +18,10 @@ public final class PreviewScenes {
     private PreviewScenes() {}
 
     public static void configure(SceneWidget scene, MultiblockMachineDefinition definition,
-                                 int page, int layer, boolean modules) {
+                                 int page, int layer, boolean modules, boolean filtered) {
         var renderer = scene.getRenderer();
         if (renderer instanceof PreviewRendererAccess access) {
-            access.gtlcore$previewKey(PreviewSettings.enabled() ? new Key(generation, Minecraft.getInstance().level, definition.getId(), page, layer, modules) : null);
+            access.gtlcore$previewKey(PreviewSettings.enabled() ? new Key(generation, Minecraft.getInstance().level, definition.getId(), page, layer, modules, filtered) : null);
         }
     }
 
@@ -40,7 +40,8 @@ public final class PreviewScenes {
     }
 
     public static void release(Key key, PreviewMesh mesh) {
-        if (key != null && key.generation == generation && mesh.complete()) idle().put(key, mesh);
+        // Material choices are local to an open preview and can change independently of the structure.
+        if (key != null && !key.filtered && key.generation == generation && mesh.complete()) idle().put(key, mesh);
         else mesh.close();
     }
 
@@ -59,5 +60,10 @@ public final class PreviewScenes {
         return generation;
     }
 
-    public record Key(int generation, Object world, ResourceLocation machine, int page, int layer, boolean modules) {}
+    public record Key(int generation, Object world, ResourceLocation machine, int page, int layer, boolean modules, boolean filtered) {
+
+        public Key(int generation, Object world, ResourceLocation machine, int page, int layer, boolean modules) {
+            this(generation, world, machine, page, layer, modules, false);
+        }
+    }
 }

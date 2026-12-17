@@ -1,10 +1,8 @@
 package org.gtlcore.gtlcore.client.preview;
 
 import org.gtlcore.gtlcore.config.ConfigHolder;
-import org.gtlcore.gtlcore.integration.ae2.pattern.MultiblockPatternEncoding;
 
 import com.gregtechceu.gtceu.api.gui.GuiTextures;
-import com.gregtechceu.gtceu.api.machine.MultiblockMachineDefinition;
 
 import com.lowdragmc.lowdraglib.gui.texture.GuiTextureGroup;
 import com.lowdragmc.lowdraglib.gui.widget.ButtonWidget;
@@ -34,8 +32,8 @@ import appeng.parts.encoding.EncodingMode;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.function.BiConsumer;
 import java.util.function.BooleanSupplier;
-import java.util.function.Consumer;
 
 /** Uses AE2's processing editor texture, slot layout, item rendering and scrollbar. */
 public final class PreviewPatternPanel extends WidgetGroup {
@@ -58,12 +56,12 @@ public final class PreviewPatternPanel extends WidgetGroup {
     private final Point inputOrigin;
     private final Point outputOrigin;
     private final Point scrollbarOrigin;
-    private final List<GenericStack> outputs;
+    private List<GenericStack> outputs = List.of();
     private List<GenericStack> inputs = List.of();
     private GenericStack hovered;
     private AEKey selected;
     private boolean hoveredInput;
-    private final Consumer<GenericStack> onSelect;
+    private final BiConsumer<GenericStack, Boolean> onSelect;
     private final ButtonWidget transferButton;
     private BooleanSupplier canTransfer = () -> false;
     private Runnable transfer;
@@ -73,7 +71,7 @@ public final class PreviewPatternPanel extends WidgetGroup {
     private float currentScroll;
     private float renderedScroll;
 
-    public PreviewPatternPanel(MultiblockMachineDefinition definition, Runnable onClose, Consumer<GenericStack> onSelect) {
+    public PreviewPatternPanel(Runnable onClose, BiConsumer<GenericStack, Boolean> onSelect) {
         super(0, 0, EDITOR.getSrcWidth() + PADDING * 2, HEADER_HEIGHT + EDITOR.getSrcHeight() + FOOTER_HEIGHT);
         this.onSelect = onSelect;
         setClientSideWidget();
@@ -98,7 +96,6 @@ public final class PreviewPatternPanel extends WidgetGroup {
                 arrowRight - arrowLeft, EDITOR.getSrcHeight());
         scrollbar.setHeight(scrollbarStyle.getHeight());
         scrollbar.setCaptureMouseWheel(false);
-        outputs = MultiblockPatternEncoding.outputs(definition);
         addWidget(new ButtonWidget(getSizeWidth() - PADDING - 14, PADDING, 14, 14,
                 new GuiTextureGroup(GuiTextures.BUTTON, GuiTextures.CLOSE_ICON), click -> onClose.run())
                 .setHoverTooltips(Component.translatable("gui.gtlcore.preview.hide_pattern_materials")));
@@ -119,7 +116,8 @@ public final class PreviewPatternPanel extends WidgetGroup {
         return point.move(-origin.getX(), -origin.getY());
     }
 
-    public void setInputs(List<List<GenericStack>> ingredients) {
+    public void setRecipe(List<List<GenericStack>> ingredients, List<GenericStack> outputs) {
+        this.outputs = outputs;
         inputs = ingredients.stream().map(options -> options.get(0)).toList();
         int maximum = maximumScroll();
         scrollbar.setRange(0, maximum, ROWS * SLOT_PITCH);
@@ -273,7 +271,10 @@ public final class PreviewPatternPanel extends WidgetGroup {
             var tips = new ArrayList<>(AEKeyRendering.getTooltip(hovered.what()));
             tips.add(Component.translatable("gui.gtlcore.preview.material_amount",
                     hovered.what().formatAmount(hovered.amount(), AmountFormat.FULL)));
-            if (hoveredInput) tips.add(Component.translatable("gui.gtlcore.preview.edit_material"));
+            if (hoveredInput) {
+                tips.add(Component.translatable("gui.gtlcore.preview.edit_material"));
+                tips.add(Component.translatable("gui.gtlcore.preview.isolate_material"));
+            }
             var gui = getGui().getModularUIGui();
             gui.tooltipTexts = tips;
             gui.tooltipStack = hovered.what().wrapForDisplayOrFilter();
@@ -303,10 +304,10 @@ public final class PreviewPatternPanel extends WidgetGroup {
             scrolling = scrollbar.onMouseDown(mouse, button);
             if (scrolling) syncScroll();
         }
-        if (button == 0 && !scrolling) {
+        if ((button == 0 || button == 1) && !scrolling) {
             int index = inputAt(mouseX, mouseY);
             if (index >= 0) {
-                onSelect.accept(inputs.get(index));
+                onSelect.accept(inputs.get(index), button == 1);
                 return true;
             }
         }

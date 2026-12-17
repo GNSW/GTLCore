@@ -1,7 +1,6 @@
 package org.gtlcore.gtlcore.integration.jei;
 
 import org.gtlcore.gtlcore.api.gui.PatternPreviewWidget;
-import org.gtlcore.gtlcore.integration.ae2.pattern.MultiblockPatternEncoding;
 
 import com.gregtechceu.gtceu.integration.jei.multipage.MultiblockInfoCategory;
 import com.gregtechceu.gtceu.integration.jei.multipage.MultiblockInfoWrapper;
@@ -20,6 +19,7 @@ import mezz.jei.api.gui.ingredient.IRecipeSlotsView;
 import mezz.jei.api.recipe.RecipeIngredientRole;
 import mezz.jei.api.recipe.transfer.IRecipeTransferHandler;
 import mezz.jei.api.runtime.IJeiRuntime;
+import org.jetbrains.annotations.Nullable;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -37,9 +37,16 @@ public final class PreviewJeiTransfer {
         PreviewJeiTransfer.runtime = runtime;
     }
 
-    public static void bind(MultiblockInfoWrapper recipe) {
+    @Nullable
+    public static PatternPreviewWidget preview(MultiblockInfoWrapper recipe) {
+        // The wrapper declares GT's preview type, but its constructor mixin supplies our LDLib widget.
         Widget widget = recipe.getWidget();
-        if (widget instanceof PatternPreviewWidget preview) {
+        return widget instanceof PatternPreviewWidget preview ? preview : null;
+    }
+
+    public static void bind(MultiblockInfoWrapper recipe) {
+        var preview = preview(recipe);
+        if (preview != null) {
             preview.getPreviewControls().setPatternTransfer(PreviewJeiTransfer::available, () -> transfer(recipe, preview));
         }
     }
@@ -57,6 +64,15 @@ public final class PreviewJeiTransfer {
                 handler(menu).isPresent();
     }
 
+    /** AE2 writes only as many merged inputs as the terminal has processing slots. */
+    @Nullable
+    public static Component capacityError(PatternEncodingTermMenu menu, List<List<GenericStack>> inputs) {
+        int capacity = menu.getProcessingInputSlots().length;
+        if (inputs.size() <= capacity) return null;
+        long required = inputs.stream().map(options -> options.get(0).what()).distinct().count();
+        return required > capacity ? Component.translatable("gui.gtlcore.preview.too_many_inputs", required, capacity) : null;
+    }
+
     private static void transfer(MultiblockInfoWrapper recipe, PatternPreviewWidget preview) {
         if (!available()) return;
         var mc = Minecraft.getInstance();
@@ -64,11 +80,17 @@ public final class PreviewJeiTransfer {
         var menu = (PatternEncodingTermMenu) player.containerMenu;
         var parent = runtime.getRecipesGui().getParentScreen().orElseThrow();
         var handler = handler(menu).orElseThrow();
+        var inputs = preview.patternInputs();
+        var errorMessage = capacityError(menu, inputs);
+        if (errorMessage != null) {
+            player.displayClientMessage(errorMessage, false);
+            return;
+        }
         var slots = new ArrayList<IRecipeSlotView>();
-        for (var options : preview.patternInputs()) {
+        for (var options : inputs) {
             addSlot(slots, options.get(0), RecipeIngredientRole.INPUT);
         }
-        for (var output : MultiblockPatternEncoding.outputs(recipe.definition)) {
+        for (var output : preview.patternOutputs()) {
             addSlot(slots, output, RecipeIngredientRole.OUTPUT);
         }
         IRecipeSlotsView view = () -> List.copyOf(slots);

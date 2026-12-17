@@ -62,12 +62,12 @@ final class C2Travel {
             key = "aw";
         } else if (matches(level, pos, Blocks.GOLD_BLOCK, Blocks.EMERALD_BLOCK)) {
             if (!netherData) {
-                message(player, "需要手持数据");
+                message(player, "kubejs.message.c2.reactor.data_required");
                 return;
             }
             key = "ne";
         } else {
-            message(player, "结构错误");
+            message(player, "kubejs.message.c2.reactor.invalid_structure");
             return;
         }
         tag.putString("dim_" + key, here);
@@ -93,7 +93,7 @@ final class C2Travel {
         CompoundTag tag = data(player);
         int slot = Math.floorMod(tag.getInt("pearl") + (player.isSteppingCarefully() ? -1 : 1), 11);
         tag.putInt("pearl", slot);
-        message(player, "坐标槽位：" + slot);
+        message(player, "kubejs.message.c2.pearl.slot", slot);
     }
 
     static void pearl(ServerPlayer player) {
@@ -105,7 +105,7 @@ final class C2Travel {
             tag.putDouble("posz" + slot, player.getZ());
             tag.putString("dim_b" + slot, dimension(player));
             player.playNotifySound(SoundEvents.ENDERMAN_AMBIENT, SoundSource.AMBIENT, 1, 1);
-            message(player, "坐标已保存至该槽位");
+            message(player, "kubejs.message.c2.pearl.saved");
         } else if (teleport(player, tag.getString("dim_b" + slot), tag.getDouble("posx" + slot),
                 tag.getDouble("posy" + slot), tag.getDouble("posz" + slot))) {
                     player.playNotifySound(SoundEvents.ENDERMAN_TELEPORT, SoundSource.AMBIENT, 1, 1);

@@ -45,13 +45,13 @@ final class C2Tools {
         var machine = logic.getMachine();
         if (wireless) {
             int remaining = duration - progress;
+            int skipped = remaining / 2;
             long eut = RecipeHelper.getInputEUt(logic.getLastRecipe());
-            if (remaining <= 0 || eut <= 0) return;
-            BigInteger cost = BigInteger.valueOf(eut).multiply(BigInteger.valueOf(remaining)).shiftLeft(2);
+            if (skipped <= 0 || eut <= 0) return;
+            BigInteger cost = BigInteger.valueOf(eut).multiply(BigInteger.valueOf(skipped)).shiftLeft(3);
             if (WirelessEnergyManager.addEUToGlobalEnergyMap(player.getUUID(), cost.negate(), machine)) {
-                logic.setProgress(progress + remaining / 2);
-                String reduction = remaining % 2 == 0 ? Integer.toString(remaining / 2) : Double.toString(remaining * .5);
-                message(player, "消耗了 " + FormattingUtil.formatNumbers(cost) + " EU，使机器运行时间减少了 " + reduction + " tick");
+                logic.setProgress(progress + skipped);
+                message(player, "kubejs.message.c2.time_twister.wireless_cost", FormattingUtil.formatNumbers(cost), skipped);
             }
             return;
         }
@@ -76,7 +76,7 @@ final class C2Tools {
         int charges = tag.getInt("tt");
         tag.putInt("tt", charges - 1);
         if (charges > 0) {
-            message(player, "可使用次数：" + (charges - 1));
+            message(player, "kubejs.message.c2.time_twister.uses", charges - 1);
         } else {
             player.getCooldowns().addCooldown(item, 20);
         }
@@ -89,7 +89,7 @@ final class C2Tools {
         int step = player.isSteppingCarefully() ? 10 : 1;
         speed = speed < 100 ? speed + step : speed < 1000 ? speed + step * 10 : 10;
         tool.putFloat("ToolSpeed", speed);
-        message(player, "速度：" + (speed == (int) speed ? Integer.toString((int) speed) : Float.toString(speed)));
+        message(player, "kubejs.message.c2.vajra.speed", speed == (int) speed ? Integer.toString((int) speed) : Float.toString(speed));
     }
 
     static void toggleMagnet(ServerPlayer player, ItemStack stack) {
@@ -98,7 +98,7 @@ final class C2Tools {
         boolean enabled = tag.getByte("RelocateMinedBlocks") == 1;
         if (enabled) tag.remove("RelocateMinedBlocks");
         else tag.putByte("RelocateMinedBlocks", (byte) 1);
-        message(player, "磁力吸引：" + (enabled ? "关闭" : "打开"));
+        message(player, enabled ? "kubejs.message.c2.vajra.magnet_off" : "kubejs.message.c2.vajra.magnet_on");
     }
 
     static void commandWand(ServerPlayer player) {

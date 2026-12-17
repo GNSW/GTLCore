@@ -114,7 +114,7 @@ public final class C2Events {
         return ((PlayerKJS) player).kjs$getPersistentData();
     }
 
-    static void message(Player player, String text) {
-        player.displayClientMessage(Component.literal(text), true);
+    static void message(Player player, String key, Object... args) {
+        player.displayClientMessage(Component.translatable(key, args), true);
     }
 }

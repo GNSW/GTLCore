@@ -2,12 +2,14 @@ package org.gtlcore.gtlcore.integration.kjs.events;
 
 import net.minecraft.client.KeyMapping;
 import net.minecraft.client.Minecraft;
+import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.network.chat.Component;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraftforge.client.event.RegisterKeyMappingsEvent;
 import net.minecraftforge.common.MinecraftForge;
 import net.minecraftforge.event.TickEvent;
+import net.minecraftforge.event.entity.living.LivingEvent;
 import net.minecraftforge.event.entity.player.ItemTooltipEvent;
 import net.minecraftforge.eventbus.api.IEventBus;
 
@@ -31,6 +33,7 @@ public final class C2ClientEvents {
     static void register(IEventBus modBus) {
         modBus.addListener(C2ClientEvents::registerKeys);
         MinecraftForge.EVENT_BUS.addListener(C2ClientEvents::tick);
+        MinecraftForge.EVENT_BUS.addListener(C2ClientEvents::livingTick);
         MinecraftForge.EVENT_BUS.addListener(C2ClientEvents::tooltip);
     }
 
@@ -53,6 +56,13 @@ public final class C2ClientEvents {
         if (vision.consumeClick()) C2Action.VISION.send();
         if (pearl.consumeClick()) C2Action.SLOT.send();
         if (vajra.consumeClick()) C2Action.VAJRA_SPEED.send();
+    }
+
+    private static void livingTick(LivingEvent.LivingTickEvent event) {
+        if (!(event.getEntity() instanceof LocalPlayer player)) return;
+        int verticalInput = (player.input.jumping ? 1 : 0) - (player.input.shiftKeyDown ? 1 : 0);
+        C2Armor.addVerticalFlightThrust(player, verticalInput);
+        C2Armor.addStarBootsHorizontalThrust(player);
     }
 
     public static void firstAttack() {

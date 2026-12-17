@@ -3,11 +3,13 @@ package org.gtlcore.gtlcore.integration.kjs.events;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.util.Mth;
 import net.minecraft.world.effect.MobEffectInstance;
 import net.minecraft.world.effect.MobEffects;
 import net.minecraft.world.entity.EquipmentSlot;
 import net.minecraft.world.entity.item.ItemEntity;
 import net.minecraft.world.entity.player.Player;
+import net.minecraft.world.phys.Vec3;
 
 import static org.gtlcore.gtlcore.integration.kjs.events.C2Events.*;
 
@@ -21,6 +23,8 @@ enum C2Armor {
     ADVANCED_QUARK("gtceu:quarktech", 0, "gtceu:quarktech_leggings", "gtceu:advanced_quarktech_chestplate");
 
     private static final C2Armor[] SETS = values();
+    // Matches the non-sprint forward thrust from Avaritia's infinity boots while flying.
+    private static final double EXTRA_VERTICAL_FLIGHT_THRUST = 0.11D;
     private final ResourceLocation boots;
     private final ResourceLocation leggings;
     private final ResourceLocation chestplate;
@@ -57,6 +61,38 @@ enum C2Armor {
 
     private static boolean grantsFlight(C2Armor set) {
         return set == STAR || set == FERMIUM || set == SPACE;
+    }
+
+    static void addVerticalFlightThrust(Player player, int verticalInput) {
+        if (verticalInput == 0 || player.isPassenger() || !player.getAbilities().flying) return;
+        var set = worn(player);
+        if (set != STAR && set != INFINITY) return;
+        player.setDeltaMovement(player.getDeltaMovement().add(0, verticalInput * EXTRA_VERTICAL_FLIGHT_THRUST, 0));
+    }
+
+    static void addStarBootsHorizontalThrust(Player player) {
+        if (!STAR.boots.equals(equipped(player, EquipmentSlot.FEET))) return;
+        boolean flying = player.getAbilities().flying;
+        boolean inWater = player.isInWater();
+        boolean crouching = player.isCrouching();
+        if (player.onGround() || flying || inWater) {
+            float thrust = 0.1F;
+            if (flying) thrust *= 1.1F;
+            if (inWater) thrust *= 1.2F;
+            if (crouching) thrust *= 0.1F;
+            if (player.zza > 0) {
+                player.moveRelative(thrust, new Vec3(0, 0, 1));
+            } else if (player.zza < 0) {
+                player.moveRelative(-thrust * 0.25F, new Vec3(0, 0, 1));
+            }
+            if (player.xxa != 0) {
+                player.moveRelative(thrust * 0.45F * Math.signum(player.xxa), new Vec3(1, 0, 0));
+            }
+        }
+        if (player.isSprinting()) {
+            float yaw = player.getYRot() * 0.017453292F;
+            player.setDeltaMovement(player.getDeltaMovement().add(-Mth.sin(yaw) * 0.2F, 0, Mth.cos(yaw) * 0.2F));
+        }
     }
 
     static boolean protects(Player player, String source) {
@@ -100,7 +136,7 @@ enum C2Armor {
         }
         int charges = tag.getInt("tt");
         if (charges <= 20) tag.putInt("tt", charges + 1);
-        if (holds(player, "kubejs:time_twister")) message(player, "可使用次数：" + (charges > 20 ? 20 : charges + 1));
+        if (holds(player, "kubejs:time_twister")) message(player, "kubejs.message.c2.time_twister.uses", charges > 20 ? 20 : charges + 1);
     }
 
     static void changeSpeed(ServerPlayer player) {
@@ -111,14 +147,14 @@ enum C2Armor {
         if (player.isSteppingCarefully()) {
             abilities.setFlyingSpeed(.05f);
             tag.putInt("fspeed", 1);
-            message(player, "飞行速度重置");
+            message(player, "kubejs.message.c2.armor.flight_speed_reset");
         } else if (abilities.getFlyingSpeed() < set.maxSpeed) {
             int speed = tag.getInt("fspeed");
             abilities.setFlyingSpeed(.05f * speed);
             tag.putInt("fspeed", speed + 1);
-            message(player, "飞行速度x" + speed);
+            message(player, "kubejs.message.c2.armor.flight_speed", speed);
         } else {
-            message(player, "达到极限");
+            message(player, "kubejs.message.c2.armor.flight_speed_limit");
             return;
         }
     }
@@ -129,6 +165,6 @@ enum C2Armor {
         boolean enabled = tag.getBoolean("nv");
         tag.putBoolean("nv", !enabled);
         if (enabled) player.removeEffect(MobEffects.NIGHT_VISION);
-        message(player, enabled ? "夜视关闭" : "夜视开启");
+        message(player, enabled ? "kubejs.message.c2.armor.night_vision_disabled" : "kubejs.message.c2.armor.night_vision_enabled");
     }
 }

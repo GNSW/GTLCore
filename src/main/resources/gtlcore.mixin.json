@@ -519,8 +519,7 @@
     "ae2.storage.ForgeExternalStorageStrategyMixin",
     "ae2.service.TerminalCraftingProvidersMixin",
     "travelanchors.EventListenerMixin",
-    "gtm.api.transfer.InfiniteFluidTransferProxyMixin",
-    "gtm.api.gui.fancy.MEFilterSidebarMixin"
+    "gtm.api.transfer.InfiniteFluidTransferProxyMixin"
   ],
   "injectors": {
     "defaultRequire": 1,

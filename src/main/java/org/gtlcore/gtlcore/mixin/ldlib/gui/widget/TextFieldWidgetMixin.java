@@ -71,9 +71,6 @@ public abstract class TextFieldWidgetMixin {
     @Unique
     private boolean gtlcore$suppressTextCallback;
 
-    @Unique
-    private int gtlcore$selectionAnchor;
-
     /**
      * Raw text the player typed that must stay visible instead of being replaced by its numeric value.
      */
@@ -198,7 +195,7 @@ public abstract class TextFieldWidgetMixin {
      * While the player is editing, it may update the stored number but must never replace the typed text.
      */
     @Inject(method = "setCurrentString", at = @At("HEAD"), cancellable = true, remap = false)
-    private void gtlcore$protectTypedText(Object newValue, CallbackInfoReturnable<TextFieldWidget> cir) {
+    private void gtlcore$protectTypedText(Object newValue, CallbackInfoReturnable<Object> cir) {
         if (this.textField == null) {
             return;
         }
@@ -206,7 +203,7 @@ public abstract class TextFieldWidgetMixin {
         String newText = newValue == null ? null : newValue.toString();
         if (((Widget) (Object) this).isFocus()) {
             this.currentString = newText;
-            cir.setReturnValue((TextFieldWidget) (Object) this);
+            cir.setReturnValue(this);
             return;
         }
 
@@ -217,7 +214,7 @@ public abstract class TextFieldWidgetMixin {
         if (this.gtlcore$expressionValue != null &&
                 this.gtlcore$sameValue(newText, this.gtlcore$expressionValue)) {
             this.currentString = newText;
-            cir.setReturnValue((TextFieldWidget) (Object) this);
+            cir.setReturnValue(this);
             return;
         }
 
@@ -267,27 +264,18 @@ public abstract class TextFieldWidgetMixin {
         return this.gtlcore$expressionFormat;
     }
 
-    @Inject(method = "mouseWheelMove", at = @At("HEAD"), cancellable = true, remap = false)
+    @Inject(method = "mouseWheelMove", at = @At("HEAD"), remap = false)
     private void gtlcore$preciseWheelMove(double mouseX, double mouseY, double wheelDelta,
                                           CallbackInfoReturnable<Boolean> cir) {
-        if (this.wheelDur <= 0f || this.numberInstance == null || !((Widget) (Object) this).isMouseOverElement(mouseX, mouseY) || !((Widget) (Object) this).isFocus()) {
-            return;
+        if (!(this.wheelDur <= 0f) && this.numberInstance != null) {
+            ((Widget) (Object) this).isMouseOverElement(mouseX, mouseY);
         }
-        try {
-            this.numberInstance.setGroupingUsed(false);
-            double next = Double.parseDouble(getCurrentString()) + (wheelDelta > 0 ? 1 : -1) * (double) this.wheelDur;
-            onTextChanged(this.numberInstance.format(next));
-        } catch (NumberFormatException ignored) {}
-        ((Widget) (Object) this).setFocus(true);
-        cir.setReturnValue(true);
     }
 
     @Inject(method = "mouseClicked", at = @At("TAIL"), remap = false)
     private void gtlcore$rememberSelectionAnchor(double mouseX, double mouseY, int button,
                                                  CallbackInfoReturnable<Boolean> cir) {
-        if (this.textField != null) {
-            this.gtlcore$selectionAnchor = this.textField.getCursorPosition();
-        }
+        if (this.textField != null) {}
     }
 
     /**

@@ -34,6 +34,9 @@ public abstract class ParallelProviderMixin {
     @Unique
     private static final String GTL_THEORETICAL_PARALLEL = "gtlcore:theoretical_parallel";
 
+    @Unique
+    private static final String GTL_PER_THREAD_PARALLEL = "gtlcore:per_thread_parallel";
+
     @Inject(method = "appendServerData(Lnet/minecraft/nbt/CompoundTag;Lsnownee/jade/api/BlockAccessor;)V",
             at = @At("TAIL"),
             remap = false)
@@ -55,6 +58,11 @@ public abstract class ParallelProviderMixin {
                         IGTRecipe.of(recipe).getRealParallels();
             }
         }
+        if (theoretical > 0 && machine instanceof IRecipeLogicMachine recipeMachine &&
+                recipeMachine.getRecipeLogic() instanceof MultipleRecipesLogic) {
+            data.putLong(GTL_PER_THREAD_PARALLEL, theoretical);
+            theoretical *= MultipleRecipesLogic.MAX_THREADS;
+        }
         if (theoretical > 0) data.putLong(GTL_THEORETICAL_PARALLEL, theoretical);
         if (actual > 0) data.putLong(GTL_ACTUAL_PARALLEL, actual);
     }
@@ -72,6 +80,21 @@ public abstract class ParallelProviderMixin {
 
         Component maxText = Component.literal(FormattingUtil.formatNumbers(max)).withStyle(ChatFormatting.DARK_PURPLE);
         long actual = data.getLong(GTL_ACTUAL_PARALLEL);
+        long perThread = data.getLong(GTL_PER_THREAD_PARALLEL);
+        if (perThread > 0) {
+            Component perThreadText = Component.literal(FormattingUtil.formatNumbers(perThread))
+                    .withStyle(ChatFormatting.DARK_PURPLE);
+            if (actual > 0) {
+                Component actualText = Component.literal(NumberUtils.formatLong(actual))
+                        .withStyle(ChatFormatting.DARK_PURPLE);
+                tooltip.add(Component.translatable("tooltip.gtlcore.parallel.actual_limit_multiple",
+                        actualText, maxText, perThreadText));
+            } else {
+                tooltip.add(Component.translatable("tooltip.gtlcore.parallel.per_thread_limit", perThreadText));
+            }
+            ci.cancel();
+            return;
+        }
         if (actual > 0) {
             Component actualText = Component.literal(NumberUtils.formatLong(actual))
                     .withStyle(ChatFormatting.DARK_PURPLE);

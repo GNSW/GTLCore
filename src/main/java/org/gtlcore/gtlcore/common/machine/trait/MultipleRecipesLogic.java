@@ -39,7 +39,7 @@ public class MultipleRecipesLogic extends RecipeLogic implements ILockRecipe, IR
 
     private final BiPredicate<CompoundTag, IRecipeLogicMachine> dataCheck;
 
-    private static final int MAX_THREADS = 64;
+    public static final int MAX_THREADS = 64;
 
     public static final String ACTUAL_PARALLELS_KEY = "gtlcore:actual_parallels";
 

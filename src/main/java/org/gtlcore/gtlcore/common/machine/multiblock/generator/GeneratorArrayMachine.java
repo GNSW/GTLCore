@@ -1,5 +1,6 @@
 package org.gtlcore.gtlcore.common.machine.multiblock.generator;
 
+import org.gtlcore.gtlcore.api.machine.multiblock.IParallelInfo;
 import org.gtlcore.gtlcore.api.recipe.IGTRecipe;
 import org.gtlcore.gtlcore.api.recipe.RecipeMultiplierTracker;
 import org.gtlcore.gtlcore.common.data.GTLRecipeTypes;
@@ -60,7 +61,7 @@ import javax.annotation.ParametersAreNonnullByDefault;
 
 @ParametersAreNonnullByDefault
 @MethodsReturnNonnullByDefault
-public class GeneratorArrayMachine extends WorkableElectricMultiblockMachine implements IMachineLife {
+public class GeneratorArrayMachine extends WorkableElectricMultiblockMachine implements IMachineLife, IParallelInfo {
 
     private static final String GENERATION_EUT = "gtlcore:generator_array_eut";
 
@@ -211,6 +212,25 @@ public class GeneratorArrayMachine extends WorkableElectricMultiblockMachine imp
     public int getTier() {
         MachineDefinition machineDefinition = getMachineDefinition();
         return machineDefinition == null ? 0 : machineDefinition.getTier();
+    }
+
+    @Override
+    public long getTheoreticalParallel() {
+        if (!isFormed) return 0;
+        int generators = machineStorage.storage.getStackInSlot(0).getCount();
+        return generators > 0 ? generators * 2L : 0;
+    }
+
+    @Override
+    public long getActualParallel() {
+        if (!isFormed || !getRecipeLogic().isWorking()) return 0;
+        GTRecipe recipe = getRecipeLogic().getLastRecipe();
+        if (recipe == null) return 0;
+        long generatorOutput = GTValues.V[getOverclockTier()] * getAmperage(getTier());
+        long generatedPower = recipe.data.getLong(GENERATION_EUT);
+        if (generatorOutput <= 0 || generatedPower <= 0) return 0;
+        // Jade 显示额定发电机等效并行数，不是配方放大倍数。
+        return Math.min(generatedPower / generatorOutput, getTheoreticalParallel());
     }
 
     @Override

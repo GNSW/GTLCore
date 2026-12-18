@@ -1215,6 +1215,8 @@
   "tooltip.gtlcore.wireless_ae.target_connected": "无线ME网络：%s（已连接）",
   "tooltip.gtlcore.me_network_inventory": "ME网络库存：%s",
   "tooltip.gtlcore.parallel.actual_limit": "实际并行/同时至多处理 %s / %s 个配方",
+  "tooltip.gtlcore.parallel.actual_limit_multiple": "并行实际/上限：%s / %s（每线程至多 %s）",
+  "tooltip.gtlcore.parallel.per_thread_limit": "每个线程同时处理至多 %s 个配方",
   "item.gtlcore.me_pattern_relay": "ME样板中继器",
   "message.gtlcore.me_pattern_relay.mode_supplier": "ME样板中继器模式：供应端",
   "message.gtlcore.me_pattern_relay.mode_access": "ME样板中继器模式：访问端",

@@ -11,7 +11,7 @@ import java.util.WeakHashMap;
 
 public final class MEStorageConfiguratorTabLayout {
 
-    public static final int TABS_PER_COLUMN = 4;
+    private static final int TABS_PER_COLUMN = 3;
 
     private static final int TAB_GAP = 2;
     private static final Set<ConfiguratorPanel> ENABLED_PANELS = Collections.newSetFromMap(new WeakHashMap<>());
@@ -47,23 +47,15 @@ public final class MEStorageConfiguratorTabLayout {
 
     public static Position positionFor(ConfiguratorPanel panel, int tabIndex) {
         int stride = panel.getTabSize() + TAB_GAP;
-        int column = column(tabIndex);
         int tabCount = panel.getTabs().size();
+        int column = tabIndex / TABS_PER_COLUMN;
         int tabsInColumn = Math.min(TABS_PER_COLUMN, tabCount - column * TABS_PER_COLUMN);
         int columnHeight = tabsInColumn * stride - TAB_GAP;
-        int y = panel.getSize().height - columnHeight + row(tabIndex) * stride;
+        int y = panel.getSize().height - columnHeight + (tabIndex % TABS_PER_COLUMN) * stride;
         return new Position(-column * stride, y);
     }
 
     public static boolean isMouseOverTab(ConfiguratorPanel panel, double mouseX, double mouseY) {
         return isEnabled(panel) && panel.getTabs().stream().anyMatch(tab -> tab.isMouseOverElement(mouseX, mouseY));
-    }
-
-    private static int column(int tabIndex) {
-        return tabIndex / TABS_PER_COLUMN;
-    }
-
-    private static int row(int tabIndex) {
-        return tabIndex % TABS_PER_COLUMN;
     }
 }

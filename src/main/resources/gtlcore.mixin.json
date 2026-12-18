@@ -46,6 +46,7 @@
     "gtm.api.gui.widget.NumberInputWidgetMixin",
     "ldlib.gui.util.TextFormattingUtilMixin",
     "ldlib.gui.widget.TextFieldWidgetMixin",
+    "ldlib.gui.widget.HiddenWidgetExtraAreasMixin",
     "ldlib.client.PersistedParserMixin",
     "ldlib.client.PreviewPickingMixin",
     "ldlib.client.PreviewSceneAccessor",

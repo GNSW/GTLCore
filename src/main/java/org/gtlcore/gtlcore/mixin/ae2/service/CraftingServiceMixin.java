@@ -1,3 +1,9 @@
+/*
+ * The transfinite crafting CPU scheduling integration in this file is adapted from
+ * AdvancedAE's MixinCraftingService (https://github.com/pedroksl/AdvancedAE, forge/1.20.1),
+ * licensed under LGPL-3.0. Adapted for GTCEu multiblock controllers and GTLCore's graph routing.
+ * See THIRD_PARTY_NOTICES.md for details.
+ */
 package org.gtlcore.gtlcore.mixin.ae2.service;
 
 import org.gtlcore.gtlcore.common.machine.multiblock.electric.TransfiniteComputationArrayMachine;

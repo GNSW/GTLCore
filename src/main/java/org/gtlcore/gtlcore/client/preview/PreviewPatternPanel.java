@@ -5,6 +5,7 @@ import org.gtlcore.gtlcore.config.ConfigHolder;
 import com.gregtechceu.gtceu.api.gui.GuiTextures;
 
 import com.lowdragmc.lowdraglib.gui.texture.GuiTextureGroup;
+import com.lowdragmc.lowdraglib.gui.util.DrawerHelper;
 import com.lowdragmc.lowdraglib.gui.widget.ButtonWidget;
 import com.lowdragmc.lowdraglib.gui.widget.WidgetGroup;
 
@@ -16,6 +17,7 @@ import net.minecraft.network.chat.Component;
 import net.minecraft.util.Mth;
 
 import appeng.api.client.AEKeyRendering;
+import appeng.api.stacks.AEItemKey;
 import appeng.api.stacks.AEKey;
 import appeng.api.stacks.AmountFormat;
 import appeng.api.stacks.GenericStack;
@@ -259,7 +261,11 @@ public final class PreviewPatternPanel extends WidgetGroup {
 
     private void drawStack(GuiGraphics graphics, GenericStack stack, Point position) {
         var mc = Minecraft.getInstance();
-        AEKeyRendering.drawInGui(mc, graphics, position.getX(), position.getY(), stack.what());
+        if (stack.what() instanceof AEItemKey item) {
+            DrawerHelper.drawItemStack(graphics, item.getReadOnlyStack(), position.getX(), position.getY(), -1, null);
+        } else {
+            AEKeyRendering.drawInGui(mc, graphics, position.getX(), position.getY(), stack.what());
+        }
         StackSizeRenderer.renderSizeLabel(graphics, mc.font, position.getX(), position.getY(),
                 stack.what().formatAmount(stack.amount(), AmountFormat.SLOT));
     }

@@ -4,6 +4,8 @@ import org.gtlcore.gtlcore.api.machine.IGTLRenderDisabled;
 
 import com.gregtechceu.gtceu.api.machine.MetaMachine;
 
+import com.lowdragmc.lowdraglib.syncdata.annotation.DescSynced;
+
 import net.minecraft.nbt.CompoundTag;
 
 import org.spongepowered.asm.mixin.Mixin;
@@ -16,6 +18,7 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 public abstract class MetaMachineRenderDisabledMixin implements IGTLRenderDisabled {
 
     @Unique
+    @DescSynced
     private boolean gtlcore$renderDisabled;
 
     @Override

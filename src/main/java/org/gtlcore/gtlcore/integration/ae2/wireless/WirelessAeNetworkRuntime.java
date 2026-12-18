@@ -726,6 +726,34 @@ public final class WirelessAeNetworkRuntime {
                 "message.gtlcore.wireless_binding_tool.not_bound" : "message.gtlcore.wireless_target.disconnected"), true);
     }
 
+    public static void applyCopiedWirelessBinding(ServerPlayer player, ServerLevel level, BlockPos pos, UUID frequency) {
+        if (!player.mayBuild() || player.isSpectator() || !level.hasChunkAt(pos) || !level.mayInteract(player, pos)) return;
+        pos = resolveWirelessTargetPos(level, pos);
+        if (!level.hasChunkAt(pos) || !level.mayInteract(player, pos) || !isWirelessMeTarget(level, pos)) return;
+
+        if (frequency != null) {
+            if (!canAccessNetwork(player, frequency) || !canBindAsWirelessTarget(level, pos, null)) return;
+            WirelessAeSavedData.MemberKey target = WirelessAeSavedData.MemberKey.of(level.dimension(), pos, null);
+            WirelessNetworkBindingToolItem.bindTo(player, target, frequency, true);
+            return;
+        }
+
+        GlobalPos member = GlobalPos.of(level.dimension(), pos.immutable());
+        WirelessAeSavedData data = WirelessAeSavedData.get(level.getServer());
+        Set<UUID> frequencies = new HashSet<>();
+        for (UUID candidate : data.getFrequencies()) {
+            if (data.getMembers(candidate).stream().anyMatch(key -> key.pos().equals(member))) frequencies.add(candidate);
+        }
+        for (var entry : CONNECTIONS.entrySet()) {
+            if (entry.getValue().keySet().stream().anyMatch(key -> key.pos().equals(member))) frequencies.add(entry.getKey());
+        }
+        if (frequencies.stream().anyMatch(candidate -> !canAccessNetwork(player, candidate))) return;
+        clearMemberBinding(level, pos);
+        for (UUID candidate : frequencies) disconnectMembersAt(candidate, member);
+        invalidateTopology();
+        COMPONENT_SNAPSHOTS.clear();
+    }
+
     private static void clearMemberBinding(ServerLevel level, BlockPos pos) {
         GlobalPos member = GlobalPos.of(level.dimension(), pos.immutable());
         clearMemberRetries(key -> key.pos().equals(member));

@@ -1,5 +1,6 @@
 package org.gtlcore.gtlcore.mixin.gtm.ae.machine;
 
+import org.gtlcore.gtlcore.api.machine.trait.MEPart.IMEAutoRequestPart;
 import org.gtlcore.gtlcore.api.machine.trait.MEPart.IModifiableSyncOffset;
 import org.gtlcore.gtlcore.api.machine.trait.MEStock.IOptimizedMEList;
 import org.gtlcore.gtlcore.utils.MachineUtil;
@@ -27,7 +28,8 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 import java.util.function.Predicate;
 
 @Mixin(MEStockingBusPartMachine.class)
-public abstract class MEStockingBusPartMachineMixin extends MEInputBusPartMachine implements IModifiableSyncOffset {
+public abstract class MEStockingBusPartMachineMixin extends MEInputBusPartMachine
+                                                    implements IModifiableSyncOffset, IMEAutoRequestPart {
 
     @Shadow(remap = false)
     public abstract void setAutoPullTest(Predicate<GenericStack> autoPullTest);
@@ -42,6 +44,15 @@ public abstract class MEStockingBusPartMachineMixin extends MEInputBusPartMachin
 
     @Unique
     private int gtlcore$autoPullSyncCounter;
+
+    @Inject(method = "syncME", at = @At("RETURN"), remap = false)
+    private void gtlcore$tickAutoRequest(CallbackInfo ci) {
+        if (!this.gtlcore$syncsAutoRequestFromBus()) return;
+        var grid = this.getMainNode().getGrid();
+        if (grid == null) return;
+        IMEAutoRequestPart.gtlcore$tickAutoRequest(this, this.getLevel(), grid, this.actionSource,
+                this.aeItemHandler.getInventory());
+    }
 
     public MEStockingBusPartMachineMixin(IMachineBlockEntity holder, IO io, Object... args) {
         super(holder, io, args);

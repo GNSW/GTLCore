@@ -35,6 +35,7 @@
     "ae2ct.CraftingTreeWidgetMixin",
     "gtm.client.PreviewShapesMixin",
     "gtm.client.QuantumTankRendererMixin",
+    "gtm.client.CreativeChestUIMixin",
     "ftbchunks.ChunkScreenMixin",
     "ftbquests.FtbQuestsHighlightButtonMixin",
     "ftbquests.FtbQuestsHighlightButtonRenderMixin",

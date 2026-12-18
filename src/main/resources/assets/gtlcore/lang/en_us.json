@@ -2135,5 +2135,8 @@
   "message.gtlcore.pattern_tape.no_permission": "You do not have permission to modify blocks here",
   "message.gtlcore.pattern_tape.missing_data": "Server-side data for this package could not be found",
   "message.gtlcore.pattern_tape.cannot_place": "Cannot place block at target position",
-  "message.gtlcore.pattern_tape.restored": "Restored %s with all patterns and settings!"
+  "message.gtlcore.pattern_tape.restored": "Restored %s with all patterns and settings!",
+  "tooltip.gtlcore.me_auto_request.enabled": "Auto-request: ON (orders missing configured materials from the ME network)",
+  "tooltip.gtlcore.me_auto_request.disabled": "Auto-request: OFF (click to enable automatic crafting of missing configured materials)",
+  "gtlcore.creative.chest.ipc": "Items per Cycle"
 }

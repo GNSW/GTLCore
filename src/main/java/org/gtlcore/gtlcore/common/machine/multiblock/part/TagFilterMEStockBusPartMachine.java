@@ -1,6 +1,7 @@
 package org.gtlcore.gtlcore.common.machine.multiblock.part;
 
 import org.gtlcore.gtlcore.api.gui.TagFilterConfigurator;
+import org.gtlcore.gtlcore.api.machine.trait.MEPart.IMEAutoRequestPart;
 import org.gtlcore.gtlcore.api.machine.trait.MEPart.IModifiableSyncOffset;
 import org.gtlcore.gtlcore.api.machine.trait.MEStock.ExportOnlyAEConfigureItemSlot;
 import org.gtlcore.gtlcore.api.machine.trait.MEStock.IMESlot;
@@ -57,7 +58,8 @@ import javax.annotation.ParametersAreNonnullByDefault;
 @Setter
 @MethodsReturnNonnullByDefault
 @ParametersAreNonnullByDefault
-public class TagFilterMEStockBusPartMachine extends MEInputBusPartMachine implements IModifiableSyncOffset {
+public class TagFilterMEStockBusPartMachine extends MEInputBusPartMachine
+                                            implements IModifiableSyncOffset, IMEAutoRequestPart {
 
     protected static final ManagedFieldHolder MANAGED_FIELD_HOLDER = new ManagedFieldHolder(TagFilterMEStockBusPartMachine.class,
             MEInputBusPartMachine.MANAGED_FIELD_HOLDER);
@@ -138,6 +140,8 @@ public class TagFilterMEStockBusPartMachine extends MEInputBusPartMachine implem
             }
             slot.setStock(null);
         }
+        IMEAutoRequestPart.gtlcore$tickAutoRequest(this, this.getLevel(), grid, this.actionSource,
+                this.aeItemHandler.getInventory());
     }
 
     private void refreshList() {

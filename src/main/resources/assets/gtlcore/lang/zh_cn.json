@@ -2135,5 +2135,8 @@
   "message.gtlcore.pattern_tape.no_permission": "无权操作此区域的方块",
   "message.gtlcore.pattern_tape.missing_data": "无法找到该包裹对应的服务端数据（可能已被清理）",
   "message.gtlcore.pattern_tape.cannot_place": "目标位置无法放置方块",
-  "message.gtlcore.pattern_tape.restored": "已成功还原 %s 并恢复所有样板与配置！"
+  "message.gtlcore.pattern_tape.restored": "已成功还原 %s 并恢复所有样板与配置！",
+  "tooltip.gtlcore.me_auto_request.enabled": "自动下单：开启（配置的材料不足时自动从ME网络下单）",
+  "tooltip.gtlcore.me_auto_request.disabled": "自动下单：关闭（点击开启，配置的材料不足时自动下单）",
+  "gtlcore.creative.chest.ipc": "每次输出物品量"
 }

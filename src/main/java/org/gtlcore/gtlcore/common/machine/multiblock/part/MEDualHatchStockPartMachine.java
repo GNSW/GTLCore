@@ -2,7 +2,9 @@ package org.gtlcore.gtlcore.common.machine.multiblock.part;
 
 import org.gtlcore.gtlcore.api.gui.AdvancedMEConfigurator;
 import org.gtlcore.gtlcore.api.gui.TurnsConfiguratorButton;
+import org.gtlcore.gtlcore.api.machine.trait.MEPart.IMEAutoRequestPart;
 import org.gtlcore.gtlcore.api.machine.trait.MEPart.IModifiableSyncOffset;
+import org.gtlcore.gtlcore.api.machine.trait.MEPart.MEAutoRequestManager;
 import org.gtlcore.gtlcore.api.machine.trait.MEStock.ExportOnlyAEConfigureFluidSlot;
 import org.gtlcore.gtlcore.api.machine.trait.MEStock.ExportOnlyAEConfigureItemSlot;
 import org.gtlcore.gtlcore.api.machine.trait.MEStock.IMESlot;
@@ -12,6 +14,7 @@ import org.gtlcore.gtlcore.api.recipe.ingredient.LongIngredient;
 import org.gtlcore.gtlcore.client.gui.widget.AEDualConfigWidget;
 import org.gtlcore.gtlcore.config.ConfigHolder;
 import org.gtlcore.gtlcore.integration.ae2.AEUtils;
+import org.gtlcore.gtlcore.integration.ae2.wireless.MEInputPartDataStickCopy;
 import org.gtlcore.gtlcore.utils.MachineUtil;
 
 import com.gregtechceu.gtceu.api.capability.recipe.IO;
@@ -70,7 +73,8 @@ import javax.annotation.ParametersAreNonnullByDefault;
  */
 @ParametersAreNonnullByDefault
 @MethodsReturnNonnullByDefault
-public class MEDualHatchStockPartMachine extends MEBusPartMachine implements IDataStickInteractable, IModifiableSyncOffset {
+public class MEDualHatchStockPartMachine extends MEBusPartMachine
+                                         implements IDataStickInteractable, IModifiableSyncOffset, IMEAutoRequestPart {
 
     protected static final ManagedFieldHolder MANAGED_FIELD_HOLDER = new ManagedFieldHolder(MEDualHatchStockPartMachine.class,
             MEBusPartMachine.MANAGED_FIELD_HOLDER);
@@ -105,6 +109,12 @@ public class MEDualHatchStockPartMachine extends MEBusPartMachine implements IDa
     private int autoPullMode;
 
     private int autoPullSyncCounter;
+
+    @Persisted
+    @DescSynced
+    protected boolean gtlcore$autoRequest;
+
+    private MEAutoRequestManager gtlcore$autoRequestManager;
 
     public MEDualHatchStockPartMachine(IMachineBlockEntity holder, Object... args) {
         super(holder, IO.IN, args);
@@ -271,6 +281,8 @@ public class MEDualHatchStockPartMachine extends MEBusPartMachine implements IDa
         if (changed) {
             markMEStockChanged();
         }
+        IMEAutoRequestPart.gtlcore$tickAutoRequest(this, this.getLevel(), grid, this.actionSource,
+                this.aeItemHandler.getInventory(), this.aeFluidHandler.getInventory());
     }
 
     private void markMEStockChanged() {
@@ -322,6 +334,28 @@ public class MEDualHatchStockPartMachine extends MEBusPartMachine implements IDa
                 AUTO_PULL_ITEM_ICON,
                 AUTO_PULL_FLUID_ICON).setTooltipsSupplier(mode -> List.of(Component.translatable("gtlcore.machine.me_dual_hatch_stock.turns." + mode))));
         configuratorPanel.attachConfigurators(new AdvancedMEConfigurator(this::setOffset, this::getOffset));
+        IMEAutoRequestPart.attachAutoRequestConfigurator(configuratorPanel, this);
+    }
+
+    @Override
+    public boolean gtlcore$isAutoRequestEnabled() {
+        return this.gtlcore$autoRequest;
+    }
+
+    @Override
+    public void gtlcore$setAutoRequestEnabled(boolean enabled) {
+        this.gtlcore$autoRequest = enabled;
+        if (!enabled && this.gtlcore$autoRequestManager != null) {
+            this.gtlcore$autoRequestManager.cancelPending();
+        }
+    }
+
+    @Override
+    public MEAutoRequestManager gtlcore$getAutoRequestManager() {
+        if (this.gtlcore$autoRequestManager == null) {
+            this.gtlcore$autoRequestManager = new MEAutoRequestManager();
+        }
+        return this.gtlcore$autoRequestManager;
     }
 
     protected void setAutoPullMode(int autoPullMode) {
@@ -418,7 +452,9 @@ public class MEDualHatchStockPartMachine extends MEBusPartMachine implements IDa
         }
 
         if (!isRemote()) {
-            readConfigFromTag(tag.getCompound("MEDualHatchStock"));
+            CompoundTag config = tag.getCompound("MEDualHatchStock");
+            readConfigFromTag(config);
+            MEInputPartDataStickCopy.apply(this, this, config, player);
             this.updateInventorySubscription();
             player.sendSystemMessage(Component.translatable("gtceu.machine.me.import_paste_settings"));
         }
@@ -429,7 +465,9 @@ public class MEDualHatchStockPartMachine extends MEBusPartMachine implements IDa
     public boolean onDataStickLeftClick(Player player, ItemStack dataStick) {
         if (!isRemote()) {
             CompoundTag tag = new CompoundTag();
-            tag.put("MEDualHatchStock", writeConfigToTag());
+            CompoundTag config = writeConfigToTag();
+            MEInputPartDataStickCopy.capture(this, this, config);
+            tag.put("MEDualHatchStock", config);
             dataStick.setTag(tag);
             dataStick.setHoverName(Component.translatable("gtceu.machine.me.me_dual_hatch_stock.data_stick.name"));
             player.sendSystemMessage(Component.translatable("gtceu.machine.me.import_copy_settings"));

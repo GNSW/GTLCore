@@ -1,12 +1,12 @@
 package org.gtlcore.gtlcore.mixin.gtm.gui;
 
+import org.gtlcore.gtlcore.api.machine.trait.MEPart.IMEAutoRequestPart;
 import org.gtlcore.gtlcore.client.gui.MEStorageConfiguratorTabLayout;
 import org.gtlcore.gtlcore.common.machine.multiblock.part.ae.MEPatternBufferPartMachineBase;
 
 import com.gregtechceu.gtceu.api.gui.fancy.ConfiguratorPanel;
 import com.gregtechceu.gtceu.api.gui.fancy.FancyMachineUIWidget;
 import com.gregtechceu.gtceu.api.gui.fancy.IFancyUIProvider;
-import com.gregtechceu.gtceu.integration.ae2.machine.MEHatchPartMachine;
 
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
@@ -26,6 +26,7 @@ public abstract class FancyMachineUIWidgetMixin {
     private void gtlcore$configureMEStorageTabColumns(IFancyUIProvider page, boolean hasPlayerInventory,
                                                       CallbackInfo ci) {
         MEStorageConfiguratorTabLayout.setEnabled(configuratorPanel,
-                page instanceof MEHatchPartMachine || page instanceof MEPatternBufferPartMachineBase);
+                page instanceof IMEAutoRequestPart ||
+                        page instanceof MEPatternBufferPartMachineBase);
     }
 }

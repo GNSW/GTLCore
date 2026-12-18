@@ -1,10 +1,14 @@
 package org.gtlcore.gtlcore.api.machine.trait.MEPart;
 
-import org.gtlcore.gtlcore.common.machine.multiblock.part.MEDualInputHatchPartMachine;
+import org.gtlcore.gtlcore.common.machine.multiblock.part.TagFilterMEStockBusPartMachine;
+import org.gtlcore.gtlcore.common.machine.multiblock.part.TagFilterMEStockHatchPartMachine;
 import org.gtlcore.gtlcore.utils.NumberUtils;
 
 import com.gregtechceu.gtceu.api.gui.fancy.ConfiguratorPanel;
 import com.gregtechceu.gtceu.api.gui.fancy.IFancyConfiguratorButton;
+import com.gregtechceu.gtceu.integration.ae2.machine.MEInputBusPartMachine;
+import com.gregtechceu.gtceu.integration.ae2.machine.MEInputHatchPartMachine;
+import com.gregtechceu.gtceu.integration.ae2.machine.feature.multiblock.IMEStockingPart;
 import com.gregtechceu.gtceu.integration.ae2.slot.ExportOnlyAESlot;
 
 import com.lowdragmc.lowdraglib.gui.texture.ItemStackTexture;
@@ -27,7 +31,10 @@ public interface IMEAutoRequestPart {
 
     static boolean gtlcore$isAutoRequestSupported(IMEAutoRequestPart part) {
         // 库存仓继承普通输入仓，但不能自动下单；只放行普通总线、普通输入仓和 ME 输入总成。
-        return part instanceof MEDualInputHatchPartMachine;
+        return (part instanceof MEInputBusPartMachine || part instanceof MEInputHatchPartMachine) &&
+                !(part instanceof IMEStockingPart) &&
+                !(part instanceof TagFilterMEStockBusPartMachine) &&
+                !(part instanceof TagFilterMEStockHatchPartMachine);
     }
 
     default boolean gtlcore$syncsAutoRequestFromBus() {

@@ -16,6 +16,7 @@ import com.gregtechceu.gtceu.api.machine.fancyconfigurator.CircuitFancyConfigura
 import com.gregtechceu.gtceu.common.item.IntCircuitBehaviour;
 
 import com.lowdragmc.lowdraglib.gui.texture.IGuiTexture;
+import com.lowdragmc.lowdraglib.gui.texture.ItemStackTexture;
 import com.lowdragmc.lowdraglib.gui.texture.ResourceTexture;
 import com.lowdragmc.lowdraglib.gui.texture.TextTexture;
 import com.lowdragmc.lowdraglib.misc.ItemStackTransfer;
@@ -46,6 +47,7 @@ import appeng.client.gui.Icon;
 import appeng.client.gui.style.BackgroundGenerator;
 import appeng.client.gui.style.ScreenStyle;
 import appeng.client.gui.widgets.ToggleButton;
+import com.almostreliable.merequester.Registration;
 import com.hepdd.gtmthings.data.CustomMachines;
 import de.mari_023.ae2wtlib.wut.CycleTerminalButton;
 import de.mari_023.ae2wtlib.wut.IUniversalTerminalCapable;
@@ -72,6 +74,9 @@ public final class MEChamberManagerTerminalScreen extends AEBaseScreen<MEChamber
     private static final int HIGHLIGHT_DURATION_MILLIS = 15_000;
     private static final TextTexture TAG_SORT_NAME_TEXTURE = new TextTexture("A-Z");
     private static final TextTexture TAG_SORT_AMOUNT_TEXTURE = new TextTexture("gui.gtlcore.sort_by_amount");
+    private static final IGuiTexture AUTO_REQUEST_ON_ICON = new ItemStackTexture(Registration.REQUESTER.stack());
+    private static final IGuiTexture AUTO_REQUEST_OFF_ICON = new ItemStackTexture(Registration.REQUESTER.stack())
+            .setColor(0xFF777777);
     private static final int GROUP_INDENT = Icon.ARROW_RIGHT.width / 2;
 
     private final MEChamberList chamberList = new MEChamberList();
@@ -88,6 +93,7 @@ public final class MEChamberManagerTerminalScreen extends AEBaseScreen<MEChamber
     private ChamberControlButton workingButton;
     private ChamberControlButton distinctButton;
     private ChamberControlButton autoPullButton;
+    private ChamberControlButton autoRequestButton;
     private ChamberControlButton circuitButton;
     private ChamberControlButton countSortButton;
     private ChamberControlButton tagFilterButton;
@@ -199,6 +205,13 @@ public final class MEChamberManagerTerminalScreen extends AEBaseScreen<MEChamber
                 false,
                 "tooltip.gtlcore.me_chamber_manager_terminal.auto_pull",
                 () -> toggleControl(MEChamberManagerTerminalMenu.ControlKind.AUTO_PULL));
+        autoRequestButton = addControlButton(
+                MEChamberManagerTerminalLayout.AUTO_REQUEST_BUTTON_X,
+                AUTO_REQUEST_OFF_ICON,
+                false,
+                false,
+                "tooltip.gtlcore.me_auto_request.disabled",
+                () -> toggleControl(MEChamberManagerTerminalMenu.ControlKind.AUTO_REQUEST));
         circuitButton = addControlButton(
                 MEChamberManagerTerminalLayout.CIRCUIT_BUTTON_X,
                 circuitConfigurator(menu.getSelectedDetails()).getIcon(),
@@ -1053,6 +1066,11 @@ public final class MEChamberManagerTerminalScreen extends AEBaseScreen<MEChamber
         autoPullButton.setTooltipText(details.autoPullModeCount() == 4 ?
                 Component.translatable("gtlcore.machine.me_dual_hatch_stock.turns." + details.autoPullMode()) :
                 Component.translatable("gtceu.gui.me_bus.auto_pull_button"));
+        autoRequestButton.visible = details.autoRequestSupported();
+        autoRequestButton.setSelected(details.autoRequestEnabled());
+        autoRequestButton.setIcon(details.autoRequestEnabled() ? AUTO_REQUEST_ON_ICON : AUTO_REQUEST_OFF_ICON);
+        autoRequestButton.setTooltipText(Component.translatable(details.autoRequestEnabled() ?
+                "tooltip.gtlcore.me_auto_request.enabled" : "tooltip.gtlcore.me_auto_request.disabled"));
         circuitButton.visible = details.circuitSupported();
         circuitButton.setSelected(details.circuitConfiguration() > 0);
         CircuitFancyConfigurator circuitConfigurator = circuitConfigurator(details);
@@ -1096,6 +1114,7 @@ public final class MEChamberManagerTerminalScreen extends AEBaseScreen<MEChamber
                 workingButton,
                 distinctButton,
                 autoPullButton,
+                autoRequestButton,
                 circuitButton,
                 countSortButton,
                 tagFilterButton,
@@ -1228,8 +1247,9 @@ public final class MEChamberManagerTerminalScreen extends AEBaseScreen<MEChamber
     private boolean hasControlPanel() {
         MEChamberManagerTerminalMenu.ChamberDetails details = menu.getSelectedDetails();
         return menu.getSelectedAddress() != null && (details.workingSupported() || details.distinctSupported() ||
-                details.autoPullSupported() || details.circuitSupported() || details.tagFilterSupported() ||
-                details.syncOffsetSupported() || details.outputFilterSupported() || details.prioritySupported());
+                details.autoRequestSupported() || details.autoPullSupported() || details.circuitSupported() ||
+                details.tagFilterSupported() || details.syncOffsetSupported() || details.outputFilterSupported() ||
+                details.prioritySupported());
     }
 
     private void toggleControl(MEChamberManagerTerminalMenu.ControlKind control) {
@@ -1237,6 +1257,7 @@ public final class MEChamberManagerTerminalScreen extends AEBaseScreen<MEChamber
         int value = switch (control) {
             case WORKING -> details.workingEnabled() ? 0 : 1;
             case DISTINCT -> details.distinct() ? 0 : 1;
+            case AUTO_REQUEST -> details.autoRequestEnabled() ? 0 : 1;
             case AUTO_PULL -> (details.autoPullMode() + 1) % Math.max(1, details.autoPullModeCount());
             case COUNT_SORT -> details.countSort() ? 0 : 1;
             case PRIORITY -> details.priority();

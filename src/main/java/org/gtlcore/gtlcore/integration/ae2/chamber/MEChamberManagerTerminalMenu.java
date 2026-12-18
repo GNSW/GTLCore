@@ -1,5 +1,6 @@
 package org.gtlcore.gtlcore.integration.ae2.chamber;
 
+import org.gtlcore.gtlcore.api.machine.trait.MEPart.IMEAutoRequestPart;
 import org.gtlcore.gtlcore.api.machine.trait.MEPart.IModifiableSyncOffset;
 import org.gtlcore.gtlcore.common.machine.multiblock.part.MEDualHatchStockPartMachine;
 import org.gtlcore.gtlcore.common.machine.multiblock.part.MEDualInputHatchPartMachine;
@@ -341,6 +342,14 @@ public final class MEChamberManagerTerminalMenu extends AEBaseMenu {
                     return;
                 }
             }
+            case AUTO_REQUEST -> {
+                if (chamber instanceof IMEAutoRequestPart requestPart &&
+                        IMEAutoRequestPart.gtlcore$isAutoRequestSupported(requestPart)) {
+                    requestPart.gtlcore$setAutoRequestEnabled(value != 0);
+                } else {
+                    return;
+                }
+            }
             case AUTO_PULL -> {
                 if (chamber instanceof MEStockingBusPartMachine stockingBus) {
                     stockingBus.setAutoPull(value != 0);
@@ -665,6 +674,10 @@ public final class MEChamberManagerTerminalMenu extends AEBaseMenu {
         boolean workingEnabled = workingSupported && ((TieredIOPartMachine) machine).isWorkingEnabled();
         boolean distinctSupported = machine instanceof IDistinctPart && isInputChamber(machine);
         boolean distinct = distinctSupported && ((IDistinctPart) machine).isDistinct();
+        IMEAutoRequestPart autoRequestPart = machine instanceof IMEAutoRequestPart part &&
+                IMEAutoRequestPart.gtlcore$isAutoRequestSupported(part) ? part : null;
+        boolean autoRequestSupported = autoRequestPart != null;
+        boolean autoRequestEnabled = autoRequestSupported && autoRequestPart.gtlcore$isAutoRequestEnabled();
         boolean autoPullSupported = machine instanceof MEStockingBusPartMachine ||
                 machine instanceof MEStockingHatchPartMachine || machine instanceof MEDualHatchStockPartMachine;
         int autoPullMode = machine instanceof MEStockingBusPartMachine stockingBus ?
@@ -700,6 +713,8 @@ public final class MEChamberManagerTerminalMenu extends AEBaseMenu {
                 workingEnabled,
                 distinctSupported,
                 distinct,
+                autoRequestSupported,
+                autoRequestEnabled,
                 autoPullSupported,
                 autoPullMode,
                 autoPullModeCount,
@@ -957,6 +972,8 @@ public final class MEChamberManagerTerminalMenu extends AEBaseMenu {
         buffer.writeBoolean(details.workingEnabled());
         buffer.writeBoolean(details.distinctSupported());
         buffer.writeBoolean(details.distinct());
+        buffer.writeBoolean(details.autoRequestSupported());
+        buffer.writeBoolean(details.autoRequestEnabled());
         buffer.writeBoolean(details.autoPullSupported());
         buffer.writeVarInt(details.autoPullMode());
         buffer.writeVarInt(details.autoPullModeCount());
@@ -983,6 +1000,8 @@ public final class MEChamberManagerTerminalMenu extends AEBaseMenu {
     public static ChamberDetails readDetails(FriendlyByteBuf buffer) {
         return new ChamberDetails(
                 buffer.readEnum(ChamberView.class),
+                buffer.readBoolean(),
+                buffer.readBoolean(),
                 buffer.readBoolean(),
                 buffer.readBoolean(),
                 buffer.readBoolean(),
@@ -1056,6 +1075,7 @@ public final class MEChamberManagerTerminalMenu extends AEBaseMenu {
     public enum ControlKind {
         WORKING,
         DISTINCT,
+        AUTO_REQUEST,
         AUTO_PULL,
         COUNT_SORT,
         PRIORITY,
@@ -1067,6 +1087,7 @@ public final class MEChamberManagerTerminalMenu extends AEBaseMenu {
 
     public record ChamberDetails(ChamberView view, boolean online, boolean workingSupported,
                                  boolean workingEnabled, boolean distinctSupported, boolean distinct,
+                                 boolean autoRequestSupported, boolean autoRequestEnabled,
                                  boolean autoPullSupported, int autoPullMode, int autoPullModeCount,
                                  boolean circuitSupported,
                                  int circuitConfiguration, boolean circuitSet,
@@ -1079,7 +1100,7 @@ public final class MEChamberManagerTerminalMenu extends AEBaseMenu {
                                  boolean prioritySupported, int priority) {
 
         public static final ChamberDetails EMPTY = new ChamberDetails(
-                ChamberView.INPUT, false, false, false, false, false, false, 0, 0, false, 0, false, false, false,
+                ChamberView.INPUT, false, false, false, false, false, false, false, false, 0, 0, false, 0, false, false, false,
                 "", "", false, 0, false, false, false, false, false, false, false, false, 0);
     }
 

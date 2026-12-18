@@ -67,6 +67,7 @@ public final class MEChamberManagerTerminalLayout {
     public static final int COUNT_SORT_BUTTON_X = CIRCUIT_BUTTON_X + CONTROL_BUTTON_SIZE + CONTROL_BUTTON_GAP;
     public static final int TAG_FILTER_BUTTON_X = COUNT_SORT_BUTTON_X + CONTROL_BUTTON_SIZE + CONTROL_BUTTON_GAP;
     public static final int OFFSET_BUTTON_X = TAG_FILTER_BUTTON_X + CONTROL_BUTTON_SIZE + CONTROL_BUTTON_GAP;
+    public static final int AUTO_REQUEST_BUTTON_X = OFFSET_BUTTON_X + CONTROL_BUTTON_SIZE + CONTROL_BUTTON_GAP;
     public static final int STATUS_LABEL_X = DETAIL_PANEL_X + DETAIL_PANEL_PADDING;
     public static final int STATUS_LABEL_Y = CONTROL_PANEL_Y + 38;
     public static final int STATUS_LABEL_WIDTH = 72;

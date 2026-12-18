@@ -7,6 +7,7 @@
   "plugin": "org.gtlcore.gtlcore.client.bloom.BridgeMixinPlugin",
   "client": [
     "mc.client.C2FirstClickMixin",
+    "mc.client.MultiLineEditBoxAccessor",
     "mc.client.IndexCompoundTagAccessor",
     "mc.client.IndexStackTagMixin",
     "kjs.ClientPropertiesMixin",
@@ -193,6 +194,7 @@
     "kjs.C2OriginalRecipesMixin",
     "gtm.api.machine.MetaMachineRenderDisabledMixin",
     "ftbquests.QuestTranslationReloadMixin",
+    "ftbquests.QuestTranslationResponseMixin",
     "toolbelt.ToolBeltInventoryMixin",
     "toolbelt.ToolBeltItemMixin",
     "toolbelt.BeltContainerMixin",

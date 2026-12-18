@@ -429,13 +429,18 @@ public final class QuestTranslationAccess {
             Class<?> type = Class.forName(CLIENT_FILE, false, QuestTranslationAccess.class.getClassLoader());
             Object file = type.getField("INSTANCE").get(null);
             if (file != null) {
-                type.getMethod("refreshGui").invoke(file);
-                // FTB only rebuilds the current quest screen in refreshGui(). A translation
-                // screen can cover its old widgets; also refresh those and their modal panels.
+                type.getMethod("clearCachedData").invoke(file);
+                Object questScreen = null;
                 Object screen = type.getMethod("getQuestScreen").invoke(file);
                 if (screen instanceof java.util.Optional<?> optional && optional.isPresent()) {
-                    Object questScreen = optional.get();
+                    questScreen = optional.get();
+                    // refreshGui() replaces a visible QuestScreen and drops its open quest view.
                     questScreen.getClass().getMethod("refreshWidgets").invoke(questScreen);
+                }
+                Object current = Minecraft.getInstance().screen;
+                if (current != null && current != questScreen &&
+                        current.getClass().getName().equals("dev.ftb.mods.ftbquests.client.gui.quests.QuestScreen")) {
+                    current.getClass().getMethod("refreshWidgets").invoke(current);
                 }
             }
         } catch (ClassNotFoundException ignored) {

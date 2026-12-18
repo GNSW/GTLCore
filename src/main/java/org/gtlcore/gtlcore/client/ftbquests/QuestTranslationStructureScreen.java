@@ -102,7 +102,7 @@ final class QuestTranslationStructureScreen extends Screen {
         });
         previous.active = request == null && page > 0;
         next.active = request == null && page + 1 < pages;
-        input = addRenderableWidget(new MultiLineEditBox(font, 12, height - 107, width - 124, 51,
+        input = addRenderableWidget(new QuestTranslationTextBox(font, 12, height - 107, width - 124, 51,
                 QuestTranslationScreen.label("new_paragraph"), QuestTranslationScreen.label("new_paragraph")));
         input.setCharacterLimit(16384);
         input.setValue(newText);

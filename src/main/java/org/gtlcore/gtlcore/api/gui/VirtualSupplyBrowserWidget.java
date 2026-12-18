@@ -21,6 +21,7 @@ import com.lowdragmc.lowdraglib.gui.widget.Widget;
 import com.lowdragmc.lowdraglib.gui.widget.WidgetGroup;
 import com.lowdragmc.lowdraglib.misc.ItemStackTransfer;
 import com.lowdragmc.lowdraglib.side.fluid.FluidStack;
+import com.lowdragmc.lowdraglib.side.item.IItemTransfer;
 import com.lowdragmc.lowdraglib.utils.Position;
 import com.lowdragmc.lowdraglib.utils.Size;
 
@@ -35,6 +36,7 @@ import net.minecraft.network.FriendlyByteBuf;
 import net.minecraft.network.chat.Component;
 import net.minecraft.network.chat.MutableComponent;
 import net.minecraft.world.entity.player.Player;
+import net.minecraft.world.inventory.Slot;
 import net.minecraft.world.item.ItemStack;
 import net.minecraftforge.api.distmarker.Dist;
 import net.minecraftforge.api.distmarker.OnlyIn;
@@ -43,13 +45,19 @@ import appeng.api.stacks.AEFluidKey;
 import appeng.api.stacks.AEItemKey;
 import appeng.api.stacks.AEKey;
 import appeng.api.stacks.GenericStack;
+import io.netty.buffer.Unpooled;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Comparator;
+import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Set;
+import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 
 /**
@@ -129,6 +137,107 @@ public class VirtualSupplyBrowserWidget extends WidgetGroup {
     // Sync packet IDs
     private static final int UPDATE_SNAPSHOT = 10;
     private static final int UPDATE_FEEDBACK = 11;
+    private static final int UPDATE_SEALED_DELTA = 12;
+    private static final int UPDATE_MISSING_CHUNK = 13;
+
+    private static final int MISSING_CHUNK_RESET = 1;
+    private static final int MISSING_CHUNK_FINAL = 1 << 1;
+
+    /**
+     * Explicit 256 KiB per-packet byte budget across initial open, sealed delta chunks, and missing-list chunks
+     * (4x headroom below Minecraft 1.20.1 {@code ClientboundCustomPayloadPacket}'s 1,048,576-byte hard limit).
+     */
+    public static final int MAX_SYNC_PACKET_BYTES = 262_144;
+
+    /** Per-chunk entry cap paired with {@link #MAX_SYNC_PACKET_BYTES}. */
+    public static final int SEALED_PACKET_CHUNK_SIZE = 128;
+    public static final int MISSING_PACKET_CHUNK_SIZE = 128;
+
+    /**
+     * Hard ceiling for an individual serialized entry so even an oversized external pattern key cannot exceed 1 MiB.
+     */
+    public static final int HARD_MAX_SINGLE_ENTRY_BYTES = 900_000;
+
+    /** Reserved bytes for outer LDLib widget/packet VarInt headers inside {@link #MAX_SYNC_PACKET_BYTES}. */
+    private static final int PACKET_FRAMING_RESERVE_BYTES = 64;
+    private static final int MAX_HEADER_FLUID_NBT_BYTES = 65_536;
+
+    /** Contiguous index range {@code [start, end)} produced by {@link SyncPacketFramer#planByteBudgetedSlices}. */
+    public record PacketSlice(int start, int end) {
+
+        public int count() {
+            return end - start;
+        }
+    }
+
+    /**
+     * Pure-Java packet byte-budget planner (unit-testable offline without loading LDLib/Minecraft superclasses).
+     */
+    public static final class SyncPacketFramer {
+
+        public static final int MAX_PACKET_BYTES = MAX_SYNC_PACKET_BYTES;
+        public static final int SEALED_CHUNK_ENTRIES = SEALED_PACKET_CHUNK_SIZE;
+        public static final int MISSING_CHUNK_ENTRIES = MISSING_PACKET_CHUNK_SIZE;
+        public static final int SINGLE_ENTRY_CEILING_BYTES = HARD_MAX_SINGLE_ENTRY_BYTES;
+
+        private SyncPacketFramer() {}
+
+        public static int payloadByteBudget() {
+            return MAX_SYNC_PACKET_BYTES - PACKET_FRAMING_RESERVE_BYTES;
+        }
+
+        public static int fitInlinePrefixCount(int[] entryBytes, int maxEntries, int availableBytes) {
+            if (entryBytes == null || entryBytes.length == 0 || maxEntries <= 0 || availableBytes <= 0) {
+                return 0;
+            }
+            int limit = Math.min(entryBytes.length, maxEntries);
+            int used = 0;
+            int count = 0;
+            for (int i = 0; i < limit; i++) {
+                int size = entryBytes[i];
+                if (size < 0 || size > availableBytes - used) {
+                    break;
+                }
+                used += size;
+                count++;
+            }
+            return count;
+        }
+
+        public static List<PacketSlice> planByteBudgetedSlices(int[] entryBytes, int maxEntriesPerChunk,
+                                                               int maxBytesPerChunk) {
+            if (entryBytes == null || entryBytes.length == 0) {
+                return List.of();
+            }
+            int capEntries = Math.max(1, maxEntriesPerChunk);
+            int capBytes = Math.max(1, maxBytesPerChunk);
+            List<PacketSlice> slices = new ArrayList<>();
+            int chunkStart = 0;
+            int chunkCount = 0;
+            int chunkBytes = 0;
+            for (int i = 0; i < entryBytes.length; i++) {
+                int size = Math.max(0, entryBytes[i]);
+                if (chunkCount > 0 && (chunkCount >= capEntries || size > capBytes - chunkBytes)) {
+                    slices.add(new PacketSlice(chunkStart, i));
+                    chunkStart = i;
+                    chunkCount = 0;
+                    chunkBytes = 0;
+                }
+                chunkCount++;
+                chunkBytes += size;
+                if (chunkCount >= capEntries || chunkBytes >= capBytes) {
+                    slices.add(new PacketSlice(chunkStart, i + 1));
+                    chunkStart = i + 1;
+                    chunkCount = 0;
+                    chunkBytes = 0;
+                }
+            }
+            if (chunkCount > 0) {
+                slices.add(new PacketSlice(chunkStart, entryBytes.length));
+            }
+            return slices;
+        }
+    }
 
     private static final int ACTION_TOGGLE_BRIDGE = 20;
     private static final int ACTION_TOGGLE_PASSIVE = 21;
@@ -206,16 +315,23 @@ public class VirtualSupplyBrowserWidget extends WidgetGroup {
     private final TextFieldWidget searchField;
 
     // Server-side diff tracking
+    private final Set<AEKey> serverSealedCache = new LinkedHashSet<>();
+    private boolean sealedInitialSyncPending = true;
     private long lastSealedRevision = Long.MIN_VALUE;
     private long lastMissingScanStamp = Long.MIN_VALUE;
     private int lastStatusFlags = Integer.MIN_VALUE;
     private int lastActiveCraftCount = -1;
     private FluidStack lastPartialFluid = FluidStack.empty();
     private List<MissingEntry> serverMissingCache = List.of();
+    private int serverMissingSyncedCount;
+    private boolean missingSyncPending = true;
     private int pollTicker;
     private boolean serverDirty = true;
 
     // Synced client snapshot state
+    private final LinkedHashSet<AEItemKey> clientSealedItems = new LinkedHashSet<>();
+    private final LinkedHashSet<AEFluidKey> clientSealedFluids = new LinkedHashSet<>();
+    private final List<MissingEntry> clientPendingMissing = new ArrayList<>();
     private List<AEKey> sealedEntries = List.of();
     private int sealedItemCount;
     private int sealedFluidCount;
@@ -301,9 +417,16 @@ public class VirtualSupplyBrowserWidget extends WidgetGroup {
             buf.writeEnum(kind);
             buf.writeVarInt(argA);
             buf.writeVarInt(argB);
-            buf.writeBoolean(key != null);
             if (key != null) {
+                int mark = buf.writerIndex();
+                buf.writeBoolean(true);
                 GenericStack.writeBuffer(new GenericStack(key, 1), buf);
+                if (buf.readableBytes() > payloadByteBudget()) {
+                    buf.writerIndex(mark);
+                    buf.writeBoolean(false);
+                }
+            } else {
+                buf.writeBoolean(false);
             }
         });
     }
@@ -326,18 +449,141 @@ public class VirtualSupplyBrowserWidget extends WidgetGroup {
 
     // ==================== Server <-> Client Synchronization ====================
 
+    public static int payloadByteBudget() {
+        return SyncPacketFramer.payloadByteBudget();
+    }
+
+    public static int fitInlinePrefixCount(int[] entryBytes, int maxEntries, int availableBytes) {
+        return SyncPacketFramer.fitInlinePrefixCount(entryBytes, maxEntries, availableBytes);
+    }
+
+    public static List<PacketSlice> planByteBudgetedSlices(int[] entryBytes, int maxEntriesPerChunk,
+                                                           int maxBytesPerChunk) {
+        return SyncPacketFramer.planByteBudgetedSlices(entryBytes, maxEntriesPerChunk, maxBytesPerChunk);
+    }
+
     @Override
     public void writeInitialData(FriendlyByteBuf buffer) {
         super.writeInitialData(buffer);
         refreshServerSnapshot(true);
-        writeSnapshot(buffer, true, true);
+        writeHeaderSnapshot(buffer);
+
+        // 1. Inline sealed prefix bounded by BOTH SEALED_PACKET_CHUNK_SIZE (128) and MAX_SYNC_PACKET_BYTES (256 KiB).
+        serverSealedCache.clear();
+        List<AEKey> allSealed = machine.getAllSealed();
+        lastSealedRevision = machine.getSealedRevision();
+        int sealedBudget = Math.max(0, payloadByteBudget() - buffer.writerIndex());
+        int sealedLimit = Math.min(allSealed.size(), SEALED_PACKET_CHUNK_SIZE);
+        int inlineSealedCount = 0;
+        int processedSealedPrefix = 0;
+        FriendlyByteBuf sealedScratch = new FriendlyByteBuf(Unpooled.buffer());
+        try {
+            int usedBytes = 0;
+            for (int i = 0; i < sealedLimit; i++) {
+                AEKey key = allSealed.get(i);
+                int mark = sealedScratch.writerIndex();
+                writeSealedKey(key, sealedScratch);
+                int entryBytes = sealedScratch.writerIndex() - mark;
+                if (entryBytes > HARD_MAX_SINGLE_ENTRY_BYTES) {
+                    sealedScratch.writerIndex(mark);
+                    serverSealedCache.add(key);
+                    processedSealedPrefix++;
+                    continue;
+                }
+                if (entryBytes > sealedBudget - usedBytes) {
+                    sealedScratch.writerIndex(mark);
+                    break;
+                }
+                usedBytes += entryBytes;
+                serverSealedCache.add(key);
+                inlineSealedCount++;
+                processedSealedPrefix++;
+            }
+            buffer.writeVarInt(inlineSealedCount);
+            if (usedBytes > 0) {
+                buffer.writeBytes(sealedScratch, 0, usedBytes);
+            }
+        } finally {
+            sealedScratch.release();
+        }
+        sealedInitialSyncPending = processedSealedPrefix < allSealed.size();
+
+        // 2. Inline missing prefix sharing the same 256 KiB SPacketUIOpen budget; any remainder streams on tick 0.
+        int missingBudget = Math.max(0, payloadByteBudget() - buffer.writerIndex());
+        int totalMissing = serverMissingCache.size();
+        int missingLimit = Math.min(totalMissing, MISSING_PACKET_CHUNK_SIZE);
+        int inlineMissingCount = 0;
+        int processedMissingPrefix = 0;
+        FriendlyByteBuf missingScratch = new FriendlyByteBuf(Unpooled.buffer());
+        try {
+            int usedBytes = 0;
+            for (int i = 0; i < missingLimit; i++) {
+                MissingEntry entry = serverMissingCache.get(i);
+                int mark = missingScratch.writerIndex();
+                writeMissingEntry(entry, missingScratch);
+                int entryBytes = missingScratch.writerIndex() - mark;
+                if (entryBytes > HARD_MAX_SINGLE_ENTRY_BYTES) {
+                    missingScratch.writerIndex(mark);
+                    processedMissingPrefix++;
+                    continue;
+                }
+                if (entryBytes > missingBudget - usedBytes) {
+                    missingScratch.writerIndex(mark);
+                    break;
+                }
+                usedBytes += entryBytes;
+                inlineMissingCount++;
+                processedMissingPrefix++;
+            }
+            boolean completeInlineMissing = processedMissingPrefix == totalMissing;
+            buffer.writeBoolean(completeInlineMissing);
+            buffer.writeVarInt(inlineMissingCount);
+            if (usedBytes > 0) {
+                buffer.writeBytes(missingScratch, 0, usedBytes);
+            }
+            serverMissingSyncedCount = processedMissingPrefix;
+            missingSyncPending = !completeInlineMissing;
+        } finally {
+            missingScratch.release();
+        }
     }
 
     @Override
     @OnlyIn(Dist.CLIENT)
     public void readInitialData(FriendlyByteBuf buffer) {
         super.readInitialData(buffer);
-        readSnapshot(buffer);
+        readHeaderSnapshot(buffer);
+
+        clientSealedItems.clear();
+        clientSealedFluids.clear();
+        int initialSealedCount = buffer.readVarInt();
+        for (int i = 0; i < initialSealedCount; i++) {
+            GenericStack gs = GenericStack.readBuffer(buffer);
+            if (gs != null && gs.what() != null) {
+                addClientSealedKey(gs.what());
+            }
+        }
+
+        boolean completeInlineMissing = buffer.readBoolean();
+        int initialMissingCount = buffer.readVarInt();
+        clientPendingMissing.clear();
+        for (int i = 0; i < initialMissingCount; i++) {
+            MissingEntry entry = readMissingEntry(buffer);
+            if (entry != null) {
+                clientPendingMissing.add(entry);
+            }
+        }
+        if (completeInlineMissing) {
+            commitClientMissingList();
+        } else {
+            missingEntries = List.of();
+            missingGreenCount = 0;
+            missingBlueCount = 0;
+            missingGrayCount = 0;
+        }
+
+        rebuildClientSealedList();
+        rebuildClientFilters();
     }
 
     @Override
@@ -353,18 +599,29 @@ public class VirtualSupplyBrowserWidget extends WidgetGroup {
         int crafts = machine.getActiveCraftCount();
         FluidStack partial = machine.getPartialFluid();
 
-        boolean sealedChanged = sealedRev != lastSealedRevision;
+        boolean sealedChanged = sealedInitialSyncPending || sealedRev != lastSealedRevision;
         boolean headerChanged = serverDirty || flags != lastStatusFlags || crafts != lastActiveCraftCount ||
                 !fluidStacksEqual(partial, lastPartialFluid);
 
-        if (sealedChanged || headerChanged || pollMissing) {
+        if (sealedChanged) {
+            sendSealedDeltaSync(sealedRev);
+        }
+
+        boolean missingChanged = false;
+        if (sealedChanged || headerChanged || pollMissing || missingSyncPending) {
             List<MissingEntry> entries = machine.getMissingEntries(false);
             long missingStamp = machine.getMissingScanStamp();
-            boolean missingChanged = missingStamp != lastMissingScanStamp || !entries.equals(serverMissingCache);
-            if (sealedChanged || headerChanged || missingChanged) {
-                applyServerSnapshot(sealedRev, missingStamp, flags, crafts, partial, entries);
-                writeUpdateInfo(UPDATE_SNAPSHOT, buf -> writeSnapshot(buf, sealedChanged, missingChanged));
+            missingChanged = missingStamp != lastMissingScanStamp || !entries.equals(serverMissingCache);
+            if (headerChanged || missingChanged) {
+                applyServerSnapshot(missingStamp, flags, crafts, partial, entries, missingChanged);
             }
+        }
+
+        if (headerChanged) {
+            writeUpdateInfo(UPDATE_SNAPSHOT, this::writeHeaderSnapshot);
+        }
+        if (missingChanged || missingSyncPending) {
+            sendPendingMissingChunks();
         }
     }
 
@@ -372,7 +629,11 @@ public class VirtualSupplyBrowserWidget extends WidgetGroup {
     @OnlyIn(Dist.CLIENT)
     public void readUpdateInfo(int id, FriendlyByteBuf buffer) {
         if (id == UPDATE_SNAPSHOT) {
-            readSnapshot(buffer);
+            readHeaderSnapshot(buffer);
+        } else if (id == UPDATE_SEALED_DELTA) {
+            readSealedDelta(buffer);
+        } else if (id == UPDATE_MISSING_CHUNK) {
+            readMissingChunk(buffer);
         } else if (id == UPDATE_FEEDBACK) {
             FeedbackKind kind = buffer.readEnum(FeedbackKind.class);
             int argA = buffer.readVarInt();
@@ -443,8 +704,10 @@ public class VirtualSupplyBrowserWidget extends WidgetGroup {
                 serverDirty = true;
             }
             case ACTION_FULFILL_ALL -> {
-                int absorbed = machine.absorbAllStock();
-                int queued = machine.requestCraftAllCraftable();
+                int sealedBefore = machine.getSealedTotalCount();
+                int totalStarted = machine.requestCraftAllCraftable();
+                int absorbed = Math.max(0, machine.getSealedTotalCount() - sealedBefore);
+                int queued = Math.max(0, totalStarted - absorbed);
                 if (absorbed > 0 || queued > 0) {
                     sendFeedback(FeedbackKind.FULFILLED, absorbed, queued, null);
                 } else {
@@ -457,24 +720,244 @@ public class VirtualSupplyBrowserWidget extends WidgetGroup {
     }
 
     private void refreshServerSnapshot(boolean forceMissingScan) {
-        long sealedRev = machine.getSealedRevision();
         int flags = computeStatusFlags();
         int crafts = machine.getActiveCraftCount();
         FluidStack partial = machine.getPartialFluid();
         List<MissingEntry> entries = machine.getMissingEntries(forceMissingScan);
         long missingStamp = machine.getMissingScanStamp();
-        applyServerSnapshot(sealedRev, missingStamp, flags, crafts, partial, entries);
+        applyServerSnapshot(missingStamp, flags, crafts, partial, entries, true);
     }
 
-    private void applyServerSnapshot(long sealedRev, long missingStamp, int flags, int crafts,
-                                     FluidStack partial, List<MissingEntry> entries) {
-        this.lastSealedRevision = sealedRev;
+    private void applyServerSnapshot(long missingStamp, int flags, int crafts,
+                                     FluidStack partial, List<MissingEntry> entries, boolean updateMissingCache) {
         this.lastMissingScanStamp = missingStamp;
         this.lastStatusFlags = flags;
         this.lastActiveCraftCount = crafts;
         this.lastPartialFluid = partial.isEmpty() ? FluidStack.empty() : partial.copy();
-        this.serverMissingCache = List.copyOf(entries);
+        if (updateMissingCache) {
+            this.serverMissingCache = List.copyOf(entries);
+            this.serverMissingSyncedCount = 0;
+            this.missingSyncPending = true;
+        }
         this.serverDirty = false;
+    }
+
+    private void sendSealedDeltaSync(long sealedRev) {
+        List<AEKey> current = machine.getAllSealed();
+        Set<AEKey> currentSet = new HashSet<>(Math.max(16, current.size() * 2));
+        currentSet.addAll(current);
+
+        List<AEKey> removed = new ArrayList<>();
+        for (AEKey cached : serverSealedCache) {
+            if (!currentSet.contains(cached)) {
+                removed.add(cached);
+            }
+        }
+        List<AEKey> added = new ArrayList<>();
+        for (AEKey key : current) {
+            if (!serverSealedCache.contains(key)) {
+                added.add(key);
+            }
+        }
+
+        if (!removed.isEmpty()) {
+            removed.forEach(serverSealedCache::remove);
+        }
+        if (!added.isEmpty()) {
+            serverSealedCache.addAll(added);
+        }
+        lastSealedRevision = sealedRev;
+        sealedInitialSyncPending = false;
+
+        if (removed.isEmpty() && added.isEmpty()) {
+            return;
+        }
+
+        int budget = payloadByteBudget();
+        SerializedEntries remSer = serializeEntries(removed, VirtualSupplyBrowserWidget::writeSealedKey);
+        SerializedEntries addSer = serializeEntries(added, VirtualSupplyBrowserWidget::writeSealedKey);
+        try {
+            if (remSer.count == 0 && addSer.count == 0) {
+                return;
+            }
+            if (remSer.count + addSer.count <= SEALED_PACKET_CHUNK_SIZE &&
+                    remSer.totalBytes() + addSer.totalBytes() <= budget) {
+                writeUpdateInfo(UPDATE_SEALED_DELTA, buf -> {
+                    buf.writeVarInt(remSer.count);
+                    remSer.writeFullTo(buf);
+                    buf.writeVarInt(addSer.count);
+                    addSer.writeFullTo(buf);
+                });
+                return;
+            }
+            for (PacketSlice slice : planByteBudgetedSlices(remSer.lengths, SEALED_PACKET_CHUNK_SIZE, budget)) {
+                writeUpdateInfo(UPDATE_SEALED_DELTA, buf -> {
+                    buf.writeVarInt(slice.count());
+                    remSer.writeSliceTo(slice, buf);
+                    buf.writeVarInt(0);
+                });
+            }
+            for (PacketSlice slice : planByteBudgetedSlices(addSer.lengths, SEALED_PACKET_CHUNK_SIZE, budget)) {
+                writeUpdateInfo(UPDATE_SEALED_DELTA, buf -> {
+                    buf.writeVarInt(0);
+                    buf.writeVarInt(slice.count());
+                    addSer.writeSliceTo(slice, buf);
+                });
+            }
+        } finally {
+            remSer.release();
+            addSer.release();
+        }
+    }
+
+    private void sendPendingMissingChunks() {
+        int total = serverMissingCache.size();
+        if (total == 0) {
+            writeUpdateInfo(UPDATE_MISSING_CHUNK, buf -> {
+                buf.writeVarInt(MISSING_CHUNK_RESET | MISSING_CHUNK_FINAL);
+                buf.writeVarInt(0);
+            });
+            serverMissingSyncedCount = 0;
+            missingSyncPending = false;
+            return;
+        }
+
+        int startIdx = Math.max(0, Math.min(serverMissingSyncedCount, total));
+        boolean resetFirstChunk = (startIdx == 0);
+        if (startIdx >= total) {
+            writeUpdateInfo(UPDATE_MISSING_CHUNK, buf -> {
+                buf.writeVarInt(MISSING_CHUNK_FINAL);
+                buf.writeVarInt(0);
+            });
+            serverMissingSyncedCount = total;
+            missingSyncPending = false;
+            return;
+        }
+
+        SerializedEntries missSer = serializeEntries(serverMissingCache.subList(startIdx, total),
+                VirtualSupplyBrowserWidget::writeMissingEntry);
+        try {
+            if (missSer.count == 0) {
+                int emptyFlags = (resetFirstChunk ? MISSING_CHUNK_RESET : 0) | MISSING_CHUNK_FINAL;
+                writeUpdateInfo(UPDATE_MISSING_CHUNK, buf -> {
+                    buf.writeVarInt(emptyFlags);
+                    buf.writeVarInt(0);
+                });
+            } else {
+                List<PacketSlice> slices = planByteBudgetedSlices(
+                        missSer.lengths, MISSING_PACKET_CHUNK_SIZE, payloadByteBudget());
+                for (int s = 0; s < slices.size(); s++) {
+                    PacketSlice slice = slices.get(s);
+                    int chunkFlags = 0;
+                    if (s == 0 && resetFirstChunk) {
+                        chunkFlags |= MISSING_CHUNK_RESET;
+                    }
+                    if (s == slices.size() - 1) {
+                        chunkFlags |= MISSING_CHUNK_FINAL;
+                    }
+                    int flagsToSend = chunkFlags;
+                    writeUpdateInfo(UPDATE_MISSING_CHUNK, buf -> {
+                        buf.writeVarInt(flagsToSend);
+                        buf.writeVarInt(slice.count());
+                        missSer.writeSliceTo(slice, buf);
+                    });
+                }
+            }
+        } finally {
+            missSer.release();
+        }
+        serverMissingSyncedCount = total;
+        missingSyncPending = false;
+    }
+
+    private static void writeSealedKey(AEKey key, FriendlyByteBuf out) {
+        GenericStack.writeBuffer(new GenericStack(key, 1), out);
+    }
+
+    private static void writeMissingEntry(MissingEntry entry, FriendlyByteBuf out) {
+        GenericStack.writeBuffer(new GenericStack(entry.key(), 1), out);
+        out.writeEnum(entry.status());
+        out.writeEnum(entry.source());
+        out.writeBoolean(entry.crafting());
+    }
+
+    @Nullable
+    private static MissingEntry readMissingEntry(FriendlyByteBuf buffer) {
+        GenericStack gs = GenericStack.readBuffer(buffer);
+        MissingStatus status = buffer.readEnum(MissingStatus.class);
+        MissingSource source = buffer.readEnum(MissingSource.class);
+        boolean crafting = buffer.readBoolean();
+        if (gs != null && gs.what() != null) {
+            return new MissingEntry(gs.what(), status, source, crafting);
+        }
+        return null;
+    }
+
+    private static <T> SerializedEntries serializeEntries(List<T> items, BiConsumer<T, FriendlyByteBuf> writer) {
+        FriendlyByteBuf scratch = new FriendlyByteBuf(Unpooled.buffer());
+        if (items.isEmpty()) {
+            return new SerializedEntries(scratch, new int[0], new int[0], 0);
+        }
+        int[] offsets = new int[items.size()];
+        int[] lengths = new int[items.size()];
+        int kept = 0;
+        for (T item : items) {
+            int start = scratch.writerIndex();
+            writer.accept(item, scratch);
+            int len = scratch.writerIndex() - start;
+            if (len > HARD_MAX_SINGLE_ENTRY_BYTES) {
+                scratch.writerIndex(start);
+                continue;
+            }
+            offsets[kept] = start;
+            lengths[kept] = len;
+            kept++;
+        }
+        if (kept < items.size()) {
+            offsets = Arrays.copyOf(offsets, kept);
+            lengths = Arrays.copyOf(lengths, kept);
+        }
+        return new SerializedEntries(scratch, offsets, lengths, kept);
+    }
+
+    private static final class SerializedEntries {
+
+        private final FriendlyByteBuf buf;
+        private final int[] offsets;
+        private final int[] lengths;
+        private final int count;
+
+        private SerializedEntries(FriendlyByteBuf buf, int[] offsets, int[] lengths, int count) {
+            this.buf = buf;
+            this.offsets = offsets;
+            this.lengths = lengths;
+            this.count = count;
+        }
+
+        private int totalBytes() {
+            return buf.readableBytes();
+        }
+
+        private void writeFullTo(FriendlyByteBuf out) {
+            int len = buf.readableBytes();
+            if (len > 0) {
+                out.writeBytes(buf, 0, len);
+            }
+        }
+
+        private void writeSliceTo(PacketSlice slice, FriendlyByteBuf out) {
+            if (slice.count() <= 0) return;
+            int byteStart = offsets[slice.start()];
+            int lastIdx = slice.end() - 1;
+            int byteLen = (offsets[lastIdx] + lengths[lastIdx]) - byteStart;
+            if (byteLen > 0) {
+                out.writeBytes(buf, byteStart, byteLen);
+            }
+        }
+
+        private void release() {
+            buf.release();
+        }
     }
 
     private int computeStatusFlags() {
@@ -490,93 +973,124 @@ public class VirtualSupplyBrowserWidget extends WidgetGroup {
         return flags;
     }
 
-    private void writeSnapshot(FriendlyByteBuf buffer, boolean includeSealed, boolean includeMissing) {
+    private void writeHeaderSnapshot(FriendlyByteBuf buffer) {
         buffer.writeVarInt(lastStatusFlags);
         buffer.writeVarInt(lastActiveCraftCount);
-        buffer.writeBoolean(!lastPartialFluid.isEmpty());
         if (!lastPartialFluid.isEmpty()) {
+            int mark = buffer.writerIndex();
+            buffer.writeBoolean(true);
             lastPartialFluid.writeToBuf(buffer);
-        }
-
-        buffer.writeBoolean(includeSealed);
-        if (includeSealed) {
-            List<AEKey> allSealed = machine.getAllSealed();
-            buffer.writeVarInt(allSealed.size());
-            for (AEKey key : allSealed) {
-                GenericStack.writeBuffer(new GenericStack(key, 1), buffer);
+            if (buffer.writerIndex() - mark > MAX_HEADER_FLUID_NBT_BYTES) {
+                buffer.writerIndex(mark);
+                buffer.writeBoolean(true);
+                FluidStack.create(lastPartialFluid.getFluid(), lastPartialFluid.getAmount()).writeToBuf(buffer);
             }
-        }
-
-        buffer.writeBoolean(includeMissing);
-        if (includeMissing) {
-            buffer.writeVarInt(serverMissingCache.size());
-            for (MissingEntry entry : serverMissingCache) {
-                GenericStack.writeBuffer(new GenericStack(entry.key(), 1), buffer);
-                buffer.writeEnum(entry.status());
-                buffer.writeEnum(entry.source());
-                buffer.writeBoolean(entry.crafting());
-            }
+        } else {
+            buffer.writeBoolean(false);
         }
     }
 
     @OnlyIn(Dist.CLIENT)
-    private void readSnapshot(FriendlyByteBuf buffer) {
+    private void readHeaderSnapshot(FriendlyByteBuf buffer) {
         statusFlags = buffer.readVarInt();
         activeCraftCount = buffer.readVarInt();
         partialFluid = buffer.readBoolean() ? FluidStack.readFromBuf(buffer) : FluidStack.empty();
+        clampScrollOffsets();
+    }
 
-        boolean listsUpdated = false;
-        if (buffer.readBoolean()) {
-            int sealedCount = buffer.readVarInt();
-            List<AEKey> sealed = new ArrayList<>(sealedCount);
-            int items = 0;
-            int fluids = 0;
-            for (int i = 0; i < sealedCount; i++) {
-                GenericStack gs = GenericStack.readBuffer(buffer);
-                if (gs != null && gs.what() != null) {
-                    AEKey key = gs.what();
-                    sealed.add(key);
-                    if (key instanceof AEItemKey) items++;
-                    else if (key instanceof AEFluidKey) fluids++;
-                }
-            }
-            sealedEntries = sealed;
-            sealedItemCount = items;
-            sealedFluidCount = fluids;
-            listsUpdated = true;
+    @OnlyIn(Dist.CLIENT)
+    private void readMissingChunk(FriendlyByteBuf buffer) {
+        int chunkFlags = buffer.readVarInt();
+        if ((chunkFlags & MISSING_CHUNK_RESET) != 0) {
+            clientPendingMissing.clear();
         }
-
-        if (buffer.readBoolean()) {
-            int missingCount = buffer.readVarInt();
-            List<MissingEntry> missing = new ArrayList<>(missingCount);
-            int green = 0;
-            int blue = 0;
-            int gray = 0;
-            for (int i = 0; i < missingCount; i++) {
-                GenericStack gs = GenericStack.readBuffer(buffer);
-                MissingStatus status = buffer.readEnum(MissingStatus.class);
-                MissingSource source = buffer.readEnum(MissingSource.class);
-                boolean crafting = buffer.readBoolean();
-                if (gs != null && gs.what() != null) {
-                    missing.add(new MissingEntry(gs.what(), status, source, crafting));
-                    switch (status) {
-                        case IN_ME_STOCK -> green++;
-                        case CRAFTABLE -> blue++;
-                        case UNAVAILABLE -> gray++;
-                    }
-                }
+        int count = buffer.readVarInt();
+        for (int i = 0; i < count; i++) {
+            MissingEntry entry = readMissingEntry(buffer);
+            if (entry != null) {
+                clientPendingMissing.add(entry);
             }
-            missing.sort(MISSING_ORDER);
-            missingEntries = missing;
-            missingGreenCount = green;
-            missingBlueCount = blue;
-            missingGrayCount = gray;
-            listsUpdated = true;
         }
-
-        if (listsUpdated) {
+        if ((chunkFlags & MISSING_CHUNK_FINAL) != 0) {
+            commitClientMissingList();
             rebuildClientFilters();
         }
+    }
+
+    @OnlyIn(Dist.CLIENT)
+    private void commitClientMissingList() {
+        List<MissingEntry> committed = new ArrayList<>(clientPendingMissing);
+        clientPendingMissing.clear();
+        committed.sort(MISSING_ORDER);
+        int green = 0;
+        int blue = 0;
+        int gray = 0;
+        for (MissingEntry entry : committed) {
+            switch (entry.status()) {
+                case IN_ME_STOCK -> green++;
+                case CRAFTABLE -> blue++;
+                case UNAVAILABLE -> gray++;
+            }
+        }
+        missingEntries = committed;
+        missingGreenCount = green;
+        missingBlueCount = blue;
+        missingGrayCount = gray;
+    }
+
+    @OnlyIn(Dist.CLIENT)
+    private void readSealedDelta(FriendlyByteBuf buffer) {
+        boolean changed = false;
+        int removedCount = buffer.readVarInt();
+        for (int i = 0; i < removedCount; i++) {
+            GenericStack gs = GenericStack.readBuffer(buffer);
+            if (gs != null && gs.what() != null && removeClientSealedKey(gs.what())) {
+                changed = true;
+            }
+        }
+        int addedCount = buffer.readVarInt();
+        for (int i = 0; i < addedCount; i++) {
+            GenericStack gs = GenericStack.readBuffer(buffer);
+            if (gs != null && gs.what() != null && addClientSealedKey(gs.what())) {
+                changed = true;
+            }
+        }
+        if (changed) {
+            rebuildClientSealedList();
+            rebuildClientFilters();
+        }
+    }
+
+    @OnlyIn(Dist.CLIENT)
+    private boolean addClientSealedKey(AEKey key) {
+        if (key instanceof AEItemKey itemKey) {
+            return clientSealedItems.add(itemKey);
+        }
+        if (key instanceof AEFluidKey fluidKey) {
+            return clientSealedFluids.add(fluidKey);
+        }
+        return false;
+    }
+
+    @OnlyIn(Dist.CLIENT)
+    private boolean removeClientSealedKey(AEKey key) {
+        if (key instanceof AEItemKey itemKey) {
+            return clientSealedItems.remove(itemKey);
+        }
+        if (key instanceof AEFluidKey fluidKey) {
+            return clientSealedFluids.remove(fluidKey);
+        }
+        return false;
+    }
+
+    @OnlyIn(Dist.CLIENT)
+    private void rebuildClientSealedList() {
+        List<AEKey> combined = new ArrayList<>(clientSealedItems.size() + clientSealedFluids.size());
+        combined.addAll(clientSealedItems);
+        combined.addAll(clientSealedFluids);
+        sealedEntries = combined;
+        sealedItemCount = clientSealedItems.size();
+        sealedFluidCount = clientSealedFluids.size();
     }
 
     // ==================== Client Filter & Status Helpers ====================
@@ -759,6 +1273,24 @@ public class VirtualSupplyBrowserWidget extends WidgetGroup {
         }
 
         @Override
+        protected Slot createSlot(IItemTransfer itemHandler, int index) {
+            // LDLib's default WidgetSlotItemTransfer.getMaxStackSize(ItemStack) clears slot 0, simulates insertItem,
+            // and restores the old stack via setStackInSlot, which would re-enter seal logic during a read-only query.
+            return new WidgetSlotItemTransfer(itemHandler, index, 0, 0) {
+
+                @Override
+                public int getMaxStackSize(@NotNull ItemStack stack) {
+                    return 1;
+                }
+            };
+        }
+
+        @Override
+        public boolean canMergeSlot(ItemStack stack) {
+            return !isRemote() && !stack.isEmpty() && super.canMergeSlot(stack) && machine.canSealFromGuiStack(stack);
+        }
+
+        @Override
         @OnlyIn(Dist.CLIENT)
         public void drawInBackground(@NotNull GuiGraphics graphics, int mouseX, int mouseY, float partialTicks) {
             super.drawInBackground(graphics, mouseX, mouseY, partialTicks);
@@ -809,6 +1341,9 @@ public class VirtualSupplyBrowserWidget extends WidgetGroup {
         @OnlyIn(Dist.CLIENT)
         public boolean mouseClicked(double mouseX, double mouseY, int button) {
             if (button == 1 && isMouseOverElement(mouseX, mouseY)) {
+                // Unfocus before setCurrentString("") so TextFieldWidgetMixin.gtlcore$protectTypedText does not skip
+                // EditBox.setValue("") when right-clicking an already-focused search box.
+                setFocus(false);
                 setCurrentString("");
                 onSearchQueryChanged("");
                 setFocus(true);
@@ -1521,6 +2056,7 @@ public class VirtualSupplyBrowserWidget extends WidgetGroup {
 
             // Clear search button
             if (button == 0 && inRect(rx, ry, CLEAR_X, CLEAR_Y, CLEAR_W, CLEAR_H)) {
+                searchField.setFocus(false);
                 searchField.setCurrentString("");
                 onSearchQueryChanged("");
                 return true;

@@ -30,6 +30,8 @@ import appeng.api.stacks.*;
 import org.jetbrains.annotations.Nullable;
 
 import java.util.*;
+import java.util.function.Predicate;
+import java.util.function.ToLongFunction;
 
 /** Converts the recipes of the active machine mode into ordinary, persistent AE2 processing patterns. */
 @Mod.EventBusSubscriber(modid = GTLCore.MOD_ID)
@@ -39,11 +41,64 @@ public final class MERecipePatternHelper {
 
     private MERecipePatternHelper() {}
 
+    /** One non-consumed ({@code chance == 0}) catalyst slot and whether it originates from {@code tickInputs}. */
+    public record CatalystGroup(List<GenericStack> stacks, boolean perTick) {
+
+        public CatalystGroup {
+            stacks = List.copyOf(stacks);
+        }
+    }
+
     public record RecipePattern(GTRecipe recipe, IPatternDetails pattern, int circuit, @Nullable AEKey primaryOutput,
-                                List<List<AEKey>> nonConsumedInputs, boolean chancedInput, List<InputSlot> inputSlots) {
+                                List<List<AEKey>> nonConsumedInputs, List<List<GenericStack>> nonConsumedInputStacks,
+                                List<CatalystGroup> catalystGroups, Set<AEItemKey> consumedItemKeys,
+                                Set<AEFluidKey> consumedFluidKeys, Set<AEFluidKey> consumedBaseFluids,
+                                boolean chancedInput, List<InputSlot> inputSlots) {
+
+        public RecipePattern {
+            nonConsumedInputs = List.copyOf(nonConsumedInputs);
+            nonConsumedInputStacks = List.copyOf(nonConsumedInputStacks);
+            catalystGroups = List.copyOf(catalystGroups);
+            consumedItemKeys = Set.copyOf(consumedItemKeys);
+            consumedFluidKeys = Set.copyOf(consumedFluidKeys);
+            consumedBaseFluids = Set.copyOf(consumedBaseFluids);
+            inputSlots = List.copyOf(inputSlots);
+        }
+
+        /** Backward-compatible constructor for callers passing stack-level catalyst lists. */
+        public RecipePattern(GTRecipe recipe, IPatternDetails pattern, int circuit, @Nullable AEKey primaryOutput,
+                             List<List<AEKey>> nonConsumedInputs, List<List<GenericStack>> nonConsumedInputStacks,
+                             boolean chancedInput, List<InputSlot> inputSlots) {
+            this(recipe, pattern, circuit, primaryOutput, nonConsumedInputs, nonConsumedInputStacks,
+                    nonConsumedInputStacks.stream().map(stacks -> new CatalystGroup(stacks, false)).toList(),
+                    recipe == null ? Set.of() : collectConsumedItemKeys(recipe),
+                    recipe == null ? Set.of() : collectConsumedFluidKeys(recipe),
+                    recipe == null ? Set.of() : collectConsumedBaseFluids(recipe),
+                    chancedInput, inputSlots);
+        }
+
+        /** Backward-compatible constructor for callers passing key-only catalyst lists. */
+        public RecipePattern(GTRecipe recipe, IPatternDetails pattern, int circuit, @Nullable AEKey primaryOutput,
+                             List<List<AEKey>> nonConsumedInputs, boolean chancedInput, List<InputSlot> inputSlots) {
+            this(recipe, pattern, circuit, primaryOutput, nonConsumedInputs,
+                    nonConsumedInputs.stream()
+                            .map(group -> group.stream().map(key -> new GenericStack(key, 1L)).toList())
+                            .toList(),
+                    chancedInput, inputSlots);
+        }
 
         public String id() {
             return recipe.recipeType.registryName + "/" + recipe.id;
+        }
+
+        /**
+         * Returns {@code true} if {@code material} is a fluid whose tagless base {@code Fluid} is also consumed
+         * ({@code chance > 0}) by this recipe, matching {@code InternalSlot.testVirtualFluidInternal}'s tagless fluid
+         * veto so a tagless virtual fluid token is never injected where it would veto or collide with the slot.
+         */
+        public boolean isVirtualTokenVetoed(@Nullable AEKey material) {
+            return material instanceof AEFluidKey fluidKey &&
+                    isVirtualFluidTokenVetoed(AEFluidKey.of(fluidKey.getFluid()), consumedBaseFluids);
         }
     }
 
@@ -140,7 +195,17 @@ public final class MERecipePatternHelper {
             encoded.getOrCreateTag().putInt("gtlcoreRecipeCircuit", circuit[0]);
             IPatternDetails pattern = PatternDetailsHelper.decodePattern(encoded, level);
             // Keep a preview for search; recipes with probabilistic consumption are never published by the hatch.
-            return pattern == null ? null : new RecipePattern(recipe, pattern, circuit[0], primary, getNonConsumedInputs(recipe), hasChancedInput(recipe), List.copyOf(inputSlots));
+            List<CatalystGroup> catalystGroups = getCatalystGroups(recipe);
+            List<List<GenericStack>> nonConsumedStacks = catalystGroups.stream()
+                    .map(CatalystGroup::stacks)
+                    .toList();
+            List<List<AEKey>> nonConsumedKeys = nonConsumedStacks.stream()
+                    .map(group -> group.stream().map(GenericStack::what).toList())
+                    .toList();
+            return pattern == null ? null : new RecipePattern(recipe, pattern, circuit[0], primary,
+                    nonConsumedKeys, nonConsumedStacks, catalystGroups,
+                    collectConsumedItemKeys(recipe), collectConsumedFluidKeys(recipe), collectConsumedBaseFluids(recipe),
+                    hasChancedInput(recipe), List.copyOf(inputSlots));
         } catch (ArithmeticException | IllegalArgumentException exception) {
             return null;
         }
@@ -174,43 +239,212 @@ public final class MERecipePatternHelper {
         return false;
     }
 
-    private static List<List<AEKey>> getNonConsumedInputs(GTRecipe recipe) {
-        List<Content> items = new ArrayList<>(recipe.getInputContents(ItemRecipeCapability.CAP));
-        items.addAll(recipe.getTickInputContents(ItemRecipeCapability.CAP));
-        List<Content> fluids = new ArrayList<>(recipe.getInputContents(FluidRecipeCapability.CAP));
-        fluids.addAll(recipe.getTickInputContents(FluidRecipeCapability.CAP));
+    /** Pure-Java predicate filtering non-catalyst items (empty stacks, research data items, integrated circuits). */
+    public static boolean shouldExcludeCatalystItem(boolean empty, boolean alwaysDropped, boolean integratedCircuit) {
+        return empty || alwaysDropped || integratedCircuit;
+    }
+
+    /**
+     * Mirrors {@code CatalystItemStackHandlerMixin} and {@code CatalystFluidStackHandlerMixin}: if any consumed
+     * ({@code chance > 0}) input key of the recipe is present in the shared catalyst handler, that handler aborts
+     * before stripping ANY catalyst for the recipe.
+     */
+    public static <K> boolean isSharedHandlerVetoedByConsumedInputs(Collection<K> consumedKeys,
+                                                                    Predicate<K> presentInSharedStorage) {
+        if (consumedKeys.isEmpty()) return false;
+        for (K key : consumedKeys) {
+            if (key != null && presentInSharedStorage.test(key)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Evaluates whether a non-consumed catalyst group is covered by shared catalyst storage, accounting for
+     * {@code tickInputs} ({@code perTick == true} is never stripped by {@code Catalyst*StackHandlerMixin}) and
+     * whole-handler consumed-input collision vetoes.
+     */
+    public static <T> boolean isCatalystGroupCoveredByShared(boolean perTick, Iterable<T> alternatives,
+                                                             Predicate<T> isItemAlternative,
+                                                             boolean itemHandlerVetoed, boolean fluidHandlerVetoed,
+                                                             ToLongFunction<T> requiredAmount,
+                                                             ToLongFunction<T> availableSharedAmount) {
+        if (perTick) return false;
+        for (T alt : alternatives) {
+            if (alt == null) continue;
+            long required = requiredAmount.applyAsLong(alt);
+            if (required <= 0L) continue;
+            boolean isItem = isItemAlternative.test(alt);
+            if (isItem ? itemHandlerVetoed : fluidHandlerVetoed) continue;
+            if (availableSharedAmount.applyAsLong(alt) >= required) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Mirrors {@code MEPatternBufferPartMachineBase.InternalSlot.testVirtualFluidInternal}: a tagless virtual fluid
+     * token cannot be used for a recipe that also consumes ({@code chance > 0}) the same base fluid under any NBT tag.
+     */
+    public static <B> boolean isVirtualFluidTokenVetoed(@Nullable B candidateBaseFluid, Set<B> consumedBaseFluids) {
+        return candidateBaseFluid != null && !consumedBaseFluids.isEmpty() &&
+                consumedBaseFluids.contains(candidateBaseFluid);
+    }
+
+    private static boolean isExcludedCatalystStack(ItemStack stack) {
+        return shouldExcludeCatalystItem(stack.isEmpty(), VirtualIngredientEncoding.isAlwaysDropped(stack),
+                IntCircuitBehaviour.isIntegratedCircuit(stack));
+    }
+
+    private static List<CatalystGroup> getCatalystGroups(GTRecipe recipe) {
+        List<Content> normalItems = recipe.getInputContents(ItemRecipeCapability.CAP);
+        List<Content> tickItems = recipe.getTickInputContents(ItemRecipeCapability.CAP);
+        List<Content> normalFluids = recipe.getInputContents(FluidRecipeCapability.CAP);
+        List<Content> tickFluids = recipe.getTickInputContents(FluidRecipeCapability.CAP);
+
         Set<AEKey> consumed = new HashSet<>();
-        for (Content content : items) {
+        for (Content content : normalItems) {
             if (content.chance > 0) consumed.addAll(itemKeys(content));
         }
-        for (Content content : fluids) {
+        for (Content content : tickItems) {
+            if (content.chance > 0) consumed.addAll(itemKeys(content));
+        }
+        for (Content content : normalFluids) {
             if (content.chance > 0) consumed.addAll(fluidKeys(content));
         }
-        List<List<AEKey>> catalysts = new ArrayList<>();
-        for (Content content : items) {
-            if (content.chance != 0) continue;
-            List<AEKey> keys = itemKeys(content).stream().filter(key -> !consumed.contains(key)).toList();
-            if (!keys.isEmpty()) catalysts.add(keys);
+        for (Content content : tickFluids) {
+            if (content.chance > 0) consumed.addAll(fluidKeys(content));
         }
-        for (Content content : fluids) {
-            if (content.chance != 0) continue;
-            List<AEKey> keys = fluidKeys(content).stream().filter(key -> !consumed.contains(key)).toList();
-            if (!keys.isEmpty()) catalysts.add(keys);
-        }
+
+        List<CatalystGroup> catalysts = new ArrayList<>();
+        appendItemCatalystGroups(normalItems, false, consumed, catalysts);
+        appendItemCatalystGroups(tickItems, true, consumed, catalysts);
+        appendFluidCatalystGroups(normalFluids, false, consumed, catalysts);
+        appendFluidCatalystGroups(tickFluids, true, consumed, catalysts);
         return List.copyOf(catalysts);
+    }
+
+    private static void appendItemCatalystGroups(List<Content> contents, boolean perTick, Set<AEKey> consumed,
+                                                 List<CatalystGroup> out) {
+        for (Content content : contents) {
+            if (content.chance != 0) continue;
+            List<GenericStack> stacks = itemStacks(content).stream()
+                    .filter(stack -> !consumed.contains(stack.what()))
+                    .toList();
+            if (!stacks.isEmpty()) out.add(new CatalystGroup(stacks, perTick));
+        }
+    }
+
+    private static void appendFluidCatalystGroups(List<Content> contents, boolean perTick, Set<AEKey> consumed,
+                                                  List<CatalystGroup> out) {
+        for (Content content : contents) {
+            if (content.chance != 0) continue;
+            List<GenericStack> stacks = fluidStacks(content).stream()
+                    .filter(stack -> !consumed.contains(stack.what()))
+                    .toList();
+            if (!stacks.isEmpty()) out.add(new CatalystGroup(stacks, perTick));
+        }
+    }
+
+    private static Set<AEItemKey> collectConsumedItemKeys(GTRecipe recipe) {
+        Set<AEItemKey> keys = new LinkedHashSet<>();
+        for (Content content : recipe.getInputContents(ItemRecipeCapability.CAP)) {
+            if (content.chance <= 0) continue;
+            Ingredient ingredient = unwrapIngredient(ItemRecipeCapability.CAP.of(content.content));
+            if (ingredient instanceof IntProviderIngredient provider) {
+                ingredient = unwrapIngredient(provider.getInner());
+            }
+            for (ItemStack stack : ingredient.getItems()) {
+                if (!stack.isEmpty()) {
+                    AEItemKey key = AEItemKey.of(stack);
+                    if (key != null) keys.add(key);
+                }
+            }
+        }
+        return keys.isEmpty() ? Set.of() : Set.copyOf(keys);
+    }
+
+    private static Set<AEFluidKey> collectConsumedFluidKeys(GTRecipe recipe) {
+        Set<AEFluidKey> keys = new LinkedHashSet<>();
+        for (Content content : recipe.getInputContents(FluidRecipeCapability.CAP)) {
+            if (content.chance <= 0) continue;
+            for (var stack : FluidRecipeCapability.CAP.of(content.content).getStacks()) {
+                if (!stack.isEmpty()) {
+                    AEFluidKey key = AEFluidKey.of(stack.getFluid(), stack.getTag());
+                    if (key != null) keys.add(key);
+                }
+            }
+        }
+        return keys.isEmpty() ? Set.of() : Set.copyOf(keys);
+    }
+
+    private static Set<AEFluidKey> collectConsumedBaseFluids(GTRecipe recipe) {
+        Set<AEFluidKey> keys = new LinkedHashSet<>();
+        for (List<Content> contents : List.of(recipe.getInputContents(FluidRecipeCapability.CAP),
+                recipe.getTickInputContents(FluidRecipeCapability.CAP))) {
+            for (Content content : contents) {
+                if (content.chance <= 0) continue;
+                for (var stack : FluidRecipeCapability.CAP.of(content.content).getStacks()) {
+                    if (!stack.isEmpty()) {
+                        AEFluidKey key = AEFluidKey.of(stack.getFluid());
+                        if (key != null) keys.add(key);
+                    }
+                }
+            }
+        }
+        return keys.isEmpty() ? Set.of() : Set.copyOf(keys);
     }
 
     private static List<AEKey> itemKeys(Content content) {
         Ingredient ingredient = unwrapIngredient(ItemRecipeCapability.CAP.of(content.content));
-        // Count is irrelevant to a virtual supply. Do not sample the recipe's random-count cache.
+        // Count is irrelevant to consumed-key filtering. Do not sample the recipe's random-count cache.
         if (ingredient instanceof IntProviderIngredient provider) ingredient = unwrapIngredient(provider.getInner());
-        return Arrays.stream(ingredient.getItems()).filter(stack -> !stack.isEmpty() && !VirtualIngredientEncoding.isAlwaysDropped(stack))
+        return Arrays.stream(ingredient.getItems()).filter(stack -> !isExcludedCatalystStack(stack))
                 .map(AEItemKey::of).distinct().map(key -> (AEKey) key).toList();
+    }
+
+    private static List<GenericStack> itemStacks(Content content) {
+        Ingredient raw = ItemRecipeCapability.CAP.of(content.content);
+        Ingredient ingredient = unwrapIngredient(raw);
+        long wrapperAmount = raw instanceof LongIngredient longIngredient ? longIngredient.getActualAmount() :
+                raw instanceof SizedIngredient sized ? sized.getAmount() : -1L;
+        if (ingredient instanceof IntProviderIngredient provider) {
+            // Do not mutate the recipe's random-count cache; upper bound guarantees shared catalyst coverage.
+            wrapperAmount = Math.max(wrapperAmount, provider.getCountProvider().getMaxValue());
+            ingredient = unwrapIngredient(provider.getInner());
+        }
+        Map<AEKey, Long> requiredByKey = new LinkedHashMap<>();
+        for (ItemStack stack : ingredient.getItems()) {
+            if (isExcludedCatalystStack(stack)) continue;
+            long amount = wrapperAmount > 0L ? wrapperAmount : Math.max(1L, stack.getCount());
+            requiredByKey.merge(AEItemKey.of(stack), amount, Math::max);
+        }
+        if (requiredByKey.isEmpty()) return List.of();
+        List<GenericStack> result = new ArrayList<>(requiredByKey.size());
+        requiredByKey.forEach((key, amount) -> result.add(new GenericStack(key, amount)));
+        return List.copyOf(result);
     }
 
     private static List<AEKey> fluidKeys(Content content) {
         return Arrays.stream(FluidRecipeCapability.CAP.of(content.content).getStacks()).filter(stack -> !stack.isEmpty())
                 .map(stack -> (AEKey) AEFluidKey.of(stack.getFluid(), stack.getTag())).distinct().toList();
+    }
+
+    private static List<GenericStack> fluidStacks(Content content) {
+        var fluidIngredient = FluidRecipeCapability.CAP.of(content.content);
+        long ingredientAmount = fluidIngredient.getAmount();
+        Map<AEKey, Long> requiredByKey = new LinkedHashMap<>();
+        for (var stack : fluidIngredient.getStacks()) {
+            if (stack.isEmpty()) continue;
+            long amount = Math.max(1L, Math.max(ingredientAmount, stack.getAmount()));
+            requiredByKey.merge(AEFluidKey.of(stack.getFluid(), stack.getTag()), amount, Math::max);
+        }
+        if (requiredByKey.isEmpty()) return List.of();
+        List<GenericStack> result = new ArrayList<>(requiredByKey.size());
+        requiredByKey.forEach((key, amount) -> result.add(new GenericStack(key, amount)));
+        return List.copyOf(result);
     }
 
     private static Ingredient unwrapIngredient(Ingredient ingredient) {

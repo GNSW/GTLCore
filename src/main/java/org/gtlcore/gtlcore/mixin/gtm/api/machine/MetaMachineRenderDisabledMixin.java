@@ -27,16 +27,18 @@ public abstract class MetaMachineRenderDisabledMixin implements IGTLRenderDisabl
     }
 
     @Override
-    public void gtlcore$toggleRenderDisabled() {
-        gtlcore$renderDisabled = !gtlcore$renderDisabled;
+    public void gtlcore$setRenderDisabled(boolean disabled) {
         MetaMachine self = (MetaMachine) (Object) this;
-        self.notifyBlockUpdate();
+        if (self.isRemote() || gtlcore$renderDisabled == disabled) return;
+        gtlcore$renderDisabled = disabled;
         self.markDirty();
     }
 
     @Inject(method = "saveCustomPersistedData", at = @At("TAIL"), remap = false)
-    private void gtlcore$saveRenderDisabled(CompoundTag tag, boolean forSyncing, CallbackInfo ci) {
-        tag.putBoolean("gtlcore:renderDisabled", gtlcore$renderDisabled);
+    private void gtlcore$saveRenderDisabled(CompoundTag tag, boolean forDrop, CallbackInfo ci) {
+        if (!forDrop && gtlcore$renderDisabled) {
+            tag.putBoolean("gtlcore:renderDisabled", true);
+        }
     }
 
     @Inject(method = "loadCustomPersistedData", at = @At("TAIL"), remap = false)

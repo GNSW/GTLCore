@@ -107,7 +107,9 @@ public abstract class WorkableElectricMultiblockMachineMixin extends WorkableMul
     @Override
     public void saveCustomPersistedData(@NotNull CompoundTag tag, boolean forDrop) {
         super.saveCustomPersistedData(tag, forDrop);
-        tag.putBoolean(GTLCORE_BATCH_ENABLED_NBT, this.batchEnabled);
+        if (!forDrop) {
+            tag.putBoolean(GTLCORE_BATCH_ENABLED_NBT, this.batchEnabled);
+        }
     }
 
     @Override

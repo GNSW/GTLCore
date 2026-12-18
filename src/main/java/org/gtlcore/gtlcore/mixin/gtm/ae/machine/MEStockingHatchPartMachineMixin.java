@@ -46,7 +46,10 @@ public abstract class MEStockingHatchPartMachineMixin extends MEInputHatchPartMa
 
     @Inject(method = "syncME", at = @At("RETURN"), remap = false)
     private void gtlcore$tickAutoRequest(CallbackInfo ci) {
-        if (!IMEAutoRequestPart.gtlcore$isAutoRequestSupported(this)) return;
+        if (!IMEAutoRequestPart.gtlcore$isAutoRequestSupported(this)) {
+            if (this.gtlcore$isAutoRequestEnabled()) this.gtlcore$setAutoRequestEnabled(false);
+            return;
+        }
         var grid = this.getMainNode().getGrid();
         if (grid == null) return;
         IMEAutoRequestPart.gtlcore$tickAutoRequest(this, this.getLevel(), grid, this.actionSource,

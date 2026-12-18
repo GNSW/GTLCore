@@ -11,6 +11,10 @@ import org.spongepowered.asm.mixin.Overwrite;
 @Mixin(IntCircuitIngredient.class)
 public abstract class IntCircuitIngredientMixin {
 
+    /**
+     * @author fatfish
+     * @reason Reuse the circuit ingredient instead of allocating an equivalent copy.
+     */
     @Overwrite(remap = false)
     public IntCircuitIngredient copy() {
         return (IntCircuitIngredient) (Object) this;

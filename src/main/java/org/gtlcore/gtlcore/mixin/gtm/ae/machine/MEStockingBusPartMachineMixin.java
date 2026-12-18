@@ -47,7 +47,10 @@ public abstract class MEStockingBusPartMachineMixin extends MEInputBusPartMachin
 
     @Inject(method = "syncME", at = @At("RETURN"), remap = false)
     private void gtlcore$tickAutoRequest(CallbackInfo ci) {
-        if (!this.gtlcore$syncsAutoRequestFromBus()) return;
+        if (!IMEAutoRequestPart.gtlcore$isAutoRequestSupported(this)) {
+            if (this.gtlcore$isAutoRequestEnabled()) this.gtlcore$setAutoRequestEnabled(false);
+            return;
+        }
         var grid = this.getMainNode().getGrid();
         if (grid == null) return;
         IMEAutoRequestPart.gtlcore$tickAutoRequest(this, this.getLevel(), grid, this.actionSource,

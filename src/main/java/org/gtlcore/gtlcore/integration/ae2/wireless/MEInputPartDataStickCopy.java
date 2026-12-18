@@ -20,7 +20,11 @@ public final class MEInputPartDataStickCopy {
     private MEInputPartDataStickCopy() {}
 
     public static void capture(MetaMachine machine, IMEAutoRequestPart part, CompoundTag config) {
-        config.putBoolean(AUTO_REQUEST, part.gtlcore$isAutoRequestEnabled());
+        if (IMEAutoRequestPart.gtlcore$isAutoRequestSupported(part)) {
+            config.putBoolean(AUTO_REQUEST, part.gtlcore$isAutoRequestEnabled());
+        } else {
+            config.remove(AUTO_REQUEST);
+        }
         if (!(machine.getLevel() instanceof ServerLevel level)) return;
         WirelessAeSavedData saved = WirelessAeSavedData.get(level.getServer());
         UUID frequency = saved.getMemberNetwork(
@@ -34,7 +38,7 @@ public final class MEInputPartDataStickCopy {
     }
 
     public static void apply(MetaMachine machine, IMEAutoRequestPart part, CompoundTag config, Player player) {
-        if (config.contains(AUTO_REQUEST)) {
+        if (IMEAutoRequestPart.gtlcore$isAutoRequestSupported(part) && config.contains(AUTO_REQUEST)) {
             part.gtlcore$setAutoRequestEnabled(config.getBoolean(AUTO_REQUEST));
         }
         if (!config.getBoolean(WIRELESS_COPIED) || !(player instanceof ServerPlayer serverPlayer)) return;

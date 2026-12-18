@@ -1,12 +1,10 @@
 package org.gtlcore.gtlcore.api.machine.trait.MEPart;
 
-import org.gtlcore.gtlcore.common.machine.multiblock.part.MEDualHatchStockPartMachine;
+import org.gtlcore.gtlcore.common.machine.multiblock.part.MEDualInputHatchPartMachine;
 import org.gtlcore.gtlcore.utils.NumberUtils;
 
 import com.gregtechceu.gtceu.api.gui.fancy.ConfiguratorPanel;
 import com.gregtechceu.gtceu.api.gui.fancy.IFancyConfiguratorButton;
-import com.gregtechceu.gtceu.integration.ae2.machine.MEInputBusPartMachine;
-import com.gregtechceu.gtceu.integration.ae2.machine.MEInputHatchPartMachine;
 import com.gregtechceu.gtceu.integration.ae2.slot.ExportOnlyAESlot;
 
 import com.lowdragmc.lowdraglib.gui.texture.ItemStackTexture;
@@ -28,8 +26,8 @@ import java.util.List;
 public interface IMEAutoRequestPart {
 
     static boolean gtlcore$isAutoRequestSupported(IMEAutoRequestPart part) {
-        return part instanceof MEInputBusPartMachine || part instanceof MEInputHatchPartMachine ||
-                part instanceof MEDualHatchStockPartMachine;
+        // 库存仓继承普通输入仓，但不能自动下单；只放行普通总线、普通输入仓和 ME 输入总成。
+        return part instanceof MEDualInputHatchPartMachine;
     }
 
     default boolean gtlcore$syncsAutoRequestFromBus() {
@@ -65,6 +63,12 @@ public interface IMEAutoRequestPart {
 
     static void gtlcore$tickAutoRequest(IMEAutoRequestPart part, Level level, IGrid grid, IActionSource source,
                                         ExportOnlyAESlot[]... inventories) {
+        if (!gtlcore$isAutoRequestSupported(part)) {
+            if (part.gtlcore$isAutoRequestEnabled()) {
+                part.gtlcore$setAutoRequestEnabled(false);
+            }
+            return;
+        }
         Object2LongOpenHashMap<AEKey> missing = new Object2LongOpenHashMap<>();
         if (part.gtlcore$isAutoRequestEnabled()) {
             for (ExportOnlyAESlot[] inventory : inventories) {

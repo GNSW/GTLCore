@@ -42,13 +42,14 @@ public abstract class ParallelProviderMixin {
             remap = false)
     private void gtlcore$appendParallelInfo(CompoundTag data, BlockAccessor accessor, CallbackInfo ci) {
         if (!(accessor.getBlockEntity() instanceof MetaMachineBlockEntity blockEntity)) return;
-        long theoretical = data.getLong("parallel");
+        long theoretical = 0;
         long actual = 0;
         var machine = blockEntity.getMetaMachine();
         if (machine instanceof IParallelInfo parallelInfo) {
-            if (theoretical <= 0) theoretical = parallelInfo.getTheoreticalParallel();
+            theoretical = parallelInfo.getTheoreticalParallel();
             actual = parallelInfo.getActualParallel();
         }
+        if (theoretical <= 0) theoretical = data.getLong("parallel");
         if (actual <= 0 && machine instanceof IRecipeLogicMachine recipeMachine) {
             RecipeLogic logic = recipeMachine.getRecipeLogic();
             GTRecipe recipe = logic.isWorking() ? logic.getLastRecipe() : null;

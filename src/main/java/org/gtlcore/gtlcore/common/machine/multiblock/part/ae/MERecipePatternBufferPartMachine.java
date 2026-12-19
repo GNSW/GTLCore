@@ -8,12 +8,19 @@ import org.gtlcore.gtlcore.client.gui.widget.RecipePatternBrowserWidget;
 import org.gtlcore.gtlcore.client.gui.widget.RecipePatternBrowserWidget.Page;
 import org.gtlcore.gtlcore.common.data.GTLItems;
 import org.gtlcore.gtlcore.common.item.VirtualIngredientBehavior;
+import org.gtlcore.gtlcore.common.machine.VirtualIngredientSupplyMachine;
+import org.gtlcore.gtlcore.common.machine.virtual.VirtualIngredientRegistry;
+import org.gtlcore.gtlcore.common.machine.virtual.VirtualSupplyMissingScanner;
 import org.gtlcore.gtlcore.integration.ae2.AEUtils;
+import org.gtlcore.gtlcore.integration.ae2.InventorySnapshot;
+import org.gtlcore.gtlcore.integration.ae2.InventorySnapshotVersion;
+import org.gtlcore.gtlcore.integration.ae2.graph.CraftingEngineRouter;
 import org.gtlcore.gtlcore.integration.ae2.handler.MERecipePatternFilter;
 import org.gtlcore.gtlcore.integration.ae2.handler.MERecipePatternFilter.Descriptor;
 import org.gtlcore.gtlcore.integration.ae2.handler.MERecipePatternFilter.Rule;
 import org.gtlcore.gtlcore.integration.ae2.handler.MERecipePatternFilter.Target;
 import org.gtlcore.gtlcore.integration.ae2.handler.MERecipePatternHelper;
+import org.gtlcore.gtlcore.integration.ae2.handler.MERecipePatternHelper.CatalystGroup;
 import org.gtlcore.gtlcore.integration.ae2.handler.MERecipePatternHelper.InputSlot;
 import org.gtlcore.gtlcore.integration.ae2.handler.MERecipePatternHelper.RecipePattern;
 
@@ -56,6 +63,7 @@ import appeng.api.crafting.IPatternDetails;
 import appeng.api.crafting.PatternDetailsHelper;
 import appeng.api.implementations.blockentities.PatternContainerGroup;
 import appeng.api.inventories.InternalInventory;
+import appeng.api.networking.IGrid;
 import appeng.api.networking.IGridNode;
 import appeng.api.networking.ticking.*;
 import appeng.api.stacks.*;
@@ -67,6 +75,7 @@ import lombok.Getter;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
+import java.lang.ref.WeakReference;
 import java.util.*;
 import java.util.stream.Collectors;
 
@@ -85,6 +94,16 @@ public class MERecipePatternBufferPartMachine extends MEPatternBufferPartMachine
     private final Set<String> invalidPatterns = new HashSet<>();
     private Map<AEKey, AEItemKey> virtualSupplies = Map.of();
     private Map<String, List<AEItemKey>> virtualInputKeys = Map.of();
+    private boolean virtualSuppliesDirty = true;
+    private WeakReference<IGrid> lastVirtualGrid = new WeakReference<>(null);
+    @Nullable
+    private InventorySnapshot lastVirtualSnapshot;
+    private long lastVirtualStorageVersion = Long.MIN_VALUE;
+    private long lastVirtualSuppliersStamp = Long.MIN_VALUE;
+    private WeakReference<VirtualIngredientSupplyMachine> lastBridgeSupplier = new WeakReference<>(null);
+    private List<IPatternDetails> lastBridgePatterns = List.of();
+    private long lastBridgeScanStamp = Long.MIN_VALUE;
+    private long lastVirtualCatalystRevision = Long.MIN_VALUE;
     private final Map<String, Descriptor> searchMetadata = new HashMap<>();
     private final Set<String> blacklist = new TreeSet<>();
     private final List<Rule> filterRules = new ArrayList<>();
@@ -96,6 +115,8 @@ public class MERecipePatternBufferPartMachine extends MEPatternBufferPartMachine
     private final Map<String, Map<String, AEKey>> inputOverrides = new HashMap<>();
     @Getter
     private long configurationRevision;
+    @Getter
+    private long sharedCatalystRevision;
     @Persisted
     private boolean keepByProduct = false;
     private final Object2IntMap<IPatternDetails> patternToSlot = new Object2IntOpenHashMap<>();
@@ -124,7 +145,16 @@ public class MERecipePatternBufferPartMachine extends MEPatternBufferPartMachine
         super(holder, io);
         patternToSlot.defaultReturnValue(-1);
         recipeHandler = new MERecipePatternBufferRecipeHandlerTrait(this, io);
+        sharedCatalystInventory.addChangedListener(this::onSharedCatalystChanged);
+        sharedCatalystTank.addChangedListener(this::onSharedCatalystChanged);
         getMainNode().addService(IGridTickable.class, new Ticker());
+    }
+
+    private void onSharedCatalystChanged() {
+        sharedCatalystRevision++;
+        if (getLevel() != null && !isRemote() && !recipePatterns.isEmpty()) {
+            refreshVirtualInputs(true);
+        }
     }
 
     @Override
@@ -146,7 +176,20 @@ public class MERecipePatternBufferPartMachine extends MEPatternBufferPartMachine
             modeSubscription.unsubscribe();
             modeSubscription = null;
         }
+        resetVirtualInputsGate();
         super.onUnload();
+    }
+
+    private void resetVirtualInputsGate() {
+        virtualSuppliesDirty = true;
+        lastVirtualGrid = new WeakReference<>(null);
+        lastVirtualSnapshot = null;
+        lastVirtualStorageVersion = Long.MIN_VALUE;
+        lastVirtualSuppliersStamp = Long.MIN_VALUE;
+        lastBridgeSupplier = new WeakReference<>(null);
+        lastBridgePatterns = List.of();
+        lastBridgeScanStamp = Long.MIN_VALUE;
+        lastVirtualCatalystRevision = Long.MIN_VALUE;
     }
 
     @Override
@@ -198,6 +241,7 @@ public class MERecipePatternBufferPartMachine extends MEPatternBufferPartMachine
             searchMetadata.put(recipePattern.id(), MERecipePatternFilter.describe(recipePattern.recipe()));
         }
         rebuildRuleMatches();
+        resetVirtualInputsGate();
         refreshVirtualInputs(false);
         refreshCraftingPatterns();
         configurationRevision++;
@@ -259,38 +303,123 @@ public class MERecipePatternBufferPartMachine extends MEPatternBufferPartMachine
 
     private void refreshVirtualInputs(boolean republish) {
         if (isRemote() || getLevel() == null) return;
-        Map<AEKey, AEItemKey> supplies = new HashMap<>();
-        var grid = getMainNode().getGrid();
-        if (grid != null && !recipePatterns.isEmpty()) {
-            var storage = grid.getStorageService();
-            // AE2's fuzzy index visits only virtual wrappers, regardless of the number of ordinary network items.
-            var wrappers = storage.getCachedInventory().findFuzzy(Objects.requireNonNull(AEItemKey.of(GTLItems.VIRTUAL_INGREDIENT.asStack())), FuzzyMode.IGNORE_ALL);
-            for (var entry : wrappers) {
-                if (entry.getLongValue() <= 0 || !(entry.getKey() instanceof AEItemKey wrapper)) continue;
-                ItemStack canonical = VirtualIngredientBehavior.canonicalStack(wrapper.getReadOnlyStack());
-                if (canonical.isEmpty() || storage.getInventory().extract(wrapper, 1, Actionable.SIMULATE, actionSource) <= 0) continue;
-                AEKey payload = VirtualIngredientBehavior.payloadItemKey(canonical);
-                if (payload == null) payload = VirtualIngredientBehavior.payloadFluidKey(canonical);
-                if (payload == null) continue;
-                AEItemKey canonicalKey = AEItemKey.of(canonical);
-                AEItemKey current = supplies.get(payload);
-                // Prefer the provider's canonical token; otherwise retain an available previously selected token.
-                if (current == null || wrapper.equals(canonicalKey) ||
-                        (wrapper.equals(virtualSupplies.get(payload)) && !current.equals(canonicalKey)))
-                    supplies.put(payload, wrapper);
+        if (recipePatterns.isEmpty()) {
+            virtualSupplies = Map.of();
+            resetVirtualInputsGate();
+            virtualSuppliesDirty = false;
+            lastVirtualCatalystRevision = sharedCatalystRevision;
+            if (!virtualInputKeys.isEmpty()) {
+                virtualInputKeys = Map.of();
+                if (republish) configurationChanged();
             }
+            return;
         }
-        virtualSupplies = supplies;
+
+        IGrid grid = getMainNode().getGrid();
+        boolean gridChanged = lastVirtualGrid.get() != grid;
+        long suppliersStamp = computeGridSuppliersStamp(grid);
+        boolean suppliersChanged = suppliersStamp != lastVirtualSuppliersStamp;
+
+        boolean needWrapperScan;
+        InventorySnapshot currentSnapshot = null;
+        long postRefreshStorageVersion = -1L;
+        KeyCounter cachedInventory = null;
+        if (grid == null) {
+            needWrapperScan = virtualSuppliesDirty || gridChanged || !virtualSupplies.isEmpty();
+        } else {
+            var storage = grid.getStorageService();
+            cachedInventory = storage.getCachedInventory();
+            if (storage instanceof InventorySnapshotVersion version) {
+                currentSnapshot = version.gtlcore$inventorySnapshot();
+                postRefreshStorageVersion = version.gtlcore$inventorySnapshotVersion();
+            }
+            boolean snapshotWrapperChanged;
+            if (currentSnapshot != null) {
+                snapshotWrapperChanged = lastVirtualSnapshot == null ||
+                        (currentSnapshot != lastVirtualSnapshot &&
+                                currentSnapshot.mayHaveChangesSince(lastVirtualSnapshot,
+                                        VirtualIngredientRegistry::isVirtualWrapperKey));
+            } else {
+                snapshotWrapperChanged = postRefreshStorageVersion < 0L ||
+                        postRefreshStorageVersion != lastVirtualStorageVersion;
+            }
+            needWrapperScan = virtualSuppliesDirty || gridChanged || suppliersChanged || snapshotWrapperChanged;
+        }
+
+        VirtualIngredientSupplyMachine bridgeSupplier = findActiveBridgeSupplier(grid);
+        List<IPatternDetails> bridgePatterns = bridgeSupplier == null ? List.of() : bridgeSupplier.getAvailablePatterns();
+        long bridgeScanStamp = bridgeSupplier == null ? Long.MIN_VALUE : bridgeSupplier.getMissingScanStamp();
+        boolean bridgeChanged = lastBridgeSupplier.get() != bridgeSupplier ||
+                bridgeScanStamp != lastBridgeScanStamp ||
+                !bridgePatterns.equals(lastBridgePatterns);
+        boolean catalystChanged = sharedCatalystRevision != lastVirtualCatalystRevision;
+
+        if (!needWrapperScan && !bridgeChanged && !catalystChanged) {
+            if (currentSnapshot != null) {
+                lastVirtualSnapshot = currentSnapshot;
+            }
+            lastVirtualStorageVersion = postRefreshStorageVersion;
+            return;
+        }
+
+        Map<AEKey, AEItemKey> supplies;
+        if (needWrapperScan) {
+            supplies = new HashMap<>();
+            if (grid != null && cachedInventory != null) {
+                var storage = grid.getStorageService();
+                // AE2's fuzzy index visits only virtual wrappers, regardless of the number of ordinary network items.
+                var wrappers = cachedInventory.findFuzzy(
+                        Objects.requireNonNull(AEItemKey.of(GTLItems.VIRTUAL_INGREDIENT.asStack())), FuzzyMode.IGNORE_ALL);
+                for (var entry : wrappers) {
+                    if (entry.getLongValue() <= 0 || !(entry.getKey() instanceof AEItemKey wrapper)) continue;
+                    ItemStack canonical = VirtualIngredientBehavior.canonicalStack(wrapper.getReadOnlyStack());
+                    if (canonical.isEmpty() ||
+                            storage.getInventory().extract(wrapper, 1, Actionable.SIMULATE, actionSource) <= 0)
+                        continue;
+                    AEKey payload = VirtualIngredientBehavior.payloadItemKey(canonical);
+                    if (payload == null) payload = VirtualIngredientBehavior.payloadFluidKey(canonical);
+                    if (payload == null) continue;
+                    AEItemKey canonicalKey = AEItemKey.of(canonical);
+                    AEItemKey current = supplies.get(payload);
+                    // Prefer the provider's canonical token; otherwise retain an available previously selected token.
+                    if (current == null || wrapper.equals(canonicalKey) ||
+                            (wrapper.equals(virtualSupplies.get(payload)) && !current.equals(canonicalKey)))
+                        supplies.put(payload, wrapper);
+                }
+            }
+            virtualSupplies = supplies;
+            lastVirtualGrid = new WeakReference<>(grid);
+            lastVirtualSnapshot = currentSnapshot;
+            lastVirtualStorageVersion = postRefreshStorageVersion;
+            lastVirtualSuppliersStamp = suppliersStamp;
+            virtualSuppliesDirty = false;
+        } else {
+            supplies = virtualSupplies;
+            if (currentSnapshot != null) {
+                lastVirtualSnapshot = currentSnapshot;
+            }
+            lastVirtualStorageVersion = postRefreshStorageVersion;
+        }
+
+        lastBridgeSupplier = new WeakReference<>(bridgeSupplier);
+        lastBridgePatterns = bridgePatterns;
+        lastBridgeScanStamp = bridgeScanStamp;
+        lastVirtualCatalystRevision = sharedCatalystRevision;
+
         Map<String, List<AEItemKey>> inputs = new HashMap<>();
         for (RecipePattern recipePattern : recipePatterns) {
             Set<AEItemKey> tokens = new LinkedHashSet<>();
-            for (List<AEKey> alternatives : recipePattern.nonConsumedInputs()) {
-                for (AEKey material : alternatives) {
-                    AEItemKey token = supplies.get(material);
-                    if (token != null) {
-                        tokens.add(token);
-                        break;
-                    }
+            Boolean[] handlerVetoes = new Boolean[2];
+            for (CatalystGroup group : recipePattern.catalystGroups()) {
+                AEItemKey matched = MERecipePatternHelper.selectCatalystVirtualToken(
+                        group.stacks(),
+                        alt -> recipePattern.isVirtualTokenVetoed(alt.what()),
+                        alt -> lookupSupplyToken(supplies, alt.what()),
+                        bridgeSupplier == null ? null :
+                                alt -> bridgeSupplier.getObtainableBridgedVirtualToken(alt.what()),
+                        () -> isCatalystGroupCovered(recipePattern, group, handlerVetoes));
+                if (matched != null) {
+                    tokens.add(matched);
                 }
             }
             if (!tokens.isEmpty()) inputs.put(recipePattern.id(), List.copyOf(tokens));
@@ -299,6 +428,165 @@ public class MERecipePatternBufferPartMachine extends MEPatternBufferPartMachine
             virtualInputKeys = inputs;
             if (republish) configurationChanged();
         }
+    }
+
+    private static long computeGridSuppliersStamp(@Nullable IGrid grid) {
+        if (grid == null) return 0L;
+        return VirtualSupplyMissingScanner.computeUnorderedMachineStamp(
+                VirtualSupplyMissingScanner.SEALED_STAMP_SEED,
+                grid.getActiveMachines(VirtualIngredientSupplyMachine.class),
+                machine -> VirtualSupplyMissingScanner.machineStampTerm(
+                        machine.getPos().asLong(), System.identityHashCode(machine),
+                        machine.getSealedRevision(), machine.isAutoBridgeEnabled() ? 1L : 0L));
+    }
+
+    @Nullable
+    private static AEItemKey lookupSupplyToken(Map<AEKey, AEItemKey> supplies, AEKey material) {
+        AEItemKey direct = supplies.get(material);
+        if (direct != null) return direct;
+        if (material instanceof AEFluidKey fluidKey && fluidKey.getTag() != null) {
+            return supplies.get(AEFluidKey.of(fluidKey.getFluid()));
+        }
+        return null;
+    }
+
+    @Nullable
+    private static VirtualIngredientSupplyMachine findActiveBridgeSupplier(@Nullable IGrid grid) {
+        if (grid == null || !CraftingEngineRouter.useGraph()) return null;
+        for (VirtualIngredientSupplyMachine machine : grid.getActiveMachines(VirtualIngredientSupplyMachine.class)) {
+            if (machine != null && machine.isDynamicBridgeActive()) {
+                return machine;
+            }
+        }
+        return null;
+    }
+
+    private boolean isCatalystGroupCovered(RecipePattern recipePattern, CatalystGroup group, Boolean[] handlerVetoes) {
+        if (!group.perTick()) {
+            if (handlerVetoes[0] == null) handlerVetoes[0] = isItemSharedCatalystVetoed(recipePattern);
+            if (handlerVetoes[1] == null) handlerVetoes[1] = isFluidSharedCatalystVetoed(recipePattern);
+        }
+        return isGroupCoveredBySharedCatalysts(group,
+                Boolean.TRUE.equals(handlerVetoes[0]), Boolean.TRUE.equals(handlerVetoes[1]));
+    }
+
+    /**
+     * Checks shared catalyst coverage matching {@code CatalystItemStackHandlerMixin} (exact item + NBT, summed count
+     * {@code >= required}, whole-handler veto on any consumed-item collision, no {@code tickInputs} stripping) and
+     * {@code CatalystFluidStackHandlerMixin} (exact fluid + NBT tag, summed amount {@code >= required}, whole-handler
+     * veto on any consumed-fluid+tag collision, no {@code tickInputs} stripping).
+     */
+    private boolean isGroupCoveredBySharedCatalysts(CatalystGroup group, boolean itemHandlerVetoed,
+                                                    boolean fluidHandlerVetoed) {
+        if (group.stacks().isEmpty()) return false;
+        boolean hasItems = !itemHandlerVetoed && !sharedCatalystInventory.isEmpty();
+        boolean hasFluids = !fluidHandlerVetoed && !sharedCatalystTank.isEmpty();
+        if (!hasItems && !hasFluids) return false;
+        return MERecipePatternHelper.isCatalystGroupCoveredByShared(
+                group.perTick(),
+                group.stacks(),
+                alt -> alt.what() instanceof AEItemKey,
+                !hasItems,
+                !hasFluids,
+                GenericStack::amount,
+                this::sharedCatalystAmount);
+    }
+
+    private boolean isItemSharedCatalystVetoed(RecipePattern recipePattern) {
+        return !sharedCatalystInventory.isEmpty() &&
+                MERecipePatternHelper.isSharedHandlerVetoedByConsumedInputs(
+                        recipePattern.consumedItemKeys(), this::hasItemInSharedCatalysts);
+    }
+
+    private boolean isFluidSharedCatalystVetoed(RecipePattern recipePattern) {
+        return !sharedCatalystTank.isEmpty() &&
+                MERecipePatternHelper.isSharedHandlerVetoedByConsumedInputs(
+                        recipePattern.consumedFluidKeys(), this::hasFluidInSharedCatalysts);
+    }
+
+    /**
+     * Matches item + NBT tag ignoring Forge capabilities so shared catalyst checks stay 1:1 with
+     * {@code CatalystItemStackHandlerMixin}'s {@code ItemStackHashStrategy.comparingAllButCount()}.
+     */
+    private static boolean matchesCatalystItem(ItemStack stack, AEItemKey itemKey) {
+        return !stack.isEmpty() && stack.getItem() == itemKey.getItem() &&
+                Objects.equals(stack.getTag(), itemKey.getTag());
+    }
+
+    private boolean hasItemInSharedCatalysts(AEItemKey itemKey) {
+        for (int i = 0; i < sharedCatalystInventory.getSlots(); i++) {
+            if (matchesCatalystItem(sharedCatalystInventory.getStackInSlot(i), itemKey)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private boolean hasFluidInSharedCatalysts(AEFluidKey fluidKey) {
+        for (int i = 0; i < sharedCatalystTank.getTanks(); i++) {
+            FluidStack stack = sharedCatalystTank.getFluidInTank(i);
+            if (!stack.isEmpty() && stack.getFluid().equals(fluidKey.getFluid()) &&
+                    Objects.equals(stack.getTag(), fluidKey.getTag())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private long sharedCatalystAmount(GenericStack alt) {
+        AEKey material = alt.what();
+        if (material instanceof AEItemKey itemKey) {
+            long total = 0L;
+            for (int i = 0; i < sharedCatalystInventory.getSlots(); i++) {
+                ItemStack stack = sharedCatalystInventory.getStackInSlot(i);
+                if (matchesCatalystItem(stack, itemKey)) {
+                    total += stack.getCount();
+                }
+            }
+            return total;
+        }
+        if (material instanceof AEFluidKey fluidKey) {
+            long total = 0L;
+            for (int i = 0; i < sharedCatalystTank.getTanks(); i++) {
+                FluidStack stack = sharedCatalystTank.getFluidInTank(i);
+                if (!stack.isEmpty() && stack.getFluid().equals(fluidKey.getFluid()) &&
+                        Objects.equals(stack.getTag(), fluidKey.getTag())) {
+                    total += stack.getAmount();
+                }
+            }
+            return total;
+        }
+        return 0L;
+    }
+
+    /**
+     * Read-only deduplicated view of non-consumed catalyst groups across active recipes that are NOT already satisfied
+     * by this buffer's shared catalyst inventory or shared fluid tank (and whose virtual tokens are not vetoed by
+     * same-base-fluid consumed inputs).
+     */
+    public List<List<AEKey>> getUncoveredNonConsumedInputGroups() {
+        if (recipePatterns.isEmpty()) return List.of();
+        Set<List<AEKey>> groups = new LinkedHashSet<>();
+        for (RecipePattern recipePattern : recipePatterns) {
+            if (getRecipeStatus(recipePattern.id()) != 0) continue;
+            Boolean[] handlerVetoes = new Boolean[2];
+            for (CatalystGroup group : recipePattern.catalystGroups()) {
+                List<GenericStack> alternatives = group.stacks();
+                if (alternatives.isEmpty() || isCatalystGroupCovered(recipePattern, group, handlerVetoes)) {
+                    continue;
+                }
+                Set<AEKey> canonical = new LinkedHashSet<>(alternatives.size());
+                for (GenericStack alt : alternatives) {
+                    if (recipePattern.isVirtualTokenVetoed(alt.what())) continue;
+                    AEKey normalized = VirtualIngredientRegistry.canonicalPayload(alt.what());
+                    if (normalized != null && VirtualIngredientRegistry.isWithinEntryNbtCap(normalized)) {
+                        canonical.add(normalized);
+                    }
+                }
+                if (!canonical.isEmpty()) groups.add(List.copyOf(canonical));
+            }
+        }
+        return groups.isEmpty() ? List.of() : List.copyOf(groups);
     }
 
     private void rebuildRuleMatches() {
@@ -681,9 +969,14 @@ public class MERecipePatternBufferPartMachine extends MEPatternBufferPartMachine
     @Override
     protected void refundAll(ClickData clickData) {
         if (clickData.isRemote) return;
-        for (InternalSlot slot : internalSlots.values()) {
+        for (var entry : Int2ReferenceMaps.fastIterable(internalSlots)) {
+            int slotIndex = entry.getIntKey();
+            InternalSlot slot = entry.getValue();
             refundSlot(slot.getItemInventory(), slot.getFluidInventory());
             slot.clearVirtualSupply();
+            if (hasPatternInSlot(slotIndex)) {
+                restoreCircuit(slot, recipePatterns.get(slotIndex).circuit());
+            }
         }
         activeSlots.clear();
         for (int index = 0; index < pendingSlotData.size(); index++) {

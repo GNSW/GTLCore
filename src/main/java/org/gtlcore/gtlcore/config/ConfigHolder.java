@@ -439,6 +439,20 @@ public class ConfigHolder {
         @Configurable
         @Configurable.Comment("config.gtlcore.option.ae2PatternProviderAutoExpandDefault.comment")
         public boolean ae2PatternProviderAutoExpandDefault = false;
+
+        @Configurable
+        @Configurable.Comment("config.gtlcore.option.enableVirtualIngredientAutoBridge.comment")
+        public boolean enableVirtualIngredientAutoBridge = true;
+
+        @Configurable
+        @Configurable.Range(min = 5, max = 200)
+        @Configurable.Comment("config.gtlcore.option.virtualIngredientScanIntervalTicks.comment")
+        public int virtualIngredientScanIntervalTicks = 20;
+
+        @Configurable
+        @Configurable.Range(min = 1, max = 16)
+        @Configurable.Comment("config.gtlcore.option.virtualIngredientMaxConcurrentCrafts.comment")
+        public int virtualIngredientMaxConcurrentCrafts = 4;
     }
 
     public static class PerformanceOptions {

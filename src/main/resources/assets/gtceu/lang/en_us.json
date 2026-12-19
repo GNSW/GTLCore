@@ -299,6 +299,7 @@
   "block.gtceu.opv_substation_input_hatch_64a": "64A §9§lOpV§r Substation Energy Hatch",
   "block.gtceu.opv_substation_output_hatch_64a": "64A §9§lOpV§r Substation Dynamo Hatch",
   "block.gtceu.opv_world_data_scanner": "§9§lLegendary World Data Scanner§r",
+  "block.gtceu.palladium_substation": "Palladium Substation Casing",
   "block.gtceu.pcb_factory": "PCB Factory",
   "block.gtceu.petrochemical_plant": "Petrochemical Plant",
   "block.gtceu.plasma_condenser": "Plasma Condenser",

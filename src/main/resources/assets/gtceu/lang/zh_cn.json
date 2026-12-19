@@ -299,6 +299,7 @@
   "block.gtceu.opv_substation_input_hatch_64a": "64安§9§lOpV§r变电能源仓",
   "block.gtceu.opv_substation_output_hatch_64a": "64安§9§lOpV§r变电动力仓",
   "block.gtceu.opv_world_data_scanner": "§9§l传奇世界信息扫描仪§r",
+  "block.gtceu.palladium_substation": "镀钯变电站机械方块",
   "block.gtceu.pcb_factory": "PCB工厂",
   "block.gtceu.petrochemical_plant": "石化工厂",
   "block.gtceu.plasma_condenser": "等离子冷凝器",

@@ -3,6 +3,8 @@ package org.gtlcore.gtlcore.api.gui;
 import org.gtlcore.gtlcore.client.ae2.wireless.UniversalSearch;
 import org.gtlcore.gtlcore.common.machine.VirtualIngredientSupplyMachine;
 import org.gtlcore.gtlcore.common.machine.VirtualIngredientSupplyMachine.GuiSealOutcome;
+import org.gtlcore.gtlcore.common.machine.virtual.VirtualIngredientRegistry.SealedChange;
+import org.gtlcore.gtlcore.common.machine.virtual.VirtualIngredientRegistry.SealedEntrySync;
 import org.gtlcore.gtlcore.common.machine.virtual.VirtualSupplyMissingScanner.MissingEntry;
 import org.gtlcore.gtlcore.common.machine.virtual.VirtualSupplyMissingScanner.MissingSource;
 import org.gtlcore.gtlcore.common.machine.virtual.VirtualSupplyMissingScanner.MissingStatus;
@@ -38,6 +40,7 @@ import net.minecraft.network.chat.MutableComponent;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.inventory.Slot;
 import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.item.Items;
 import net.minecraftforge.api.distmarker.Dist;
 import net.minecraftforge.api.distmarker.OnlyIn;
 
@@ -46,19 +49,23 @@ import appeng.api.stacks.AEItemKey;
 import appeng.api.stacks.AEKey;
 import appeng.api.stacks.GenericStack;
 import io.netty.buffer.Unpooled;
+import it.unimi.dsi.fastutil.longs.Long2ObjectLinkedOpenHashMap;
+import it.unimi.dsi.fastutil.longs.Long2ObjectMap;
+import it.unimi.dsi.fastutil.longs.LongArrayList;
+import it.unimi.dsi.fastutil.longs.LongLinkedOpenHashSet;
+import it.unimi.dsi.fastutil.longs.LongList;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
-import java.util.HashSet;
-import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
-import java.util.Set;
 import java.util.function.BiConsumer;
 import java.util.function.Consumer;
+import java.util.function.LongPredicate;
+import java.util.function.Predicate;
 
 /**
  * Compact dual-tab LDLib browser UI for {@link VirtualIngredientSupplyMachine} (Variant A).
@@ -143,6 +150,11 @@ public class VirtualSupplyBrowserWidget extends WidgetGroup {
     private static final int MISSING_CHUNK_RESET = 1;
     private static final int MISSING_CHUNK_FINAL = 1 << 1;
 
+    /** Sealed delta frame flag: start a staged full resync (client clears its staging mirror). */
+    public static final int SEALED_FRAME_BEGIN = 1;
+    /** Sealed delta frame flag: final frame of a batch; commits staged mirror or triggers view refresh. */
+    public static final int SEALED_FRAME_FINAL = 1 << 1;
+
     /**
      * Explicit 256 KiB per-packet byte budget across initial open, sealed delta chunks, and missing-list chunks
      * (4x headroom below Minecraft 1.20.1 {@code ClientboundCustomPayloadPacket}'s 1,048,576-byte hard limit).
@@ -154,12 +166,15 @@ public class VirtualSupplyBrowserWidget extends WidgetGroup {
     public static final int MISSING_PACKET_CHUNK_SIZE = 128;
 
     /**
-     * Hard ceiling for an individual serialized entry so even an oversized external pattern key cannot exceed 1 MiB.
+     * Per-key wire ceiling (128 KiB). Registry entries and missing candidates are capped at 64 KiB NBT upstream; any
+     * key whose serialized wire form exceeds this ceiling is rewritten with its NBT tag stripped instead of skipped.
      */
-    public static final int HARD_MAX_SINGLE_ENTRY_BYTES = 900_000;
+    public static final int MAX_ENTRY_WIRE_BYTES = 131_072;
 
-    /** Reserved bytes for outer LDLib widget/packet VarInt headers inside {@link #MAX_SYNC_PACKET_BYTES}. */
-    private static final int PACKET_FRAMING_RESERVE_BYTES = 64;
+    /** Reserved bytes for outer LDLib container/widget headers and trailing slot flags inside 256 KiB. */
+    private static final int PACKET_FRAMING_RESERVE_BYTES = 1_024;
+    /** Reserved bytes for this widget's own per-chunk flag/count VarInts. */
+    private static final int CHUNK_HEADER_RESERVE_BYTES = 64;
     private static final int MAX_HEADER_FLUID_NBT_BYTES = 65_536;
 
     /** Contiguous index range {@code [start, end)} produced by {@link SyncPacketFramer#planByteBudgetedSlices}. */
@@ -170,20 +185,54 @@ public class VirtualSupplyBrowserWidget extends WidgetGroup {
         }
     }
 
+    /** Net sealed-list delta relative to the client: sync ids to remove and entries to add. */
+    public record SealedDelta(LongList removedIds, List<SealedEntrySync> added) {
+
+        public boolean isEmpty() {
+            return removedIds.isEmpty() && added.isEmpty();
+        }
+    }
+
     /**
-     * Pure-Java packet byte-budget planner (unit-testable offline without loading LDLib/Minecraft superclasses).
+     * Effective Missing-tab row mode. {@link MissingStatus#IN_ME_STOCK} takes precedence over {@code crafting} so real
+     * ME stock arriving during a slow multi-step supplier craft can be absorbed immediately.
+     */
+    public enum MissingRowMode {
+
+        ABSORB,
+        CRAFTING,
+        CRAFT,
+        UNAVAILABLE;
+
+        public static MissingRowMode resolve(MissingStatus status, boolean crafting) {
+            if (status == MissingStatus.IN_ME_STOCK) {
+                return ABSORB;
+            }
+            if (crafting) {
+                return CRAFTING;
+            }
+            if (status == MissingStatus.CRAFTABLE) {
+                return CRAFT;
+            }
+            return UNAVAILABLE;
+        }
+    }
+
+    /**
+     * Pure-Java packet byte-budget planner and {@code O(delta)} change-log coalescer used by all sync paths.
      */
     public static final class SyncPacketFramer {
 
         public static final int MAX_PACKET_BYTES = MAX_SYNC_PACKET_BYTES;
-        public static final int SEALED_CHUNK_ENTRIES = SEALED_PACKET_CHUNK_SIZE;
-        public static final int MISSING_CHUNK_ENTRIES = MISSING_PACKET_CHUNK_SIZE;
-        public static final int SINGLE_ENTRY_CEILING_BYTES = HARD_MAX_SINGLE_ENTRY_BYTES;
 
         private SyncPacketFramer() {}
 
         public static int payloadByteBudget() {
-            return MAX_SYNC_PACKET_BYTES - PACKET_FRAMING_RESERVE_BYTES;
+            return MAX_PACKET_BYTES - PACKET_FRAMING_RESERVE_BYTES;
+        }
+
+        public static int rowByteBudget() {
+            return payloadByteBudget() - CHUNK_HEADER_RESERVE_BYTES;
         }
 
         public static int fitInlinePrefixCount(int[] entryBytes, int maxEntries, int availableBytes) {
@@ -216,7 +265,11 @@ public class VirtualSupplyBrowserWidget extends WidgetGroup {
             int chunkCount = 0;
             int chunkBytes = 0;
             for (int i = 0; i < entryBytes.length; i++) {
-                int size = Math.max(0, entryBytes[i]);
+                int size = entryBytes[i];
+                if (size < 0 || size > capBytes) {
+                    throw new IllegalArgumentException(
+                            "Serialized row size " + size + " exceeds chunk byte budget " + capBytes);
+                }
                 if (chunkCount > 0 && (chunkCount >= capEntries || size > capBytes - chunkBytes)) {
                     slices.add(new PacketSlice(chunkStart, i));
                     chunkStart = i;
@@ -236,6 +289,94 @@ public class VirtualSupplyBrowserWidget extends WidgetGroup {
                 slices.add(new PacketSlice(chunkStart, entryBytes.length));
             }
             return slices;
+        }
+
+        /**
+         * Coalesces an ordered registry change log into the net delta relative to the sync ids already on the client
+         * in {@code O(delta)} time and memory, cancelling same-window add+remove pairs on the same {@code syncId}.
+         */
+        public static SealedDelta coalesceSealedChanges(List<SealedChange> changes, LongPredicate syncedOnClient) {
+            Long2ObjectLinkedOpenHashMap<SealedEntrySync> netAdds = new Long2ObjectLinkedOpenHashMap<>();
+            LongLinkedOpenHashSet netRemoves = new LongLinkedOpenHashSet();
+            for (SealedChange change : changes) {
+                long id = change.syncId();
+                if (change.added()) {
+                    if (!syncedOnClient.test(id) || netRemoves.contains(id)) {
+                        netAdds.put(id, new SealedEntrySync(id, change.key()));
+                    }
+                } else if (netAdds.remove(id) == null && syncedOnClient.test(id)) {
+                    netRemoves.add(id);
+                }
+            }
+            return new SealedDelta(new LongArrayList(netRemoves), new ArrayList<>(netAdds.values()));
+        }
+    }
+
+    /**
+     * Client sealed-entry mirror keyed by server {@code syncId}. Two distinct server keys whose custom
+     * {@code getShareTag()} collapses to an equal client key retain distinct {@code syncId}s, so removing one never
+     * wipes its sibling.
+     */
+    public static final class SealedMirror<K> {
+
+        private final Long2ObjectLinkedOpenHashMap<K> live = new Long2ObjectLinkedOpenHashMap<>();
+        @Nullable
+        private Long2ObjectLinkedOpenHashMap<K> staging;
+
+        public void resetTo(LongList ids, List<K> keys, boolean complete) {
+            Long2ObjectLinkedOpenHashMap<K> seeded = new Long2ObjectLinkedOpenHashMap<>();
+            putAll(seeded, ids, keys);
+            live.clear();
+            live.putAll(seeded);
+            staging = complete ? null : new Long2ObjectLinkedOpenHashMap<>(seeded);
+        }
+
+        public boolean applyFrame(int flags, LongList removedIds, LongList addedIds, List<K> addedKeys) {
+            if ((flags & SEALED_FRAME_BEGIN) != 0) {
+                staging = new Long2ObjectLinkedOpenHashMap<>();
+            }
+            Long2ObjectLinkedOpenHashMap<K> target = staging != null ? staging : live;
+            for (int i = 0; i < removedIds.size(); i++) {
+                target.remove(removedIds.getLong(i));
+            }
+            putAll(target, addedIds, addedKeys);
+            if ((flags & SEALED_FRAME_FINAL) == 0) {
+                return false;
+            }
+            if (staging != null) {
+                live.clear();
+                live.putAll(staging);
+                staging = null;
+            }
+            return true;
+        }
+
+        public int project(List<K> outKeys, Predicate<? super K> isItem, Predicate<? super K> isFluid) {
+            int items = 0;
+            for (Long2ObjectMap.Entry<K> entry : live.long2ObjectEntrySet()) {
+                K val = entry.getValue();
+                if (isItem.test(val)) {
+                    outKeys.add(val);
+                    items++;
+                }
+            }
+            for (Long2ObjectMap.Entry<K> entry : live.long2ObjectEntrySet()) {
+                K val = entry.getValue();
+                if (isFluid.test(val)) {
+                    outKeys.add(val);
+                }
+            }
+            return items;
+        }
+
+        private static <K> void putAll(Long2ObjectLinkedOpenHashMap<K> target, LongList ids, List<K> keys) {
+            int n = Math.min(ids.size(), keys.size());
+            for (int i = 0; i < n; i++) {
+                K key = keys.get(i);
+                if (key != null) {
+                    target.put(ids.getLong(i), key);
+                }
+            }
         }
     }
 
@@ -315,7 +456,10 @@ public class VirtualSupplyBrowserWidget extends WidgetGroup {
     private final TextFieldWidget searchField;
 
     // Server-side diff tracking
-    private final Set<AEKey> serverSealedCache = new LinkedHashSet<>();
+    private final LongLinkedOpenHashSet serverSyncedSealedIds = new LongLinkedOpenHashSet();
+    @Nullable
+    private List<SealedEntrySync> serverPendingFullSealed;
+    private int serverPendingFullSealedIndex;
     private boolean sealedInitialSyncPending = true;
     private long lastSealedRevision = Long.MIN_VALUE;
     private long lastMissingScanStamp = Long.MIN_VALUE;
@@ -329,8 +473,7 @@ public class VirtualSupplyBrowserWidget extends WidgetGroup {
     private boolean serverDirty = true;
 
     // Synced client snapshot state
-    private final LinkedHashSet<AEItemKey> clientSealedItems = new LinkedHashSet<>();
-    private final LinkedHashSet<AEFluidKey> clientSealedFluids = new LinkedHashSet<>();
+    private final SealedMirror<AEKey> clientSealedMirror = new SealedMirror<>();
     private final List<MissingEntry> clientPendingMissing = new ArrayList<>();
     private List<AEKey> sealedEntries = List.of();
     private int sealedItemCount;
@@ -418,13 +561,8 @@ public class VirtualSupplyBrowserWidget extends WidgetGroup {
             buf.writeVarInt(argA);
             buf.writeVarInt(argB);
             if (key != null) {
-                int mark = buf.writerIndex();
                 buf.writeBoolean(true);
-                GenericStack.writeBuffer(new GenericStack(key, 1), buf);
-                if (buf.readableBytes() > payloadByteBudget()) {
-                    buf.writerIndex(mark);
-                    buf.writeBoolean(false);
-                }
+                writeBoundedKey(key, buf);
             } else {
                 buf.writeBoolean(false);
             }
@@ -449,19 +587,6 @@ public class VirtualSupplyBrowserWidget extends WidgetGroup {
 
     // ==================== Server <-> Client Synchronization ====================
 
-    public static int payloadByteBudget() {
-        return SyncPacketFramer.payloadByteBudget();
-    }
-
-    public static int fitInlinePrefixCount(int[] entryBytes, int maxEntries, int availableBytes) {
-        return SyncPacketFramer.fitInlinePrefixCount(entryBytes, maxEntries, availableBytes);
-    }
-
-    public static List<PacketSlice> planByteBudgetedSlices(int[] entryBytes, int maxEntriesPerChunk,
-                                                           int maxBytesPerChunk) {
-        return SyncPacketFramer.planByteBudgetedSlices(entryBytes, maxEntriesPerChunk, maxBytesPerChunk);
-    }
-
     @Override
     public void writeInitialData(FriendlyByteBuf buffer) {
         super.writeInitialData(buffer);
@@ -469,82 +594,74 @@ public class VirtualSupplyBrowserWidget extends WidgetGroup {
         writeHeaderSnapshot(buffer);
 
         // 1. Inline sealed prefix bounded by BOTH SEALED_PACKET_CHUNK_SIZE (128) and MAX_SYNC_PACKET_BYTES (256 KiB).
-        serverSealedCache.clear();
-        List<AEKey> allSealed = machine.getAllSealed();
+        serverSyncedSealedIds.clear();
+        List<SealedEntrySync> allSealed = machine.getAllSealedWithSyncIds();
         lastSealedRevision = machine.getSealedRevision();
-        int sealedBudget = Math.max(0, payloadByteBudget() - buffer.writerIndex());
-        int sealedLimit = Math.min(allSealed.size(), SEALED_PACKET_CHUNK_SIZE);
-        int inlineSealedCount = 0;
-        int processedSealedPrefix = 0;
-        FriendlyByteBuf sealedScratch = new FriendlyByteBuf(Unpooled.buffer());
-        try {
-            int usedBytes = 0;
-            for (int i = 0; i < sealedLimit; i++) {
-                AEKey key = allSealed.get(i);
-                int mark = sealedScratch.writerIndex();
-                writeSealedKey(key, sealedScratch);
-                int entryBytes = sealedScratch.writerIndex() - mark;
-                if (entryBytes > HARD_MAX_SINGLE_ENTRY_BYTES) {
-                    sealedScratch.writerIndex(mark);
-                    serverSealedCache.add(key);
-                    processedSealedPrefix++;
-                    continue;
-                }
-                if (entryBytes > sealedBudget - usedBytes) {
-                    sealedScratch.writerIndex(mark);
-                    break;
-                }
-                usedBytes += entryBytes;
-                serverSealedCache.add(key);
-                inlineSealedCount++;
-                processedSealedPrefix++;
-            }
-            buffer.writeVarInt(inlineSealedCount);
-            if (usedBytes > 0) {
-                buffer.writeBytes(sealedScratch, 0, usedBytes);
-            }
-        } finally {
-            sealedScratch.release();
+        int sealedBudget = Math.max(0, SyncPacketFramer.rowByteBudget() - buffer.writerIndex());
+        int inlineSealedCount = writeInlinePrefix(allSealed, SEALED_PACKET_CHUNK_SIZE, sealedBudget,
+                VirtualSupplyBrowserWidget::writeSealedSyncEntry, buffer);
+        for (int i = 0; i < inlineSealedCount; i++) {
+            serverSyncedSealedIds.add(allSealed.get(i).syncId());
         }
-        sealedInitialSyncPending = processedSealedPrefix < allSealed.size();
+        if (inlineSealedCount < allSealed.size()) {
+            serverPendingFullSealed = allSealed;
+            serverPendingFullSealedIndex = inlineSealedCount;
+            sealedInitialSyncPending = true;
+        } else {
+            serverPendingFullSealed = null;
+            serverPendingFullSealedIndex = 0;
+            sealedInitialSyncPending = false;
+        }
 
         // 2. Inline missing prefix sharing the same 256 KiB SPacketUIOpen budget; any remainder streams on tick 0.
-        int missingBudget = Math.max(0, payloadByteBudget() - buffer.writerIndex());
-        int totalMissing = serverMissingCache.size();
-        int missingLimit = Math.min(totalMissing, MISSING_PACKET_CHUNK_SIZE);
-        int inlineMissingCount = 0;
-        int processedMissingPrefix = 0;
-        FriendlyByteBuf missingScratch = new FriendlyByteBuf(Unpooled.buffer());
+        int missingBudget = Math.max(0, SyncPacketFramer.rowByteBudget() - buffer.writerIndex());
+        int inlineMissingCount = writeInlinePrefix(serverMissingCache, MISSING_PACKET_CHUNK_SIZE, missingBudget,
+                VirtualSupplyBrowserWidget::writeMissingEntry, buffer);
+        serverMissingSyncedCount = inlineMissingCount;
+        missingSyncPending = inlineMissingCount < serverMissingCache.size();
+    }
+
+    private static <T> int writeInlinePrefix(List<T> items, int maxEntries, int availableBytes,
+                                             BiConsumer<T, FriendlyByteBuf> writer, FriendlyByteBuf target) {
+        int total = items.size();
+        int limit = Math.min(total, maxEntries);
+        if (limit <= 0 || availableBytes <= 0) {
+            target.writeBoolean(total == 0);
+            target.writeVarInt(0);
+            return 0;
+        }
+        FriendlyByteBuf scratch = new FriendlyByteBuf(Unpooled.buffer());
         try {
-            int usedBytes = 0;
-            for (int i = 0; i < missingLimit; i++) {
-                MissingEntry entry = serverMissingCache.get(i);
-                int mark = missingScratch.writerIndex();
-                writeMissingEntry(entry, missingScratch);
-                int entryBytes = missingScratch.writerIndex() - mark;
-                if (entryBytes > HARD_MAX_SINGLE_ENTRY_BYTES) {
-                    missingScratch.writerIndex(mark);
-                    processedMissingPrefix++;
-                    continue;
-                }
-                if (entryBytes > missingBudget - usedBytes) {
-                    missingScratch.writerIndex(mark);
+            int[] offsets = new int[limit];
+            int[] lengths = new int[limit];
+            int measured = 0;
+            int sumBytes = 0;
+            for (int i = 0; i < limit; i++) {
+                int mark = scratch.writerIndex();
+                writer.accept(items.get(i), scratch);
+                int len = scratch.writerIndex() - mark;
+                offsets[measured] = mark;
+                lengths[measured] = len;
+                measured++;
+                sumBytes += len;
+                if (sumBytes > availableBytes) {
                     break;
                 }
-                usedBytes += entryBytes;
-                inlineMissingCount++;
-                processedMissingPrefix++;
             }
-            boolean completeInlineMissing = processedMissingPrefix == totalMissing;
-            buffer.writeBoolean(completeInlineMissing);
-            buffer.writeVarInt(inlineMissingCount);
-            if (usedBytes > 0) {
-                buffer.writeBytes(missingScratch, 0, usedBytes);
+            int[] candidateLengths = measured == lengths.length ? lengths : Arrays.copyOf(lengths, measured);
+            int fitCount = SyncPacketFramer.fitInlinePrefixCount(candidateLengths, maxEntries, availableBytes);
+            target.writeBoolean(fitCount == total);
+            target.writeVarInt(fitCount);
+            if (fitCount > 0) {
+                int last = fitCount - 1;
+                int byteLen = offsets[last] + lengths[last];
+                if (byteLen > 0) {
+                    target.writeBytes(scratch, 0, byteLen);
+                }
             }
-            serverMissingSyncedCount = processedMissingPrefix;
-            missingSyncPending = !completeInlineMissing;
+            return fitCount;
         } finally {
-            missingScratch.release();
+            scratch.release();
         }
     }
 
@@ -554,15 +671,19 @@ public class VirtualSupplyBrowserWidget extends WidgetGroup {
         super.readInitialData(buffer);
         readHeaderSnapshot(buffer);
 
-        clientSealedItems.clear();
-        clientSealedFluids.clear();
+        boolean completeInlineSealed = buffer.readBoolean();
         int initialSealedCount = buffer.readVarInt();
+        LongList initialIds = new LongArrayList(initialSealedCount);
+        List<AEKey> initialKeys = new ArrayList<>(initialSealedCount);
         for (int i = 0; i < initialSealedCount; i++) {
-            GenericStack gs = GenericStack.readBuffer(buffer);
-            if (gs != null && gs.what() != null) {
-                addClientSealedKey(gs.what());
+            long syncId = buffer.readVarLong();
+            AEKey key = readKeyOrNull(buffer);
+            if (key != null) {
+                initialIds.add(syncId);
+                initialKeys.add(key);
             }
         }
+        clientSealedMirror.resetTo(initialIds, initialKeys, completeInlineSealed);
 
         boolean completeInlineMissing = buffer.readBoolean();
         int initialMissingCount = buffer.readVarInt();
@@ -743,46 +864,126 @@ public class VirtualSupplyBrowserWidget extends WidgetGroup {
     }
 
     private void sendSealedDeltaSync(long sealedRev) {
-        List<AEKey> current = machine.getAllSealed();
-        Set<AEKey> currentSet = new HashSet<>(Math.max(16, current.size() * 2));
-        currentSet.addAll(current);
-
-        List<AEKey> removed = new ArrayList<>();
-        for (AEKey cached : serverSealedCache) {
-            if (!currentSet.contains(cached)) {
-                removed.add(cached);
+        if (sealedInitialSyncPending) {
+            List<SealedChange> concurrentChanges = (sealedRev == lastSealedRevision) ? List.of() :
+                    machine.getSealedChangesSince(lastSealedRevision);
+            if (concurrentChanges == null || serverPendingFullSealed == null) {
+                sendFullSealedResync(sealedRev);
+                return;
             }
-        }
-        List<AEKey> added = new ArrayList<>();
-        for (AEKey key : current) {
-            if (!serverSealedCache.contains(key)) {
-                added.add(key);
+            List<SealedEntrySync> pending = serverPendingFullSealed;
+            int fromIdx = Math.max(0, Math.min(serverPendingFullSealedIndex, pending.size()));
+            serverPendingFullSealed = null;
+            serverPendingFullSealedIndex = 0;
+            sealedInitialSyncPending = false;
+            if (fromIdx < pending.size()) {
+                List<SealedEntrySync> remainder = pending.subList(fromIdx, pending.size());
+                for (SealedEntrySync entry : remainder) {
+                    serverSyncedSealedIds.add(entry.syncId());
+                }
+                emitSealedEntryChunks(remainder, false);
+            } else {
+                writeUpdateInfo(UPDATE_SEALED_DELTA, buf -> {
+                    buf.writeVarInt(SEALED_FRAME_FINAL);
+                    buf.writeVarInt(0);
+                    buf.writeVarInt(0);
+                });
             }
-        }
-
-        if (!removed.isEmpty()) {
-            removed.forEach(serverSealedCache::remove);
-        }
-        if (!added.isEmpty()) {
-            serverSealedCache.addAll(added);
-        }
-        lastSealedRevision = sealedRev;
-        sealedInitialSyncPending = false;
-
-        if (removed.isEmpty() && added.isEmpty()) {
+            if (!concurrentChanges.isEmpty()) {
+                applyAndSendCoalescedSealedChanges(concurrentChanges, sealedRev);
+            } else {
+                lastSealedRevision = sealedRev;
+            }
             return;
         }
 
-        int budget = payloadByteBudget();
-        SerializedEntries remSer = serializeEntries(removed, VirtualSupplyBrowserWidget::writeSealedKey);
-        SerializedEntries addSer = serializeEntries(added, VirtualSupplyBrowserWidget::writeSealedKey);
+        if (sealedRev == lastSealedRevision) {
+            return;
+        }
+        List<SealedChange> changes = machine.getSealedChangesSince(lastSealedRevision);
+        if (changes == null) {
+            sendFullSealedResync(sealedRev);
+            return;
+        }
+        applyAndSendCoalescedSealedChanges(changes, sealedRev);
+    }
+
+    private void sendFullSealedResync(long sealedRev) {
+        List<SealedEntrySync> all = machine.getAllSealedWithSyncIds();
+        serverSyncedSealedIds.clear();
+        for (SealedEntrySync entry : all) {
+            serverSyncedSealedIds.add(entry.syncId());
+        }
+        serverPendingFullSealed = null;
+        serverPendingFullSealedIndex = 0;
+        sealedInitialSyncPending = false;
+        lastSealedRevision = sealedRev;
+
+        if (all.isEmpty()) {
+            writeUpdateInfo(UPDATE_SEALED_DELTA, buf -> {
+                buf.writeVarInt(SEALED_FRAME_BEGIN | SEALED_FRAME_FINAL);
+                buf.writeVarInt(0);
+                buf.writeVarInt(0);
+            });
+            return;
+        }
+        emitSealedEntryChunks(all, true);
+    }
+
+    private void emitSealedEntryChunks(List<SealedEntrySync> entries, boolean beginStagedReset) {
+        int budget = SyncPacketFramer.rowByteBudget();
+        SerializedEntries addSer = serializeEntries(entries, VirtualSupplyBrowserWidget::writeSealedSyncEntry);
         try {
-            if (remSer.count == 0 && addSer.count == 0) {
-                return;
+            List<PacketSlice> slices = SyncPacketFramer.planByteBudgetedSlices(
+                    addSer.lengths, SEALED_PACKET_CHUNK_SIZE, budget);
+            for (int s = 0; s < slices.size(); s++) {
+                PacketSlice slice = slices.get(s);
+                int frameFlags = 0;
+                if (s == 0 && beginStagedReset) {
+                    frameFlags |= SEALED_FRAME_BEGIN;
+                }
+                if (s == slices.size() - 1) {
+                    frameFlags |= SEALED_FRAME_FINAL;
+                }
+                int flagsToSend = frameFlags;
+                writeUpdateInfo(UPDATE_SEALED_DELTA, buf -> {
+                    buf.writeVarInt(flagsToSend);
+                    buf.writeVarInt(0);
+                    buf.writeVarInt(slice.count());
+                    addSer.writeSliceTo(slice, buf);
+                });
             }
+        } finally {
+            addSer.release();
+        }
+    }
+
+    private void applyAndSendCoalescedSealedChanges(List<SealedChange> changes, long sealedRev) {
+        lastSealedRevision = sealedRev;
+        if (changes.isEmpty()) {
+            return;
+        }
+        SealedDelta delta = SyncPacketFramer.coalesceSealedChanges(changes, serverSyncedSealedIds::contains);
+        if (delta.isEmpty()) {
+            return;
+        }
+        LongList removedIds = delta.removedIds();
+        for (int i = 0; i < removedIds.size(); i++) {
+            serverSyncedSealedIds.remove(removedIds.getLong(i));
+        }
+        List<SealedEntrySync> added = delta.added();
+        for (SealedEntrySync entry : added) {
+            serverSyncedSealedIds.add(entry.syncId());
+        }
+
+        int budget = SyncPacketFramer.rowByteBudget();
+        SerializedEntries remSer = serializeLongEntries(removedIds);
+        SerializedEntries addSer = serializeEntries(added, VirtualSupplyBrowserWidget::writeSealedSyncEntry);
+        try {
             if (remSer.count + addSer.count <= SEALED_PACKET_CHUNK_SIZE &&
                     remSer.totalBytes() + addSer.totalBytes() <= budget) {
                 writeUpdateInfo(UPDATE_SEALED_DELTA, buf -> {
+                    buf.writeVarInt(SEALED_FRAME_FINAL);
                     buf.writeVarInt(remSer.count);
                     remSer.writeFullTo(buf);
                     buf.writeVarInt(addSer.count);
@@ -790,15 +991,25 @@ public class VirtualSupplyBrowserWidget extends WidgetGroup {
                 });
                 return;
             }
-            for (PacketSlice slice : planByteBudgetedSlices(remSer.lengths, SEALED_PACKET_CHUNK_SIZE, budget)) {
+            List<PacketSlice> remSlices = SyncPacketFramer.planByteBudgetedSlices(
+                    remSer.lengths, SEALED_PACKET_CHUNK_SIZE, budget);
+            List<PacketSlice> addSlices = SyncPacketFramer.planByteBudgetedSlices(
+                    addSer.lengths, SEALED_PACKET_CHUNK_SIZE, budget);
+            for (int i = 0; i < remSlices.size(); i++) {
+                PacketSlice slice = remSlices.get(i);
+                int flags = (addSlices.isEmpty() && i == remSlices.size() - 1) ? SEALED_FRAME_FINAL : 0;
                 writeUpdateInfo(UPDATE_SEALED_DELTA, buf -> {
+                    buf.writeVarInt(flags);
                     buf.writeVarInt(slice.count());
                     remSer.writeSliceTo(slice, buf);
                     buf.writeVarInt(0);
                 });
             }
-            for (PacketSlice slice : planByteBudgetedSlices(addSer.lengths, SEALED_PACKET_CHUNK_SIZE, budget)) {
+            for (int i = 0; i < addSlices.size(); i++) {
+                PacketSlice slice = addSlices.get(i);
+                int flags = (i == addSlices.size() - 1) ? SEALED_FRAME_FINAL : 0;
                 writeUpdateInfo(UPDATE_SEALED_DELTA, buf -> {
+                    buf.writeVarInt(flags);
                     buf.writeVarInt(0);
                     buf.writeVarInt(slice.count());
                     addSer.writeSliceTo(slice, buf);
@@ -837,31 +1048,23 @@ public class VirtualSupplyBrowserWidget extends WidgetGroup {
         SerializedEntries missSer = serializeEntries(serverMissingCache.subList(startIdx, total),
                 VirtualSupplyBrowserWidget::writeMissingEntry);
         try {
-            if (missSer.count == 0) {
-                int emptyFlags = (resetFirstChunk ? MISSING_CHUNK_RESET : 0) | MISSING_CHUNK_FINAL;
-                writeUpdateInfo(UPDATE_MISSING_CHUNK, buf -> {
-                    buf.writeVarInt(emptyFlags);
-                    buf.writeVarInt(0);
-                });
-            } else {
-                List<PacketSlice> slices = planByteBudgetedSlices(
-                        missSer.lengths, MISSING_PACKET_CHUNK_SIZE, payloadByteBudget());
-                for (int s = 0; s < slices.size(); s++) {
-                    PacketSlice slice = slices.get(s);
-                    int chunkFlags = 0;
-                    if (s == 0 && resetFirstChunk) {
-                        chunkFlags |= MISSING_CHUNK_RESET;
-                    }
-                    if (s == slices.size() - 1) {
-                        chunkFlags |= MISSING_CHUNK_FINAL;
-                    }
-                    int flagsToSend = chunkFlags;
-                    writeUpdateInfo(UPDATE_MISSING_CHUNK, buf -> {
-                        buf.writeVarInt(flagsToSend);
-                        buf.writeVarInt(slice.count());
-                        missSer.writeSliceTo(slice, buf);
-                    });
+            List<PacketSlice> slices = SyncPacketFramer.planByteBudgetedSlices(
+                    missSer.lengths, MISSING_PACKET_CHUNK_SIZE, SyncPacketFramer.rowByteBudget());
+            for (int s = 0; s < slices.size(); s++) {
+                PacketSlice slice = slices.get(s);
+                int chunkFlags = 0;
+                if (s == 0 && resetFirstChunk) {
+                    chunkFlags |= MISSING_CHUNK_RESET;
                 }
+                if (s == slices.size() - 1) {
+                    chunkFlags |= MISSING_CHUNK_FINAL;
+                }
+                int flagsToSend = chunkFlags;
+                writeUpdateInfo(UPDATE_MISSING_CHUNK, buf -> {
+                    buf.writeVarInt(flagsToSend);
+                    buf.writeVarInt(slice.count());
+                    missSer.writeSliceTo(slice, buf);
+                });
             }
         } finally {
             missSer.release();
@@ -870,12 +1073,44 @@ public class VirtualSupplyBrowserWidget extends WidgetGroup {
         missingSyncPending = false;
     }
 
-    private static void writeSealedKey(AEKey key, FriendlyByteBuf out) {
-        GenericStack.writeBuffer(new GenericStack(key, 1), out);
+    private static void writeSealedSyncEntry(SealedEntrySync entry, FriendlyByteBuf out) {
+        out.writeVarLong(entry.syncId());
+        writeBoundedKey(entry.key(), out);
+    }
+
+    private static void writeBoundedKey(@Nullable AEKey key, FriendlyByteBuf out) {
+        AEKey safeKey = key != null ? key : AEItemKey.of(Items.BARRIER);
+        int mark = out.writerIndex();
+        GenericStack.writeBuffer(new GenericStack(safeKey, 1), out);
+        if (out.writerIndex() - mark > MAX_ENTRY_WIRE_BYTES) {
+            out.writerIndex(mark);
+            AEKey stripped = stripKeyTag(safeKey);
+            GenericStack.writeBuffer(new GenericStack(stripped, 1), out);
+            if (out.writerIndex() - mark > MAX_ENTRY_WIRE_BYTES) {
+                out.writerIndex(mark);
+                GenericStack.writeBuffer(new GenericStack(AEItemKey.of(Items.BARRIER), 1), out);
+            }
+        }
+    }
+
+    private static AEKey stripKeyTag(AEKey key) {
+        if (key instanceof AEItemKey itemKey) {
+            return AEItemKey.of(itemKey.getItem());
+        }
+        if (key instanceof AEFluidKey fluidKey) {
+            return AEFluidKey.of(fluidKey.getFluid());
+        }
+        return key;
+    }
+
+    @Nullable
+    private static AEKey readKeyOrNull(FriendlyByteBuf buffer) {
+        GenericStack gs = GenericStack.readBuffer(buffer);
+        return gs != null ? gs.what() : null;
     }
 
     private static void writeMissingEntry(MissingEntry entry, FriendlyByteBuf out) {
-        GenericStack.writeBuffer(new GenericStack(entry.key(), 1), out);
+        writeBoundedKey(entry.key(), out);
         out.writeEnum(entry.status());
         out.writeEnum(entry.source());
         out.writeBoolean(entry.crafting());
@@ -883,41 +1118,48 @@ public class VirtualSupplyBrowserWidget extends WidgetGroup {
 
     @Nullable
     private static MissingEntry readMissingEntry(FriendlyByteBuf buffer) {
-        GenericStack gs = GenericStack.readBuffer(buffer);
+        AEKey key = readKeyOrNull(buffer);
         MissingStatus status = buffer.readEnum(MissingStatus.class);
         MissingSource source = buffer.readEnum(MissingSource.class);
         boolean crafting = buffer.readBoolean();
-        if (gs != null && gs.what() != null) {
-            return new MissingEntry(gs.what(), status, source, crafting);
+        if (key != null) {
+            return new MissingEntry(key, status, source, crafting);
         }
         return null;
     }
 
-    private static <T> SerializedEntries serializeEntries(List<T> items, BiConsumer<T, FriendlyByteBuf> writer) {
+    private static SerializedEntries serializeLongEntries(LongList values) {
         FriendlyByteBuf scratch = new FriendlyByteBuf(Unpooled.buffer());
-        if (items.isEmpty()) {
+        int n = values.size();
+        if (n == 0) {
             return new SerializedEntries(scratch, new int[0], new int[0], 0);
         }
-        int[] offsets = new int[items.size()];
-        int[] lengths = new int[items.size()];
-        int kept = 0;
-        for (T item : items) {
+        int[] offsets = new int[n];
+        int[] lengths = new int[n];
+        for (int i = 0; i < n; i++) {
             int start = scratch.writerIndex();
-            writer.accept(item, scratch);
-            int len = scratch.writerIndex() - start;
-            if (len > HARD_MAX_SINGLE_ENTRY_BYTES) {
-                scratch.writerIndex(start);
-                continue;
-            }
-            offsets[kept] = start;
-            lengths[kept] = len;
-            kept++;
+            scratch.writeVarLong(values.getLong(i));
+            offsets[i] = start;
+            lengths[i] = scratch.writerIndex() - start;
         }
-        if (kept < items.size()) {
-            offsets = Arrays.copyOf(offsets, kept);
-            lengths = Arrays.copyOf(lengths, kept);
+        return new SerializedEntries(scratch, offsets, lengths, n);
+    }
+
+    private static <T> SerializedEntries serializeEntries(List<T> items, BiConsumer<T, FriendlyByteBuf> writer) {
+        FriendlyByteBuf scratch = new FriendlyByteBuf(Unpooled.buffer());
+        int n = items.size();
+        if (n == 0) {
+            return new SerializedEntries(scratch, new int[0], new int[0], 0);
         }
-        return new SerializedEntries(scratch, offsets, lengths, kept);
+        int[] offsets = new int[n];
+        int[] lengths = new int[n];
+        for (int i = 0; i < n; i++) {
+            int start = scratch.writerIndex();
+            writer.accept(items.get(i), scratch);
+            offsets[i] = start;
+            lengths[i] = scratch.writerIndex() - start;
+        }
+        return new SerializedEntries(scratch, offsets, lengths, n);
     }
 
     private static final class SerializedEntries {
@@ -1040,57 +1282,36 @@ public class VirtualSupplyBrowserWidget extends WidgetGroup {
 
     @OnlyIn(Dist.CLIENT)
     private void readSealedDelta(FriendlyByteBuf buffer) {
-        boolean changed = false;
+        int flags = buffer.readVarInt();
         int removedCount = buffer.readVarInt();
+        LongList removedIds = new LongArrayList(removedCount);
         for (int i = 0; i < removedCount; i++) {
-            GenericStack gs = GenericStack.readBuffer(buffer);
-            if (gs != null && gs.what() != null && removeClientSealedKey(gs.what())) {
-                changed = true;
-            }
+            removedIds.add(buffer.readVarLong());
         }
         int addedCount = buffer.readVarInt();
+        LongList addedIds = new LongArrayList(addedCount);
+        List<AEKey> addedKeys = new ArrayList<>(addedCount);
         for (int i = 0; i < addedCount; i++) {
-            GenericStack gs = GenericStack.readBuffer(buffer);
-            if (gs != null && gs.what() != null && addClientSealedKey(gs.what())) {
-                changed = true;
+            long syncId = buffer.readVarLong();
+            AEKey key = readKeyOrNull(buffer);
+            if (key != null) {
+                addedIds.add(syncId);
+                addedKeys.add(key);
             }
         }
-        if (changed) {
+        if (clientSealedMirror.applyFrame(flags, removedIds, addedIds, addedKeys)) {
             rebuildClientSealedList();
             rebuildClientFilters();
         }
     }
 
     @OnlyIn(Dist.CLIENT)
-    private boolean addClientSealedKey(AEKey key) {
-        if (key instanceof AEItemKey itemKey) {
-            return clientSealedItems.add(itemKey);
-        }
-        if (key instanceof AEFluidKey fluidKey) {
-            return clientSealedFluids.add(fluidKey);
-        }
-        return false;
-    }
-
-    @OnlyIn(Dist.CLIENT)
-    private boolean removeClientSealedKey(AEKey key) {
-        if (key instanceof AEItemKey itemKey) {
-            return clientSealedItems.remove(itemKey);
-        }
-        if (key instanceof AEFluidKey fluidKey) {
-            return clientSealedFluids.remove(fluidKey);
-        }
-        return false;
-    }
-
-    @OnlyIn(Dist.CLIENT)
     private void rebuildClientSealedList() {
-        List<AEKey> combined = new ArrayList<>(clientSealedItems.size() + clientSealedFluids.size());
-        combined.addAll(clientSealedItems);
-        combined.addAll(clientSealedFluids);
+        List<AEKey> combined = new ArrayList<>();
+        int items = clientSealedMirror.project(combined, k -> k instanceof AEItemKey, k -> k instanceof AEFluidKey);
         sealedEntries = combined;
-        sealedItemCount = clientSealedItems.size();
-        sealedFluidCount = clientSealedFluids.size();
+        sealedItemCount = items;
+        sealedFluidCount = combined.size() - items;
     }
 
     // ==================== Client Filter & Status Helpers ====================
@@ -1771,24 +1992,31 @@ public class VirtualSupplyBrowserWidget extends WidgetGroup {
                     int pillY = rowY + 2;
                     int pillBg;
                     String pillText;
-                    if (entry.crafting()) {
-                        pillBg = 0xFF0E7490;
-                        pillText = tr("row.crafting").getString();
-                    } else if (entry.status() == MissingStatus.IN_ME_STOCK) {
-                        pillBg = online ? 0xFF237A3E : 0xFF4B5563;
-                        pillText = tr("row.absorb").getString();
-                    } else if (entry.status() == MissingStatus.CRAFTABLE) {
-                        pillBg = online ? 0xFF2563EB : 0xFF4B5563;
-                        pillText = tr("row.craft").getString();
-                    } else {
-                        pillBg = 0xFF525861;
-                        pillText = tr("row.unavailable").getString();
+                    MissingRowMode rowMode = MissingRowMode.resolve(entry.status(), entry.crafting());
+                    switch (rowMode) {
+                        case ABSORB -> {
+                            pillBg = online ? 0xFF237A3E : 0xFF4B5563;
+                            pillText = tr("row.absorb").getString();
+                        }
+                        case CRAFTING -> {
+                            pillBg = 0xFF0E7490;
+                            pillText = tr("row.crafting").getString();
+                        }
+                        case CRAFT -> {
+                            pillBg = online ? 0xFF2563EB : 0xFF4B5563;
+                            pillText = tr("row.craft").getString();
+                        }
+                        case UNAVAILABLE -> {
+                            pillBg = 0xFF525861;
+                            pillText = tr("row.unavailable").getString();
+                        }
+                        default -> throw new IllegalStateException();
                     }
                     DrawerHelper.drawSolidRect(graphics, pillX, pillY, pillW, 13, pillBg);
                     DrawerHelper.drawBorder(graphics, pillX, pillY, pillW, 13, 0x60000000, 1);
                     String pillClip = font.plainSubstrByWidth(pillText, pillW - 2);
                     graphics.drawString(font, pillClip, pillX + (pillW - font.width(pillClip)) / 2, pillY + 3,
-                            online || entry.crafting() ? COL_TEXT_WHITE : 0xFFD1D5DB, false);
+                            online || rowMode == MissingRowMode.CRAFTING ? COL_TEXT_WHITE : 0xFFD1D5DB, false);
 
                     // Compact source tag before action pill
                     String srcTag = switch (entry.source()) {
@@ -1999,17 +2227,23 @@ public class VirtualSupplyBrowserWidget extends WidgetGroup {
                     tips.add(tr("tooltip.missing.source", sourceComponent(entry.source()))
                             .withStyle(ChatFormatting.LIGHT_PURPLE));
                     tips.add(tr(entry.key() instanceof AEFluidKey ? "tooltip.missing.cost_fluid" : "tooltip.missing.cost_item").withStyle(ChatFormatting.GRAY));
-                    if (entry.crafting()) {
-                        tips.add(tr("tooltip.missing.crafting").withStyle(ChatFormatting.AQUA));
-                    } else if (entry.status() == MissingStatus.IN_ME_STOCK) {
-                        tips.add(tr("tooltip.missing.status_stock").withStyle(ChatFormatting.GREEN));
-                        tips.add(tr("tooltip.missing.click_absorb").withStyle(ChatFormatting.YELLOW));
-                    } else if (entry.status() == MissingStatus.CRAFTABLE) {
-                        tips.add(tr("tooltip.missing.status_craftable").withStyle(ChatFormatting.BLUE));
-                        tips.add(tr("tooltip.missing.click_craft").withStyle(ChatFormatting.YELLOW));
-                    } else {
-                        tips.add(tr("tooltip.missing.status_unavailable").withStyle(ChatFormatting.GRAY));
-                        tips.add(tr("tooltip.missing.unavailable_hint").withStyle(ChatFormatting.GOLD));
+                    switch (MissingRowMode.resolve(entry.status(), entry.crafting())) {
+                        case ABSORB -> {
+                            tips.add(tr("tooltip.missing.status_stock").withStyle(ChatFormatting.GREEN));
+                            if (entry.crafting()) {
+                                tips.add(tr("tooltip.missing.crafting").withStyle(ChatFormatting.AQUA));
+                            }
+                            tips.add(tr("tooltip.missing.click_absorb").withStyle(ChatFormatting.YELLOW));
+                        }
+                        case CRAFTING -> tips.add(tr("tooltip.missing.crafting").withStyle(ChatFormatting.AQUA));
+                        case CRAFT -> {
+                            tips.add(tr("tooltip.missing.status_craftable").withStyle(ChatFormatting.BLUE));
+                            tips.add(tr("tooltip.missing.click_craft").withStyle(ChatFormatting.YELLOW));
+                        }
+                        case UNAVAILABLE -> {
+                            tips.add(tr("tooltip.missing.status_unavailable").withStyle(ChatFormatting.GRAY));
+                            tips.add(tr("tooltip.missing.unavailable_hint").withStyle(ChatFormatting.GOLD));
+                        }
                     }
                     tips.add(Component.literal(registryIdOf(entry.key())).withStyle(ChatFormatting.DARK_GRAY));
                     return tips;
@@ -2141,8 +2375,7 @@ public class VirtualSupplyBrowserWidget extends WidgetGroup {
                 if (idx >= 0 && idx < filteredSealed.size() && button == 1) {
                     AEKey key = filteredSealed.get(idx);
                     if (Screen.hasShiftDown()) {
-                        sendAction(ACTION_DESTROY_SEALED,
-                                buf -> GenericStack.writeBuffer(new GenericStack(key, 1), buf));
+                        sendAction(ACTION_DESTROY_SEALED, buf -> writeBoundedKey(key, buf));
                     } else {
                         setClientFeedback(FeedbackKind.SHIFT_DESTROY_HINT, 0, 0, key);
                     }
@@ -2154,17 +2387,14 @@ public class VirtualSupplyBrowserWidget extends WidgetGroup {
                     int idx = missingIndexAt(rx, ry);
                     if (idx >= 0 && idx < filteredMissing.size()) {
                         MissingEntry entry = filteredMissing.get(idx);
-                        if (!isOnlineFlag() || entry.crafting()) {
+                        if (!isOnlineFlag()) {
                             return true;
                         }
-                        if (entry.status() == MissingStatus.IN_ME_STOCK) {
-                            sendAction(ACTION_ABSORB_ONE,
-                                    buf -> GenericStack.writeBuffer(new GenericStack(entry.key(), 1), buf));
-                        } else if (entry.status() == MissingStatus.CRAFTABLE) {
-                            sendAction(ACTION_CRAFT_ONE,
-                                    buf -> GenericStack.writeBuffer(new GenericStack(entry.key(), 1), buf));
-                        } else {
-                            setClientFeedback(FeedbackKind.UNAVAILABLE_HINT, 0, 0, entry.key());
+                        switch (MissingRowMode.resolve(entry.status(), entry.crafting())) {
+                            case ABSORB -> sendAction(ACTION_ABSORB_ONE, buf -> writeBoundedKey(entry.key(), buf));
+                            case CRAFTING -> {}
+                            case CRAFT -> sendAction(ACTION_CRAFT_ONE, buf -> writeBoundedKey(entry.key(), buf));
+                            case UNAVAILABLE -> setClientFeedback(FeedbackKind.UNAVAILABLE_HINT, 0, 0, entry.key());
                         }
                         return true;
                     }

@@ -30,6 +30,8 @@ import appeng.api.stacks.*;
 import org.jetbrains.annotations.Nullable;
 
 import java.util.*;
+import java.util.function.BooleanSupplier;
+import java.util.function.Function;
 import java.util.function.Predicate;
 import java.util.function.ToLongFunction;
 
@@ -291,6 +293,37 @@ public final class MERecipePatternHelper {
     public static <B> boolean isVirtualFluidTokenVetoed(@Nullable B candidateBaseFluid, Set<B> consumedBaseFluids) {
         return candidateBaseFluid != null && !consumedBaseFluids.isEmpty() &&
                 consumedBaseFluids.contains(candidateBaseFluid);
+    }
+
+    /**
+     * Selects the virtual supply token for one non-consumed catalyst group: prefers already-sealed ME supply tokens
+     * first, then falls back to an obtainable dynamic bridge token ({@code status != UNAVAILABLE}) when the group is
+     * not already covered by shared catalysts, skipping any alternative vetoed by same-base-fluid consumption.
+     */
+    @Nullable
+    public static <A, T> T selectCatalystVirtualToken(Iterable<A> alternatives,
+                                                      Predicate<A> isVirtualTokenVetoed,
+                                                      Function<A, @Nullable T> sealedTokenLookup,
+                                                      @Nullable Function<A, @Nullable T> obtainableBridgeLookup,
+                                                      BooleanSupplier coveredBySharedCatalysts) {
+        for (A alt : alternatives) {
+            if (alt == null || isVirtualTokenVetoed.test(alt)) continue;
+            T sealed = sealedTokenLookup.apply(alt);
+            if (sealed != null) {
+                return sealed;
+            }
+        }
+        if (obtainableBridgeLookup == null || coveredBySharedCatalysts.getAsBoolean()) {
+            return null;
+        }
+        for (A alt : alternatives) {
+            if (alt == null || isVirtualTokenVetoed.test(alt)) continue;
+            T bridged = obtainableBridgeLookup.apply(alt);
+            if (bridged != null) {
+                return bridged;
+            }
+        }
+        return null;
     }
 
     private static boolean isExcludedCatalystStack(ItemStack stack) {

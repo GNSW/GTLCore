@@ -5,7 +5,6 @@ import org.gtlcore.gtlcore.common.item.VirtualIngredientBehavior;
 
 import com.gregtechceu.gtceu.api.item.MetaMachineItem;
 
-import com.lowdragmc.lowdraglib.misc.ItemStackTransfer;
 import com.lowdragmc.lowdraglib.side.fluid.FluidHelper;
 import com.lowdragmc.lowdraglib.side.fluid.FluidStack;
 
@@ -25,6 +24,8 @@ import net.minecraft.world.level.material.Fluids;
 import appeng.api.stacks.AEFluidKey;
 import appeng.api.stacks.AEItemKey;
 import appeng.api.stacks.AEKey;
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.Logger;
 import org.jetbrains.annotations.Nullable;
 
 import java.lang.ref.WeakReference;
@@ -39,67 +40,72 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
-import java.util.function.Function;
-import java.util.function.Predicate;
 
 /**
- * Unlimited deduplicated sealed virtual-ingredient registry (items + fluids), together with pure-Java coordination
- * primitives (grid leader election, fixed-point pattern-set updates, concurrent push race handling, and craft retry
- * backoff) that can be regression-tested without bootstrapping Minecraft.
+ * Bounded deduplicated sealed virtual-ingredient registry (items + fluids) with monotonic per-entry {@code syncId}s,
+ * an {@code O(delta)} bounded ring change log for incremental GUI sync, unified save/load/migration admission caps,
+ * and live production coordination primitives (grid leader election, fixed-point dynamic bridge reconciliation,
+ * concurrent push race handling, and structural vs transient passive craft failure backoff).
  */
 public final class VirtualIngredientRegistry {
+
+    private static final Logger LOGGER = LogManager.getLogger();
 
     public static final String TAG_SEALED_ITEMS = "sealedItems";
     public static final String TAG_SEALED_FLUIDS = "sealedFluids";
     public static final String TAG_LEGACY_INVENTORY = "inventory";
+    public static final String TAG_QUARANTINED_ENTRIES = "quarantinedEntries";
+    public static final String TAG_QUARANTINED_LEGACY_SLOTS = "quarantinedLegacySlots";
     public static final int LEGACY_SLOT_COUNT = 288;
 
     public static final String SUPPLY_MACHINE_ID = "gtceu:virtual_ingredient_supply_machine";
     private static final String SUPPLY_MACHINE_ID_ALIAS = "gtlcore:virtual_ingredient_supply_machine";
+
     /** Per-entry serialized NBT cap (64 KiB) preventing oversized NBT items from poisoning packets or drops. */
     public static final int MAX_ENTRY_NBT_BYTES = 65_536;
     /** Hard upper bound on unique sealed entries per machine so drops/saves stay bounded. */
     public static final int MAX_SEALED_ENTRIES = 16_384;
-    /** Total serialized sealed-entry NBT budget (1 MiB), well below Minecraft's 2 MiB NbtAccounter drop cap. */
+    /** Unified serialized NBT budget (1 MiB), well below Minecraft's 2 MiB NbtAccounter drop cap. */
     public static final int MAX_TOTAL_SEALED_NBT_BYTES = 1_048_576;
+    /** Ring-buffer capacity for {@link #changesSince(long)} incremental delta sync. */
+    public static final int CHANGE_LOG_CAPACITY = 512;
     private static final int FLUID_ENTRY_ESTIMATED_BYTES = 64;
 
     public static final Set<String> PERSISTED_MACHINE_STATE_KEYS = Set.of(
             TAG_SEALED_ITEMS, TAG_SEALED_FLUIDS, TAG_LEGACY_INVENTORY,
+            TAG_QUARANTINED_ENTRIES, TAG_QUARANTINED_LEGACY_SLOTS,
             "partialFluid", "pendingReturns", "pendingRefunds", "craftingLinks",
             "nodeHolder", "autoBridgeEnabled", "passiveAutoSeedEnabled");
 
-    private final Core<AEItemKey, AEFluidKey> core = new Core<>();
-    private final Map<AEItemKey, Integer> itemEntryBytes = new HashMap<>();
-    private long totalSealedNbtBytes = 0L;
+    public record SealedEntrySync(long syncId, AEKey key) {}
+
+    public record SealedChange(long revision, long syncId, AEKey key, boolean added) {}
+
+    private final Core<AEItemKey, AEFluidKey> core = new Core<>(
+            MAX_SEALED_ENTRIES, MAX_ENTRY_NBT_BYTES, MAX_TOTAL_SEALED_NBT_BYTES, CHANGE_LOG_CAPACITY);
+    private final List<CompoundTag> quarantinedEntries = new ArrayList<>();
+    private final List<CompoundTag> quarantinedLegacySlots = new ArrayList<>();
+    private final List<ItemStack> unmigratedLegacyRefunds = new ArrayList<>();
 
     public boolean canSeal(@Nullable AEKey payload) {
-        if (payload == null || isVirtualWrapperKey(payload)) {
+        if (!isWithinEntryNbtCap(payload)) {
             return false;
         }
         AEKey canonical = canonicalPayload(payload);
         if (canonical == null || contains(canonical)) {
             return false;
         }
-        if (core.size() >= MAX_SEALED_ENTRIES) {
-            return false;
-        }
         if (canonical instanceof AEItemKey itemKey) {
-            if (isPersistedSupplyMachineKey(itemKey)) {
-                return false;
-            }
-            int bytes = estimateEntryNbtBytes(itemKey);
-            return bytes <= MAX_ENTRY_NBT_BYTES && totalSealedNbtBytes + bytes <= MAX_TOTAL_SEALED_NBT_BYTES;
+            return core.canAdmit(estimateEntryNbtBytes(itemKey));
         }
         if (canonical instanceof AEFluidKey fluidKey) {
-            return fluidKey.getFluid() != Fluids.EMPTY &&
-                    totalSealedNbtBytes + FLUID_ENTRY_ESTIMATED_BYTES <= MAX_TOTAL_SEALED_NBT_BYTES;
+            return fluidKey.getFluid() != Fluids.EMPTY && core.canAdmit(FLUID_ENTRY_ESTIMATED_BYTES);
         }
         return false;
     }
 
     public boolean seal(AEKey payload) {
-        if (payload == null || isVirtualWrapperKey(payload) || core.size() >= MAX_SEALED_ENTRIES) {
+        if (payload == null || isVirtualWrapperKey(payload)) {
             return false;
         }
         if (payload instanceof AEItemKey itemKey) {
@@ -108,33 +114,16 @@ public final class VirtualIngredientRegistry {
                 return false;
             }
             int bytes = estimateEntryNbtBytes(canonical);
-            if (bytes > MAX_ENTRY_NBT_BYTES || totalSealedNbtBytes + bytes > MAX_TOTAL_SEALED_NBT_BYTES) {
-                return false;
-            }
-            if (core.sealItem(canonical)) {
-                itemEntryBytes.put(canonical, bytes);
-                totalSealedNbtBytes += bytes;
-                return true;
-            }
-            return false;
+            return core.sealItem(canonical, bytes);
         }
         if (payload instanceof AEFluidKey fluidKey) {
-            if (fluidKey.getFluid() == Fluids.EMPTY ||
-                    totalSealedNbtBytes + FLUID_ENTRY_ESTIMATED_BYTES > MAX_TOTAL_SEALED_NBT_BYTES) {
+            if (fluidKey.getFluid() == Fluids.EMPTY) {
                 return false;
             }
             AEFluidKey canonical = canonicalFluidKey(fluidKey);
-            if (core.sealFluid(canonical)) {
-                totalSealedNbtBytes += FLUID_ENTRY_ESTIMATED_BYTES;
-                return true;
-            }
-            return false;
+            return core.sealFluid(canonical, FLUID_ENTRY_ESTIMATED_BYTES);
         }
         return false;
-    }
-
-    public boolean destroy(AEKey payload) {
-        return destroyMatching(payload) != null;
     }
 
     /**
@@ -149,22 +138,11 @@ public final class VirtualIngredientRegistry {
             AEItemKey canonical = canonicalItemKey(itemKey);
             AEItemKey target = core.containsItem(canonical) ? canonical :
                     resolvePacketNormalizedItem(core.items(), canonical);
-            if (target != null && core.destroyItem(target)) {
-                Integer removedBytes = itemEntryBytes.remove(target);
-                if (removedBytes != null) {
-                    totalSealedNbtBytes = Math.max(0L, totalSealedNbtBytes - removedBytes);
-                }
-                return target;
-            }
-            return null;
+            return target != null && core.destroyItem(target) ? target : null;
         }
         if (payload instanceof AEFluidKey fluidKey) {
             AEFluidKey canonical = canonicalFluidKey(fluidKey);
-            if (core.destroyFluid(canonical)) {
-                totalSealedNbtBytes = Math.max(0L, totalSealedNbtBytes - FLUID_ENTRY_ESTIMATED_BYTES);
-                return canonical;
-            }
-            return null;
+            return core.destroyFluid(canonical) ? canonical : null;
         }
         return null;
     }
@@ -177,17 +155,6 @@ public final class VirtualIngredientRegistry {
             return core.containsFluid(canonicalFluidKey(fluidKey));
         }
         return false;
-    }
-
-    @Nullable
-    public AEKey findSealedOrPacketMatch(@Nullable AEKey payload) {
-        AEKey canonical = canonicalPayload(payload);
-        if (canonical == null) return null;
-        if (contains(canonical)) return canonical;
-        if (canonical instanceof AEItemKey queryItem) {
-            return resolvePacketNormalizedItem(core.items(), queryItem);
-        }
-        return null;
     }
 
     public Set<AEItemKey> sealedItems() {
@@ -203,6 +170,38 @@ public final class VirtualIngredientRegistry {
         result.addAll(core.items());
         result.addAll(core.fluids());
         return result;
+    }
+
+    public List<SealedEntrySync> allSealedWithSyncIds() {
+        List<Core.SyncedEntry<AEItemKey>> items = core.itemsWithSyncIds();
+        List<Core.SyncedEntry<AEFluidKey>> fluids = core.fluidsWithSyncIds();
+        List<SealedEntrySync> result = new ArrayList<>(items.size() + fluids.size());
+        for (Core.SyncedEntry<AEItemKey> e : items) {
+            result.add(new SealedEntrySync(e.syncId(), e.key()));
+        }
+        for (Core.SyncedEntry<AEFluidKey> e : fluids) {
+            result.add(new SealedEntrySync(e.syncId(), e.key()));
+        }
+        return result;
+    }
+
+    @Nullable
+    public List<SealedChange> changesSince(long fromRevision) {
+        List<Core.ChangeRecord<AEItemKey, AEFluidKey>> delta = core.changesSince(fromRevision);
+        if (delta == null) {
+            return null;
+        }
+        if (delta.isEmpty()) {
+            return List.of();
+        }
+        List<SealedChange> out = new ArrayList<>(delta.size());
+        for (Core.ChangeRecord<AEItemKey, AEFluidKey> c : delta) {
+            AEKey key = c.itemKey() != null ? c.itemKey() : c.fluidKey();
+            if (key != null) {
+                out.add(new SealedChange(c.revision(), c.syncId(), key, c.added()));
+            }
+        }
+        return out;
     }
 
     public int itemCount() {
@@ -226,17 +225,92 @@ public final class VirtualIngredientRegistry {
     }
 
     public long totalSealedNbtBytes() {
-        return totalSealedNbtBytes;
+        return core.totalNbtBytes();
+    }
+
+    public boolean hasQuarantinedData() {
+        return !quarantinedEntries.isEmpty() || !quarantinedLegacySlots.isEmpty();
+    }
+
+    public List<ItemStack> drainUnmigratedLegacyRefunds() {
+        if (unmigratedLegacyRefunds.isEmpty()) {
+            return List.of();
+        }
+        List<ItemStack> copy = new ArrayList<>(unmigratedLegacyRefunds);
+        unmigratedLegacyRefunds.clear();
+        return copy;
     }
 
     public void clear() {
         core.clear();
-        itemEntryBytes.clear();
-        totalSealedNbtBytes = 0L;
+        quarantinedEntries.clear();
+        quarantinedLegacySlots.clear();
+        unmigratedLegacyRefunds.clear();
     }
 
-    /** Serializes sealed items and fluids into {@code tag}. Never writes legacy {@code "inventory"}. */
+    /** Serializes sealed items, fluids, and any quarantined raw NBT entries into {@code tag}. */
     public void save(CompoundTag tag) {
+        writeSealedLists(tag);
+        if (!quarantinedEntries.isEmpty()) {
+            ListTag qList = new ListTag();
+            for (CompoundTag q : quarantinedEntries) {
+                qList.add(q.copy());
+            }
+            tag.put(TAG_QUARANTINED_ENTRIES, qList);
+        }
+        if (!quarantinedLegacySlots.isEmpty()) {
+            ListTag qSlots = new ListTag();
+            for (CompoundTag q : quarantinedLegacySlots) {
+                qSlots.add(q.copy());
+            }
+            tag.put(TAG_QUARANTINED_LEGACY_SLOTS, qSlots);
+        }
+    }
+
+    /**
+     * Serializes sealed items/fluids plus as many quarantined entries as fit within {@code maxTotalBytes} so a dropped
+     * machine item never exceeds the unified 1 MiB item NBT budget.
+     */
+    public void saveForDrop(CompoundTag tag, int maxTotalBytes) {
+        writeSealedLists(tag);
+        if (!hasQuarantinedData() && totalSealedNbtBytes() <= maxTotalBytes) {
+            return;
+        }
+        int runningBytes = tag.sizeInBytes() + 64;
+        if (!quarantinedEntries.isEmpty()) {
+            ListTag qList = new ListTag();
+            for (CompoundTag q : quarantinedEntries) {
+                int entryBytes = q.sizeInBytes() + 16;
+                if (runningBytes + entryBytes <= maxTotalBytes) {
+                    qList.add(q.copy());
+                    runningBytes += entryBytes;
+                } else {
+                    LOGGER.warn("Omitted oversized quarantined virtual-supply entry ({} B) from dropped item NBT",
+                            entryBytes);
+                }
+            }
+            if (!qList.isEmpty()) {
+                tag.put(TAG_QUARANTINED_ENTRIES, qList);
+            }
+        }
+        if (!quarantinedLegacySlots.isEmpty()) {
+            ListTag qSlots = new ListTag();
+            for (CompoundTag q : quarantinedLegacySlots) {
+                int entryBytes = q.sizeInBytes() + 16;
+                if (runningBytes + entryBytes <= maxTotalBytes) {
+                    qSlots.add(q.copy());
+                    runningBytes += entryBytes;
+                } else {
+                    LOGGER.warn("Omitted oversized quarantined legacy slot ({} B) from dropped item NBT", entryBytes);
+                }
+            }
+            if (!qSlots.isEmpty()) {
+                tag.put(TAG_QUARANTINED_LEGACY_SLOTS, qSlots);
+            }
+        }
+    }
+
+    private void writeSealedLists(CompoundTag tag) {
         if (!core.items().isEmpty()) {
             ListTag itemList = new ListTag();
             for (AEItemKey key : core.items()) {
@@ -259,75 +333,178 @@ public final class VirtualIngredientRegistry {
     }
 
     /**
-     * Loads sealed items/fluids and seamlessly migrates any legacy 288-slot {@code "inventory"} compound tag.
+     * Loads sealed items/fluids under the unified capacity & byte caps, preserves any rejected/corrupt entries in
+     * quarantine lists, and migrates any legacy 288-slot {@code "inventory"} tag without silent data loss.
      *
-     * @return {@code true} if any legacy slots were migrated
+     * @return {@code true} if any legacy slots were migrated or routed to refunds/quarantine
      */
     public boolean loadAndMigrate(CompoundTag tag) {
         clear();
-        if (tag.contains(TAG_SEALED_ITEMS, Tag.TAG_LIST)) {
-            ListTag itemList = tag.getList(TAG_SEALED_ITEMS, Tag.TAG_COMPOUND);
-            for (int i = 0; i < itemList.size(); i++) {
-                CompoundTag rawEntry = itemList.getCompound(i);
-                AEItemKey key = AEItemKey.fromTag(rawEntry);
-                if (key != null && !isVirtualWrapperKey(key) && !isPersistedSupplyMachineKey(key)) {
-                    AEItemKey canonical = canonicalItemKey(key);
-                    int bytes = Math.max(1, rawEntry.sizeInBytes());
-                    if (core.sealItem(canonical)) {
-                        itemEntryBytes.put(canonical, bytes);
-                        totalSealedNbtBytes += bytes;
-                    }
+        core.beginBulkLoad();
+        try {
+            if (tag.contains(TAG_QUARANTINED_ENTRIES, Tag.TAG_LIST)) {
+                ListTag existingQ = tag.getList(TAG_QUARANTINED_ENTRIES, Tag.TAG_COMPOUND);
+                for (int i = 0; i < existingQ.size(); i++) {
+                    quarantinedEntries.add(existingQ.getCompound(i).copy());
                 }
             }
-        }
-        if (tag.contains(TAG_SEALED_FLUIDS, Tag.TAG_LIST)) {
-            ListTag fluidList = tag.getList(TAG_SEALED_FLUIDS, Tag.TAG_STRING);
-            for (int i = 0; i < fluidList.size(); i++) {
-                ResourceLocation id = ResourceLocation.tryParse(fluidList.getString(i));
-                if (id != null && BuiltInRegistries.FLUID.containsKey(id)) {
-                    Fluid fluid = BuiltInRegistries.FLUID.get(id);
-                    if (fluid != Fluids.EMPTY && core.sealFluid(AEFluidKey.of(fluid))) {
-                        totalSealedNbtBytes += FLUID_ENTRY_ESTIMATED_BYTES;
-                    }
+            if (tag.contains(TAG_QUARANTINED_LEGACY_SLOTS, Tag.TAG_LIST)) {
+                ListTag existingLegacyQ = tag.getList(TAG_QUARANTINED_LEGACY_SLOTS, Tag.TAG_COMPOUND);
+                for (int i = 0; i < existingLegacyQ.size(); i++) {
+                    quarantinedLegacySlots.add(existingLegacyQ.getCompound(i).copy());
                 }
             }
-            // Fallback for compound-serialized fluid entries if ever present.
-            if (fluidList.isEmpty()) {
-                ListTag compoundFluids = tag.getList(TAG_SEALED_FLUIDS, Tag.TAG_COMPOUND);
-                for (int i = 0; i < compoundFluids.size(); i++) {
-                    AEFluidKey key = AEFluidKey.fromTag(compoundFluids.getCompound(i));
-                    if (key != null && key.getFluid() != Fluids.EMPTY && core.sealFluid(canonicalFluidKey(key))) {
-                        totalSealedNbtBytes += FLUID_ENTRY_ESTIMATED_BYTES;
-                    }
-                }
-            }
-        }
 
-        if (tag.contains(TAG_LEGACY_INVENTORY, Tag.TAG_COMPOUND)) {
-            return migrateLegacyInventoryTag(tag.getCompound(TAG_LEGACY_INVENTORY));
+            if (tag.contains(TAG_SEALED_ITEMS, Tag.TAG_LIST)) {
+                ListTag itemList = tag.getList(TAG_SEALED_ITEMS, Tag.TAG_COMPOUND);
+                for (int i = 0; i < itemList.size(); i++) {
+                    CompoundTag rawEntry = itemList.getCompound(i);
+                    AEItemKey key = AEItemKey.fromTag(rawEntry);
+                    if (key == null) {
+                        quarantineEntry(rawEntry, "unparseable sealedItem");
+                        continue;
+                    }
+                    AEItemKey canonical = canonicalItemKey(key);
+                    if (core.containsItem(canonical)) {
+                        continue;
+                    }
+                    if (isVirtualWrapperKey(canonical) || isPersistedSupplyMachineKey(canonical)) {
+                        quarantineEntry(rawEntry, "disallowed wrapper or recursive machine in sealedItems");
+                        continue;
+                    }
+                    int bytes = estimateEntryNbtBytes(canonical);
+                    if (!core.sealItem(canonical, bytes)) {
+                        quarantineEntry(rawEntry, "sealedItem exceeded unified capacity/NBT budget (" + bytes + " B)");
+                    }
+                }
+            }
+
+            if (tag.contains(TAG_SEALED_FLUIDS, Tag.TAG_LIST)) {
+                ListTag fluidList = tag.getList(TAG_SEALED_FLUIDS, Tag.TAG_STRING);
+                for (int i = 0; i < fluidList.size(); i++) {
+                    String rawIdStr = fluidList.getString(i);
+                    ResourceLocation id = ResourceLocation.tryParse(rawIdStr);
+                    if (id == null || !BuiltInRegistries.FLUID.containsKey(id)) {
+                        quarantineFluidId(rawIdStr, "unknown fluid ID in sealedFluids");
+                        continue;
+                    }
+                    Fluid fluid = BuiltInRegistries.FLUID.get(id);
+                    if (fluid == Fluids.EMPTY) {
+                        continue;
+                    }
+                    AEFluidKey canonical = AEFluidKey.of(fluid);
+                    if (!core.containsFluid(canonical) && !core.sealFluid(canonical, FLUID_ENTRY_ESTIMATED_BYTES)) {
+                        quarantineFluidId(rawIdStr, "sealedFluid exceeded unified capacity/NBT budget");
+                    }
+                }
+                if (fluidList.isEmpty()) {
+                    ListTag compoundFluids = tag.getList(TAG_SEALED_FLUIDS, Tag.TAG_COMPOUND);
+                    for (int i = 0; i < compoundFluids.size(); i++) {
+                        CompoundTag rawFluid = compoundFluids.getCompound(i);
+                        AEFluidKey key = AEFluidKey.fromTag(rawFluid);
+                        if (key == null) {
+                            quarantineEntry(rawFluid, "unparseable compound fluid in sealedFluids");
+                            continue;
+                        }
+                        if (key.getFluid() == Fluids.EMPTY) {
+                            continue;
+                        }
+                        AEFluidKey canonical = canonicalFluidKey(key);
+                        if (!core.containsFluid(canonical) &&
+                                !core.sealFluid(canonical, FLUID_ENTRY_ESTIMATED_BYTES)) {
+                            quarantineEntry(rawFluid, "compound sealedFluid exceeded unified capacity/NBT budget");
+                        }
+                    }
+                }
+            }
+
+            if (tag.contains(TAG_LEGACY_INVENTORY, Tag.TAG_COMPOUND)) {
+                return migrateLegacyInventoryTag(tag.getCompound(TAG_LEGACY_INVENTORY));
+            }
+            return false;
+        } finally {
+            core.endBulkLoad();
         }
-        return false;
     }
 
     public boolean migrateLegacyInventoryTag(CompoundTag legacyInventoryTag) {
-        if (legacyInventoryTag.isEmpty()) return false;
-        // World saves stored @Persisted NotifiableItemStackHandler under "inventory" -> "storage";
-        // dropped-item saves stored inventory.storage.serializeNBT() directly under "inventory".
-        CompoundTag storageTag = legacyInventoryTag.contains("storage", Tag.TAG_COMPOUND) ?
-                legacyInventoryTag.getCompound("storage") : legacyInventoryTag;
-        if (storageTag.isEmpty()) return false;
-        ItemStackTransfer legacy = new ItemStackTransfer(LEGACY_SLOT_COUNT);
-        legacy.deserializeNBT(storageTag);
-        int migrated = 0;
-        for (int i = 0; i < legacy.getSlots(); i++) {
-            ItemStack stack = legacy.getStackInSlot(i);
-            if (stack.isEmpty()) continue;
-            AEKey payload = extractSealablePayload(stack);
-            if (payload != null && seal(payload)) {
-                migrated++;
+        boolean nestedBulk = core.isBulkLoading();
+        if (!nestedBulk) {
+            core.beginBulkLoad();
+        }
+        try {
+            if (legacyInventoryTag.isEmpty()) return false;
+            // World saves stored @Persisted NotifiableItemStackHandler under "inventory" -> "storage";
+            // dropped-item saves stored inventory.storage.serializeNBT() directly under "inventory".
+            CompoundTag storageTag = legacyInventoryTag.contains("storage", Tag.TAG_COMPOUND) ?
+                    legacyInventoryTag.getCompound("storage") : legacyInventoryTag;
+            if (storageTag.isEmpty() || !storageTag.contains("Items", Tag.TAG_LIST)) return false;
+
+            ListTag itemsList = storageTag.getList("Items", Tag.TAG_COMPOUND);
+            int handled = 0;
+            for (int i = 0; i < itemsList.size(); i++) {
+                CompoundTag slotTag = itemsList.getCompound(i);
+                if (slotTag.isEmpty()) continue;
+                String rawId = slotTag.getString("id");
+                int rawCount = slotTag.contains("Count", Tag.TAG_ANY_NUMERIC) ? slotTag.getByte("Count") : 0;
+                if ((rawId.isEmpty() || "minecraft:air".equals(rawId)) && rawCount <= 0) {
+                    continue;
+                }
+                ItemStack stack = ItemStack.of(slotTag);
+                if (stack.isEmpty()) {
+                    quarantinedLegacySlots.add(slotTag.copy());
+                    LOGGER.warn("Quarantined unparseable legacy virtual-supply slot {} (id='{}')", i, rawId);
+                    handled++;
+                    continue;
+                }
+                if (GTLItems.VIRTUAL_INGREDIENT.isIn(stack)) {
+                    AEKey payload = extractSealablePayload(stack);
+                    if (payload != null && (contains(payload) || seal(payload))) {
+                        handled++;
+                    } else {
+                        quarantinedLegacySlots.add(slotTag.copy());
+                        LOGGER.warn("Quarantined unmigrated virtual wrapper token in legacy slot {}", i);
+                        handled++;
+                    }
+                    continue;
+                }
+                AEKey payload = extractSealablePayload(stack);
+                if (payload != null && !contains(payload) && seal(payload)) {
+                    handled++;
+                    if (stack.getCount() > 1) {
+                        unmigratedLegacyRefunds.add(stack.copyWithCount(stack.getCount() - 1));
+                        LOGGER.warn("Queued {} surplus stack items from legacy virtual-supply slot {} into refunds",
+                                stack.getCount() - 1, i);
+                    }
+                } else if (AEItemKey.of(stack) != null) {
+                    unmigratedLegacyRefunds.add(stack.copy());
+                    LOGGER.warn("Routed unmigrated real item '{}' x{} from legacy slot {} into pendingRefunds",
+                            rawId, stack.getCount(), i);
+                    handled++;
+                } else {
+                    quarantinedLegacySlots.add(slotTag.copy());
+                    LOGGER.warn("Quarantined non-refundable legacy virtual-supply slot {} (id='{}')", i, rawId);
+                    handled++;
+                }
+            }
+            return handled > 0;
+        } finally {
+            if (!nestedBulk) {
+                core.endBulkLoad();
             }
         }
-        return migrated > 0;
+    }
+
+    private void quarantineEntry(CompoundTag rawEntry, String reason) {
+        quarantinedEntries.add(rawEntry.copy());
+        LOGGER.warn("Quarantined virtual-supply entry ({})", reason);
+    }
+
+    private void quarantineFluidId(String rawFluidId, String reason) {
+        CompoundTag wrapper = new CompoundTag();
+        wrapper.putString("fluidId", rawFluidId);
+        quarantinedEntries.add(wrapper);
+        LOGGER.warn("Quarantined virtual-supply fluid '{}' ({})", rawFluidId, reason);
     }
 
     /**
@@ -345,17 +522,17 @@ public final class VirtualIngredientRegistry {
             AEItemKey itemKey = VirtualIngredientBehavior.payloadItemKey(canonical);
             if (itemKey != null) {
                 AEItemKey normalized = canonicalItemKey(itemKey);
-                return isSealablePayload(normalized) ? normalized : null;
+                return isWithinEntryNbtCap(normalized) ? normalized : null;
             }
             AEFluidKey fluidKey = VirtualIngredientBehavior.payloadFluidKey(canonical);
             if (fluidKey != null) {
                 AEFluidKey normalized = canonicalFluidKey(fluidKey);
-                return isSealablePayload(normalized) ? normalized : null;
+                return isWithinEntryNbtCap(normalized) ? normalized : null;
             }
             return null;
         }
         AEItemKey raw = AEItemKey.of(stack.copyWithCount(1));
-        return isSealablePayload(raw) ? raw : null;
+        return isWithinEntryNbtCap(raw) ? raw : null;
     }
 
     public static boolean isSupplyMachineItem(@Nullable Item item) {
@@ -417,7 +594,15 @@ public final class VirtualIngredientRegistry {
 
     public static int estimateEntryNbtBytes(@Nullable AEKey key) {
         if (key == null) return 0;
-        if (key instanceof AEFluidKey) {
+        if (key instanceof AEFluidKey fluidKey) {
+            CompoundTag fluidTag = fluidKey.getTag();
+            if (fluidTag != null) {
+                int tagBytes = fluidTag.sizeInBytes();
+                if (tagBytes > MAX_ENTRY_NBT_BYTES) {
+                    return tagBytes + FLUID_ENTRY_ESTIMATED_BYTES;
+                }
+                return FLUID_ENTRY_ESTIMATED_BYTES + tagBytes;
+            }
             return FLUID_ENTRY_ESTIMATED_BYTES;
         }
         if (key instanceof AEItemKey itemKey) {
@@ -433,27 +618,37 @@ public final class VirtualIngredientRegistry {
         return key.toTagGeneric().sizeInBytes();
     }
 
-    public static boolean isSealablePayload(@Nullable AEKey key) {
-        AEKey canonical = canonicalPayload(key);
-        if (canonical == null) return false;
-        if (canonical instanceof AEItemKey itemKey) {
-            if (isPersistedSupplyMachineKey(itemKey)) return false;
-            return estimateEntryNbtBytes(itemKey) <= MAX_ENTRY_NBT_BYTES;
+    /**
+     * Returns {@code true} iff {@code payload} is non-null, not a virtual wrapper, not a supply machine carrying
+     * persisted state, and its serialized entry NBT size is {@code <= MAX_ENTRY_NBT_BYTES} (64 KiB).
+     */
+    public static boolean isWithinEntryNbtCap(@Nullable AEKey payload) {
+        if (payload == null || isVirtualWrapperKey(payload)) {
+            return false;
         }
-        if (canonical instanceof AEFluidKey fluidKey) {
-            return fluidKey.getFluid() != Fluids.EMPTY;
+        if (payload instanceof AEItemKey itemKey) {
+            return !isPersistedSupplyMachineKey(itemKey) && estimateEntryNbtBytes(itemKey) <= MAX_ENTRY_NBT_BYTES;
+        }
+        if (payload instanceof AEFluidKey fluidKey) {
+            if (fluidKey.getFluid() == Fluids.EMPTY) {
+                return false;
+            }
+            CompoundTag fluidTag = fluidKey.getTag();
+            return fluidTag == null || fluidTag.sizeInBytes() <= MAX_ENTRY_NBT_BYTES;
         }
         return false;
     }
 
-    public static boolean isEntryAllowed(boolean isSupplyMachineItem,
-                                         @Nullable Collection<String> rootTagKeys,
-                                         @Nullable Collection<String> blockEntityTagKeys,
-                                         int entryNbtBytes, int currentCount, long currentTotalBytes) {
-        if (entryNbtBytes < 0 || entryNbtBytes > MAX_ENTRY_NBT_BYTES) return false;
-        if (currentCount >= MAX_SEALED_ENTRIES) return false;
-        if (currentTotalBytes + entryNbtBytes > MAX_TOTAL_SEALED_NBT_BYTES) return false;
-        return !(isSupplyMachineItem && hasPersistedMachineStateKeys(rootTagKeys, blockEntityTagKeys));
+    /**
+     * Returns {@code true} strictly when a {@code VirtualIngredientSupplyMachine} carries non-default state that must
+     * be persisted onto its dropped item stack (allowing freshly placed/broken empty machines to drop with no NBT).
+     */
+    public static boolean shouldSaveDropState(boolean registryEmpty, boolean hasQuarantinedData,
+                                              boolean partialFluidEmpty, boolean pendingRefundsEmpty,
+                                              boolean hasInFlightFluid, boolean autoBridgeEnabled,
+                                              boolean passiveAutoSeedEnabled) {
+        return !registryEmpty || hasQuarantinedData || !partialFluidEmpty || !pendingRefundsEmpty ||
+                hasInFlightFluid || !autoBridgeEnabled || passiveAutoSeedEnabled;
     }
 
     /**
@@ -485,30 +680,6 @@ public final class VirtualIngredientRegistry {
                 normalizedQuery = packetNormalizedItemKey(query);
             }
             if (packetNormalizedItemKey(candidate).equals(normalizedQuery)) {
-                return candidate;
-            }
-        }
-        return null;
-    }
-
-    /**
-     * Pure-Java resolver preferring an exact match and falling back to packet-normalized equality when exact lookup
-     * misses (used for capability-bearing items sent via client GUI packets).
-     */
-    @Nullable
-    public static <K> K resolveExactOrPacketNormalized(Collection<K> candidates, K query,
-                                                       Function<K, K> packetNormalizer,
-                                                       Predicate<K> filter) {
-        if (query == null || candidates.isEmpty()) return null;
-        for (K candidate : candidates) {
-            if (candidate != null && candidate.equals(query) && filter.test(candidate)) {
-                return candidate;
-            }
-        }
-        K normalizedQuery = packetNormalizer.apply(query);
-        for (K candidate : candidates) {
-            if (candidate == null || !filter.test(candidate)) continue;
-            if (Objects.equals(packetNormalizer.apply(candidate), normalizedQuery)) {
                 return candidate;
             }
         }
@@ -581,106 +752,219 @@ public final class VirtualIngredientRegistry {
         return new NodePos(dim, pos.getX(), pos.getY(), pos.getZ());
     }
 
-    // ==================== Pure-Java Core Primitives (unit-testable offline) ====================
+    // ==================== Live Production Core Primitives ====================
 
-    public record LegacySlot<I, F>(@Nullable I item, @Nullable F fluid) {
-
-        public static <I, F> LegacySlot<I, F> item(I item) {
-            return new LegacySlot<>(Objects.requireNonNull(item), null);
-        }
-
-        public static <I, F> LegacySlot<I, F> fluid(F fluid) {
-            return new LegacySlot<>(null, Objects.requireNonNull(fluid));
-        }
-    }
-
+    /**
+     * Backing storage engine for {@link VirtualIngredientRegistry} enforcing unified entry-count, per-entry byte, and
+     * total byte caps across live sealing, world/drop loading, and legacy migration, while assigning monotonic
+     * {@code syncId >= 1L} values and maintaining a bounded {@code O(delta)} change ring buffer.
+     */
     public static final class Core<I, F> {
 
-        private final Set<I> items = new LinkedHashSet<>();
-        private final Set<F> fluids = new LinkedHashSet<>();
-        private long revision;
+        public record SyncedEntry<T>(long syncId, T key) {}
 
-        public boolean sealItem(I key) {
-            Objects.requireNonNull(key);
-            if (items.add(key)) {
-                revision++;
-                return true;
-            }
-            return false;
+        public record ChangeRecord<I, F>(long revision, long syncId, @Nullable I itemKey, @Nullable F fluidKey,
+                                         boolean added) {}
+
+        private record StoredMeta(long syncId, int nbtBytes) {}
+
+        private final int maxEntries;
+        private final int maxEntryBytes;
+        private final long maxTotalBytes;
+        private final ChangeRecord<I, F>[] changeRing;
+
+        private final Map<I, StoredMeta> itemMeta = new LinkedHashMap<>();
+        private final Map<F, StoredMeta> fluidMeta = new LinkedHashMap<>();
+        private long totalNbtBytes;
+        private long revision;
+        private long nextSyncId = 1L;
+        private long historyStartRevision;
+        private int ringCount;
+        private boolean bulkLoading;
+
+        public Core() {
+            this(MAX_SEALED_ENTRIES, MAX_ENTRY_NBT_BYTES, MAX_TOTAL_SEALED_NBT_BYTES, CHANGE_LOG_CAPACITY);
         }
 
-        public boolean sealFluid(F key) {
+        @SuppressWarnings("unchecked")
+        public Core(int maxEntries, int maxEntryBytes, long maxTotalBytes, int changeLogCapacity) {
+            this.maxEntries = Math.max(1, maxEntries);
+            this.maxEntryBytes = Math.max(1, maxEntryBytes);
+            this.maxTotalBytes = Math.max(1L, maxTotalBytes);
+            this.changeRing = (ChangeRecord<I, F>[]) new ChangeRecord<?, ?>[Math.max(1, changeLogCapacity)];
+        }
+
+        public boolean canAdmit(int entryBytes) {
+            return entryBytes >= 0 &&
+                    entryBytes <= maxEntryBytes &&
+                    size() < maxEntries &&
+                    totalNbtBytes + entryBytes <= maxTotalBytes;
+        }
+
+        public boolean sealItem(I key, int entryBytes) {
             Objects.requireNonNull(key);
-            if (fluids.add(key)) {
-                revision++;
-                return true;
+            if (itemMeta.containsKey(key) || !canAdmit(entryBytes)) {
+                return false;
             }
-            return false;
+            long syncId = nextSyncId++;
+            itemMeta.put(key, new StoredMeta(syncId, entryBytes));
+            totalNbtBytes += entryBytes;
+            revision++;
+            recordChange(new ChangeRecord<>(revision, syncId, key, null, true));
+            return true;
+        }
+
+        public boolean sealFluid(F key, int entryBytes) {
+            Objects.requireNonNull(key);
+            if (fluidMeta.containsKey(key) || !canAdmit(entryBytes)) {
+                return false;
+            }
+            long syncId = nextSyncId++;
+            fluidMeta.put(key, new StoredMeta(syncId, entryBytes));
+            totalNbtBytes += entryBytes;
+            revision++;
+            recordChange(new ChangeRecord<>(revision, syncId, null, key, true));
+            return true;
         }
 
         public boolean destroyItem(I key) {
-            if (items.remove(key)) {
-                revision++;
-                return true;
+            StoredMeta removed = itemMeta.remove(key);
+            if (removed == null) {
+                return false;
             }
-            return false;
+            totalNbtBytes = Math.max(0L, totalNbtBytes - removed.nbtBytes());
+            revision++;
+            recordChange(new ChangeRecord<>(revision, removed.syncId(), key, null, false));
+            return true;
         }
 
         public boolean destroyFluid(F key) {
-            if (fluids.remove(key)) {
-                revision++;
-                return true;
+            StoredMeta removed = fluidMeta.remove(key);
+            if (removed == null) {
+                return false;
             }
-            return false;
+            totalNbtBytes = Math.max(0L, totalNbtBytes - removed.nbtBytes());
+            revision++;
+            recordChange(new ChangeRecord<>(revision, removed.syncId(), null, key, false));
+            return true;
+        }
+
+        private void recordChange(ChangeRecord<I, F> record) {
+            if (bulkLoading) {
+                historyStartRevision = revision;
+                ringCount = 0;
+                return;
+            }
+            int cap = changeRing.length;
+            int slot = (int) ((record.revision() - 1L) % cap);
+            changeRing[slot] = record;
+            if (ringCount < cap) {
+                ringCount++;
+            } else {
+                historyStartRevision = revision - cap;
+            }
+        }
+
+        public void beginBulkLoad() {
+            bulkLoading = true;
+            resetChangeRing();
+        }
+
+        public void endBulkLoad() {
+            bulkLoading = false;
+            resetChangeRing();
+        }
+
+        public boolean isBulkLoading() {
+            return bulkLoading;
+        }
+
+        private void resetChangeRing() {
+            historyStartRevision = revision;
+            ringCount = 0;
+        }
+
+        @Nullable
+        public List<ChangeRecord<I, F>> changesSince(long fromRevision) {
+            if (fromRevision == revision) {
+                return List.of();
+            }
+            if (fromRevision < 0L || fromRevision > revision || fromRevision < historyStartRevision) {
+                return null;
+            }
+            long deltaLong = revision - fromRevision;
+            if (deltaLong > ringCount || deltaLong > changeRing.length) {
+                return null;
+            }
+            int delta = (int) deltaLong;
+            int cap = changeRing.length;
+            List<ChangeRecord<I, F>> out = new ArrayList<>(delta);
+            for (long r = fromRevision + 1L; r <= revision; r++) {
+                ChangeRecord<I, F> rec = changeRing[(int) ((r - 1L) % cap)];
+                if (rec == null || rec.revision() != r) {
+                    return null;
+                }
+                out.add(rec);
+            }
+            return out;
+        }
+
+        public List<SyncedEntry<I>> itemsWithSyncIds() {
+            List<SyncedEntry<I>> list = new ArrayList<>(itemMeta.size());
+            for (Map.Entry<I, StoredMeta> e : itemMeta.entrySet()) {
+                list.add(new SyncedEntry<>(e.getValue().syncId(), e.getKey()));
+            }
+            return list;
+        }
+
+        public List<SyncedEntry<F>> fluidsWithSyncIds() {
+            List<SyncedEntry<F>> list = new ArrayList<>(fluidMeta.size());
+            for (Map.Entry<F, StoredMeta> e : fluidMeta.entrySet()) {
+                list.add(new SyncedEntry<>(e.getValue().syncId(), e.getKey()));
+            }
+            return list;
         }
 
         public boolean containsItem(I key) {
-            return items.contains(key);
+            return itemMeta.containsKey(key);
         }
 
         public boolean containsFluid(F key) {
-            return fluids.contains(key);
-        }
-
-        public int migrateLegacy(Collection<LegacySlot<I, F>> slots) {
-            int added = 0;
-            for (LegacySlot<I, F> slot : slots) {
-                if (slot == null) continue;
-                if (slot.item() != null && slot.fluid() == null) {
-                    if (sealItem(slot.item())) added++;
-                } else if (slot.fluid() != null && slot.item() == null) {
-                    if (sealFluid(slot.fluid())) added++;
-                }
-            }
-            return added;
+            return fluidMeta.containsKey(key);
         }
 
         public Set<I> items() {
-            return Collections.unmodifiableSet(items);
+            return Collections.unmodifiableSet(itemMeta.keySet());
         }
 
         public Set<F> fluids() {
-            return Collections.unmodifiableSet(fluids);
+            return Collections.unmodifiableSet(fluidMeta.keySet());
         }
 
         public int size() {
-            return items.size() + fluids.size();
+            return itemMeta.size() + fluidMeta.size();
         }
 
         public boolean isEmpty() {
-            return items.isEmpty() && fluids.isEmpty();
+            return itemMeta.isEmpty() && fluidMeta.isEmpty();
         }
 
         public long revision() {
             return revision;
         }
 
+        public long totalNbtBytes() {
+            return totalNbtBytes;
+        }
+
         public void clear() {
-            if (!items.isEmpty() || !fluids.isEmpty()) {
-                items.clear();
-                fluids.clear();
+            if (!itemMeta.isEmpty() || !fluidMeta.isEmpty()) {
+                itemMeta.clear();
+                fluidMeta.clear();
+                totalNbtBytes = 0L;
                 revision++;
             }
+            resetChangeRing();
         }
     }
 
@@ -729,16 +1013,18 @@ public final class VirtualIngredientRegistry {
     }
 
     /**
-     * Pure-Java state machine tracking published dynamic bridge keys (fixed-point loop prevention), concurrent
-     * {@code pushPattern()} races, and per-key retry backoff for passive auto-seeding.
+     * Live state machine tracking published dynamic bridge keys (fixed-point loop prevention), obtainable subset for
+     * {@code MERecipePatternBufferPartMachine}, concurrent {@code pushPattern()} races, and per-key retry backoff
+     * distinguishing transient execution/CPU failures from structural missing-ingredient plan failures.
      */
     public static final class BridgeCoordinator<K> {
 
-        private record FailureState(WeakReference<Object> inventoryTokenRef, long planningGeneration) {}
+        private record StructuralFailureState(WeakReference<Object> inventoryTokenRef, long planningGeneration) {}
 
         private final Set<K> publishedBridgeKeys = new LinkedHashSet<>();
+        private final Set<K> obtainableBridgeKeys = new LinkedHashSet<>();
         private final Map<K, Long> craftCooldownUntilTick = new HashMap<>();
-        private final Map<K, FailureState> craftFailureStates = new HashMap<>();
+        private final Map<K, StructuralFailureState> structuralFailureStates = new HashMap<>();
 
         /**
          * Updates the active dynamic bridge key set.
@@ -752,17 +1038,43 @@ public final class VirtualIngredientRegistry {
             }
             publishedBridgeKeys.clear();
             publishedBridgeKeys.addAll(desiredKeys);
+            obtainableBridgeKeys.retainAll(publishedBridgeKeys);
+            return true;
+        }
+
+        /**
+         * Updates the subset of currently published bridge keys whose latest {@code MissingStatus} is obtainable
+         * ({@code IN_ME_STOCK} or {@code CRAFTABLE}, excluding {@code UNAVAILABLE} {@code BOTH}-sourced keys).
+         */
+        public boolean reconcileObtainableKeys(Set<K> desiredObtainable) {
+            Set<K> filtered = new LinkedHashSet<>();
+            for (K key : desiredObtainable) {
+                if (publishedBridgeKeys.contains(key)) {
+                    filtered.add(key);
+                }
+            }
+            if (obtainableBridgeKeys.equals(filtered)) {
+                return false;
+            }
+            obtainableBridgeKeys.clear();
+            obtainableBridgeKeys.addAll(filtered);
             return true;
         }
 
         public boolean clearPublishedKeys() {
-            if (publishedBridgeKeys.isEmpty()) return false;
+            if (publishedBridgeKeys.isEmpty() && obtainableBridgeKeys.isEmpty()) return false;
+            boolean hadPublished = !publishedBridgeKeys.isEmpty();
             publishedBridgeKeys.clear();
-            return true;
+            obtainableBridgeKeys.clear();
+            return hadPublished;
         }
 
         public Set<K> publishedBridgeKeys() {
             return Collections.unmodifiableSet(publishedBridgeKeys);
+        }
+
+        public Set<K> obtainableBridgeKeys() {
+            return Collections.unmodifiableSet(obtainableBridgeKeys);
         }
 
         public PushDecision resolvePush(boolean alreadySealedOnGrid) {
@@ -780,61 +1092,67 @@ public final class VirtualIngredientRegistry {
         }
 
         /**
-         * Returns {@code true} if passive 1x auto-craft should suppress {@code key}: either its timed cooldown is still
-         * active OR a previous plan/job failed under the exact same {@code currentInventoryToken} reference and
-         * {@code currentPlanningGeneration} (preventing infinite round-robin recalculation on unchanged networks).
+         * Returns {@code true} if passive 1x auto-craft should suppress {@code key}:
+         * <ul>
+         * <li>Transient failures (CPU busy, player cancel, runtime exception) only set the timed cooldown and retry as
+         * soon as {@link #isOnCooldown} expires;</li>
+         * <li>Structural plan failures (missing ingredients / simulation-only plan) stay suppressed while
+         * {@link #isOnCooldown} OR while {@code (currentInventoryToken == failedToken && currentPlanningGeneration ==
+         * failedGen)}, clearing immediately as soon as either grid state changes.</li>
+         * </ul>
          */
         public boolean isPassiveCraftSuppressed(K key, long currentTick,
                                                 @Nullable Object currentInventoryToken,
                                                 long currentPlanningGeneration) {
+            StructuralFailureState state = structuralFailureStates.get(key);
+            boolean structurallyUnchanged = false;
+            if (state != null) {
+                Object failedInventory = state.inventoryTokenRef().get();
+                if (currentInventoryToken != null && failedInventory == currentInventoryToken &&
+                        state.planningGeneration() == currentPlanningGeneration) {
+                    structurallyUnchanged = true;
+                } else {
+                    structuralFailureStates.remove(key);
+                }
+            }
             if (isOnCooldown(key, currentTick)) {
                 return true;
             }
-            FailureState state = craftFailureStates.get(key);
-            if (state == null) {
-                return false;
-            }
-            Object failedInventory = state.inventoryTokenRef().get();
-            if (currentInventoryToken != null && failedInventory == currentInventoryToken &&
-                    state.planningGeneration() == currentPlanningGeneration) {
-                return true;
-            }
-            craftFailureStates.remove(key);
-            return false;
+            return structurallyUnchanged;
         }
 
+        /** Records a transient submission/execution failure (timed cooldown only; never locks on inventory state). */
         public void recordFailureCooldown(K key, long currentTick, long cooldownTicks) {
             craftCooldownUntilTick.put(key, currentTick + Math.max(1L, cooldownTicks));
-            craftFailureStates.remove(key);
+            structuralFailureStates.remove(key);
         }
 
-        public void recordFailureCooldown(K key, long currentTick, long cooldownTicks,
-                                          @Nullable Object inventoryToken, long planningGeneration) {
+        /** Records a structural planning failure (missing ingredients) gated on {@code (inventoryToken, planGen)}. */
+        public void recordStructuralPlanFailure(K key, long currentTick, long cooldownTicks,
+                                                @Nullable Object inventoryToken, long planningGeneration) {
             craftCooldownUntilTick.put(key, currentTick + Math.max(1L, cooldownTicks));
             if (inventoryToken != null) {
-                craftFailureStates.put(key, new FailureState(new WeakReference<>(inventoryToken), planningGeneration));
+                structuralFailureStates.put(key,
+                        new StructuralFailureState(new WeakReference<>(inventoryToken), planningGeneration));
             } else {
-                craftFailureStates.remove(key);
+                structuralFailureStates.remove(key);
             }
         }
 
         public void clearCooldown(K key) {
             craftCooldownUntilTick.remove(key);
-            craftFailureStates.remove(key);
+            structuralFailureStates.remove(key);
         }
 
         public void pruneExpiredCooldowns(long currentTick) {
             craftCooldownUntilTick.values().removeIf(until -> currentTick >= until);
-            craftFailureStates.values().removeIf(state -> state.inventoryTokenRef().get() == null);
+            structuralFailureStates.values().removeIf(state -> state.inventoryTokenRef().get() == null);
         }
 
         public void pruneExpiredCooldowns(long currentTick, @Nullable Object currentInventoryToken,
                                           long currentPlanningGeneration) {
             craftCooldownUntilTick.values().removeIf(until -> currentTick >= until);
-            craftFailureStates.entrySet().removeIf(entry -> {
-                if (craftCooldownUntilTick.containsKey(entry.getKey())) {
-                    return false;
-                }
+            structuralFailureStates.entrySet().removeIf(entry -> {
                 Object failedInv = entry.getValue().inventoryTokenRef().get();
                 return failedInv == null || currentInventoryToken == null || failedInv != currentInventoryToken ||
                         entry.getValue().planningGeneration() != currentPlanningGeneration;
@@ -843,121 +1161,14 @@ public final class VirtualIngredientRegistry {
 
         public void clearAllCooldowns() {
             craftCooldownUntilTick.clear();
-            craftFailureStates.clear();
+            structuralFailureStates.clear();
         }
     }
 
     /**
-     * Pure-Java 2-stage cache decision gate separating expensive O(P) topology/pattern discovery (Stage 1) from cheap
-     * O(K) stock/craftable status classification (Stage 2), plus zero-churn snapshot stamp progression.
-     */
-    public static final class TwoStageScanGate {
-
-        public enum StagePlan {
-            /** Nothing relevant changed; reuse cached snapshot in O(1). */
-            SKIP_ALL,
-            /** Topology unchanged; only re-classify the small cached candidate set K. */
-            STAGE2_ONLY,
-            /** Topology/grid/sealed/recipe-buffer changed; run Stage 1 discovery then Stage 2 classification. */
-            STAGE1_AND_STAGE2
-        }
-
-        private long lastProviderGen = Long.MIN_VALUE;
-        private long lastSealedStamp = Long.MIN_VALUE;
-        private long lastRecipeBufferStamp = Long.MIN_VALUE;
-        private long lastStorageVersion = Long.MIN_VALUE;
-        private int lastActiveCraftsHash = Integer.MIN_VALUE;
-        private long stamp = 0L;
-
-        public void invalidate() {
-            lastProviderGen = Long.MIN_VALUE;
-            lastSealedStamp = Long.MIN_VALUE;
-            lastRecipeBufferStamp = Long.MIN_VALUE;
-            lastStorageVersion = Long.MIN_VALUE;
-            lastActiveCraftsHash = Integer.MIN_VALUE;
-        }
-
-        public void reset() {
-            invalidate();
-            stamp = 0L;
-        }
-
-        public long stamp() {
-            return stamp;
-        }
-
-        public boolean needsStage1(boolean gridChanged, long providerGen, long sealedStamp, long recipeBufferStamp,
-                                   boolean force) {
-            return force || gridChanged || providerGen < 0L ||
-                    providerGen != lastProviderGen ||
-                    sealedStamp != lastSealedStamp ||
-                    recipeBufferStamp != lastRecipeBufferStamp;
-        }
-
-        /** Evaluates Stage 2 using a POST-refresh {@code storageVersion} sampled AFTER {@code getCachedInventory()}. */
-        public boolean needsStage2(long postRefreshStorageVersion, int activeCraftsHash, boolean force) {
-            return force || postRefreshStorageVersion < 0L ||
-                    postRefreshStorageVersion != lastStorageVersion ||
-                    activeCraftsHash != lastActiveCraftsHash;
-        }
-
-        /**
-         * Decides which stages must execute.
-         *
-         * @param gridChanged                 true if the live ME grid reference changed
-         * @param providerGen                 monotonic crafting-provider generation (-1 if unavailable)
-         * @param sealedStamp                 grid sealed-set revision hash
-         * @param recipeBufferStamp           grid recipe-buffer config/catalyst revision hash
-         * @param storageVersion              monotonic ME inventory snapshot version (-1 if unavailable)
-         * @param activeCraftsHash            lightweight local active-craft signature
-         * @param hasCachedCandidates         true if Stage 1 previously found >= 1 missing candidate
-         * @param hasCachedRecipeBufferGroups true if Stage 1 previously found >= 1 uncovered recipe-buffer group
-         * @param classifyOnStockChange       true if caller cares about IN_ME_STOCK/CRAFTABLE transitions (GUI/passive)
-         * @param force                       true to force a full Stage 1 + Stage 2 refresh
-         */
-        public StagePlan plan(boolean gridChanged, long providerGen, long sealedStamp, long recipeBufferStamp,
-                              long storageVersion, int activeCraftsHash, boolean hasCachedCandidates,
-                              boolean hasCachedRecipeBufferGroups, boolean classifyOnStockChange, boolean force) {
-            if (needsStage1(gridChanged, providerGen, sealedStamp, recipeBufferStamp, force)) {
-                return StagePlan.STAGE1_AND_STAGE2;
-            }
-            if (!hasCachedCandidates) {
-                // Zero missing candidates: ignore storage/craft churn completely in O(1).
-                lastStorageVersion = storageVersion;
-                lastActiveCraftsHash = activeCraftsHash;
-                return StagePlan.SKIP_ALL;
-            }
-            if (!classifyOnStockChange && !hasCachedRecipeBufferGroups) {
-                // Bridge-only tick with only PATTERN-sourced candidates: bridgeable set does not depend on stock.
-                return StagePlan.SKIP_ALL;
-            }
-            return needsStage2(storageVersion, activeCraftsHash, false) ? StagePlan.STAGE2_ONLY : StagePlan.SKIP_ALL;
-        }
-
-        public void commitStage1(long providerGen, long sealedStamp, long recipeBufferStamp) {
-            lastProviderGen = providerGen;
-            lastSealedStamp = sealedStamp;
-            lastRecipeBufferStamp = recipeBufferStamp;
-        }
-
-        public void commitStage2(long storageVersion, int activeCraftsHash) {
-            lastStorageVersion = storageVersion;
-            lastActiveCraftsHash = activeCraftsHash;
-        }
-
-        /** Bumps and returns {@link #stamp()} strictly when {@code contentChanged} is true (prevents GUI spam). */
-        public long advanceStampIfChanged(boolean contentChanged) {
-            if (contentChanged) {
-                stamp++;
-            }
-            return stamp;
-        }
-    }
-
-    /**
-     * Pure-Java decision model for {@code ICraftingRequester.insertCraftedItems}: guarantees deliveries are ALWAYS
-     * accepted up to {@code remainingAmount} (so GRAPH never loops forever in {@code SETTLING}), refunding surplus or
-     * early-sealed deliveries asynchronously on the next tick.
+     * Decision model for {@code ICraftingRequester.insertCraftedItems}: guarantees deliveries are ALWAYS accepted up to
+     * {@code remainingAmount} (so GRAPH never loops forever in {@code SETTLING}), refunding surplus or early-sealed
+     * deliveries asynchronously on the next tick.
      */
     public record CraftDeliveryPlan(long accepted, long nextRemaining, long nextReceivedFluid,
                                     boolean attemptSeal, long refundPriorFluid, long refundDelivered) {
@@ -982,339 +1193,6 @@ public final class VirtualIngredientRegistry {
                 return new CraftDeliveryPlan(take, nextRemaining, 0L, true, 0L, surplus);
             }
             return new CraftDeliveryPlan(take, nextRemaining, nextReceived, false, 0L, 0L);
-        }
-    }
-
-    /**
-     * Pure-Java model of shared catalyst coverage matching {@code CatalystItemStackHandlerMixin} and
-     * {@code CatalystFluidStackHandlerMixin} (exact key including fluid NBT, summed count/amount >= required).
-     */
-    public record RequiredCatalyst<K>(K key, long requiredAmount) {
-
-        public static <K> boolean isGroupCovered(Collection<RequiredCatalyst<K>> alternatives,
-                                                 Map<K, Long> sharedTotals) {
-            if (alternatives.isEmpty() || sharedTotals.isEmpty()) return false;
-            for (RequiredCatalyst<K> alt : alternatives) {
-                if (alt == null || alt.requiredAmount() <= 0L) continue;
-                long available = sharedTotals.getOrDefault(alt.key(), 0L);
-                if (available >= alt.requiredAmount()) {
-                    return true;
-                }
-            }
-            return false;
-        }
-    }
-
-    /**
-     * Pure-Java order-independent removal/drop state machine verifying zero-loss and zero-dupe transfer of
-     * {@code pendingRefunds} regardless of whether {@code onMachineRemoved()} or {@code saveToItem()} executes first.
-     */
-    public static final class RemovalRefundTransfer<K> {
-
-        private final Map<K, Long> pendingRefunds = new HashMap<>();
-        private final Map<K, Long> inFlightCraftFluid = new HashMap<>();
-        private boolean liveSnapshotTransferredThisTick = false;
-
-        public void addPendingRefund(K key, long amount) {
-            if (amount > 0L) pendingRefunds.merge(key, amount, Long::sum);
-        }
-
-        public void addInFlightFluid(K key, long amount) {
-            if (amount > 0L) inFlightCraftFluid.merge(key, amount, Long::sum);
-        }
-
-        public Map<K, Long> pendingRefunds() {
-            return Collections.unmodifiableMap(pendingRefunds);
-        }
-
-        public Map<K, Long> inFlightCraftFluid() {
-            return Collections.unmodifiableMap(inFlightCraftFluid);
-        }
-
-        public void onNextLiveTick() {
-            liveSnapshotTransferredThisTick = false;
-        }
-
-        private void flushPendingToMe(@Nullable Map<K, Long> meDestination, long maxInsertPerKey) {
-            if (meDestination != null && maxInsertPerKey > 0L) {
-                var it = pendingRefunds.entrySet().iterator();
-                while (it.hasNext()) {
-                    var e = it.next();
-                    long accepted = Math.min(e.getValue(), maxInsertPerKey);
-                    if (accepted > 0L) {
-                        meDestination.merge(e.getKey(), accepted, Long::sum);
-                        long left = e.getValue() - accepted;
-                        if (left <= 0L) it.remove();
-                        else e.setValue(left);
-                    }
-                }
-            }
-        }
-
-        public void prepareForRemoval(@Nullable Map<K, Long> meDestination, long maxInsertPerKey) {
-            for (Map.Entry<K, Long> e : inFlightCraftFluid.entrySet()) {
-                if (e.getValue() > 0L) {
-                    pendingRefunds.merge(e.getKey(), e.getValue(), Long::sum);
-                }
-            }
-            inFlightCraftFluid.clear();
-            flushPendingToMe(meDestination, maxInsertPerKey);
-        }
-
-        public void onMachineRemoved(@Nullable Map<K, Long> meDestination, long maxInsertPerKey) {
-            if (liveSnapshotTransferredThisTick) {
-                // Explosion / destroyBlock ran saveToItemWhileLive() right before onMachineRemoved() in the same tick:
-                // cancel crafts without double-flushing amounts already written into the dropped item, while keeping
-                // pendingRefunds intact in case a read-only getDrops() preview preceded a normal player break.
-                for (Map.Entry<K, Long> e : inFlightCraftFluid.entrySet()) {
-                    if (e.getValue() > 0L) {
-                        pendingRefunds.merge(e.getKey(), e.getValue(), Long::sum);
-                    }
-                }
-                inFlightCraftFluid.clear();
-                liveSnapshotTransferredThisTick = false;
-                return;
-            }
-            prepareForRemoval(meDestination, maxInsertPerKey);
-            // Intentionally keep un-flushed pendingRefunds so a subsequent saveToItem() can transfer them into the
-            // drop.
-        }
-
-        public Map<K, Long> saveToItem(@Nullable Map<K, Long> meDestination, long maxInsertPerKey) {
-            liveSnapshotTransferredThisTick = false;
-            prepareForRemoval(meDestination, maxInsertPerKey);
-            Map<K, Long> transferred = new HashMap<>(pendingRefunds);
-            pendingRefunds.clear();
-            return transferred;
-        }
-
-        /**
-         * Non-destructive {@code saveToItem} when called while {@code !isRemoved()} (e.g. read-only {@code getDrops}
-         * inspection OR {@code Explosion} right before {@code onRemove}): flushes ready {@code pendingRefunds} to ME
-         * without cancelling live crafts, and snapshots remaining {@code pendingRefunds + inFlightCraftFluid}.
-         */
-        public Map<K, Long> saveToItemWhileLive(@Nullable Map<K, Long> meDestination, long maxInsertPerKey) {
-            flushPendingToMe(meDestination, maxInsertPerKey);
-            Map<K, Long> snapshot = new HashMap<>(pendingRefunds);
-            for (Map.Entry<K, Long> e : inFlightCraftFluid.entrySet()) {
-                if (e.getValue() > 0L) {
-                    snapshot.merge(e.getKey(), e.getValue(), Long::sum);
-                }
-            }
-            liveSnapshotTransferredThisTick = !snapshot.isEmpty();
-            return snapshot;
-        }
-    }
-
-    /**
-     * Pure-Java O(1) incremental published-wrapper map with batch cache-invalidation coalescing (verifies M4 / GNSW
-     * second-review #7 without bootstrapping AE2).
-     */
-    public static final class IncrementalPublishIndex<K, W> {
-
-        private final Function<K, W> wrapperMapper;
-        private final long publishedAmount;
-        private final Map<W, Long> published = new LinkedHashMap<>();
-        private long invalidationCount;
-
-        public IncrementalPublishIndex(Function<K, W> wrapperMapper, long publishedAmount) {
-            this.wrapperMapper = Objects.requireNonNull(wrapperMapper);
-            this.publishedAmount = publishedAmount;
-        }
-
-        public boolean publishOne(K canonical, boolean invalidateNow) {
-            W wrapper = wrapperMapper.apply(canonical);
-            if (wrapper == null) return false;
-            published.put(wrapper, publishedAmount);
-            if (invalidateNow) {
-                invalidationCount++;
-            }
-            return true;
-        }
-
-        public boolean unpublishOne(K canonical, boolean invalidateNow) {
-            W wrapper = wrapperMapper.apply(canonical);
-            if (wrapper == null || published.remove(wrapper) == null) return false;
-            if (invalidateNow) {
-                invalidationCount++;
-            }
-            return true;
-        }
-
-        public void flushBatchInvalidation(int changedCount) {
-            if (changedCount > 0) {
-                invalidationCount++;
-            }
-        }
-
-        public void rebuildAll(Collection<? extends K> items, Collection<? extends K> fluids, boolean invalidateNow) {
-            published.clear();
-            for (K item : items) {
-                W wrapper = wrapperMapper.apply(item);
-                if (wrapper != null) published.put(wrapper, publishedAmount);
-            }
-            for (K fluid : fluids) {
-                W wrapper = wrapperMapper.apply(fluid);
-                if (wrapper != null) published.put(wrapper, publishedAmount);
-            }
-            if (invalidateNow) {
-                invalidationCount++;
-            }
-        }
-
-        public Map<W, Long> published() {
-            return Collections.unmodifiableMap(published);
-        }
-
-        public long invalidationCount() {
-            return invalidationCount;
-        }
-    }
-
-    /**
-     * Pure-Java transaction model of the 1-slot GUI intake slot ({@code createGuiIntakeTransfer} +
-     * {@code IntakeSlotWidget}) verifying GNSW second-review #2: slot 0 is ALWAYS kept empty after accepted or rejected
-     * inputs, {@code >1000 mB} fluid containers conserve exact remainder fluid without container duplication, and
-     * LDLib's 4-step {@code getMaxStackSize(ItemStack)} capacity query never mutates {@code registry} or player items.
-     */
-    public static final class GuiIntakeSlotModel<K> {
-
-        public enum OutcomeKind {
-            SEALED,
-            ALREADY_SEALED,
-            INSUFFICIENT_FLUID,
-            INVALID
-        }
-
-        public record SlotStack<K>(@Nullable K itemKey, @Nullable K fluidKey, long fluidAmountMb, int count,
-                                   boolean allowedToSeal) {
-
-            public static <K> SlotStack<K> item(K itemKey, int count) {
-                return new SlotStack<>(Objects.requireNonNull(itemKey), null, 0L, count, true);
-            }
-
-            public static <K> SlotStack<K> invalidItem(K itemKey, int count) {
-                return new SlotStack<>(Objects.requireNonNull(itemKey), null, 0L, count, false);
-            }
-
-            public static <K> SlotStack<K> fluidContainer(K containerKey, K fluidKey, long fluidAmountMb, int count) {
-                return new SlotStack<>(Objects.requireNonNull(containerKey), Objects.requireNonNull(fluidKey),
-                        fluidAmountMb, count, true);
-            }
-
-            public boolean isEmpty() {
-                return count <= 0 || (itemKey == null && fluidKey == null);
-            }
-
-            public boolean isFluidContainer() {
-                return fluidKey != null && fluidAmountMb > 0L;
-            }
-        }
-
-        private final Set<K> sealedPayloads = new LinkedHashSet<>();
-        private final List<SlotStack<K>> returnedToPlayer = new ArrayList<>();
-        private final long fluidSealThresholdMb;
-        @Nullable
-        private SlotStack<K> slotZero = null;
-
-        public GuiIntakeSlotModel(long fluidSealThresholdMb) {
-            this.fluidSealThresholdMb = fluidSealThresholdMb;
-        }
-
-        public Set<K> sealedPayloads() {
-            return Collections.unmodifiableSet(sealedPayloads);
-        }
-
-        public List<SlotStack<K>> returnedToPlayer() {
-            return Collections.unmodifiableList(returnedToPlayer);
-        }
-
-        @Nullable
-        public SlotStack<K> getStackInSlotZero() {
-            return slotZero;
-        }
-
-        public boolean destroySealed(K key) {
-            return sealedPayloads.remove(key);
-        }
-
-        public boolean canSeal(@Nullable SlotStack<K> stack) {
-            if (stack == null || stack.isEmpty() || !stack.allowedToSeal()) return false;
-            if (stack.isFluidContainer()) {
-                return !sealedPayloads.contains(stack.fluidKey()) && stack.fluidAmountMb() >= fluidSealThresholdMb;
-            }
-            return stack.itemKey() != null && !sealedPayloads.contains(stack.itemKey());
-        }
-
-        public int simulateInsert(@Nullable SlotStack<K> stack) {
-            if (stack == null || stack.isEmpty()) return 0;
-            return canSeal(stack) ? 1 : 0;
-        }
-
-        public OutcomeKind setStackInSlotZero(@Nullable SlotStack<K> stack) {
-            if (stack == null || stack.isEmpty()) {
-                slotZero = null;
-                return OutcomeKind.INVALID;
-            }
-            SlotStack<K> single = new SlotStack<>(stack.itemKey(), stack.fluidKey(), stack.fluidAmountMb(), 1,
-                    stack.allowedToSeal());
-            SlotStack<K> extras = stack.count() > 1 ?
-                    new SlotStack<>(stack.itemKey(), stack.fluidKey(), stack.fluidAmountMb(), stack.count() - 1,
-                            stack.allowedToSeal()) :
-                    null;
-
-            OutcomeKind outcome;
-            SlotStack<K> remainder;
-            if (!single.allowedToSeal()) {
-                outcome = OutcomeKind.INVALID;
-                remainder = single;
-            } else if (single.isFluidContainer()) {
-                K fluid = single.fluidKey();
-                if (sealedPayloads.contains(fluid)) {
-                    outcome = OutcomeKind.ALREADY_SEALED;
-                    remainder = single;
-                } else if (single.fluidAmountMb() < fluidSealThresholdMb) {
-                    outcome = OutcomeKind.INSUFFICIENT_FLUID;
-                    remainder = single;
-                } else {
-                    sealedPayloads.add(fluid);
-                    outcome = OutcomeKind.SEALED;
-                    long leftMb = single.fluidAmountMb() - fluidSealThresholdMb;
-                    remainder = new SlotStack<>(single.itemKey(), leftMb > 0L ? fluid : null, leftMb, 1, true);
-                }
-            } else if (single.itemKey() == null) {
-                outcome = OutcomeKind.INVALID;
-                remainder = single;
-            } else if (sealedPayloads.contains(single.itemKey())) {
-                outcome = OutcomeKind.ALREADY_SEALED;
-                remainder = single;
-            } else {
-                sealedPayloads.add(single.itemKey());
-                outcome = OutcomeKind.SEALED;
-                remainder = null;
-            }
-
-            if (remainder != null && !remainder.isEmpty()) {
-                returnedToPlayer.add(remainder);
-            }
-            if (extras != null && !extras.isEmpty()) {
-                returnedToPlayer.add(extras);
-            }
-            // Slot 0 MUST always remain empty so subsequent read-only capacity queries can never re-submit old stacks.
-            slotZero = null;
-            return outcome;
-        }
-
-        /**
-         * Simulates LDLib {@code WidgetSlotItemTransfer.getMaxStackSize(ItemStack)} verbatim (save slot 0, clear slot
-         * 0, simulate insert, restore saved stack into slot 0) PLUS {@code IntakeSlotWidget}'s read-only override.
-         */
-        public int runLdlibCapacityQuery(SlotStack<K> carried) {
-            SlotStack<K> saved = getStackInSlotZero();
-            setStackInSlotZero(null);
-            int accepted = simulateInsert(carried);
-            setStackInSlotZero(saved);
-            return Math.max(1, accepted);
         }
     }
 }

@@ -2,6 +2,8 @@ package org.gtlcore.gtlcore.integration.ae2.storagegraph;
 
 import org.gtlcore.gtlcore.config.ConfigHolder;
 import org.gtlcore.gtlcore.config.StorageGraphMode;
+import org.gtlcore.gtlcore.integration.ae2.storage.FastCellMounts;
+import org.gtlcore.gtlcore.integration.ae2.storage.FastInfinityCellInventory;
 import org.gtlcore.gtlcore.integration.ae2.storage.PreciseStorageAmount;
 import org.gtlcore.gtlcore.integration.ae2.storage.TerminalDisplayRead;
 
@@ -189,6 +191,27 @@ public final class StorageGraphManager {
         return gtlcore$viewAmounts(source, null);
     }
 
+    // A graph can be queried through a storage bus on another grid. Every direct
+    // leaf access must use its own mount, even when bypassing AE2's normal walk.
+    private static void readLeaf(MEStorage leaf, KeyCounter out) {
+        var previous = FastCellMounts.enter(leaf);
+        try {
+            leaf.getAvailableStacks(out);
+        } finally {
+            FastCellMounts.exit(previous);
+        }
+    }
+
+    private static long probeLeaf(MEStorage leaf, AEKey what, long amount, IActionSource source, boolean insert) {
+        var previous = FastCellMounts.enter(leaf);
+        try {
+            return insert ? leaf.insert(what, amount, Actionable.SIMULATE, source) :
+                    leaf.extract(what, amount, Actionable.SIMULATE, source);
+        } finally {
+            FastCellMounts.exit(previous);
+        }
+    }
+
     private static Reference2LongOpenHashMap<AEKey> gtlcore$viewAmounts(Source source, java.util.Set<AEKey> wanted) {
         Reference2LongOpenHashMap<AEKey> best = new Reference2LongOpenHashMap<>();
         Reference2ObjectOpenHashMap<MEStorage, KeyCounter> cache = new Reference2ObjectOpenHashMap<>();
@@ -221,7 +244,7 @@ public final class StorageGraphManager {
             KeyCounter viewKeys = cache.get(leaf);
             if (viewKeys == null) {
                 viewKeys = new KeyCounter();
-                leaf.getAvailableStacks(viewKeys);
+                readLeaf(leaf, viewKeys);
                 cache.put(leaf, viewKeys);
             }
             for (var entry : viewKeys) {
@@ -275,6 +298,14 @@ public final class StorageGraphManager {
                 continue;
             }
             Map<AEKey, Long> slottedAmounts = slotted.get(source.id());
+            // A unique, directly accessible fast drive already owns a delta index. Keep
+            // the drive's own filtering, and avoid building a per-key route map each tick.
+            if (slottedAmounts == null && wanted == null && source.views().size() == 1 &&
+                    precise(source.physical()) instanceof FastInfinityCellInventory &&
+                    source.routes().stream().anyMatch(route -> route.path().isEmpty())) {
+                readLeaf(source.physical(), out);
+                continue;
+            }
             PreciseStorageAmount precise = slottedAmounts != null ? null : preciseOf(source);
             if (slottedAmounts == null) {
                 for (var entry : gtlcore$viewAmounts(source, wanted).reference2LongEntrySet()) {
@@ -362,7 +393,7 @@ public final class StorageGraphManager {
             if (graphSource.kind() != SourceKind.FINITE || graphSource.physical() == null) {
                 continue;
             }
-            long got = graphSource.physical().insert(what, amount, Actionable.SIMULATE, source);
+            long got = probeLeaf(graphSource.physical(), what, amount, source, true);
             if (got > 0) {
                 unique = saturatingAdd(unique, got);
                 finite++;
@@ -418,7 +449,7 @@ public final class StorageGraphManager {
                         continue;
                     }
                     KeyCounter one = new KeyCounter();
-                    physical.getAvailableStacks(one);
+                    readLeaf(physical, one);
                     long oneTotal = 0L;
                     for (var entry : one) {
                         oneTotal += entry.getLongValue();
@@ -481,7 +512,7 @@ public final class StorageGraphManager {
                 if (physical == null) {
                     continue;
                 }
-                long got = physical.extract(what, amount, Actionable.SIMULATE, source);
+                long got = probeLeaf(physical, what, amount, source, false);
                 if (got > 0) {
                     unique = saturatingAdd(unique, got);
                     finite++;

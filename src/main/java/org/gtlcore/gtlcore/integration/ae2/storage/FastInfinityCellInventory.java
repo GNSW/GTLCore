@@ -1,13 +1,8 @@
 package org.gtlcore.gtlcore.integration.ae2.storage;
 
-import org.gtlcore.gtlcore.GTLCore;
 import org.gtlcore.gtlcore.integration.ae2.FastInfinityCell;
-import org.gtlcore.gtlcore.integration.ae2.InfinityWaterCellData;
-import org.gtlcore.gtlcore.utils.StorageManager;
 import org.gtlcore.gtlcore.utils.datastructure.Int128;
 
-import net.minecraft.nbt.ListTag;
-import net.minecraft.nbt.LongArrayTag;
 import net.minecraft.network.chat.Component;
 import net.minecraft.world.item.ItemStack;
 
@@ -16,60 +11,120 @@ import appeng.api.networking.security.IActionSource;
 import appeng.api.stacks.AEItemKey;
 import appeng.api.stacks.AEKey;
 import appeng.api.stacks.KeyCounter;
+import appeng.api.storage.MEStorage;
 import appeng.api.storage.cells.CellState;
 import appeng.api.storage.cells.ISaveProvider;
 import appeng.api.storage.cells.StorageCell;
-import appeng.core.AELog;
-import it.unimi.dsi.fastutil.objects.Object2ObjectOpenHashMap;
+import it.unimi.dsi.fastutil.objects.Object2LongMap;
 
 import java.math.BigInteger;
-import java.util.HashMap;
-import java.util.Map;
+import java.util.Collections;
+import java.util.Iterator;
 import java.util.Objects;
 import java.util.UUID;
 
 public class FastInfinityCellInventory implements StorageCell, PreciseStorageAmount {
 
+    private static final String DISK_ID = "diskuuid";
     private final ISaveProvider container;
-    private double storedItemCount;
-    private Object2ObjectOpenHashMap<AEKey, Int128> storedMap;
     private final ItemStack stack;
-    private boolean isPersisted = true;
-    private final KeyCounter lists = new KeyCounter();
-    private final TerminalSourceIndex displayIndex = new TerminalSourceIndex();
-    private final Map<AEKey, BigInteger> displayOverflow = new HashMap<>();
+    private volatile FastCellStore store;
+    private volatile FastCellStore.Disk disk;
+    private volatile UUID identity;
+    private volatile boolean blankStack;
+    private final boolean initialCount;
 
-    // Pool
-    private final Int128 tempInt128 = Int128.ZERO();
-    private final Int128 sumInt128 = Int128.ZERO();
+    private int mounts;
+    private boolean dirty;
 
     public FastInfinityCellInventory(ItemStack stack, ISaveProvider saveProvider) {
         this.stack = stack;
         this.container = saveProvider;
-        this.storedMap = null;
-        initData();
+        this.store = FastCellStore.session();
+        readIdentity();
+        initialCount = identity != null && getNbtItemCount() != 0;
+        if (container != null && store != null && store.isOwner() && identity != null) disk = store.prefetch(identity);
     }
 
-    private InfinityCellDataStorage getDiskStorage() {
-        if (getDiskUUID() != null)
-            return getStorageInstance().getOrCreateDisk(getDiskUUID(), true);
-        else
-            return InfinityCellDataStorage.FAST_EMPTY;
+    // Never inspect mutable stack NBT on a worker after handing out the wrapper.
+    private void readIdentity() {
+        identity = getDiskUUID();
+        blankStack = stack.getTag() == null || !stack.getTag().contains(DISK_ID);
     }
 
-    private void initData() {
-        if (hasDiskUUID()) {
-            this.storedItemCount = getDiskStorage().totalAmount;
-        } else {
-            this.storedItemCount = 0;
-            getCellItems();
+    private boolean available() {
+        // A wrapper can be built before the overworld is ready. Once bound it must
+        // never follow the global pointer to another save in an integrated server.
+        if (store == null) {
+            synchronized (this) {
+                if (store == null) store = FastCellStore.session();
+                if (store == null) return false;
+            }
         }
+        return store.isCurrent();
+    }
+
+    private void bind(FastCellStore.Disk next) {
+        if (disk == next) return;
+        if (mounts > 0) {
+            if (disk != null) disk.release(this);
+            if (next != null) next.claim(this);
+        }
+        disk = next;
+    }
+
+    private FastCellStore.Disk resolve(boolean observeMount) {
+        if (!available()) return null;
+        if (!store.isOwner()) {
+            var loaded = disk;
+            UUID id = identity;
+            if (loaded == null) return id == null ? null : store.open(id);
+            return loaded.awaitReady();
+        }
+        // Status, precision lookups and I/O port callbacks can run inside an unrelated
+        // network operation. Only native listing, insertion and extraction discover mounts.
+        if (observeMount) store.mounts.observed(this);
+        var next = refreshBinding();
+        return next == null ? null : next.awaitReady();
+    }
+
+    private FastCellStore.Disk refreshBinding() {
+        if (disk == null || stack.getTag() == null || !disk.idTag.equals(stack.getTag().get(DISK_ID))) {
+            readIdentity();
+            bind(identity == null ? null : store.prefetch(identity));
+        }
+        return disk;
+    }
+
+    private FastCellStore.Disk disk(boolean observeMount) {
+        var loaded = resolve(observeMount);
+        return loaded != null && loaded.access(this) ? loaded : null;
+    }
+
+    void mount() {
+        if (mounts == 0 && available() && store.isOwner()) {
+            var loaded = refreshBinding();
+            if (loaded != null) loaded.claim(this);
+        }
+        mounts++;
+    }
+
+    void unmount() {
+        if (--mounts == 0 && disk != null) disk.release(this);
+    }
+
+    public static void onMountChanged(MEStorage storage, boolean mounted) {
+        FastCellMounts.changed(storage, storage, mounted);
     }
 
     @Override
     public CellState getStatus() {
-        if (this.storedItemCount == 0) return CellState.EMPTY;
-        return CellState.NOT_EMPTY;
+        if (!available()) return store == null && initialCount ? CellState.NOT_EMPTY : CellState.EMPTY;
+        UUID id = identity;
+        var loaded = store.isOwner() ? refreshBinding() : disk;
+        if (loaded == null && !store.isOwner() && id != null) loaded = store.prefetch(id);
+        if (loaded != null && loaded.loading()) return CellState.NOT_EMPTY;
+        return loaded == null || !loaded.access(this) || loaded.contents.size() == 0 ? CellState.EMPTY : CellState.NOT_EMPTY;
     }
 
     @Override
@@ -79,258 +134,186 @@ public class FastInfinityCellInventory implements StorageCell, PreciseStorageAmo
 
     @Override
     public void persist() {
-        if (this.isPersisted) {
-            return;
+        if (!dirty || !canMutate()) return;
+        dirty = false;
+        if (disk != null && stack.getTag() != null && disk.idTag.equals(stack.getTag().get(DISK_ID))) {
+            // This is just a compact tooltip hint. It must never drive inventory arithmetic.
+            stack.getOrCreateTag().putDouble("count", disk.contents.total());
         }
-
-        if (storedItemCount == 0) {
-            if (hasDiskUUID()) {
-                getStorageInstance().removeDisk(getDiskUUID());
-                if (stack.getTag() != null) {
-                    stack.getTag().remove("diskuuid");
-                    stack.getTag().remove("count");
-                }
-                initData();
-            }
-            return;
-        }
-        var keys = new ListTag();
-        var amount = new ListTag();
-        sumInt128.set(0, 0); // 重置为0
-
-        for (var it = storedMap.object2ObjectEntrySet().fastIterator(); it.hasNext();) {
-            var entry = it.next();
-            var a = entry.getValue();
-            if (a.isPositive()) {
-                sumInt128.add(a);
-                keys.add(entry.getKey().toTagGeneric());
-                // 使用LongArrayTag存储高低位，格式为[high, low]
-                amount.add(new LongArrayTag(new long[] { a.getHigh(), a.getLow() }));
-            }
-        }
-
-        if (keys.isEmpty()) {
-            getStorageInstance().updateDisk(getDiskUUID(), new InfinityCellDataStorage(true));
-        } else {
-            getStorageInstance().modifyDisk(getDiskUUID(), keys, amount, sumInt128.doubleValue(), true);
-        }
-
-        this.storedItemCount = sumInt128.doubleValue();
-        stack.getOrCreateTag().putDouble("count", this.storedItemCount);
-
-        this.isPersisted = true;
     }
 
     @Override
     public Component getDescription() {
-        return null;
+        return stack.getHoverName();
     }
 
     public static FastInfinityCellInventory createInventory(ItemStack stack, ISaveProvider saveProvider) {
         Objects.requireNonNull(stack, "Cannot create cell inventory for null itemstack");
-
-        if (!(stack.getItem() instanceof FastInfinityCell)) {
-            return null;
-        }
-
+        if (!(stack.getItem() instanceof FastInfinityCell)) return null;
         return new FastInfinityCellInventory(stack, saveProvider);
     }
 
     public boolean hasDiskUUID() {
-        return stack.hasTag() && stack.getOrCreateTag().contains("diskuuid");
+        return hasDiskUUID(stack);
     }
 
     public static boolean hasDiskUUID(ItemStack disk) {
-        if (disk.getItem() instanceof FastInfinityCell) {
-            return disk.hasTag() && disk.getOrCreateTag().contains("diskuuid");
-        }
-        return false;
+        return disk.getItem() instanceof FastInfinityCell && disk.getTag() != null && disk.getTag().hasUUID(DISK_ID);
     }
 
     public UUID getDiskUUID() {
-        if (hasDiskUUID())
-            return stack.getOrCreateTag().getUUID("diskuuid");
-        else
-            return null;
+        return hasDiskUUID() ? stack.getTag().getUUID(DISK_ID) : null;
     }
 
-    private boolean isStorageCell(AEItemKey key) {
-        var type = getStorageCell(key);
-        return type != null;
-    }
-
-    private static FastInfinityCell getStorageCell(AEItemKey itemKey) {
-        if (itemKey.getItem() instanceof FastInfinityCell fastInfinityCell) {
-            return fastInfinityCell;
+    public static ItemStack creativeCopy(ItemStack stack) {
+        var store = FastCellStore.current();
+        if (store == null || store.transfersPaused() || !hasDiskUUID(stack)) return ItemStack.EMPTY;
+        var source = store.open(stack.getTag().getUUID(DISK_ID));
+        if (source == null || source.failed) return ItemStack.EMPTY;
+        var copy = stack.copy();
+        if (source.contents.size() == 0) {
+            copy.getOrCreateTag().remove(DISK_ID);
+            copy.getOrCreateTag().remove("count");
+        } else {
+            var target = store.create();
+            if (target == null) return ItemStack.EMPTY;
+            target.contents.copyFrom(source.contents);
+            target.dirty();
+            copy.getOrCreateTag().putUUID(DISK_ID, target.id);
+            copy.getOrCreateTag().putDouble("count", target.contents.total());
         }
-
-        return null;
+        return copy;
     }
 
-    private static boolean isCellEmpty(FastInfinityCellInventory inv) {
-        if (inv != null) {
-            return inv.getAvailableStacks().isEmpty();
-        }
-        return true;
-    }
-
-    protected Object2ObjectOpenHashMap<AEKey, Int128> getCellItems() {
-        if (this.storedMap == null) {
-            this.storedMap = new Object2ObjectOpenHashMap<>();
-            this.loadCellItems();
-        }
-        return this.storedMap;
-    }
-
-    /** A snapshot for terminal display; never expose the mutable storage counter. */
+    /** Bounded compatibility view for callers of the original 128-bit API. */
     public Int128 getDisplayAmount(AEKey key) {
-        Int128 amount = getCellItems().get(key);
-        return amount == null ? Int128.ZERO() : amount.copy();
+        BigInteger amount = getExactStoredAmount(key);
+        return amount.bitLength() > 127 ? Int128.MAX_VALUE.copy() : Int128.fromBigInteger(amount);
     }
 
     @Override
-    public java.math.BigInteger getExactStoredAmount(AEKey key) {
-        return getDisplayAmount(key).toBigInteger();
+    public BigInteger getExactStoredAmount(AEKey key) {
+        var loaded = disk(false);
+        return loaded == null ? BigInteger.ZERO : loaded.contents.exact(key);
     }
 
     @Override
     public void getAvailableStacks(KeyCounter out) {
-        this.getCellItems();
-        if (TerminalDisplayRead.tracks(out)) TerminalDisplayRead.append(out, lists, displayOverflow, displayIndex);
-        else out.addAll(lists);
+        var loaded = disk(true);
+        if (loaded == null || !FastCellMounts.firstVisit(out, loaded)) return;
+        if (store.isOwner()) loaded.contents.append(out);
+        else loaded.contents.copyAvailable(out);
     }
 
-    private void updateDisplayAmount(AEKey key, Int128 amount) {
-        long nativeAmount = amount.longValue();
-        lists.set(key, nativeAmount);
-        if (nativeAmount == Long.MAX_VALUE || nativeAmount == Long.MIN_VALUE) {
-            BigInteger exact = amount.toBigInteger();
-            if (exact.bitLength() >= 64) displayOverflow.put(key, exact);
-            else displayOverflow.remove(key);
-        } else displayOverflow.remove(key);
-        displayIndex.set(key, nativeAmount, displayOverflow.get(key));
+    private boolean canMutate() {
+        if (!available()) return false;
+        if (store.isOwner()) return true;
+        store.warnWorker();
+        return false;
     }
 
-    private void loadCellItems() {
-        boolean corruptedTag = false;
-
-        if (!stack.hasTag()) {
-            return;
-        }
-
-        var amounts = getDiskStorage().amounts;
-        var stackKeys = getDiskStorage().stackKeys;
-        if (amounts.size() != stackKeys.size()) {
-            AELog.warn("Loading storage cell with mismatched amounts/tags: %d != %d", amounts.size(), stackKeys.size());
-        }
-
-        for (int i = 0; i < amounts.size(); i++) {
-            var amountTag = amounts.get(i);
-            var key = AEKey.fromTagGeneric(stackKeys.getCompound(i));
-            if (key == null || !(amountTag instanceof LongArrayTag longArrayTag)) corruptedTag = true;
-            else {
-                var longArray = longArrayTag.getAsLongArray();
-                var count = new Int128(longArray[0], longArray[1]);
-                var total = count;
-                if (key instanceof AEItemKey itemKey && InfinityWaterCellData.isCell(itemKey.getItem()) && storedMap.containsKey(key)) {
-                    total = storedMap.get(key).copy().add(count);
-                }
-                storedMap.put(key, total);
-                updateDisplayAmount(key, total);
-                this.storedItemCount += count.doubleValue();
+    private void saveChanges() {
+        disk.dirty();
+        // Retire immediately, even if the drive defers persist(). Other copies must never
+        // obtain access to items inserted after this stack was drained.
+        if (disk.contents.size() == 0) {
+            disk.retire();
+            if (disk.id.equals(getDiskUUID())) {
+                stack.getTag().remove(DISK_ID);
+                stack.getTag().remove("count");
             }
+            readIdentity();
+            bind(null);
         }
-
-        if (corruptedTag) {
-            this.saveChanges(0);
-        }
+        // A drive may defer persist() until its next save. One notification suffices until then.
+        if (dirty) return;
+        dirty = true;
+        if (container == null) persist();
+        else container.saveChanges();
     }
 
-    protected void saveChanges(double incur) {
-        this.storedItemCount += incur;
-
-        this.isPersisted = false;
-        if (this.container != null) this.container.saveChanges();
-        else this.persist();
-    }
-
-    private StorageManager getStorageInstance() {
-        return GTLCore.STORAGE_INSTANCE;
+    private boolean canNest(AEItemKey item) {
+        var tag = item.getTag();
+        if (tag == null || !tag.contains(DISK_ID)) return true;
+        if (!tag.hasUUID(DISK_ID)) return false;
+        UUID id = tag.getUUID(DISK_ID);
+        var nested = store.open(id);
+        // A cleared UUID is permanently retired. Neither tooltip counts nor lack of
+        // access to another owner's live inventory can prove that a cell is empty.
+        return nested != null && nested.blank();
     }
 
     @Override
     public long insert(AEKey what, long amount, Actionable mode, IActionSource source) {
-        if (amount == 0 || what == null) {
+        if (amount <= 0 || what == null || mode == null || !available() || store.transfersPaused()) return 0;
+        if (mode == Actionable.MODULATE && !canMutate()) return 0;
+        if (what instanceof AEItemKey item && item.getItem() instanceof FastInfinityCell && !canNest(item)) return 0;
+
+        var loaded = resolve(true);
+        if (loaded == null || loaded.blank()) {
+            if (loaded == null && !blankStack) return 0;
+            if (mode == Actionable.SIMULATE) return amount;
+            if (loaded != null && !loaded.id.equals(getDiskUUID())) return 0;
+            var created = store.create();
+            if (created == null) return 0;
+            stack.getOrCreateTag().putUUID(DISK_ID, created.id);
+            readIdentity();
+            bind(created);
+        } else if (loaded.failed || !loaded.access(this) || store.isOwner() && loaded.transferring) {
             return 0;
         }
-
-        if (what instanceof AEItemKey itemKey && this.isStorageCell(itemKey)) {
-            var meInventory = createInventory(itemKey.toStack(), null);
-            if (!isCellEmpty(meInventory)) {
-                return 0;
-            }
-        }
-
-        if (!hasDiskUUID()) {
-            stack.getOrCreateTag().putUUID("diskuuid", UUID.randomUUID());
-            getStorageInstance().getOrCreateDisk(getDiskUUID(), true);
-            loadCellItems();
-        }
-
         if (mode == Actionable.MODULATE) {
-            tempInt128.set(0, amount); // 复用临时对象
-            Int128 newValue = getCellItems().compute(what, (k, v) -> {
-                if (v == null) {
-                    return new Int128(0, amount);
-                } else {
-                    return v.add(tempInt128);
-                }
-            });
-            // 直接设置为Int128转换后的long值，而不是累加
-            updateDisplayAmount(what, newValue);
-            this.saveChanges(amount);
+            disk.contents.insert(what, amount);
+            saveChanges();
         }
-
         return amount;
     }
 
     @Override
     public long extract(AEKey what, long amount, Actionable mode, IActionSource source) {
-        var currentAmount = getCellItems().get(what);
-        if (currentAmount == null) {
-            return 0L;
-        } else if (currentAmount.isPositive()) {
-            tempInt128.set(0, amount); // 复用临时对象
-            if (currentAmount.compareTo(tempInt128) <= 0) {
-                if (mode == Actionable.MODULATE) {
-                    this.storedMap.remove(what);
-                    lists.remove(what);
-                    displayOverflow.remove(what);
-                    displayIndex.set(what, 0, null);
-                    this.saveChanges(-currentAmount.longValue());
-                }
-                return currentAmount.longValue();
-            } else {
-                if (mode == Actionable.MODULATE) {
-                    // 直接修改现有对象以减少对象创建
-                    currentAmount.subtract(tempInt128);
-                    // 直接设置为Int128转换后的long值
-                    updateDisplayAmount(what, currentAmount);
-                    this.saveChanges(-amount);
-                }
-                return amount;
-            }
-        } else {
-            return 0L;
+        if (amount <= 0 || what == null || mode == null || mode == Actionable.MODULATE && !canMutate()) return 0;
+        var loaded = disk(true);
+        if (loaded == null || store.transfersPaused() || loaded.failed || store.isOwner() && loaded.transferring) return 0;
+        if (mode == Actionable.SIMULATE && NetworkExtractionSimulation.isActive()) {
+            return NetworkExtractionSimulation.mounted(loaded, what, amount, requested -> loaded.contents.extract(what, requested, false));
         }
+        long taken = loaded.contents.extract(what, amount, mode == Actionable.MODULATE);
+        if (taken > 0 && mode == Actionable.MODULATE) saveChanges();
+        return taken;
+    }
+
+    /** For one synchronous I/O port pass. No full KeyCounter copy is needed. */
+    public Iterator<Object2LongMap.Entry<AEKey>> transferEntries() {
+        if (!canMutate() || store.transfersPaused()) return Collections.emptyIterator();
+        var loaded = disk(false);
+        if (loaded == null || loaded.failed || loaded.transferring) return Collections.emptyIterator();
+        return loaded.contents.transferEntries();
+    }
+
+    /**
+     * Keep this UUID reserved through the callback. A partial acceptance must never
+     * retire the source disk and assign a fresh UUID just to return the remainder.
+     */
+    public long transferTo(MEStorage destination, AEKey what, long amount, IActionSource source) {
+        if (amount <= 0 || !canMutate() || store.transfersPaused()) return 0;
+        var loaded = disk(false);
+        if (loaded == null || loaded.failed || loaded.transferring) return 0;
+        long offered = loaded.contents.extract(what, amount, false);
+        if (offered == 0) return 0;
+        long inserted;
+        loaded.transferring = true;
+        try {
+            inserted = Math.min(offered, destination.insert(what, offered, Actionable.MODULATE, source));
+        } finally {
+            loaded.transferring = false;
+        }
+        if (inserted <= 0) return 0;
+        loaded.contents.extract(what, inserted, true);
+        saveChanges();
+        return inserted;
     }
 
     public double getNbtItemCount() {
-        if (hasDiskUUID()) {
-            if (stack.getTag() != null) {
-                return stack.getTag().getDouble("count");
-            }
-        }
-        return 0;
+        return stack.getTag() == null ? 0 : stack.getTag().getDouble("count");
     }
 }

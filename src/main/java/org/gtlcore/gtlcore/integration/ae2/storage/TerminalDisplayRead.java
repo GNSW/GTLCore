@@ -86,6 +86,18 @@ public final class TerminalDisplayRead {
         }
     }
 
+    /** A lazily initialized cell counter must outlive the terminal read that first requested it. */
+    static KeyCounter newSourceCounter() {
+        Read read = ACTIVE.get();
+        if (read == null) return new KeyCounter();
+        ACTIVE.remove();
+        try {
+            return new KeyCounter();
+        } finally {
+            ACTIVE.set(read);
+        }
+    }
+
     public static TerminalDenseCounter dense(KeyCounter counter) {
         return counter == null ? null : ((TerminalDenseAccess) (Object) counter).gtlcore$dense();
     }

@@ -1,5 +1,7 @@
 package org.gtlcore.gtlcore.mixin.ae2.storage;
 
+import org.gtlcore.gtlcore.integration.ae2.storage.FastInfinityCellInventory;
+import org.gtlcore.gtlcore.integration.ae2.storage.NetworkExtractionSimulation;
 import org.gtlcore.gtlcore.integration.ae2.storagegraph.SourceRegistry;
 import org.gtlcore.gtlcore.integration.ae2.storagegraph.StorageOperationContext;
 
@@ -30,7 +32,10 @@ public abstract class DriveWatcherMixin {
     private static long gtlcore$ledger(MEStorage storage, AEKey what, long amount, Actionable mode,
                                        IActionSource source, Operation<Long> original, boolean insert) {
         StorageOperationContext context = StorageOperationContext.current();
-        if (mode != Actionable.SIMULATE || context == null) {
+        // The fast cell charges a single shared disk budget even when reached through
+        // another wrapper. Charging it again here would undercount partial probes.
+        if (mode != Actionable.SIMULATE || context == null ||
+                !insert && NetworkExtractionSimulation.isActive() && ((DriveWatcher) storage).getCell() instanceof FastInfinityCellInventory) {
             return original.call(what, amount, mode, source);
         }
         context.markCanonicalVisit(insert);

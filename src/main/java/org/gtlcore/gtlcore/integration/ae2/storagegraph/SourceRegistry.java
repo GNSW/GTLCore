@@ -1,8 +1,10 @@
 package org.gtlcore.gtlcore.integration.ae2.storagegraph;
 
+import org.gtlcore.gtlcore.integration.ae2.storage.FastInfinityCellInventory;
 import org.gtlcore.gtlcore.integration.ae2.throughput.ThroughputStorageView;
 
 import appeng.api.storage.MEStorage;
+import appeng.me.storage.DriveWatcher;
 
 import java.util.Collection;
 import java.util.HashMap;
@@ -25,6 +27,9 @@ public final class SourceRegistry {
     public static SourceId idFor(MEStorage node, long externalKey) {
         if (node == null) {
             return new SourceId(0L);
+        }
+        if (node instanceof DriveWatcher watcher && watcher.getCell() instanceof FastInfinityCellInventory cell) {
+            node = cell;
         }
         if (externalKey != 0L) {
             synchronized (ENTRIES) {

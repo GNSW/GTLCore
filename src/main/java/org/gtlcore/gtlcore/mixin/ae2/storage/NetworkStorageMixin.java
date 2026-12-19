@@ -2,6 +2,7 @@ package org.gtlcore.gtlcore.mixin.ae2.storage;
 
 import org.gtlcore.gtlcore.config.StorageGraphMode;
 import org.gtlcore.gtlcore.integration.ae2.crafting.ManualCraftingInventoryLock;
+import org.gtlcore.gtlcore.integration.ae2.storage.FastCellMounts;
 import org.gtlcore.gtlcore.integration.ae2.storage.NetworkExtractionSimulation;
 import org.gtlcore.gtlcore.integration.ae2.storagegraph.SourceRegistry;
 import org.gtlcore.gtlcore.integration.ae2.storagegraph.StorageGraphManager;
@@ -40,11 +41,15 @@ public abstract class NetworkStorageMixin implements ThroughputStorageView, Manu
     @Final
     private NavigableMap<Integer, List<MEStorage>> priorityInventory;
 
+    @Shadow(remap = false)
+    private boolean mountsInUse;
+
     @Unique
     private long gtlcore$throughputTopologyVersion;
 
     @Inject(method = "mount", at = @At("RETURN"), remap = false)
     private void gtlcore$bumpThroughputTopologyOnMount(int priority, MEStorage storage, CallbackInfo ci) {
+        if (!mountsInUse) FastCellMounts.changed((MEStorage) (Object) this, storage, true);
         gtlcore$throughputTopologyVersion++;
         ThroughputMonitorStorageTracker.onTopologyChanged((MEStorage) (Object) this);
         StorageGraphManager.onTopologyChanged((MEStorage) (Object) this);
@@ -52,6 +57,7 @@ public abstract class NetworkStorageMixin implements ThroughputStorageView, Manu
 
     @Inject(method = "unmount", at = @At("RETURN"), remap = false)
     private void gtlcore$bumpThroughputTopologyOnUnmount(MEStorage storage, CallbackInfo ci) {
+        if (!mountsInUse) FastCellMounts.changed((MEStorage) (Object) this, storage, false);
         gtlcore$throughputTopologyVersion++;
         ThroughputMonitorStorageTracker.onTopologyChanged((MEStorage) (Object) this);
         StorageGraphManager.onTopologyChanged((MEStorage) (Object) this);
@@ -65,6 +71,16 @@ public abstract class NetworkStorageMixin implements ThroughputStorageView, Manu
 
     @WrapMethod(method = "getAvailableStacks", remap = false)
     private void gtlcore$wrapAvailableStacks(KeyCounter out, Operation<Void> original) {
+        FastCellMounts.beginListing();
+        try {
+            gtlcore$listStacks(out, original);
+        } finally {
+            FastCellMounts.endListing();
+        }
+    }
+
+    @Unique
+    private void gtlcore$listStacks(KeyCounter out, Operation<Void> original) {
         StorageGraphMode mode = StorageGraphManager.mode();
         if (mode == StorageGraphMode.ON) {
             if (StorageGraphManager.fillUniqueIfExact((MEStorage) (Object) this, out)) {
@@ -208,16 +224,33 @@ public abstract class NetworkStorageMixin implements ThroughputStorageView, Manu
         return extracted;
     }
 
+    @WrapOperation(method = "getAvailableStacks",
+                   remap = false,
+                   at = @At(value = "INVOKE", target = "Lappeng/api/storage/MEStorage;getAvailableStacks(Lappeng/api/stacks/KeyCounter;)V"))
+    private void gtlcore$readMountedStorage(MEStorage storage, KeyCounter out, Operation<Void> original) {
+        var previous = FastCellMounts.enter(storage);
+        try {
+            original.call(storage, out);
+        } finally {
+            FastCellMounts.exit(previous);
+        }
+    }
+
     @WrapOperation(method = "extract",
                    remap = false,
                    at = @At(value = "INVOKE", target = "Lappeng/api/storage/MEStorage;extract(Lappeng/api/stacks/AEKey;JLappeng/api/config/Actionable;Lappeng/api/networking/security/IActionSource;)J"))
     private long gtlcore$simulateMountedExtraction(MEStorage storage, AEKey what, long amount, Actionable mode,
                                                    IActionSource source, Operation<Long> original) {
-        if (mode != Actionable.SIMULATE) {
-            return original.call(storage, what, amount, mode, source);
+        var previous = FastCellMounts.enter(storage);
+        try {
+            if (mode != Actionable.SIMULATE) {
+                return original.call(storage, what, amount, mode, source);
+            }
+            return NetworkExtractionSimulation.mounted(storage, what, amount,
+                    requested -> original.call(storage, what, requested, mode, source));
+        } finally {
+            FastCellMounts.exit(previous);
         }
-        return NetworkExtractionSimulation.mounted(storage, what, amount,
-                requested -> original.call(storage, what, requested, mode, source));
     }
 
     @WrapOperation(method = "insert",
@@ -225,11 +258,16 @@ public abstract class NetworkStorageMixin implements ThroughputStorageView, Manu
                    at = @At(value = "INVOKE", target = "Lappeng/api/storage/MEStorage;insert(Lappeng/api/stacks/AEKey;JLappeng/api/config/Actionable;Lappeng/api/networking/security/IActionSource;)J"))
     private long gtlcore$simulateMountedInsertion(MEStorage storage, AEKey what, long amount, Actionable mode,
                                                   IActionSource source, Operation<Long> original) {
-        if (mode != Actionable.SIMULATE || StorageOperationContext.current() == null) {
-            return original.call(storage, what, amount, mode, source);
+        var previous = FastCellMounts.enter(storage);
+        try {
+            if (mode != Actionable.SIMULATE || StorageOperationContext.current() == null) {
+                return original.call(storage, what, amount, mode, source);
+            }
+            return NetworkExtractionSimulation.mountedInsert(storage, what, amount,
+                    requested -> original.call(storage, what, requested, mode, source));
+        } finally {
+            FastCellMounts.exit(previous);
         }
-        return NetworkExtractionSimulation.mountedInsert(storage, what, amount,
-                requested -> original.call(storage, what, requested, mode, source));
     }
 
     @ModifyVariable(method = "extract", at = @At("HEAD"), argsOnly = true, ordinal = 0, remap = false)
@@ -264,8 +302,14 @@ public abstract class NetworkStorageMixin implements ThroughputStorageView, Manu
         for (List<MEStorage> priorityStorages : priorityInventory.values()) {
             for (MEStorage storage : priorityStorages) {
                 long remaining = Long.MAX_VALUE - available;
-                long stored = NetworkExtractionSimulation.mounted(storage, what, remaining,
-                        requested -> storage.extract(what, requested, Actionable.SIMULATE, source));
+                var previous = FastCellMounts.enter(storage);
+                long stored;
+                try {
+                    stored = NetworkExtractionSimulation.mounted(storage, what, remaining,
+                            requested -> storage.extract(what, requested, Actionable.SIMULATE, source));
+                } finally {
+                    FastCellMounts.exit(previous);
+                }
                 if (stored >= remaining) {
                     return Long.MAX_VALUE;
                 }

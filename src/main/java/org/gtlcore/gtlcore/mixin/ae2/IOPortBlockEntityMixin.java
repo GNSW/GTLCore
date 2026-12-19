@@ -1,5 +1,7 @@
 package org.gtlcore.gtlcore.mixin.ae2;
 
+import org.gtlcore.gtlcore.integration.ae2.storage.FastInfinityCellInventory;
+
 import appeng.api.config.Actionable;
 import appeng.api.config.OperationMode;
 import appeng.api.config.PowerMultiplier;
@@ -16,6 +18,7 @@ import appeng.blockentity.storage.IOPortBlockEntity;
 import appeng.core.stats.AeStats;
 import appeng.util.ConfigManager;
 import com.google.common.primitives.Ints;
+import it.unimi.dsi.fastutil.objects.Object2LongMap;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Overwrite;
@@ -43,6 +46,7 @@ public abstract class IOPortBlockEntityMixin {
      */
     @Overwrite(remap = false)
     private long transferContents(IGrid grid, StorageCell cellInv, long itemsToMove) {
+        if (cellInv instanceof FastInfinityCellInventory fast) return gtlcore$transferFast(grid, fast, itemsToMove);
         var networkInv = grid.getStorageService().getInventory();
 
         KeyCounter srcList;
@@ -109,6 +113,72 @@ public abstract class IOPortBlockEntityMixin {
                 }
             }
         } while (linearCostBudget > 0 && didStuff);
+
+        if (movedLinearCost > 0) {
+            energy.extractAEPower(gtlcore$getLogTotalCost(movedLinearCost), Actionable.MODULATE, PowerMultiplier.CONFIG);
+        }
+
+        return itemsToMove - movedLinearCost;
+    }
+
+    @Unique
+    private long gtlcore$transferFast(IGrid grid, FastInfinityCellInventory cellInv, long itemsToMove) {
+        var energy = grid.getEnergyService();
+        long linearCostBudget = Math.min(itemsToMove, gtlcore$getAffordableLinearCost(energy, itemsToMove));
+        if (linearCostBudget <= 0) return itemsToMove;
+
+        var networkInv = grid.getStorageService().getInventory();
+
+        Iterable<Object2LongMap.Entry<AEKey>> srcList;
+        MEStorage src, destination;
+        if (this.manager.getSetting(Settings.OPERATION_MODE) == OperationMode.EMPTY) {
+            src = cellInv;
+            srcList = cellInv::transferEntries;
+            destination = networkInv;
+        } else {
+            src = networkInv;
+            srcList = grid.getStorageService().getCachedInventory();
+            destination = cellInv;
+        }
+
+        long movedLinearCost = 0;
+        int loopBudget = MAX_TRANSFER_LOOPS;
+        // Restarting at the first key after every transfer made draining N variants
+        // quadratic. Keep a cursor for fast cells and retry only a partial transfer.
+        var cursor = srcList.iterator();
+        transfer:
+        while (linearCostBudget > 0 && loopBudget > 0 && cursor.hasNext()) {
+            var entry = cursor.next();
+            var what = entry.getKey();
+            long remaining = entry.getLongValue();
+            while (remaining > 0 && linearCostBudget > 0 && loopBudget > 0) {
+                long request = Math.min(remaining, gtlcore$saturatedMultiply(linearCostBudget, what.getAmountPerOperation()));
+                long possible = destination.insert(what, request, Actionable.SIMULATE, this.mySrc);
+                if (possible <= 0) break;
+
+                long inserted;
+                if (src instanceof FastInfinityCellInventory cell) {
+                    inserted = cell.transferTo(destination, what, Math.min(request, possible), this.mySrc);
+                    if (inserted <= 0) break;
+                } else {
+                    long extracted = src.extract(what, Math.min(request, possible), Actionable.MODULATE, this.mySrc);
+                    if (extracted <= 0) break;
+                    inserted = destination.insert(what, extracted, Actionable.MODULATE, this.mySrc);
+                    if (inserted < extracted) src.insert(what, extracted - inserted, Actionable.MODULATE, this.mySrc);
+                    if (inserted <= 0) break transfer;
+                }
+
+                loopBudget--;
+                long linearCost = Math.min(linearCostBudget, gtlcore$getLinearCost(what, inserted));
+                linearCostBudget -= linearCost;
+                movedLinearCost += linearCost;
+                if (what instanceof AEItemKey) {
+                    this.mySrc.player().ifPresent(player -> AeStats.ItemsInserted.addToPlayer(player, Ints.saturatedCast(inserted)));
+                }
+                // A saturated stack can hold more than a single AE2 request.
+                if (remaining != Long.MAX_VALUE) remaining -= inserted;
+            }
+        }
 
         if (movedLinearCost > 0) {
             energy.extractAEPower(gtlcore$getLogTotalCost(movedLinearCost), Actionable.MODULATE, PowerMultiplier.CONFIG);

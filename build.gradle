@@ -358,3 +358,35 @@ tasks.register("verifyPackagedMixinRefmaps") {
 tasks.named("build") {
     dependsOn(tasks.named("verifyPackagedMixinRefmaps"))
 }
+
+def fastCellChecks = ["FastCellCheck", "FastCellInventoryCheck"].collect { checkClass ->
+    tasks.register("run" + checkClass, JavaExec) {
+        group = "verification"
+        dependsOn tasks.named("testClasses")
+        classpath = sourceSets.test.output + sourceSets.main.output + sourceSets.main.compileClasspath
+        mainClass = "org.gtlcore.gtlcore.integration.ae2.storage." + checkClass
+        workingDir = layout.buildDirectory.get().asFile
+    }
+}
+tasks.register("checkFastCells") {
+    group = "verification"
+    description = "Check fast cell persistence, recovery, UUID ownership and inventory arithmetic."
+    dependsOn fastCellChecks
+}
+tasks.named("check") {
+    dependsOn tasks.named("checkFastCells")
+}
+
+tasks.register("exportFastCells", JavaExec) {
+    group = "application"
+    description = "Export legacy disk_manager.dat from a stopped world backup without modifying it."
+    dependsOn tasks.named("classes")
+    classpath = sourceSets.main.output + sourceSets.main.compileClasspath
+    mainClass = "org.gtlcore.gtlcore.integration.ae2.storage.FastCellLegacyExport"
+    workingDir = layout.buildDirectory.get().asFile
+    doFirst {
+        def world = project.findProperty("fastCellWorld")
+        if (!world) throw new GradleException("Specify -PfastCellWorld=<path to an offline world backup>")
+        args project.file(world).absolutePath, project.layout.buildDirectory.get().asFile.absolutePath
+    }
+}

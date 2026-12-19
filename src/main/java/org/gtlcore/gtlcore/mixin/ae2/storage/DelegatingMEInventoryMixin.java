@@ -1,5 +1,6 @@
 package org.gtlcore.gtlcore.mixin.ae2.storage;
 
+import org.gtlcore.gtlcore.integration.ae2.storage.FastCellMounts;
 import org.gtlcore.gtlcore.integration.ae2.storage.NetworkExtractionSimulation;
 import org.gtlcore.gtlcore.integration.ae2.storagegraph.SourceRegistry;
 import org.gtlcore.gtlcore.integration.ae2.storagegraph.StorageGraphManager;
@@ -30,6 +31,7 @@ public abstract class DelegatingMEInventoryMixin implements ThroughputStorageVie
 
     @Inject(method = "setDelegate", at = @At("RETURN"), remap = false)
     private void gtlcore$invalidateThroughputTopology(MEStorage delegate, CallbackInfo ci) {
+        FastCellMounts.childrenChanged((MEStorage) (Object) this);
         ThroughputMonitorStorageTracker.onTopologyChanged((MEStorage) (Object) this);
         SourceRegistry.onDelegateChanged((MEStorage) (Object) this);
         StorageGraphManager.onTopologyChanged();

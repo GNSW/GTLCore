@@ -436,6 +436,7 @@
     "mc.InfinityWaterItemStackMixin",
     "mc.BlockableEventLoopMixin",
     "mc.MinecraftServerGraphSnapshotMixin",
+    "mc.FastCellPlayerSaveMixin",
     "mc.LevelChunkMixin",
     "mc.BlockEntityTypeValidityAccessor",
     "mc.BoundTickingBlockEntityDiagnosticsMixin",

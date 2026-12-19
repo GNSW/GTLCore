@@ -44,6 +44,8 @@ run/
 !/src/test/java/org/gtlcore/gtlcore/client/preview/PreviewControlsRegression.java
 !/src/test/java/org/gtlcore/gtlcore/client/preview/PreviewPerformanceRegression.java
 !/src/test/java/org/gtlcore/gtlcore/integration/ae2/WirelessTerminalGridResolverTest.java
+!/src/test/java/org/gtlcore/gtlcore/integration/ae2/storage/FastCellCheck.java
+!/src/test/java/org/gtlcore/gtlcore/integration/ae2/storage/FastCellInventoryCheck.java
 !/src/test/java/org/gtlcore/gtlcore/integration/ae2/wireless/MeInventoryRequestLimiterTest.java
 !/src/test/java/org/gtlcore/gtlcore/utils/TagExprFilterTest.java
 /src/gametest/

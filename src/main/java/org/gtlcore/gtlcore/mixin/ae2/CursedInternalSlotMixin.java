@@ -34,6 +34,7 @@ public abstract class CursedInternalSlotMixin {
 
     @Inject(method = "doClick", at = @At(value = "INVOKE", target = "net/minecraft/world/item/ItemStack.copyWithCount (I)Lnet/minecraft/world/item/ItemStack;"), slice = @Slice(from = @At(value = "INVOKE", target = "net/minecraft/world/inventory/Slot.hasItem()Z", ordinal = 1)), cancellable = true)
     public void doClick(int slotIndex, int button, ClickType actionType, Player player, CallbackInfo ci) {
+        if (actionType != ClickType.CLONE || !player.getAbilities().instabuild) return;
         Slot i = slots.get(slotIndex);
         if (InfinityCellInventory.hasDiskUUID(i.getItem())) {
             InfinityCellDataStorage storage = GTLCore.STORAGE_INSTANCE
@@ -47,15 +48,7 @@ public abstract class CursedInternalSlotMixin {
             setCarried(newStack);
             ci.cancel();
         } else if (FastInfinityCellInventory.hasDiskUUID(i.getItem())) {
-            InfinityCellDataStorage storage = GTLCore.STORAGE_INSTANCE
-                    .getOrCreateDisk(i.getItem().getOrCreateTag().getUUID("diskuuid"), true);
-            ItemStack newStack = new ItemStack(i.getItem().getItem());
-            UUID id = UUID.randomUUID();
-            newStack.getOrCreateTag().putUUID("diskuuid", id);
-            newStack.getOrCreateTag().putLong("count", Double.doubleToLongBits(storage.totalAmount));
-            GTLCore.STORAGE_INSTANCE.updateDisk(id, storage);
-            newStack.setCount(newStack.getMaxStackSize());
-            setCarried(newStack);
+            if (!player.level().isClientSide()) setCarried(FastInfinityCellInventory.creativeCopy(i.getItem()));
             ci.cancel();
         }
     }

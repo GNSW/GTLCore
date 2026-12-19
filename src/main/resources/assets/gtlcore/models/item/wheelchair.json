@@ -1,0 +1,412 @@
+{
+  "gui_light": "side",
+  "textures": {
+    "particle": "minecraft:block/iron_block",
+    "steel": "minecraft:block/iron_block",
+    "rubber": "minecraft:block/black_concrete",
+    "grip": "minecraft:block/polished_blackstone",
+    "upholstery": "minecraft:block/blue_wool",
+    "trim": "minecraft:block/light_blue_wool"
+  },
+  "display": {
+    "gui": {"rotation":[25,-52,0],"translation":[0,-1,0],"scale":[0.57,0.57,0.57]},
+    "ground": {"translation":[0,3,0],"scale":[0.32,0.32,0.32]},
+    "fixed": {"rotation":[0,90,0],"scale":[0.65,0.65,0.65]},
+    "thirdperson_righthand": {"rotation":[65,35,0],"translation":[0,3,1],"scale":[0.35,0.35,0.35]},
+    "firstperson_righthand": {"rotation":[0,-50,0],"translation":[1,1,0],"scale":[0.4,0.4,0.4]},
+    "thirdperson_lefthand": {"rotation":[65,35,0],"translation":[0,3,1],"scale":[0.35,0.35,0.35]},
+    "firstperson_lefthand": {"rotation":[0,-50,0],"translation":[1,1,0],"scale":[0.4,0.4,0.4]}
+  },
+  "elements": [
+    {
+      "name": "Seat frame",
+      "from": [2.5,8.5,3.5], "to": [13.5,9.5,12.5],
+      "faces": {"down":{"texture":"#steel"},"up":{"texture":"#steel"},"north":{"texture":"#steel"},"south":{"texture":"#steel"},"west":{"texture":"#steel"},"east":{"texture":"#steel"}}
+    },
+    {
+      "name": "Seat cushion",
+      "from": [3,9.5,4.5], "to": [13,11,12.5],
+      "faces": {"down":{"texture":"#upholstery"},"up":{"texture":"#upholstery"},"north":{"texture":"#upholstery"},"south":{"texture":"#upholstery"},"west":{"texture":"#upholstery"},"east":{"texture":"#upholstery"}}
+    },
+    {
+      "name": "Seat piping",
+      "from": [3,9.5,12.5], "to": [13,10,12.75],
+      "faces": {"down":{"texture":"#trim"},"up":{"texture":"#trim"},"north":{"texture":"#trim"},"south":{"texture":"#trim"},"west":{"texture":"#trim"},"east":{"texture":"#trim"}}
+    },
+    {
+      "name": "Backrest",
+      "from": [3,11,3], "to": [13,19,4.5],
+      "faces": {"down":{"texture":"#upholstery","uv":[0,0,10,1.5]},"up":{"texture":"#upholstery","uv":[0,0,10,1.5]},"north":{"texture":"#upholstery","uv":[0,0,10,8]},"south":{"texture":"#upholstery","uv":[0,0,10,8]},"west":{"texture":"#upholstery","uv":[0,0,1.5,8]},"east":{"texture":"#upholstery","uv":[0,0,1.5,8]}}
+    },
+    {
+      "name": "Backrest piping",
+      "from": [3,18.5,2.9], "to": [13,19.25,4.6],
+      "faces": {"down":{"texture":"#trim","uv":[0,0,10,1.7]},"up":{"texture":"#trim","uv":[0,0,10,1.7]},"north":{"texture":"#trim","uv":[0,0,10,0.75]},"south":{"texture":"#trim","uv":[0,0,10,0.75]},"west":{"texture":"#trim","uv":[0,0,1.7,0.75]},"east":{"texture":"#trim","uv":[0,0,1.7,0.75]}}
+    },
+    {
+      "name": "Rear axle",
+      "from": [1,6.5,5.5], "to": [15,7.5,6.5],
+      "faces": {"down":{"texture":"#steel"},"up":{"texture":"#steel"},"north":{"texture":"#steel"},"south":{"texture":"#steel"},"west":{"texture":"#steel"},"east":{"texture":"#steel"}}
+    },
+    {
+      "name": "Footplate",
+      "from": [3.5,2.5,14.5], "to": [12.5,3.25,18],
+      "faces": {"down":{"texture":"#grip","uv":[0,0,9,3.5]},"up":{"texture":"#grip","uv":[0,0,9,3.5]},"north":{"texture":"#grip","uv":[0,0,9,0.75]},"south":{"texture":"#grip","uv":[0,0,9,0.75]},"west":{"texture":"#grip","uv":[0,0,3.5,0.75]},"east":{"texture":"#grip","uv":[0,0,3.5,0.75]}}
+    },
+    {
+      "name": "Footplate lip",
+      "from": [3.5,2.5,18], "to": [12.5,3,18.25],
+      "faces": {"down":{"texture":"#steel","uv":[0,0,9,0.25]},"up":{"texture":"#steel","uv":[0,0,9,0.25]},"north":{"texture":"#steel","uv":[0,0,9,0.5]},"south":{"texture":"#steel","uv":[0,0,9,0.5]},"west":{"texture":"#steel","uv":[0,0,0.25,0.5]},"east":{"texture":"#steel","uv":[0,0,0.25,0.5]}}
+    },
+    {
+      "name": "Left back post",
+      "from": [2,7,3], "to": [3,20,4],
+      "faces": {"down":{"texture":"#steel","uv":[0,0,1,1]},"up":{"texture":"#steel","uv":[0,0,1,1]},"north":{"texture":"#steel","uv":[0,0,1,13]},"south":{"texture":"#steel","uv":[0,0,1,13]},"west":{"texture":"#steel","uv":[0,0,1,13]},"east":{"texture":"#steel","uv":[0,0,1,13]}}
+    },
+    {
+      "name": "Left handle",
+      "from": [2,19,1], "to": [3,20,3],
+      "faces": {"down":{"texture":"#steel","uv":[0,0,1,2]},"up":{"texture":"#steel","uv":[0,0,1,2]},"north":{"texture":"#steel","uv":[0,0,1,1]},"south":{"texture":"#steel","uv":[0,0,1,1]},"west":{"texture":"#steel","uv":[0,0,2,1]},"east":{"texture":"#steel","uv":[0,0,2,1]}}
+    },
+    {
+      "name": "Left handle grip",
+      "from": [1.875,18.875,-1.5], "to": [3.125,20,1],
+      "faces": {"down":{"texture":"#grip","uv":[0,0,1.25,2.5]},"up":{"texture":"#grip","uv":[0,0,1.25,2.5]},"north":{"texture":"#grip","uv":[0,0,1.25,1.125]},"south":{"texture":"#grip","uv":[0,0,1.25,1.125]},"west":{"texture":"#grip","uv":[0,0,2.5,1.125]},"east":{"texture":"#grip","uv":[0,0,2.5,1.125]}}
+    },
+    {
+      "name": "Left armrest post",
+      "from": [2,7.5,11], "to": [3,14,12],
+      "faces": {"down":{"texture":"#steel"},"up":{"texture":"#steel"},"north":{"texture":"#steel"},"south":{"texture":"#steel"},"west":{"texture":"#steel"},"east":{"texture":"#steel"}}
+    },
+    {
+      "name": "Left armrest",
+      "from": [1.75,14,3.5], "to": [3.5,15,12.5],
+      "faces": {"down":{"texture":"#grip"},"up":{"texture":"#grip"},"north":{"texture":"#grip"},"south":{"texture":"#grip"},"west":{"texture":"#grip"},"east":{"texture":"#grip"}}
+    },
+    {
+      "name": "Left lower rail",
+      "from": [2.125,6.5,3.25], "to": [2.875,7.5,13.5],
+      "faces": {"down":{"texture":"#steel"},"up":{"texture":"#steel"},"north":{"texture":"#steel"},"south":{"texture":"#steel"},"west":{"texture":"#steel"},"east":{"texture":"#steel"}}
+    },
+    {
+      "name": "Left caster stem",
+      "from": [2.25,4,12.5], "to": [3.25,8.5,13.5],
+      "faces": {"down":{"texture":"#steel"},"up":{"texture":"#steel"},"north":{"texture":"#steel"},"south":{"texture":"#steel"},"west":{"texture":"#steel"},"east":{"texture":"#steel"}}
+    },
+    {
+      "name": "Left caster",
+      "from": [2,0,11.25], "to": [3.5,4,14.75],
+      "faces": {"down":{"texture":"#rubber"},"up":{"texture":"#rubber"},"north":{"texture":"#rubber"},"south":{"texture":"#rubber"},"west":{"texture":"#rubber"},"east":{"texture":"#rubber"}}
+    },
+    {
+      "name": "Left caster hub",
+      "from": [1.75,1.25,12.25], "to": [3.75,2.75,13.75],
+      "faces": {"down":{"texture":"#steel"},"up":{"texture":"#steel"},"north":{"texture":"#steel"},"south":{"texture":"#steel"},"west":{"texture":"#steel"},"east":{"texture":"#steel"}}
+    },
+    {
+      "name": "Left footrest support",
+      "from": [3.75,3.25,12], "to": [4.5,8.5,13],
+      "faces": {"down":{"texture":"#steel"},"up":{"texture":"#steel"},"north":{"texture":"#steel"},"south":{"texture":"#steel"},"west":{"texture":"#steel"},"east":{"texture":"#steel"}}
+    },
+    {
+      "name": "Left footrest bracket",
+      "from": [3.75,3.25,13], "to": [4.5,4,16],
+      "faces": {"down":{"texture":"#steel"},"up":{"texture":"#steel"},"north":{"texture":"#steel"},"south":{"texture":"#steel"},"west":{"texture":"#steel"},"east":{"texture":"#steel"}}
+    },
+    {
+      "name": "Left tire",
+      "from": [0.375,12.625,3.101], "to": [1.875,14,8.899],
+      "faces": {"down":{"texture":"#rubber"},"up":{"texture":"#rubber"},"north":{"texture":"#rubber"},"south":{"texture":"#rubber"},"west":{"texture":"#rubber"},"east":{"texture":"#rubber"}}
+    },
+    {
+      "name": "Left tire",
+      "from": [0.375,0,3.101], "to": [1.875,1.375,8.899],
+      "faces": {"down":{"texture":"#rubber"},"up":{"texture":"#rubber"},"north":{"texture":"#rubber"},"south":{"texture":"#rubber"},"west":{"texture":"#rubber"},"east":{"texture":"#rubber"}}
+    },
+    {
+      "name": "Left tire",
+      "from": [0.375,4.101,11.625], "to": [1.875,9.899,13],
+      "faces": {"down":{"texture":"#rubber"},"up":{"texture":"#rubber"},"north":{"texture":"#rubber"},"south":{"texture":"#rubber"},"west":{"texture":"#rubber"},"east":{"texture":"#rubber"}}
+    },
+    {
+      "name": "Left tire",
+      "from": [0.375,4.101,-1], "to": [1.875,9.899,0.375],
+      "faces": {"down":{"texture":"#rubber","uv":[0,0,1.5,1.375]},"up":{"texture":"#rubber","uv":[0,0,1.5,1.375]},"north":{"texture":"#rubber","uv":[0,0,1.5,5.798]},"south":{"texture":"#rubber","uv":[0,0,1.5,5.798]},"west":{"texture":"#rubber","uv":[0,0,1.375,5.798]},"east":{"texture":"#rubber","uv":[0,0,1.375,5.798]}}
+    },
+    {
+      "name": "Left tire",
+      "from": [0.375,12.625,3.101], "to": [1.875,14,8.899],
+      "rotation": {"origin":[1,7,6],"axis":"x","angle":45},
+      "faces": {"down":{"texture":"#rubber"},"up":{"texture":"#rubber"},"north":{"texture":"#rubber"},"south":{"texture":"#rubber"},"west":{"texture":"#rubber"},"east":{"texture":"#rubber"}}
+    },
+    {
+      "name": "Left tire",
+      "from": [0.375,0,3.101], "to": [1.875,1.375,8.899],
+      "rotation": {"origin":[1,7,6],"axis":"x","angle":45},
+      "faces": {"down":{"texture":"#rubber"},"up":{"texture":"#rubber"},"north":{"texture":"#rubber"},"south":{"texture":"#rubber"},"west":{"texture":"#rubber"},"east":{"texture":"#rubber"}}
+    },
+    {
+      "name": "Left tire",
+      "from": [0.375,4.101,11.625], "to": [1.875,9.899,13],
+      "rotation": {"origin":[1,7,6],"axis":"x","angle":45},
+      "faces": {"down":{"texture":"#rubber"},"up":{"texture":"#rubber"},"north":{"texture":"#rubber"},"south":{"texture":"#rubber"},"west":{"texture":"#rubber"},"east":{"texture":"#rubber"}}
+    },
+    {
+      "name": "Left tire",
+      "from": [0.375,4.101,-1], "to": [1.875,9.899,0.375],
+      "rotation": {"origin":[1,7,6],"axis":"x","angle":45},
+      "faces": {"down":{"texture":"#rubber","uv":[0,0,1.5,1.375]},"up":{"texture":"#rubber","uv":[0,0,1.5,1.375]},"north":{"texture":"#rubber","uv":[0,0,1.5,5.798]},"south":{"texture":"#rubber","uv":[0,0,1.5,5.798]},"west":{"texture":"#rubber","uv":[0,0,1.375,5.798]},"east":{"texture":"#rubber","uv":[0,0,1.375,5.798]}}
+    },
+    {
+      "name": "Left push rim",
+      "from": [0,12,3.67], "to": [0.375,12.625,8.33],
+      "faces": {"down":{"texture":"#steel"},"up":{"texture":"#steel"},"north":{"texture":"#steel"},"south":{"texture":"#steel"},"west":{"texture":"#steel"},"east":{"texture":"#steel"}}
+    },
+    {
+      "name": "Left push rim",
+      "from": [0,1.375,3.67], "to": [0.375,2,8.33],
+      "faces": {"down":{"texture":"#steel"},"up":{"texture":"#steel"},"north":{"texture":"#steel"},"south":{"texture":"#steel"},"west":{"texture":"#steel"},"east":{"texture":"#steel"}}
+    },
+    {
+      "name": "Left push rim",
+      "from": [0,4.67,11], "to": [0.375,9.33,11.625],
+      "faces": {"down":{"texture":"#steel"},"up":{"texture":"#steel"},"north":{"texture":"#steel"},"south":{"texture":"#steel"},"west":{"texture":"#steel"},"east":{"texture":"#steel"}}
+    },
+    {
+      "name": "Left push rim",
+      "from": [0,4.67,0.375], "to": [0.375,9.33,1],
+      "faces": {"down":{"texture":"#steel"},"up":{"texture":"#steel"},"north":{"texture":"#steel"},"south":{"texture":"#steel"},"west":{"texture":"#steel"},"east":{"texture":"#steel"}}
+    },
+    {
+      "name": "Left push rim",
+      "from": [0,12,3.67], "to": [0.375,12.625,8.33],
+      "rotation": {"origin":[1,7,6],"axis":"x","angle":45},
+      "faces": {"down":{"texture":"#steel"},"up":{"texture":"#steel"},"north":{"texture":"#steel"},"south":{"texture":"#steel"},"west":{"texture":"#steel"},"east":{"texture":"#steel"}}
+    },
+    {
+      "name": "Left push rim",
+      "from": [0,1.375,3.67], "to": [0.375,2,8.33],
+      "rotation": {"origin":[1,7,6],"axis":"x","angle":45},
+      "faces": {"down":{"texture":"#steel"},"up":{"texture":"#steel"},"north":{"texture":"#steel"},"south":{"texture":"#steel"},"west":{"texture":"#steel"},"east":{"texture":"#steel"}}
+    },
+    {
+      "name": "Left push rim",
+      "from": [0,4.67,11], "to": [0.375,9.33,11.625],
+      "rotation": {"origin":[1,7,6],"axis":"x","angle":45},
+      "faces": {"down":{"texture":"#steel"},"up":{"texture":"#steel"},"north":{"texture":"#steel"},"south":{"texture":"#steel"},"west":{"texture":"#steel"},"east":{"texture":"#steel"}}
+    },
+    {
+      "name": "Left push rim",
+      "from": [0,4.67,0.375], "to": [0.375,9.33,1],
+      "rotation": {"origin":[1,7,6],"axis":"x","angle":45},
+      "faces": {"down":{"texture":"#steel"},"up":{"texture":"#steel"},"north":{"texture":"#steel"},"south":{"texture":"#steel"},"west":{"texture":"#steel"},"east":{"texture":"#steel"}}
+    },
+    {
+      "name": "Left spoke",
+      "from": [0.75,1.375,5.75], "to": [1.25,12.625,6.25],
+      "faces": {"down":{"texture":"#steel"},"up":{"texture":"#steel"},"north":{"texture":"#steel"},"south":{"texture":"#steel"},"west":{"texture":"#steel"},"east":{"texture":"#steel"}}
+    },
+    {
+      "name": "Left spoke",
+      "from": [0.8125,6.75,0.375], "to": [1.1875,7.25,11.625],
+      "faces": {"down":{"texture":"#steel"},"up":{"texture":"#steel"},"north":{"texture":"#steel"},"south":{"texture":"#steel"},"west":{"texture":"#steel"},"east":{"texture":"#steel"}}
+    },
+    {
+      "name": "Left spoke",
+      "from": [0.75,1.375,5.75], "to": [1.25,12.625,6.25],
+      "rotation": {"origin":[1,7,6],"axis":"x","angle":45},
+      "faces": {"down":{"texture":"#steel"},"up":{"texture":"#steel"},"north":{"texture":"#steel"},"south":{"texture":"#steel"},"west":{"texture":"#steel"},"east":{"texture":"#steel"}}
+    },
+    {
+      "name": "Left spoke",
+      "from": [0.8125,6.75,0.375], "to": [1.1875,7.25,11.625],
+      "rotation": {"origin":[1,7,6],"axis":"x","angle":45},
+      "faces": {"down":{"texture":"#steel"},"up":{"texture":"#steel"},"north":{"texture":"#steel"},"south":{"texture":"#steel"},"west":{"texture":"#steel"},"east":{"texture":"#steel"}}
+    },
+    {
+      "name": "Left wheel hub",
+      "from": [0.25,5.75,4.75], "to": [2,8.25,7.25],
+      "faces": {"down":{"texture":"#grip"},"up":{"texture":"#grip"},"north":{"texture":"#grip"},"south":{"texture":"#grip"},"west":{"texture":"#grip"},"east":{"texture":"#grip"}}
+    },
+    {
+      "name": "Left hub cap",
+      "from": [0,6.25,5.25], "to": [0.25,7.75,6.75],
+      "faces": {"down":{"texture":"#trim"},"up":{"texture":"#trim"},"north":{"texture":"#trim"},"south":{"texture":"#trim"},"west":{"texture":"#trim"},"east":{"texture":"#trim"}}
+    },
+    {
+      "name": "Right back post",
+      "from": [13,7,3], "to": [14,20,4],
+      "faces": {"down":{"texture":"#steel","uv":[0,0,1,1]},"up":{"texture":"#steel","uv":[0,0,1,1]},"north":{"texture":"#steel","uv":[0,0,1,13]},"south":{"texture":"#steel","uv":[0,0,1,13]},"west":{"texture":"#steel","uv":[0,0,1,13]},"east":{"texture":"#steel","uv":[0,0,1,13]}}
+    },
+    {
+      "name": "Right handle",
+      "from": [13,19,1], "to": [14,20,3],
+      "faces": {"down":{"texture":"#steel","uv":[0,0,1,2]},"up":{"texture":"#steel","uv":[0,0,1,2]},"north":{"texture":"#steel","uv":[0,0,1,1]},"south":{"texture":"#steel","uv":[0,0,1,1]},"west":{"texture":"#steel","uv":[0,0,2,1]},"east":{"texture":"#steel","uv":[0,0,2,1]}}
+    },
+    {
+      "name": "Right handle grip",
+      "from": [12.875,18.875,-1.5], "to": [14.125,20,1],
+      "faces": {"down":{"texture":"#grip","uv":[0,0,1.25,2.5]},"up":{"texture":"#grip","uv":[0,0,1.25,2.5]},"north":{"texture":"#grip","uv":[0,0,1.25,1.125]},"south":{"texture":"#grip","uv":[0,0,1.25,1.125]},"west":{"texture":"#grip","uv":[0,0,2.5,1.125]},"east":{"texture":"#grip","uv":[0,0,2.5,1.125]}}
+    },
+    {
+      "name": "Right armrest post",
+      "from": [13,7.5,11], "to": [14,14,12],
+      "faces": {"down":{"texture":"#steel"},"up":{"texture":"#steel"},"north":{"texture":"#steel"},"south":{"texture":"#steel"},"west":{"texture":"#steel"},"east":{"texture":"#steel"}}
+    },
+    {
+      "name": "Right armrest",
+      "from": [12.5,14,3.5], "to": [14.25,15,12.5],
+      "faces": {"down":{"texture":"#grip"},"up":{"texture":"#grip"},"north":{"texture":"#grip"},"south":{"texture":"#grip"},"west":{"texture":"#grip"},"east":{"texture":"#grip"}}
+    },
+    {
+      "name": "Right lower rail",
+      "from": [13.125,6.5,3.25], "to": [13.875,7.5,13.5],
+      "faces": {"down":{"texture":"#steel"},"up":{"texture":"#steel"},"north":{"texture":"#steel"},"south":{"texture":"#steel"},"west":{"texture":"#steel"},"east":{"texture":"#steel"}}
+    },
+    {
+      "name": "Right caster stem",
+      "from": [12.75,4,12.5], "to": [13.75,8.5,13.5],
+      "faces": {"down":{"texture":"#steel"},"up":{"texture":"#steel"},"north":{"texture":"#steel"},"south":{"texture":"#steel"},"west":{"texture":"#steel"},"east":{"texture":"#steel"}}
+    },
+    {
+      "name": "Right caster",
+      "from": [12.5,0,11.25], "to": [14,4,14.75],
+      "faces": {"down":{"texture":"#rubber"},"up":{"texture":"#rubber"},"north":{"texture":"#rubber"},"south":{"texture":"#rubber"},"west":{"texture":"#rubber"},"east":{"texture":"#rubber"}}
+    },
+    {
+      "name": "Right caster hub",
+      "from": [12.25,1.25,12.25], "to": [14.25,2.75,13.75],
+      "faces": {"down":{"texture":"#steel"},"up":{"texture":"#steel"},"north":{"texture":"#steel"},"south":{"texture":"#steel"},"west":{"texture":"#steel"},"east":{"texture":"#steel"}}
+    },
+    {
+      "name": "Right footrest support",
+      "from": [11.5,3.25,12], "to": [12.25,8.5,13],
+      "faces": {"down":{"texture":"#steel"},"up":{"texture":"#steel"},"north":{"texture":"#steel"},"south":{"texture":"#steel"},"west":{"texture":"#steel"},"east":{"texture":"#steel"}}
+    },
+    {
+      "name": "Right footrest bracket",
+      "from": [11.5,3.25,13], "to": [12.25,4,16],
+      "faces": {"down":{"texture":"#steel"},"up":{"texture":"#steel"},"north":{"texture":"#steel"},"south":{"texture":"#steel"},"west":{"texture":"#steel"},"east":{"texture":"#steel"}}
+    },
+    {
+      "name": "Right tire",
+      "from": [14.125,12.625,3.101], "to": [15.625,14,8.899],
+      "faces": {"down":{"texture":"#rubber"},"up":{"texture":"#rubber"},"north":{"texture":"#rubber"},"south":{"texture":"#rubber"},"west":{"texture":"#rubber"},"east":{"texture":"#rubber"}}
+    },
+    {
+      "name": "Right tire",
+      "from": [14.125,0,3.101], "to": [15.625,1.375,8.899],
+      "faces": {"down":{"texture":"#rubber"},"up":{"texture":"#rubber"},"north":{"texture":"#rubber"},"south":{"texture":"#rubber"},"west":{"texture":"#rubber"},"east":{"texture":"#rubber"}}
+    },
+    {
+      "name": "Right tire",
+      "from": [14.125,4.101,11.625], "to": [15.625,9.899,13],
+      "faces": {"down":{"texture":"#rubber"},"up":{"texture":"#rubber"},"north":{"texture":"#rubber"},"south":{"texture":"#rubber"},"west":{"texture":"#rubber"},"east":{"texture":"#rubber"}}
+    },
+    {
+      "name": "Right tire",
+      "from": [14.125,4.101,-1], "to": [15.625,9.899,0.375],
+      "faces": {"down":{"texture":"#rubber","uv":[0,0,1.5,1.375]},"up":{"texture":"#rubber","uv":[0,0,1.5,1.375]},"north":{"texture":"#rubber","uv":[0,0,1.5,5.798]},"south":{"texture":"#rubber","uv":[0,0,1.5,5.798]},"west":{"texture":"#rubber","uv":[0,0,1.375,5.798]},"east":{"texture":"#rubber","uv":[0,0,1.375,5.798]}}
+    },
+    {
+      "name": "Right tire",
+      "from": [14.125,12.625,3.101], "to": [15.625,14,8.899],
+      "rotation": {"origin":[15,7,6],"axis":"x","angle":45},
+      "faces": {"down":{"texture":"#rubber"},"up":{"texture":"#rubber"},"north":{"texture":"#rubber"},"south":{"texture":"#rubber"},"west":{"texture":"#rubber"},"east":{"texture":"#rubber"}}
+    },
+    {
+      "name": "Right tire",
+      "from": [14.125,0,3.101], "to": [15.625,1.375,8.899],
+      "rotation": {"origin":[15,7,6],"axis":"x","angle":45},
+      "faces": {"down":{"texture":"#rubber"},"up":{"texture":"#rubber"},"north":{"texture":"#rubber"},"south":{"texture":"#rubber"},"west":{"texture":"#rubber"},"east":{"texture":"#rubber"}}
+    },
+    {
+      "name": "Right tire",
+      "from": [14.125,4.101,11.625], "to": [15.625,9.899,13],
+      "rotation": {"origin":[15,7,6],"axis":"x","angle":45},
+      "faces": {"down":{"texture":"#rubber"},"up":{"texture":"#rubber"},"north":{"texture":"#rubber"},"south":{"texture":"#rubber"},"west":{"texture":"#rubber"},"east":{"texture":"#rubber"}}
+    },
+    {
+      "name": "Right tire",
+      "from": [14.125,4.101,-1], "to": [15.625,9.899,0.375],
+      "rotation": {"origin":[15,7,6],"axis":"x","angle":45},
+      "faces": {"down":{"texture":"#rubber","uv":[0,0,1.5,1.375]},"up":{"texture":"#rubber","uv":[0,0,1.5,1.375]},"north":{"texture":"#rubber","uv":[0,0,1.5,5.798]},"south":{"texture":"#rubber","uv":[0,0,1.5,5.798]},"west":{"texture":"#rubber","uv":[0,0,1.375,5.798]},"east":{"texture":"#rubber","uv":[0,0,1.375,5.798]}}
+    },
+    {
+      "name": "Right push rim",
+      "from": [15.625,12,3.67], "to": [16,12.625,8.33],
+      "faces": {"down":{"texture":"#steel"},"up":{"texture":"#steel"},"north":{"texture":"#steel"},"south":{"texture":"#steel"},"west":{"texture":"#steel"},"east":{"texture":"#steel"}}
+    },
+    {
+      "name": "Right push rim",
+      "from": [15.625,1.375,3.67], "to": [16,2,8.33],
+      "faces": {"down":{"texture":"#steel"},"up":{"texture":"#steel"},"north":{"texture":"#steel"},"south":{"texture":"#steel"},"west":{"texture":"#steel"},"east":{"texture":"#steel"}}
+    },
+    {
+      "name": "Right push rim",
+      "from": [15.625,4.67,11], "to": [16,9.33,11.625],
+      "faces": {"down":{"texture":"#steel"},"up":{"texture":"#steel"},"north":{"texture":"#steel"},"south":{"texture":"#steel"},"west":{"texture":"#steel"},"east":{"texture":"#steel"}}
+    },
+    {
+      "name": "Right push rim",
+      "from": [15.625,4.67,0.375], "to": [16,9.33,1],
+      "faces": {"down":{"texture":"#steel"},"up":{"texture":"#steel"},"north":{"texture":"#steel"},"south":{"texture":"#steel"},"west":{"texture":"#steel"},"east":{"texture":"#steel"}}
+    },
+    {
+      "name": "Right push rim",
+      "from": [15.625,12,3.67], "to": [16,12.625,8.33],
+      "rotation": {"origin":[15,7,6],"axis":"x","angle":45},
+      "faces": {"down":{"texture":"#steel"},"up":{"texture":"#steel"},"north":{"texture":"#steel"},"south":{"texture":"#steel"},"west":{"texture":"#steel"},"east":{"texture":"#steel"}}
+    },
+    {
+      "name": "Right push rim",
+      "from": [15.625,1.375,3.67], "to": [16,2,8.33],
+      "rotation": {"origin":[15,7,6],"axis":"x","angle":45},
+      "faces": {"down":{"texture":"#steel"},"up":{"texture":"#steel"},"north":{"texture":"#steel"},"south":{"texture":"#steel"},"west":{"texture":"#steel"},"east":{"texture":"#steel"}}
+    },
+    {
+      "name": "Right push rim",
+      "from": [15.625,4.67,11], "to": [16,9.33,11.625],
+      "rotation": {"origin":[15,7,6],"axis":"x","angle":45},
+      "faces": {"down":{"texture":"#steel"},"up":{"texture":"#steel"},"north":{"texture":"#steel"},"south":{"texture":"#steel"},"west":{"texture":"#steel"},"east":{"texture":"#steel"}}
+    },
+    {
+      "name": "Right push rim",
+      "from": [15.625,4.67,0.375], "to": [16,9.33,1],
+      "rotation": {"origin":[15,7,6],"axis":"x","angle":45},
+      "faces": {"down":{"texture":"#steel"},"up":{"texture":"#steel"},"north":{"texture":"#steel"},"south":{"texture":"#steel"},"west":{"texture":"#steel"},"east":{"texture":"#steel"}}
+    },
+    {
+      "name": "Right spoke",
+      "from": [14.75,1.375,5.75], "to": [15.25,12.625,6.25],
+      "faces": {"down":{"texture":"#steel"},"up":{"texture":"#steel"},"north":{"texture":"#steel"},"south":{"texture":"#steel"},"west":{"texture":"#steel"},"east":{"texture":"#steel"}}
+    },
+    {
+      "name": "Right spoke",
+      "from": [14.8125,6.75,0.375], "to": [15.1875,7.25,11.625],
+      "faces": {"down":{"texture":"#steel"},"up":{"texture":"#steel"},"north":{"texture":"#steel"},"south":{"texture":"#steel"},"west":{"texture":"#steel"},"east":{"texture":"#steel"}}
+    },
+    {
+      "name": "Right spoke",
+      "from": [14.75,1.375,5.75], "to": [15.25,12.625,6.25],
+      "rotation": {"origin":[15,7,6],"axis":"x","angle":45},
+      "faces": {"down":{"texture":"#steel"},"up":{"texture":"#steel"},"north":{"texture":"#steel"},"south":{"texture":"#steel"},"west":{"texture":"#steel"},"east":{"texture":"#steel"}}
+    },
+    {
+      "name": "Right spoke",
+      "from": [14.8125,6.75,0.375], "to": [15.1875,7.25,11.625],
+      "rotation": {"origin":[15,7,6],"axis":"x","angle":45},
+      "faces": {"down":{"texture":"#steel"},"up":{"texture":"#steel"},"north":{"texture":"#steel"},"south":{"texture":"#steel"},"west":{"texture":"#steel"},"east":{"texture":"#steel"}}
+    },
+    {
+      "name": "Right wheel hub",
+      "from": [14,5.75,4.75], "to": [15.75,8.25,7.25],
+      "faces": {"down":{"texture":"#grip"},"up":{"texture":"#grip"},"north":{"texture":"#grip"},"south":{"texture":"#grip"},"west":{"texture":"#grip"},"east":{"texture":"#grip"}}
+    },
+    {
+      "name": "Right hub cap",
+      "from": [15.75,6.25,5.25], "to": [16,7.75,6.75],
+      "faces": {"down":{"texture":"#trim"},"up":{"texture":"#trim"},"north":{"texture":"#trim"},"south":{"texture":"#trim"},"west":{"texture":"#trim"},"east":{"texture":"#trim"}}
+    }
+  ]
+}

@@ -72,6 +72,20 @@ public class GTLItems {
             .lang("Measuring Ruler")
             .register();
 
+    public static final ItemEntry<WheelchairItem> WHEELCHAIR = REGISTRATE
+            .item("wheelchair", p -> new WheelchairItem(p, GTLEntities.WHEELCHAIR))
+            .properties(p -> p.stacksTo(1))
+            .lang("Wheelchair")
+            .model(NonNullBiConsumer.noop())
+            .register();
+
+    public static final ItemEntry<WheelchairItem> ADVANCED_WHEELCHAIR = REGISTRATE
+            .item("advanced_wheelchair", p -> new WheelchairItem(p, GTLEntities.ADVANCED_WHEELCHAIR))
+            .properties(p -> p.stacksTo(1))
+            .lang("Advanced Wheelchair")
+            .model(NonNullBiConsumer.noop())
+            .register();
+
     private static ItemEntry<StorageComponentItem> registerStorageComponentItem(int tier) {
         return REGISTRATE
                 .item("cell_component_" + tier + "m", p -> new StorageComponentItem(p, 1048576 * tier))

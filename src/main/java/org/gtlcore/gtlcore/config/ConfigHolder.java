@@ -181,6 +181,12 @@ public class ConfigHolder {
     public static class GameplayOptions {
 
         @Configurable
+        @Configurable.DecimalRange(min = 1.0, max = 10.0)
+        @Configurable.Synchronized
+        @Configurable.Comment("config.gtlcore.option.wheelchairSpeedMultiplier.comment")
+        public double wheelchairSpeedMultiplier = 1.0;
+
+        @Configurable
         public boolean disableDrift = true;
 
         @Configurable

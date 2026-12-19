@@ -1,0 +1,7 @@
+{
+  "parent": "gtlcore:item/wheelchair",
+  "textures": {
+    "upholstery": "minecraft:block/cyan_wool",
+    "trim": "minecraft:block/gold_block"
+  }
+}

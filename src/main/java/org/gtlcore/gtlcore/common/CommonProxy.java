@@ -59,6 +59,7 @@ public class CommonProxy {
         }
         REGISTRATE.registerEventListeners(eventBus);
         GTLStats.register(eventBus);
+        GTLEntities.register(eventBus);
         GTLRecipes.register(eventBus);
         GTLPlushies.register(eventBus);
         GTLStructureContent.register(eventBus);

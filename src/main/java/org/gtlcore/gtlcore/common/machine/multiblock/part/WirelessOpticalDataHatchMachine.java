@@ -98,15 +98,13 @@ public class WirelessOpticalDataHatchMachine extends MultiblockPartMachine imple
                 }
                 return isRecipeAvailable(dataAccesses, seen, recipe) || isRecipeAvailable(transmitters, seen, recipe);
             } else {
-                Level level = getLevel();
-                if (level == null || transmitterPos == null) {
+                WirelessOpticalDataHatchMachine transmitter = getBoundTransmitter();
+                if (transmitter == null) {
                     RecipeResult.of((IRecipeLogicMachine) getControllers().get(0), RecipeResult.fail(Component.translatable("gtceu.machine.wireless_data_receiver_hatch.unbind")));
                     return false;
                 }
-                if (MetaMachine.getMachine(level, transmitterPos) instanceof WirelessOpticalDataHatchMachine machine) {
-                    if (machine.isRecipeAvailable(recipe, seen)) return true;
-                    else RecipeResult.of((IRecipeLogicMachine) getControllers().get(0), RecipeResult.FAIL_NO_FIND_RESEARCHED);
-                }
+                if (transmitter.isRecipeAvailable(recipe, seen)) return true;
+                else RecipeResult.of((IRecipeLogicMachine) getControllers().get(0), RecipeResult.FAIL_NO_FIND_RESEARCHED);
             }
         }
         return false;
@@ -143,15 +141,13 @@ public class WirelessOpticalDataHatchMachine extends MultiblockPartMachine imple
             if (level == null) return InteractionResult.PASS;
             if (transmitter) {
                 var tag = is.getTag();
-                if (this.transmitterPos == null) this.transmitterPos = pos;
                 if (tag != null) {
                     tag.put("transmitterPos", createPos(pos));
                     var bindPos = (CompoundTag) tag.get("receiverPos");
                     if (bindPos != null) {
                         BlockPos recPos = getPos(bindPos);
-                        if (MetaMachine.getMachine(level, recPos) instanceof WirelessOpticalDataHatchMachine wod && !wod.transmitter) {
-                            wod.setTransmitterPos(this.transmitterPos);
-                            this.receiverPos = pos;
+                        if (MetaMachine.getMachine(level, recPos) instanceof WirelessOpticalDataHatchMachine receiver && !receiver.transmitter) {
+                            bindReceiver(receiver);
                             tag.remove("transmitterPos");
                             tag.remove("receiverPos");
                             if (level.isClientSide()) {
@@ -166,7 +162,7 @@ public class WirelessOpticalDataHatchMachine extends MultiblockPartMachine imple
                     is.setTag(tag);
                 } else {
                     tag = new CompoundTag();
-                    tag.put("transmitterPos", createPos(transmitterPos));
+                    tag.put("transmitterPos", createPos(pos));
                     is.setTag(tag);
                     if (level.isClientSide()) {
                         player.sendSystemMessage(Component.translatable("gtceu.machine.wireless_data_transmitter_hatch.to_bind"));
@@ -174,16 +170,14 @@ public class WirelessOpticalDataHatchMachine extends MultiblockPartMachine imple
                 }
                 return InteractionResult.SUCCESS;
             } else {
-                if (this.receiverPos == null) this.receiverPos = pos;
                 var tag = is.getTag();
                 if (tag != null) {
                     tag.put("receiverPos", createPos(pos));
                     var bindPos = (CompoundTag) tag.get("transmitterPos");
                     if (bindPos != null) {
-                        BlockPos tranPos = new BlockPos(bindPos.getInt("x"), bindPos.getInt("y"), bindPos.getInt("z"));
-                        if (MetaMachine.getMachine(level, tranPos) instanceof WirelessOpticalDataHatchMachine wod && wod.transmitter) {
-                            wod.setReceiverPos(this.receiverPos);
-                            this.transmitterPos = tranPos;
+                        BlockPos tranPos = getPos(bindPos);
+                        if (MetaMachine.getMachine(level, tranPos) instanceof WirelessOpticalDataHatchMachine transmitterMachine && transmitterMachine.transmitter) {
+                            transmitterMachine.bindReceiver(this);
                             tag.remove("transmitterPos");
                             tag.remove("receiverPos");
                             if (level.isClientSide()) {
@@ -198,7 +192,7 @@ public class WirelessOpticalDataHatchMachine extends MultiblockPartMachine imple
                     is.setTag(tag);
                 } else {
                     tag = new CompoundTag();
-                    tag.put("receiverPos", createPos(this.receiverPos));
+                    tag.put("receiverPos", createPos(pos));
                     is.setTag(tag);
                     if (level.isClientSide()) {
                         player.sendSystemMessage(Component.translatable("gtceu.machine.wireless_data_receiver_hatch.to_bind"));
@@ -208,6 +202,62 @@ public class WirelessOpticalDataHatchMachine extends MultiblockPartMachine imple
             }
         }
         return InteractionResult.PASS;
+    }
+
+    private void bindReceiver(WirelessOpticalDataHatchMachine receiver) {
+        unbind();
+        receiver.unbind();
+        receiverPos = receiver.getPos();
+        receiver.transmitterPos = getPos();
+    }
+
+    private void unbind() {
+        Level level = getLevel();
+        BlockPos self = getPos();
+        if (level != null) {
+            if (transmitter) {
+                BlockPos oldReceiverPos = receiverPos;
+                if (oldReceiverPos != null && !oldReceiverPos.equals(self) &&
+                        MetaMachine.getMachine(level, oldReceiverPos) instanceof WirelessOpticalDataHatchMachine oldReceiver &&
+                        !oldReceiver.transmitter && self.equals(oldReceiver.transmitterPos)) {
+                    oldReceiver.transmitterPos = null;
+                    oldReceiver.receiverPos = null;
+                }
+            } else {
+                BlockPos oldTransmitterPos = transmitterPos;
+                if (oldTransmitterPos != null && !oldTransmitterPos.equals(self) &&
+                        MetaMachine.getMachine(level, oldTransmitterPos) instanceof WirelessOpticalDataHatchMachine oldTransmitter &&
+                        oldTransmitter.transmitter && self.equals(oldTransmitter.receiverPos)) {
+                    oldTransmitter.transmitterPos = null;
+                    oldTransmitter.receiverPos = null;
+                }
+            }
+        }
+        transmitterPos = null;
+        receiverPos = null;
+    }
+
+    private WirelessOpticalDataHatchMachine getBoundTransmitter() {
+        if (transmitter || transmitterPos == null || transmitterPos.equals(getPos())) return null;
+        Level level = getLevel();
+        if (level == null) return null;
+        if (!(MetaMachine.getMachine(level, transmitterPos) instanceof WirelessOpticalDataHatchMachine machine) || !machine.transmitter) return null;
+        return getPos().equals(machine.receiverPos) ? machine : null;
+    }
+
+    private boolean isBindingValid() {
+        BlockPos partnerPos = transmitter ? receiverPos : transmitterPos;
+        BlockPos self = getPos();
+        if (partnerPos == null || partnerPos.equals(self)) return false;
+        Level level = getLevel();
+        if (level == null) return false;
+        // An unloaded partner cannot be checked; keep showing the stored link until its chunk loads.
+        if (!level.hasChunkAt(partnerPos)) return true;
+        if (!(MetaMachine.getMachine(level, partnerPos) instanceof WirelessOpticalDataHatchMachine partner) ||
+                partner.transmitter == transmitter) {
+            return false;
+        }
+        return self.equals(transmitter ? partner.transmitterPos : partner.receiverPos);
     }
 
     @Override
@@ -232,11 +282,12 @@ public class WirelessOpticalDataHatchMachine extends MultiblockPartMachine imple
 
     @Override
     public boolean bind() {
-        return this.transmitterPos != null || this.receiverPos != null;
+        return isBindingValid();
     }
 
     @Override
     public String pos() {
+        if (!isBindingValid()) return "";
         if (this.isTransmitter() && this.receiverPos != null) {
             return this.receiverPos.toShortString();
         } else if (!this.isTransmitter() && this.transmitterPos != null) {

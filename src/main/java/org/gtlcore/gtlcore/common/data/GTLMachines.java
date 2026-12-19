@@ -487,6 +487,7 @@ public class GTLMachines {
             .tooltips(Component.translatable("gtceu.machine.wireless_data_transmitter_hatch.tooltip.1"),
                     Component.translatable("gtceu.machine.wireless_data_transmitter_hatch.tooltip.2"))
             .tier(LuV)
+            .tooltipBuilder(GTL_ADD)
             .register();
 
     public static final MachineDefinition WIRELESS_DATA_HATCH_RECEIVER = REGISTRATE
@@ -498,6 +499,7 @@ public class GTLMachines {
             .tooltips(Component.translatable("gtceu.machine.wireless_data_receiver_hatch.tooltip.1"),
                     Component.translatable("gtceu.machine.wireless_data_receiver_hatch.tooltip.2"))
             .tier(LuV)
+            .tooltipBuilder(GTL_ADD)
             .register();
 
     public static final MachineDefinition PERFORMANCE_MONITOR = REGISTRATE

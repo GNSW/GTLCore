@@ -1,6 +1,7 @@
 package org.gtlcore.gtlcore.forge;
 
 import org.gtlcore.gtlcore.GTLCore;
+import org.gtlcore.gtlcore.api.machine.computation.WirelessComputationBinding;
 import org.gtlcore.gtlcore.common.block.PlushieBlockEntity;
 import org.gtlcore.gtlcore.common.data.GTLBlocks;
 import org.gtlcore.gtlcore.common.data.GTLItems;
@@ -10,6 +11,8 @@ import org.gtlcore.gtlcore.common.machine.generator.WirelessChargingStationMachi
 import org.gtlcore.gtlcore.common.plushie.PlushieHeadJump;
 import org.gtlcore.gtlcore.config.ConfigHolder;
 import org.gtlcore.gtlcore.integration.ae2.wireless.WirelessAeNetworkRuntime;
+import org.gtlcore.gtlcore.network.GTLNetworkHandler;
+import org.gtlcore.gtlcore.network.packet.SStructureDetectHighlight;
 import org.gtlcore.gtlcore.utils.Registries;
 
 import com.gregtechceu.gtceu.api.capability.GTCapabilityHelper;
@@ -42,6 +45,7 @@ import net.minecraftforge.fml.LogicalSide;
 import net.minecraftforge.fml.common.Mod;
 import net.minecraftforge.registries.MissingMappingsEvent;
 
+import com.hepdd.gtmthings.common.block.machine.multiblock.part.computation.WirelessOpticalComputationHatchMachine;
 import dev.latvian.mods.kubejs.KubeJS;
 
 import java.util.Objects;
@@ -55,6 +59,17 @@ public class ForgeCommonEventListener {
                 MetaMachine.getMachine(event.getLevel(), event.getPos()) instanceof WirelessChargingStationMachine station) {
             event.setCanceled(true);
             if (!event.getLevel().isClientSide) station.unbindTeam();
+            return;
+        }
+        if (event.getItemStack().is(GTItems.TOOL_DATA_STICK.asItem()) &&
+                MetaMachine.getMachine(event.getLevel(), event.getPos()) instanceof WirelessOpticalComputationHatchMachine hatch) {
+            event.setCanceled(true);
+            var bound = WirelessComputationBinding.boundPartnerPos(hatch);
+            if (event.getAction() == PlayerInteractEvent.LeftClickBlock.Action.START && bound != null &&
+                    event.getEntity() instanceof ServerPlayer player) {
+                GTLNetworkHandler.INSTANCE.sendTo(new SStructureDetectHighlight(bound, event.getLevel().dimension(),
+                        System.currentTimeMillis() + 15_000L), player);
+            }
             return;
         }
         if (!event.getEntity().isShiftKeyDown() ||

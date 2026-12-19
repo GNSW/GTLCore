@@ -63,14 +63,9 @@ public final class ComputationConnections {
     }
 
     public static List<IOpticalComputationProvider> wireless(MetaMachine machine) {
-        if (!(machine instanceof WirelessOpticalComputationHatchMachine receiver)) return List.of();
-        var level = machine.getLevel();
-        var target = receiver.getTransmitterPos();
-        if (level == null || target == null || !level.hasChunkAt(target)) return List.of();
-        if (!(MetaMachine.getMachine(level, target) instanceof WirelessOpticalComputationHatchMachine transmitter) ||
-                !transmitter.isTransmitter())
-            return List.of();
-        return List.of(transmitter.getComputationContainer());
+        if (!(machine instanceof WirelessOpticalComputationHatchMachine receiver) || receiver.isTransmitter()) return List.of();
+        var transmitter = WirelessComputationBinding.partner(receiver);
+        return transmitter == null ? List.of() : List.of(transmitter.getComputationContainer());
     }
 
     public static List<IOpticalComputationProvider> switchInputs(NetworkSwitchMachine machine) {

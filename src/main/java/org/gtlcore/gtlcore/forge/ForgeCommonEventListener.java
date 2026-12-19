@@ -8,6 +8,7 @@ import org.gtlcore.gtlcore.common.data.GTLItems;
 import org.gtlcore.gtlcore.common.data.GTLPlushies;
 import org.gtlcore.gtlcore.common.item.PatternBoxBehavior;
 import org.gtlcore.gtlcore.common.machine.generator.WirelessChargingStationMachine;
+import org.gtlcore.gtlcore.common.machine.multiblock.part.WirelessOpticalDataHatchMachine;
 import org.gtlcore.gtlcore.common.plushie.PlushieHeadJump;
 import org.gtlcore.gtlcore.config.ConfigHolder;
 import org.gtlcore.gtlcore.integration.ae2.wireless.WirelessAeNetworkRuntime;
@@ -65,6 +66,17 @@ public class ForgeCommonEventListener {
                 MetaMachine.getMachine(event.getLevel(), event.getPos()) instanceof WirelessOpticalComputationHatchMachine hatch) {
             event.setCanceled(true);
             var bound = WirelessComputationBinding.boundPartnerPos(hatch);
+            if (event.getAction() == PlayerInteractEvent.LeftClickBlock.Action.START && bound != null &&
+                    event.getEntity() instanceof ServerPlayer player) {
+                GTLNetworkHandler.INSTANCE.sendTo(new SStructureDetectHighlight(bound, event.getLevel().dimension(),
+                        System.currentTimeMillis() + 15_000L), player);
+            }
+            return;
+        }
+        if (event.getItemStack().is(GTItems.TOOL_DATA_STICK.asItem()) &&
+                MetaMachine.getMachine(event.getLevel(), event.getPos()) instanceof WirelessOpticalDataHatchMachine hatch) {
+            event.setCanceled(true);
+            var bound = hatch.getBoundPartnerPos();
             if (event.getAction() == PlayerInteractEvent.LeftClickBlock.Action.START && bound != null &&
                     event.getEntity() instanceof ServerPlayer player) {
                 GTLNetworkHandler.INSTANCE.sendTo(new SStructureDetectHighlight(bound, event.getLevel().dimension(),

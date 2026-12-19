@@ -260,6 +260,11 @@ public class WirelessOpticalDataHatchMachine extends MultiblockPartMachine imple
         return self.equals(transmitter ? partner.transmitterPos : partner.receiverPos);
     }
 
+    public BlockPos getBoundPartnerPos() {
+        if (!isBindingValid()) return null;
+        return transmitter ? receiverPos : transmitterPos;
+    }
+
     @Override
     public boolean isCreative() {
         return false;

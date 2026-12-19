@@ -8,6 +8,7 @@ import com.gregtechceu.gtceu.api.GTValues;
 import com.gregtechceu.gtceu.api.machine.IMachineBlockEntity;
 import com.gregtechceu.gtceu.api.machine.TieredMachine;
 import com.gregtechceu.gtceu.api.machine.trait.NotifiableItemStackHandler;
+import com.gregtechceu.gtceu.common.machine.storage.CreativeChestMachine;
 import com.gregtechceu.gtceu.common.machine.storage.QuantumChestMachine;
 
 import com.lowdragmc.lowdraglib.gui.widget.LabelWidget;
@@ -71,36 +72,41 @@ public abstract class QuantumChestMachineMixin extends TieredMachine implements 
     public void loadCustomPersistedData(@NotNull CompoundTag tag) {
         super.loadCustomPersistedData(tag);
         QuantumChestMachineAccessor accessor = (QuantumChestMachineAccessor) this;
-        if (tag.contains(GTLCORE_LONG_AMOUNT_NBT)) {
-            gtlcore$storedAmount = Math.max(0L, tag.getLong(GTLCORE_LONG_AMOUNT_NBT));
-        } else if (gtlcore$storedAmount < 0L) {
-            long legacyAmount = Math.max(0L, accessor.gtlcore$getItemsStoredInside());
-            legacyAmount += cache.storage.getStackInSlot(GTLCORE_STORAGE_SLOT).getCount();
-            if (legacyAmount == 0L) legacyAmount = Math.max(0L, accessor.gtlcore$getStoredAmount());
-            gtlcore$storedAmount = Math.min(gtlcore$getStorageCapacity(), legacyAmount);
-        }
-
         ItemStack template = cache.storage.getStackInSlot(GTLCORE_STORAGE_SLOT);
-        if (template.isEmpty() && gtlcore$storedAmount > 0L && !stored.isEmpty()) {
+        if (template.isEmpty() && !stored.isEmpty()) {
             template = stored.copy();
         }
+
+        if (!gtlcore$isCreativeChest()) {
+            if (tag.contains(GTLCORE_LONG_AMOUNT_NBT)) {
+                gtlcore$storedAmount = Math.max(0L, tag.getLong(GTLCORE_LONG_AMOUNT_NBT));
+            } else if (gtlcore$storedAmount < 0L) {
+                long legacyAmount = Math.max(0L, accessor.gtlcore$getItemsStoredInside());
+                legacyAmount += cache.storage.getStackInSlot(GTLCORE_STORAGE_SLOT).getCount();
+                if (legacyAmount == 0L) legacyAmount = Math.max(0L, accessor.gtlcore$getStoredAmount());
+                gtlcore$storedAmount = Math.min(gtlcore$getStorageCapacity(), legacyAmount);
+            }
+        }
+
         if (!template.isEmpty()) {
             template = template.copy();
             template.setCount(1);
             ((IDirectItemStackTransfer) cache.storage).gtlcore$setStackWithoutNotify(GTLCORE_STORAGE_SLOT, template);
             stored = template.copy();
         }
-        if (gtlcore$storedAmount == 0L) {
-            ((IDirectItemStackTransfer) cache.storage).gtlcore$setStackWithoutNotify(GTLCORE_STORAGE_SLOT, ItemStack.EMPTY);
-            stored = ItemStack.EMPTY;
+        if (!gtlcore$isCreativeChest()) {
+            if (gtlcore$storedAmount == 0L) {
+                ((IDirectItemStackTransfer) cache.storage).gtlcore$setStackWithoutNotify(GTLCORE_STORAGE_SLOT, ItemStack.EMPTY);
+                stored = ItemStack.EMPTY;
+            }
+            gtlcore$mirrorLegacyAmount();
         }
-        gtlcore$mirrorLegacyAmount();
     }
 
     @Override
     public void saveCustomPersistedData(@NotNull CompoundTag tag, boolean forDrop) {
         super.saveCustomPersistedData(tag, forDrop);
-        tag.putLong(GTLCORE_LONG_AMOUNT_NBT, Math.max(0L, gtlcore$storedAmount));
+        tag.putLong(GTLCORE_LONG_AMOUNT_NBT, gtlcore$getStoredAmount());
     }
 
     @Inject(method = "createUIWidget", at = @At("RETURN"), cancellable = true, remap = false)
@@ -123,6 +129,9 @@ public abstract class QuantumChestMachineMixin extends TieredMachine implements 
     }
 
     public long gtlcore$getStoredAmount() {
+        if (gtlcore$isCreativeChest()) {
+            return cache.storage.getStackInSlot(GTLCORE_STORAGE_SLOT).isEmpty() ? 0L : Long.MAX_VALUE;
+        }
         return Math.max(0L, gtlcore$storedAmount);
     }
 
@@ -154,6 +163,11 @@ public abstract class QuantumChestMachineMixin extends TieredMachine implements 
         QuantumChestMachine chest = (QuantumChestMachine) (Object) this;
         chest.markDirty();
         chest.notifyBlockUpdate();
+    }
+
+    @Unique
+    private boolean gtlcore$isCreativeChest() {
+        return (Object) this instanceof CreativeChestMachine;
     }
 
     @Unique

@@ -6,6 +6,7 @@ import org.gtlcore.gtlcore.mixin.gtm.ae.machine.MEInputHatchPartMachineAccessor;
 import org.gtlcore.gtlcore.utils.NumberUtils;
 
 import com.gregtechceu.gtceu.api.machine.MetaMachine;
+import com.gregtechceu.gtceu.common.machine.storage.CreativeTankMachine;
 import com.gregtechceu.gtceu.integration.ae2.machine.MEBusPartMachine;
 import com.gregtechceu.gtceu.integration.ae2.machine.MEInputHatchPartMachine;
 import com.gregtechceu.gtceu.integration.ae2.slot.ExportOnlyAEFluidList;
@@ -43,7 +44,13 @@ public final class MEStockingFluidJadeHelper {
     public static @Nullable List<ViewGroup<CompoundTag>> createGroups(MetaMachine machine) {
         ExportOnlyAEFluidList aeFluidHandler = getAeFluidHandler(machine);
         List<CompoundTag> views;
-        if (aeFluidHandler != null) {
+        if (machine instanceof CreativeTankMachine) {
+            IFluidTransfer fluidTransfer = machine.getFluidTransferCap(null, false);
+            if (fluidTransfer == null || fluidTransfer.getTanks() == 0) {
+                return null;
+            }
+            views = createFluidViews(fluidTransfer, true);
+        } else if (aeFluidHandler != null) {
             views = createFluidViews(machine, aeFluidHandler);
         } else {
             IFluidTransfer fluidTransfer = machine.getFluidTransferCap(null, false);
@@ -69,6 +76,11 @@ public final class MEStockingFluidJadeHelper {
             var fluid = BuiltInRegistries.FLUID.get(new ResourceLocation(viewData.getString(FLUID_ID_TAG)));
             CompoundTag fluidData = viewData.contains(FLUID_DATA_TAG) ? viewData.getCompound(FLUID_DATA_TAG) : null;
             view.fluidName = new net.minecraftforge.fluids.FluidStack(fluid, DISPLAY_FLUID_AMOUNT, fluidData).getDisplayName();
+            if (viewData.getLong("capacity") == Long.MAX_VALUE) {
+                view.current = "∞";
+                view.max = "∞";
+                view.ratio = 1.0F;
+            }
         }
         return view;
     }
@@ -123,17 +135,21 @@ public final class MEStockingFluidJadeHelper {
     }
 
     private static List<CompoundTag> createFluidViews(IFluidTransfer fluidTransfer) {
+        return createFluidViews(fluidTransfer, false);
+    }
+
+    private static List<CompoundTag> createFluidViews(IFluidTransfer fluidTransfer, boolean infinite) {
         List<CompoundTag> views = new ArrayList<>(fluidTransfer.getTanks());
         for (int tank = 0; tank < fluidTransfer.getTanks(); tank++) {
             FluidStack fluidStack = fluidTransfer.getFluidInTank(tank);
             if (fluidStack.isEmpty()) {
                 continue;
             }
-            long amount = fluidStack.getAmount();
+            long amount = infinite ? Long.MAX_VALUE : fluidStack.getAmount();
             if (amount <= 0L) {
                 continue;
             }
-            long capacity = Math.max(amount, fluidTransfer.getTankCapacity(tank));
+            long capacity = infinite ? amount : Math.max(amount, fluidTransfer.getTankCapacity(tank));
             JadeFluidObject fluid = JadeFluidObject.of(fluidStack.getFluid(), amount, fluidStack.getTag());
             views.add(FluidView.writeDefault(fluid, capacity));
         }

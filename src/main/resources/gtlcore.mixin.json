@@ -187,6 +187,7 @@
     "mc.ServerRecipePreparationMixin",
     "mc.ResourcePathMixin",
     "mc.ResourceLocationPatternMixin",
+    "mc.PackRepositoryMixin",
     "mc.C2RecipeManagerMixin",
     "mc.C2TagLoaderMixin",
     "mc.C2ItemAccessor",

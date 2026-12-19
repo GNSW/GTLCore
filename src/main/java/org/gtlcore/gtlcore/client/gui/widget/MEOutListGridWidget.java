@@ -1,6 +1,6 @@
 package org.gtlcore.gtlcore.client.gui.widget;
 
-import org.gtlcore.gtlcore.integration.ae2.MEFluidUnits;
+import org.gtlcore.gtlcore.integration.ae2.MEFluidAmountCache;
 import org.gtlcore.gtlcore.integration.jei.JeiMissingIngredientBookmarks;
 
 import com.gregtechceu.gtceu.api.gui.GuiTextures;
@@ -230,6 +230,7 @@ public class MEOutListGridWidget extends DraggableScrollableWidgetGroup {
 
         private final MEOutListGridWidget gridWidget;
         private final int index;
+        private final MEFluidAmountCache fluidAmountCache = new MEFluidAmountCache();
 
         public DisplaySlot(int x, int y, MEOutListGridWidget gridWidget, int index) {
             super(new Position(x, y), new Size(18, 18));
@@ -280,7 +281,7 @@ public class MEOutListGridWidget extends DraggableScrollableWidgetGroup {
                 } else if (key instanceof AEFluidKey fluidKey) {
                     FluidStack fs = FluidStack.create(fluidKey.getFluid(), amt, fluidKey.getTag());
                     DrawerHelper.drawFluidForGui(graphics, fs, amt, stackX, stackY, 16, 16);
-                    String amountStr = MEFluidUnits.formatDisplayAmount(amt);
+                    String amountStr = this.fluidAmountCache.format(amt);
                     drawText(graphics, amountStr, stackX + 20, stackY + 5, 1, 0xFFFFFFFF);
                 }
             }

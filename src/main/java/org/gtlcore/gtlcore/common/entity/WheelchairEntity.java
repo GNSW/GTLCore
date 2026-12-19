@@ -11,6 +11,7 @@ import net.minecraft.network.syncher.EntityDataSerializers;
 import net.minecraft.network.syncher.SynchedEntityData;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.InteractionResult;
+import net.minecraft.world.damagesource.DamageSource;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.EntityDimensions;
 import net.minecraft.world.entity.EntityType;
@@ -120,6 +121,12 @@ public class WheelchairEntity extends Entity {
         move(MoverType.SELF, motion);
         // 本地驾驶时客户端跳过相对位移包，需用实际移动结果更新下车后解码位移的基准。
         if (level().isClientSide) syncPacketPositionCodec(getX(), getY(), getZ());
+    }
+
+    // 座椅落地不把自身下降距离转给乘客，空中下车的玩家由自己的下落结算。
+    @Override
+    public boolean causeFallDamage(float fallDistance, float multiplier, DamageSource source) {
+        return false;
     }
 
     protected Vec3 unoccupiedMotion() {

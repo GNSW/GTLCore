@@ -1,8 +1,10 @@
 package org.gtlcore.gtlcore.mixin.gtm.api.recipe;
 
 import org.gtlcore.gtlcore.api.machine.computation.ComputationAmounts;
+import org.gtlcore.gtlcore.api.machine.multiblock.IParallelInfo;
 import org.gtlcore.gtlcore.api.recipe.BatchProcessing;
 import org.gtlcore.gtlcore.api.recipe.IAdvancedOCResult;
+import org.gtlcore.gtlcore.api.recipe.IGTRecipe;
 import org.gtlcore.gtlcore.api.recipe.RecipeMultiplierTracker;
 import org.gtlcore.gtlcore.utils.NumberUtils;
 
@@ -57,6 +59,7 @@ public abstract class RecipeModifierListMixin {
             }
         }
 
+        long theoreticalParallel = RecipeMultiplierTracker.stopTheoreticalParallelCapture(machine);
         RecipeMultiplierTracker.finish(machine, modifiedRecipe);
 
         if (modifiedRecipe != null && result.getDuration() != 0) {
@@ -112,6 +115,12 @@ public abstract class RecipeModifierListMixin {
         isSubTickParallelized |= BatchProcessing.canOverclockBelowOneTick(result) ||
                 BatchProcessing.isCustomSubTickParallelized(machine, recipe, modifiedRecipe);
         result.reset();
-        return modifiedRecipe == null ? null : BatchProcessing.apply(machine, modifiedRecipe, isSubTickParallelized);
+        if (modifiedRecipe == null) return null;
+        if (theoreticalParallel <= 0) theoreticalParallel = IGTRecipe.of(modifiedRecipe).getTheoreticalParallels();
+        IGTRecipe.of(modifiedRecipe).setTheoreticalParallels(theoreticalParallel);
+        if (machine instanceof IParallelInfo parallelInfo) {
+            parallelInfo.updateTheoreticalParallel(theoreticalParallel);
+        }
+        return BatchProcessing.apply(machine, modifiedRecipe, isSubTickParallelized);
     }
 }

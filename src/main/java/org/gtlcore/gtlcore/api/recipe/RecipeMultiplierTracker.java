@@ -1,5 +1,7 @@
 package org.gtlcore.gtlcore.api.recipe;
 
+import org.gtlcore.gtlcore.utils.NumberUtils;
+
 import com.gregtechceu.gtceu.api.machine.MetaMachine;
 import com.gregtechceu.gtceu.api.recipe.GTRecipe;
 import com.gregtechceu.gtceu.api.recipe.RecipeHelper;
@@ -27,6 +29,21 @@ public final class RecipeMultiplierTracker {
         if (context != null && context.captured == null) {
             context.captured = calculate(context.baseRecipe, recipe);
         }
+    }
+
+    public static void captureTheoreticalParallel(MetaMachine machine, long parallelAmount) {
+        CaptureContext context = contextFor(machine);
+        if (context == null || !context.collectingTheoreticalParallel || parallelAmount <= 1) return;
+        context.theoreticalParallel = context.theoreticalParallel == 0 ?
+                parallelAmount :
+                NumberUtils.saturatedMultiply(context.theoreticalParallel, parallelAmount);
+    }
+
+    public static long stopTheoreticalParallelCapture(MetaMachine machine) {
+        CaptureContext context = contextFor(machine);
+        if (context == null) return 0;
+        context.collectingTheoreticalParallel = false;
+        return context.theoreticalParallel;
     }
 
     public static void captureReduction(MetaMachine machine, GTRecipe before,
@@ -97,6 +114,8 @@ public final class RecipeMultiplierTracker {
         private final MetaMachine machine;
         private final GTRecipe baseRecipe;
         private Multipliers captured;
+        private long theoreticalParallel;
+        private boolean collectingTheoreticalParallel = true;
 
         private CaptureContext(MetaMachine machine, GTRecipe baseRecipe) {
             this.machine = machine;

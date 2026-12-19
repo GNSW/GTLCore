@@ -136,6 +136,37 @@ public final class QuestTranslationNetwork {
         CHANNEL.sendToServer(new Enroll());
     }
 
+    /** Re-owns generated keys carried by a newly pasted quest, task or reward. */
+    public static void copiedObject(Object object) {
+        Object file = serverFile();
+        if (object == null || file == null) return;
+        if (questFile != file || catalog == null) {
+            try {
+                MinecraftServer current = (MinecraftServer) file.getClass().getField("server").get(file);
+                QuestTranslationCatalog loaded = load(file);
+                if (loaded == null) return;
+                owner = current;
+                questFile = file;
+                catalog = loaded;
+                loadError = null;
+            } catch (IOException e) {
+                GTLCore.LOGGER.error("Could not load quest translations after copy", e);
+                return;
+            } catch (ReflectiveOperationException | RuntimeException e) {
+                GTLCore.LOGGER.warn("Could not access FTB Quests after copy", e);
+                return;
+            }
+        }
+        if (catalog == null) return;
+        try {
+            if (QuestTranslationEnrollment.migrateCopy(object, file, catalog, owner) > 0) {
+                for (ServerPlayer subscriber : SUBSCRIBERS.values()) send(subscriber, new Invalidate());
+            }
+        } catch (IOException e) {
+            GTLCore.LOGGER.warn("Could not give copied FTB quest text its own translation keys", e);
+        }
+    }
+
     public record DescriptionEdit(UUID request, long questId, List<String> expected, List<String> lines,
                                   Map<String, QuestTranslationCatalog.SourceEdit> edits) {}
 

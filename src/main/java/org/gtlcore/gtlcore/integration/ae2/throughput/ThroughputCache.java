@@ -1,3 +1,9 @@
+/*
+ * Adapted from AdvancedAE's ThroughputCache
+ * (https://github.com/pedroksl/AdvancedAE, forge/1.20.1), licensed under LGPL-3.0.
+ * GTLCore changes include separate insertion/extraction sampling and per-key, per-source tracking.
+ * See THIRD_PARTY_NOTICES.md for details.
+ */
 package org.gtlcore.gtlcore.integration.ae2.throughput;
 
 import appeng.hooks.ticking.TickHandler;

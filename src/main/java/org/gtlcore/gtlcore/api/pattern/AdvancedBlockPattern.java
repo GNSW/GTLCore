@@ -5,6 +5,7 @@ import org.gtlcore.gtlcore.integration.ae2.WirelessTerminalGridResolver;
 import org.gtlcore.gtlcore.integration.ae2.wireless.CuriosCompat;
 import org.gtlcore.gtlcore.integration.terminal.StableBlockCandidates;
 import org.gtlcore.gtlcore.mixin.gtm.api.machine.IMultiblockStateInvoker;
+import org.gtlcore.gtlcore.utils.DirectionalBlockStates;
 
 import com.gregtechceu.gtceu.api.machine.IMachineBlockEntity;
 import com.gregtechceu.gtceu.api.machine.MetaMachine;
@@ -90,8 +91,14 @@ public class AdvancedBlockPattern extends BlockPattern {
     protected final int thumbLength; // y size
     protected final int palmLength; // x size
     protected final int[] centerOffset; // x, y, z, minZ, maxZ
+    protected final PatternGroups groups;
 
     public AdvancedBlockPattern(TraceabilityPredicate[][][] predicatesIn, RelativeDirection[] structureDir, int[][] aisleRepetitions, int[] centerOffset) {
+        this(predicatesIn, structureDir, aisleRepetitions, centerOffset, null);
+    }
+
+    public AdvancedBlockPattern(TraceabilityPredicate[][][] predicatesIn, RelativeDirection[] structureDir, int[][] aisleRepetitions, int[] centerOffset,
+                                @Nullable PatternGroups groups) {
         super(predicatesIn, structureDir, aisleRepetitions, centerOffset);
         this.blockMatches = predicatesIn;
         this.fingerLength = predicatesIn.length;
@@ -112,6 +119,8 @@ public class AdvancedBlockPattern extends BlockPattern {
         }
 
         this.centerOffset = centerOffset;
+        this.groups = groups == null || groups.aisleCount() != this.fingerLength ?
+                PatternGroups.identity(aisleRepetitions) : groups;
     }
 
     public static AdvancedBlockPattern getAdvancedBlockPattern(BlockPattern blockPattern) {
@@ -134,7 +143,8 @@ public class AdvancedBlockPattern extends BlockPattern {
             centerOffsetField.setAccessible(true);
             int[] centerOffset = (int[]) centerOffsetField.get(blockPattern);
 
-            return new AdvancedBlockPattern(blockMatches, structureDir, aisleRepetitions, centerOffset);
+            PatternGroups groups = blockPattern instanceof BlockPatternAccessor accessor ? accessor.gtlcore$groups() : null;
+            return new AdvancedBlockPattern(blockMatches, structureDir, aisleRepetitions, centerOffset, groups);
         } catch (Exception e) {
             return null;
         }
@@ -182,186 +192,204 @@ public class AdvancedBlockPattern extends BlockPattern {
         Object2IntOpenHashMap<SimplePredicate> cacheGlobal = new Object2IntOpenHashMap<>(buildState.getGlobalCount());
         Object2IntOpenHashMap<SimplePredicate> cacheLayer = new Object2IntOpenHashMap<>(buildState.getLayerCount());
         Object2ObjectOpenHashMap<BlockPos, Object> blocks = new Object2ObjectOpenHashMap<>();
+        Object2ObjectOpenHashMap<BlockPos, BlockState> exactStates = new Object2ObjectOpenHashMap<>();
         ObjectOpenHashSet<BlockPos> placeBlockPos = new ObjectOpenHashSet<>();
         blocks.put(centerPos, controller);
         if (controller.isFormed() && autoBuildSetting.isReplaceMode()) controller.onStructureInvalid();
 
         int[] repeat = getConfiguredRepetitions(autoBuildSetting.getRepeatCount());
 
-        for (int c = 0, z = minZ, r; c < this.fingerLength; c++) {
-            for (r = 0; r < repeat[c]; r++) {
-                cacheLayer.clear();
-                for (int b = 0, y = -centerOffset[1]; b < this.thumbLength; b++, y++) {
-                    for (int a = 0, x = -centerOffset[0]; a < this.palmLength; a++, x++) {
-                        TraceabilityPredicate predicate = this.blockMatches[c][b][a];
-                        if (predicate.isAny()) continue;
-                        BlockPos pos = new BlockPos(
-                                centerPos.getX() + basisX.getX() * x + basisY.getX() * y + basisZ.getX() * z,
-                                centerPos.getY() + basisX.getY() * x + basisY.getY() * y + basisZ.getY() * z,
-                                centerPos.getZ() + basisX.getZ() * x + basisY.getZ() * y + basisZ.getZ() * z);
-                        updateWorldState(buildState, pos, predicate);
-                        ItemStack itemStack = null;
-                        if (!world.isEmptyBlock(pos)) {
-                            Block block = world.getBlockState(pos).getBlock();
-                            if (autoBuildSetting.getBlocks().contains(block) && autoBuildSetting.isReplaceMode()) {
-                                itemStack = block.asItem().getDefaultInstance();
-                            } else {
-                                blocks.put(pos, world.getBlockState(pos));
-                                for (SimplePredicate limit : predicate.limited) limit.testLimited(buildState);
-                                continue;
+        int[] order = this.groups.sliceOrder(repeat);
+        // 有组时控制器之前的深度随份数变化，-centerOffset[4] 只对应最大深度；按实际序列重新定位。
+        int startDepth = controllerDepth(order);
+        if (this.groups.isGrouped() && startDepth >= 0) minZ = -startDepth;
+
+        for (int step = 0, z = minZ; step < order.length; step++, z++) {
+            int c = order[step];
+            cacheLayer.clear();
+            for (int b = 0, y = -centerOffset[1]; b < this.thumbLength; b++, y++) {
+                for (int a = 0, x = -centerOffset[0]; a < this.palmLength; a++, x++) {
+                    TraceabilityPredicate predicate = this.blockMatches[c][b][a];
+                    if (predicate.isAny()) continue;
+                    BlockPos pos = new BlockPos(
+                            centerPos.getX() + basisX.getX() * x + basisY.getX() * y + basisZ.getX() * z,
+                            centerPos.getY() + basisX.getY() * x + basisY.getY() * y + basisZ.getY() * z,
+                            centerPos.getZ() + basisX.getZ() * x + basisY.getZ() * y + basisZ.getZ() * z);
+                    updateWorldState(buildState, pos, predicate);
+                    ItemStack itemStack = null;
+                    if (!world.isEmptyBlock(pos)) {
+                        Block block = world.getBlockState(pos).getBlock();
+                        if (autoBuildSetting.getBlocks().contains(block) && autoBuildSetting.isReplaceMode()) {
+                            itemStack = block.asItem().getDefaultInstance();
+                        } else {
+                            blocks.put(pos, world.getBlockState(pos));
+                            for (SimplePredicate limit : predicate.limited) limit.testLimited(buildState);
+                            continue;
+                        }
+                    }
+
+                    boolean find = false;
+                    BlockInfo[] infos = new BlockInfo[0];
+                    for (var limit : predicate.limited) {
+                        if (limit.candidates != null && !autoBuildSetting.isPlaceHatch(buildCandidates(candidateCache, limit.candidates))) continue;
+                        if (limit.minLayerCount > 0) {
+                            int curr = cacheLayer.getInt(limit);
+                            if (curr < limit.minLayerCount &&
+                                    (limit.maxLayerCount == -1 || curr < limit.maxLayerCount)) {
+                                cacheLayer.addTo(limit, 1);
+                                infos = buildCandidates(candidateCache, limit.candidates);
+                                find = true;
+                                break;
                             }
                         }
-
-                        boolean find = false;
-                        BlockInfo[] infos = new BlockInfo[0];
+                    }
+                    if (!find) {
                         for (var limit : predicate.limited) {
                             if (limit.candidates != null && !autoBuildSetting.isPlaceHatch(buildCandidates(candidateCache, limit.candidates))) continue;
-                            if (limit.minLayerCount > 0) {
-                                int curr = cacheLayer.getInt(limit);
-                                if (curr < limit.minLayerCount &&
-                                        (limit.maxLayerCount == -1 || curr < limit.maxLayerCount)) {
-                                    cacheLayer.addTo(limit, 1);
+                            if (limit.minCount > 0) {
+                                int curr = cacheGlobal.getInt(limit);
+                                if (curr < limit.minCount && (limit.maxCount == -1 || curr < limit.maxCount)) {
+                                    cacheGlobal.addTo(limit, 1);
                                     infos = buildCandidates(candidateCache, limit.candidates);
                                     find = true;
                                     break;
                                 }
                             }
                         }
-                        if (!find) {
-                            for (var limit : predicate.limited) {
-                                if (limit.candidates != null && !autoBuildSetting.isPlaceHatch(buildCandidates(candidateCache, limit.candidates))) continue;
-                                if (limit.minCount > 0) {
-                                    int curr = cacheGlobal.getInt(limit);
-                                    if (curr < limit.minCount && (limit.maxCount == -1 || curr < limit.maxCount)) {
-                                        cacheGlobal.addTo(limit, 1);
-                                        infos = buildCandidates(candidateCache, limit.candidates);
-                                        find = true;
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                        if (!find) { // no limited
-                            for (SimplePredicate limit : predicate.limited) {
-                                if (limit.candidates != null && !autoBuildSetting.isPlaceHatch(buildCandidates(candidateCache, limit.candidates)))
-                                    continue;
-                                if (limit.maxLayerCount != -1 &&
-                                        cacheLayer.getOrDefault(limit, Integer.MAX_VALUE) == limit.maxLayerCount) {
-                                    continue;
-                                }
-                                if (limit.maxCount != -1 &&
-                                        cacheGlobal.getOrDefault(limit, Integer.MAX_VALUE) == limit.maxCount) {
-                                    continue;
-                                }
-                                cacheLayer.addTo(limit, 1);
-                                cacheGlobal.addTo(limit, 1);
-                                infos = ArrayUtils.addAll(infos, buildCandidates(candidateCache, limit.candidates));
-                            }
-                            for (SimplePredicate common : predicate.common) {
-                                if (common.candidates != null && predicate.common.size() > 1 && !autoBuildSetting.isPlaceHatch(buildCandidates(candidateCache, common.candidates))) {
-                                    continue;
-                                }
-                                infos = ArrayUtils.addAll(infos, buildCandidates(candidateCache, common.candidates));
-                            }
-                        }
-
-                        List<ItemStack> candidates = autoBuildSetting.apply(infos);
-
-                        if (autoBuildSetting.isReplaceMode() && itemStack != null) {
-                            ItemStack finalItemStack = itemStack;
-                            if (candidates.stream().anyMatch(cand -> ItemStack.isSameItem(cand, finalItemStack)))
+                    }
+                    if (!find) { // no limited
+                        for (SimplePredicate limit : predicate.limited) {
+                            if (limit.candidates != null && !autoBuildSetting.isPlaceHatch(buildCandidates(candidateCache, limit.candidates)))
                                 continue;
+                            if (limit.maxLayerCount != -1 &&
+                                    cacheLayer.getOrDefault(limit, Integer.MAX_VALUE) == limit.maxLayerCount) {
+                                continue;
+                            }
+                            if (limit.maxCount != -1 &&
+                                    cacheGlobal.getOrDefault(limit, Integer.MAX_VALUE) == limit.maxCount) {
+                                continue;
+                            }
+                            cacheLayer.addTo(limit, 1);
+                            cacheGlobal.addTo(limit, 1);
+                            infos = ArrayUtils.addAll(infos, buildCandidates(candidateCache, limit.candidates));
                         }
+                        for (SimplePredicate common : predicate.common) {
+                            if (common.candidates != null && predicate.common.size() > 1 && !autoBuildSetting.isPlaceHatch(buildCandidates(candidateCache, common.candidates))) {
+                                continue;
+                            }
+                            infos = ArrayUtils.addAll(infos, buildCandidates(candidateCache, common.candidates));
+                        }
+                    }
 
-                        ItemStack found = null;
-                        ItemStack aeItemToExtract = ItemStack.EMPTY;
-                        net.minecraft.world.level.material.Fluid fluidToPlace = null;
-                        boolean foundFromAE = false;
-                        boolean fluidFromAE = false;
-                        IItemHandler handler = null;
-                        int foundSlot = -1;
-                        for (ItemStack candidate : candidates) {
-                            net.minecraft.world.level.material.Fluid fluid = getFluid(candidate);
-                            if (fluid != null) {
-                                if (aeMode && aeInventory != null &&
-                                        aeInventory.extract(AEFluidKey.of(fluid), FluidType.BUCKET_VOLUME, Actionable.SIMULATE, source) >= FluidType.BUCKET_VOLUME) {
-                                    fluidToPlace = fluid;
-                                    fluidFromAE = true;
-                                    break;
-                                }
-                                if (extractFluidFromPlayerRecursively(player, fluid)) {
-                                    fluidToPlace = fluid;
-                                    break;
-                                }
-                            } else {
-                                if (aeMode && aeInventory != null &&
-                                        aeInventory.extract(AEItemKey.of(candidate), 1, Actionable.SIMULATE, source) > 0) {
-                                    found = candidate.copy();
-                                    aeItemToExtract = candidate.copy();
-                                    foundFromAE = true;
-                                    break;
-                                }
-                                var result = foundItem(player, List.of(candidate), item -> true);
-                                if (result.getA() != null) {
-                                    found = result.getA();
-                                    handler = result.getB();
-                                    foundSlot = result.getC();
-                                    break;
-                                }
+                    List<ItemStack> candidates = autoBuildSetting.apply(infos);
+
+                    if (autoBuildSetting.isReplaceMode() && itemStack != null) {
+                        ItemStack finalItemStack = itemStack;
+                        if (candidates.stream().anyMatch(cand -> ItemStack.isSameItem(cand, finalItemStack)))
+                            continue;
+                    }
+
+                    ItemStack found = null;
+                    ItemStack aeItemToExtract = ItemStack.EMPTY;
+                    net.minecraft.world.level.material.Fluid fluidToPlace = null;
+                    boolean foundFromAE = false;
+                    boolean fluidFromAE = false;
+                    IItemHandler handler = null;
+                    int foundSlot = -1;
+                    for (ItemStack candidate : candidates) {
+                        net.minecraft.world.level.material.Fluid fluid = getFluid(candidate);
+                        if (fluid != null) {
+                            if (aeMode && aeInventory != null &&
+                                    aeInventory.extract(AEFluidKey.of(fluid), FluidType.BUCKET_VOLUME, Actionable.SIMULATE, source) >= FluidType.BUCKET_VOLUME) {
+                                fluidToPlace = fluid;
+                                fluidFromAE = true;
+                                break;
+                            }
+                            if (extractFluidFromPlayerRecursively(player, fluid)) {
+                                fluidToPlace = fluid;
+                                break;
+                            }
+                        } else {
+                            if (aeMode && aeInventory != null &&
+                                    aeInventory.extract(AEItemKey.of(candidate), 1, Actionable.SIMULATE, source) > 0) {
+                                found = candidate.copy();
+                                aeItemToExtract = candidate.copy();
+                                foundFromAE = true;
+                                break;
+                            }
+                            var result = foundItem(player, List.of(candidate), item -> true);
+                            if (result.getA() != null) {
+                                found = result.getA();
+                                handler = result.getB();
+                                foundSlot = result.getC();
+                                break;
                             }
                         }
+                    }
 
-                        if (found == null && fluidToPlace == null) continue;
+                    if (found == null && fluidToPlace == null) continue;
 
-                        // check can get old coilBlock
-                        IItemHandler holderHandler = null;
-                        int holderSlot = -1;
-                        if (autoBuildSetting.isReplaceMode() && itemStack != null) {
-                            if (!aeMode || !canInsertItemIntoAE(aeInventory, itemStack, source)) {
-                                var holderResult = foundHolderSlot(player, itemStack);
-                                holderHandler = holderResult.first();
-                                holderSlot = holderResult.rightInt();
-
-                                if (holderHandler != null && holderSlot < 0) {
-                                    continue;
-                                }
+                    BlockInfo exactInfo = null;
+                    if (found != null) {
+                        for (BlockInfo info : infos) {
+                            if (info.getItemStackForm().is(found.getItem())) {
+                                exactInfo = info;
+                                break;
                             }
                         }
+                    }
 
-                        if (autoBuildSetting.isReplaceMode() && itemStack != null) {
-                            world.removeBlock(pos, true);
-                            if (!insertItemIntoAE(aeInventory, itemStack, source) && holderHandler != null) {
-                                holderHandler.insertItem(holderSlot, itemStack, false);
+                    // check can get old coilBlock
+                    IItemHandler holderHandler = null;
+                    int holderSlot = -1;
+                    if (autoBuildSetting.isReplaceMode() && itemStack != null) {
+                        if (!aeMode || !canInsertItemIntoAE(aeInventory, itemStack, source)) {
+                            var holderResult = foundHolderSlot(player, itemStack);
+                            holderHandler = holderResult.first();
+                            holderSlot = holderResult.rightInt();
+
+                            if (holderHandler != null && holderSlot < 0) {
+                                continue;
                             }
                         }
+                    }
 
-                        if (fluidToPlace != null) {
-                            BlockState state = fluidToPlace.defaultFluidState().createLegacyBlock();
-                            if (!state.isAir()) {
-                                world.setBlock(pos, state, 3);
-                                placeBlockPos.add(pos);
-                                blocks.put(pos, state);
-                                if (fluidFromAE) {
-                                    aeInventory.extract(AEFluidKey.of(fluidToPlace), FluidType.BUCKET_VOLUME, Actionable.MODULATE, source);
-                                }
+                    if (autoBuildSetting.isReplaceMode() && itemStack != null) {
+                        world.removeBlock(pos, true);
+                        if (!insertItemIntoAE(aeInventory, itemStack, source) && holderHandler != null) {
+                            holderHandler.insertItem(holderSlot, itemStack, false);
+                        }
+                    }
+
+                    if (fluidToPlace != null) {
+                        BlockState state = fluidToPlace.defaultFluidState().createLegacyBlock();
+                        if (!state.isAir()) {
+                            world.setBlock(pos, state, 3);
+                            placeBlockPos.add(pos);
+                            blocks.put(pos, state);
+                            if (fluidFromAE) {
+                                aeInventory.extract(AEFluidKey.of(fluidToPlace), FluidType.BUCKET_VOLUME, Actionable.MODULATE, source);
                             }
-                        } else if (found != null && found.getItem() instanceof BlockItem itemBlock) {
-                            BlockPlaceContext context = new BlockPlaceContext(world, player, InteractionHand.MAIN_HAND,
-                                    found, BlockHitResult.miss(player.getEyePosition(0), Direction.UP, pos));
-                            InteractionResult interactionResult = itemBlock.place(context);
-                            if (interactionResult != InteractionResult.FAIL) {
-                                placeBlockPos.add(pos);
-                                if (foundFromAE) {
-                                    aeInventory.extract(AEItemKey.of(aeItemToExtract), 1, Actionable.MODULATE, source);
-                                } else if (handler != null) handler.extractItem(foundSlot, 1, false);
-                            }
-                            if (world.getBlockEntity(pos) instanceof IMachineBlockEntity machineBlockEntity) {
-                                blocks.put(pos, machineBlockEntity.getMetaMachine());
-                            } else blocks.put(pos, world.getBlockState(pos));
+                        }
+                    } else if (found != null && found.getItem() instanceof BlockItem itemBlock) {
+                        BlockPlaceContext context = new BlockPlaceContext(world, player, InteractionHand.MAIN_HAND,
+                                found, BlockHitResult.miss(player.getEyePosition(0), Direction.UP, pos));
+                        InteractionResult interactionResult = itemBlock.place(context);
+                        if (interactionResult != InteractionResult.FAIL) {
+                            placeBlockPos.add(pos);
+                            if (foundFromAE) {
+                                aeInventory.extract(AEItemKey.of(aeItemToExtract), 1, Actionable.MODULATE, source);
+                            } else if (handler != null) handler.extractItem(foundSlot, 1, false);
+                        }
+                        if (world.getBlockEntity(pos) instanceof IMachineBlockEntity machineBlockEntity) {
+                            blocks.put(pos, machineBlockEntity.getMetaMachine());
+                        } else blocks.put(pos, world.getBlockState(pos));
+                        if (exactInfo != null && isExactState(exactInfo) &&
+                                world.getBlockState(pos).getBlock() == exactInfo.getBlockState().getBlock()) {
+                            exactStates.put(pos, exactInfo.getBlockState());
                         }
                     }
                 }
-                z++;
             }
         }
         Direction frontFacing = controller.self().getFrontFacing();
@@ -387,6 +415,9 @@ public class AdvancedBlockPattern extends BlockPattern {
                 }
             }
         }));
+        // 精确 state 的候选（楼梯/活板门/灯）要在 resetFacing 之后再落一次，否则朝向会被按控制器重算。
+        exactStates.forEach((pos, state) -> world.setBlock(pos,
+                DirectionalBlockStates.toActualState(state, frontFacing), 3));
     }
 
     public void dismantleMultiblock(IMultiController controller, Player player,
@@ -427,71 +458,70 @@ public class AdvancedBlockPattern extends BlockPattern {
         boolean isFlipped = layout.isFlipped();
 
         // 遍历模式中的每一个位置
-        for (int c = 0, z = minZ; c < this.fingerLength; c++) {
-            for (int r = 0; r < repeat[c]; r++) {
-                for (int b = 0, y = -this.centerOffset[1]; b < this.thumbLength; b++, y++) {
-                    for (int a = 0, x = -this.centerOffset[0]; a < this.palmLength; a++, x++) {
-                        // 获取当前位置的判定谓词
-                        TraceabilityPredicate predicate = this.blockMatches[c][b][a];
-                        // 跳过 "Any" 类型的匹配
-                        if (predicate.isAny()) continue;
+        int[] order = this.groups.sliceOrder(repeat);
+        for (int step = 0, z = minZ; step < order.length; step++, z++) {
+            int c = order[step];
+            for (int b = 0, y = -this.centerOffset[1]; b < this.thumbLength; b++, y++) {
+                for (int a = 0, x = -this.centerOffset[0]; a < this.palmLength; a++, x++) {
+                    // 获取当前位置的判定谓词
+                    TraceabilityPredicate predicate = this.blockMatches[c][b][a];
+                    // 跳过 "Any" 类型的匹配
+                    if (predicate.isAny()) continue;
 
-                        BlockPos pos = setActualRelativeOffset(x, y, z, facing, upwardsFacing, isFlipped)
-                                .offset(centerPos.getX(), centerPos.getY(), centerPos.getZ());
+                    BlockPos pos = setActualRelativeOffset(x, y, z, facing, upwardsFacing, isFlipped)
+                            .offset(centerPos.getX(), centerPos.getY(), centerPos.getZ());
 
-                        // 避开控制器本身
-                        if (pos.equals(centerPos)) continue;
+                    // 避开控制器本身
+                    if (pos.equals(centerPos)) continue;
 
-                        BlockState blockState = level.getBlockState(pos);
-                        if (blockState.isAir()) continue;
+                    BlockState blockState = level.getBlockState(pos);
+                    if (blockState.isAir()) continue;
 
-                        if (!isBlockValid(blockState, pos, predicate, worldState)) continue;
+                    if (!isBlockValid(blockState, pos, predicate, worldState)) continue;
 
-                        if (autoBuildSetting.shouldPreserveDuringDismantle(blockState.getBlock())) continue;
+                    if (autoBuildSetting.shouldPreserveDuringDismantle(blockState.getBlock())) continue;
 
-                        if (!blockState.isAir()) {
-                            if (level instanceof ServerLevel serverLevel) {
-                                if (blockState.getBlock() instanceof LiquidBlock) {
-                                    if (aeInventory != null) {
-                                        aeInventory.insert(AEFluidKey.of(sourceFluid(blockState.getFluidState().getType())),
-                                                FluidType.BUCKET_VOLUME, Actionable.MODULATE, source);
-                                    }
-                                    level.setBlock(pos, Blocks.AIR.defaultBlockState(), 3);
-                                    continue;
+                    if (!blockState.isAir()) {
+                        if (level instanceof ServerLevel serverLevel) {
+                            if (blockState.getBlock() instanceof LiquidBlock) {
+                                if (aeInventory != null) {
+                                    aeInventory.insert(AEFluidKey.of(sourceFluid(blockState.getFluidState().getType())),
+                                            FluidType.BUCKET_VOLUME, Actionable.MODULATE, source);
                                 }
-
-                                // 1. 获取方块原本应掉落的物品列表
-                                List<ItemStack> drops = Block.getDrops(blockState, serverLevel, pos, serverLevel.getBlockEntity(pos), player, player.getMainHandItem());
-                                // 2. 直接移除方块
                                 level.setBlock(pos, Blocks.AIR.defaultBlockState(), 3);
-                                // 3. 将物品存入玩家物品栏（优先嵌套容器，其次原生背包，最后掉落）
-                                for (ItemStack drop : drops) {
-                                    ItemStack remainder = drop;
-                                    if (aeInventory != null) {
-                                        long inserted = aeInventory.insert(AEItemKey.of(remainder), remainder.getCount(), Actionable.MODULATE, source);
-                                        if (inserted > 0) {
-                                            remainder.shrink((int) inserted);
-                                        }
+                                continue;
+                            }
+
+                            // 1. 获取方块原本应掉落的物品列表
+                            List<ItemStack> drops = Block.getDrops(blockState, serverLevel, pos, serverLevel.getBlockEntity(pos), player, player.getMainHandItem());
+                            // 2. 直接移除方块
+                            level.setBlock(pos, Blocks.AIR.defaultBlockState(), 3);
+                            // 3. 将物品存入玩家物品栏（优先嵌套容器，其次原生背包，最后掉落）
+                            for (ItemStack drop : drops) {
+                                ItemStack remainder = drop;
+                                if (aeInventory != null) {
+                                    long inserted = aeInventory.insert(AEItemKey.of(remainder), remainder.getCount(), Actionable.MODULATE, source);
+                                    if (inserted > 0) {
+                                        remainder.shrink((int) inserted);
                                     }
-                                    if (remainder.isEmpty()) continue;
-                                    // 3.1 尝试放入嵌套容器（如背包袋）
-                                    remainder = insertIntoNestedItemHandler(player, remainder);
-                                    // 3.2 尝试放入玩家原生背包
-                                    if (!remainder.isEmpty()) {
-                                        if (player.getInventory().add(remainder)) {
-                                            remainder = ItemStack.EMPTY;
-                                        }
+                                }
+                                if (remainder.isEmpty()) continue;
+                                // 3.1 尝试放入嵌套容器（如背包袋）
+                                remainder = insertIntoNestedItemHandler(player, remainder);
+                                // 3.2 尝试放入玩家原生背包
+                                if (!remainder.isEmpty()) {
+                                    if (player.getInventory().add(remainder)) {
+                                        remainder = ItemStack.EMPTY;
                                     }
-                                    // 3.3 掉落剩余物品
-                                    if (!remainder.isEmpty()) {
-                                        player.drop(remainder, false);
-                                    }
+                                }
+                                // 3.3 掉落剩余物品
+                                if (!remainder.isEmpty()) {
+                                    player.drop(remainder, false);
                                 }
                             }
                         }
                     }
                 }
-                z++;
             }
         }
 
@@ -511,6 +541,111 @@ public class AdvancedBlockPattern extends BlockPattern {
 
     private DismantleLayout findPartialDismantleLayout(Level level, BlockPos centerPos, Direction facing,
                                                        Direction upwardsFacing, boolean isFlipped) {
+        // 组重复的片必须在组边界上对齐，逐片估计会把整段 z 算错，所以分成两条路。
+        return this.groups.isGrouped() ?
+                findGroupedPartialLayout(level, centerPos, facing, upwardsFacing, isFlipped) :
+                findPerAislePartialLayout(level, centerPos, facing, upwardsFacing, isFlipped);
+    }
+
+    /**
+     * 有组时从控制器那片向两侧按"整份"数，只统计落在组边界上的份。
+     *
+     * <p>
+     * z=0 是控制器那片：先往 +z 数整份，再往 -z 数整份，最后按前面的份数反推 minZ。
+     * 控制器所在组和更靠后的组只数连续存在的份；更早的组至少凑够 min——中间有断档时若把前面的组数成 0，
+     * 反推出来的 minZ 会整体前移，已摆好的方块就漏在拆除范围外。
+     */
+    private DismantleLayout findGroupedPartialLayout(Level level, BlockPos centerPos, Direction facing,
+                                                     Direction upwardsFacing, boolean isFlipped) {
+        int group = this.groups.groupOf(this.centerOffset[2]);
+        int offsetInGroup = this.centerOffset[2] - this.groups.start(group);
+        int size = this.groups.size(group);
+        int first = this.groups.start(group);
+        int[] repetitions = new int[this.groups.count()];
+        MultiblockState probeState = new MultiblockState(level, centerPos);
+        int score = 0;
+
+        for (int offset = offsetInGroup; offset < size; offset++) {
+            score += scoreSlice(level, centerPos, facing, upwardsFacing, isFlipped, probeState,
+                    first + offset, offset - offsetInGroup);
+        }
+        for (int offset = offsetInGroup - 1; offset >= 0; offset--) {
+            score += scoreSlice(level, centerPos, facing, upwardsFacing, isFlipped, probeState,
+                    first + offset, offset - offsetInGroup);
+        }
+        int forward = 0;
+        int forwardZ = size - offsetInGroup;
+        while (1 + forward < this.groups.max(group)) {
+            int unitScore = scoreUnit(level, centerPos, facing, upwardsFacing, isFlipped, probeState,
+                    group, forwardZ);
+            if (unitScore == 0) break;
+            score += unitScore;
+            forwardZ += size;
+            forward++;
+        }
+        int backward = 0;
+        int lowestZ = -offsetInGroup;
+        while (1 + forward + backward < this.groups.max(group)) {
+            int base = lowestZ - size;
+            int unitScore = scoreUnit(level, centerPos, facing, upwardsFacing, isFlipped, probeState,
+                    group, base);
+            if (unitScore == 0) break;
+            score += unitScore;
+            lowestZ = base;
+            backward++;
+        }
+        repetitions[group] = 1 + forward + backward;
+
+        for (int g = group + 1; g < this.groups.count(); g++) {
+            int count = 0;
+            while (count < this.groups.max(g)) {
+                int unitScore = scoreUnit(level, centerPos, facing, upwardsFacing, isFlipped, probeState, g,
+                        forwardZ);
+                if (unitScore == 0) break;
+                score += unitScore;
+                forwardZ += this.groups.size(g);
+                count++;
+            }
+            repetitions[g] = count;
+        }
+
+        for (int g = group - 1; g >= 0; g--) {
+            int gSize = this.groups.size(g);
+            int count = 0;
+            while (count < this.groups.max(g)) {
+                int base = lowestZ - gSize;
+                int unitScore = 0;
+                for (int offset = 0; offset < gSize; offset++) {
+                    unitScore += scoreSlice(level, centerPos, facing, upwardsFacing, isFlipped, probeState,
+                            this.groups.start(g) + offset, base + offset);
+                }
+                if (unitScore == 0 && count >= this.groups.min(g)) break;
+                score += unitScore;
+                lowestZ = base;
+                count++;
+            }
+            repetitions[g] = count;
+        }
+
+        int depth = offsetInGroup + backward * size;
+        for (int g = 0; g < group; g++) {
+            depth += this.groups.size(g) * repetitions[g];
+        }
+        return new DismantleLayout(-depth, this.groups.expand(repetitions), isFlipped, score);
+    }
+
+    private int scoreUnit(Level level, BlockPos centerPos, Direction facing, Direction upwardsFacing,
+                          boolean isFlipped, MultiblockState probeState, int group, int z) {
+        int unitScore = 0;
+        for (int offset = 0; offset < this.groups.size(group); offset++) {
+            unitScore += scoreSlice(level, centerPos, facing, upwardsFacing, isFlipped, probeState,
+                    this.groups.start(group) + offset, z + offset);
+        }
+        return unitScore;
+    }
+
+    private DismantleLayout findPerAislePartialLayout(Level level, BlockPos centerPos, Direction facing,
+                                                      Direction upwardsFacing, boolean isFlipped) {
         int controllerAisle = this.centerOffset[2];
         int[] repetitions = new int[this.fingerLength];
         MultiblockState probeState = new MultiblockState(level, centerPos);
@@ -922,6 +1057,22 @@ public class AdvancedBlockPattern extends BlockPattern {
                     }
         }
         return null;
+    }
+
+    /** 控制器那片在铺片序列里的深度；找不到（控制器所在组次数为 0）返回 -1。 */
+    private int controllerDepth(int[] order) {
+        for (int step = 0; step < order.length; step++) {
+            if (order[step] == this.centerOffset[2]) {
+                return step;
+            }
+        }
+        return -1;
+    }
+
+    /** 候选是否明确指定了非默认状态；只有这种候选才需要覆盖放置结果。 */
+    private static boolean isExactState(BlockInfo info) {
+        return !info.hasBlockEntity() &&
+                info.getBlockState() != info.getBlockState().getBlock().defaultBlockState();
     }
 
     private void resetFacing(BlockPos pos, BlockState blockState, Direction facing,

@@ -1,3 +1,9 @@
+/*
+ * Portions of the transfinite crafting CPU management in this file are adapted from
+ * AdvancedAE's AdvCraftingCPUCluster (https://github.com/pedroksl/AdvancedAE, forge/1.20.1),
+ * licensed under LGPL-3.0. Adapted for GTCEu multiblock controllers and interface-part parallelism.
+ * See THIRD_PARTY_NOTICES.md for details.
+ */
 package org.gtlcore.gtlcore.common.machine.multiblock.electric;
 
 import org.gtlcore.gtlcore.api.pattern.PatternRetryController;

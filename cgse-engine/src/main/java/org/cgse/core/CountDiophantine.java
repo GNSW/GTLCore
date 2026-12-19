@@ -24,7 +24,48 @@ final class CountDiophantine implements CountContinuation {
     private int faceAttempt, faceCenter;
     private CountAffineLattice affine;
     private CountEquationSlices slices;
+    private CountEquationPeel peel;
     private List<Integer> freeVariables;
+
+    /** Try modular repair for a wide balance or a system with private pivots.
+     * A miss leaves the complete domain available to the normal portfolio. */
+    static CountDiophantine wideBalanceScout(CountReduction reduction, PlanningBudget budget) {
+        int n = reduction.variables();
+        if (!budget.nextEnabled() || n < 2 || n > 256 || reduction.rows().size() > (n > 3 ? 3 * n : 2 * n + 2) ||
+                budget.remainingWork() < CountPortfolioPolicy.MAX_QUANTUM) return null;
+        var low = reduction.lower();
+        var high = reduction.upper();
+        for (int i = 0; i < n; i++) {
+            budget.check();
+            if (high[i] == null || high[i].subtract(low[i]).compareTo(BigInteger.valueOf(CountGroupedPartition.MAX_CAPACITY)) <= 0)
+                return null;
+        }
+        if (n > 3) {
+            var search = new CountDiophantine(reduction.rows(), low, high, budget, CountPortfolioPolicy.MAX_QUANTUM);
+            if (search.complete) return null;
+            try {
+                search.peel = new CountEquationPeel(search.rows, low, high, budget);
+                return search;
+            } catch (RuntimeException | Error e) {
+                search.close();
+                throw e;
+            }
+        }
+        ExactLinearProgram.Constraint first = null, second = null;
+        for (var row : reduction.rows()) {
+            budget.check();
+            if (row.terms().size() <= 1) continue;
+            if (row.terms().size() != n || second != null) return null;
+            if (first == null) first = row;
+            else second = row;
+        }
+        if (second == null || !first.upper().equals(second.upper().negate())) return null;
+        for (var term : second.terms().entrySet()) {
+            budget.check();
+            if (!term.getValue().negate().equals(first.terms().get(term.getKey()))) return null;
+        }
+        return new CountDiophantine(reduction.rows(), low, high, budget, CountPortfolioPolicy.MIN_QUANTUM);
+    }
 
     CountDiophantine(List<ExactLinearProgram.Constraint> rows, BigInteger[] lower,
                      BigInteger[] upper, PlanningBudget budget) {
@@ -141,6 +182,11 @@ final class CountDiophantine implements CountContinuation {
     }
 
     private boolean advance(long started) {
+        if (peel != null) {
+            if (!peel.step()) return false;
+            counts = peel.counts();
+            return complete = true;
+        }
         if (!prepared) {
             prepared = true;
             if (freeVariables.size() > 3) {
@@ -339,12 +385,12 @@ final class CountDiophantine implements CountContinuation {
         budget.check();
     }
 
-    private static BigInteger floor(BigInteger a, BigInteger b) {
+    static BigInteger floor(BigInteger a, BigInteger b) {
         var qr = a.divideAndRemainder(b);
         return qr[1].signum() != 0 && a.signum() != b.signum() ? qr[0].subtract(BigInteger.ONE) : qr[0];
     }
 
-    private static BigInteger ceil(BigInteger a, BigInteger b) {
+    static BigInteger ceil(BigInteger a, BigInteger b) {
         return floor(a.negate(), b).negate();
     }
 
@@ -375,6 +421,8 @@ final class CountDiophantine implements CountContinuation {
         if (affine != null) affine.close();
         if (face != null) face.close();
         if (slices != null) slices.close();
+        if (peel != null) peel.close();
+        peel = null;
         affine = null;
         face = null;
         slices = null;

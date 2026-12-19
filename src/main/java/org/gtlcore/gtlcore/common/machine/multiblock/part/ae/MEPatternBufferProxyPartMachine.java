@@ -29,6 +29,7 @@ import net.minecraft.core.BlockPos;
 import net.minecraft.network.chat.Component;
 import net.minecraft.server.TickTask;
 import net.minecraft.server.level.ServerLevel;
+import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.InteractionResult;
 import net.minecraft.world.entity.player.Player;
@@ -83,8 +84,11 @@ public class MEPatternBufferProxyPartMachine extends MultiblockPartMachine imple
     }
 
     public void setBuffer(@Nullable BlockPos pos) {
-        bufferResolved = true;
         var level = getLevel();
+        // The server drains pending load tasks after chunk processing stops. Preserve
+        // the saved link instead of requesting another chunk or clearing its position.
+        if (pos != null && level instanceof ServerLevel serverLevel && serverLevel.getServer().isStopped()) return;
+        bufferResolved = true;
         releaseBuffer();
         if (level != null && pos != null) {
             if (MetaMachine.getMachine(level, pos) instanceof MEPatternBufferPartMachineBase machine) {
@@ -106,6 +110,8 @@ public class MEPatternBufferProxyPartMachine extends MultiblockPartMachine imple
 
     @Nullable
     public MEPatternBufferPartMachineBase getBuffer() {
+        // Calling setBuffer on the client would clear bufferPos when the target chunk is not tracked.
+        if (isRemote()) return PatternBufferProxyUIFactory.getClientBuffer(getLevel(), bufferPos);
         if (!bufferResolved) setBuffer(bufferPos);
         return buffer;
     }
@@ -175,6 +181,15 @@ public class MEPatternBufferProxyPartMachine extends MultiblockPartMachine imple
     }
 
     @Override
+    public InteractionResult tryToOpenUI(Player player, InteractionHand hand, BlockHitResult hit) {
+        if (player.level().isClientSide) return bufferPos != null ? InteractionResult.SUCCESS : InteractionResult.PASS;
+
+        MEPatternBufferPartMachineBase buffer = getBuffer();
+        if (buffer == null || buffer.isInValid() || !(player instanceof ServerPlayer serverPlayer)) return InteractionResult.PASS;
+        return PatternBufferProxyUIFactory.INSTANCE.openUI(buffer, serverPlayer) ? InteractionResult.CONSUME : InteractionResult.PASS;
+    }
+
+    @Override
     public boolean shouldOpenUI(Player player, InteractionHand hand, BlockHitResult hit) {
         return getBuffer() != null;
     }
@@ -193,7 +208,10 @@ public class MEPatternBufferProxyPartMachine extends MultiblockPartMachine imple
     public void onLoad() {
         super.onLoad();
         if (getLevel() instanceof ServerLevel level) {
-            level.getServer().tell(new TickTask(0, () -> this.setBuffer(bufferPos)));
+            level.getServer().tell(new TickTask(0, () -> {
+                if (level.getServer().isStopped() || isInValid() || getLevel() != level) return;
+                if (buffer == null || buffer.isInValid() || !buffer.getPos().equals(bufferPos)) setBuffer(bufferPos);
+            }));
         }
     }
 

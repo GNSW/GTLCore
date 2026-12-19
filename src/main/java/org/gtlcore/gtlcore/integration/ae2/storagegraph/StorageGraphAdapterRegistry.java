@@ -6,6 +6,7 @@ import org.gtlcore.gtlcore.integration.ae2.storagegraph.adapters.DriveWatcherAda
 import org.gtlcore.gtlcore.integration.ae2.storagegraph.adapters.NetworkStorageAdapter;
 import org.gtlcore.gtlcore.integration.ae2.storagegraph.adapters.OpaqueStorageAdapter;
 import org.gtlcore.gtlcore.integration.ae2.storagegraph.adapters.StorageBusAdapter;
+import org.gtlcore.gtlcore.integration.ae2.storagegraph.adapters.VirtualIngredientSupplyAdapter;
 
 import appeng.api.storage.MEStorage;
 
@@ -14,6 +15,7 @@ import java.util.List;
 public final class StorageGraphAdapterRegistry {
 
     private static final List<StorageGraphAdapter> ADAPTERS = List.of(
+            new VirtualIngredientSupplyAdapter(),
             new DriveWatcherAdapter(),
             new CompositeStorageAdapter(),
             new StorageBusAdapter(),

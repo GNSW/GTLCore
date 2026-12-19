@@ -10,6 +10,14 @@ public interface GraphPlanMenu {
         return "";
     }
 
+    default String gtlcore$engineVersion() {
+        return "";
+    }
+
+    default String gtlcore$planningStatus() {
+        return "";
+    }
+
     default String gtlcore$planningFailure() {
         return "";
     }

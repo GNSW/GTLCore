@@ -1,3 +1,9 @@
+/*
+ * Portions of the throughput monitor's sampling, work routines, and state handling are adapted from
+ * AdvancedAE's ThroughputMonitorPart (https://github.com/pedroksl/AdvancedAE, forge/1.20.1),
+ * licensed under LGPL-3.0. GTLCore adds storage-event tracking, per-key statistics, and terminal integration.
+ * See THIRD_PARTY_NOTICES.md for details.
+ */
 package org.gtlcore.gtlcore.integration.ae2.throughput;
 
 import org.gtlcore.gtlcore.GTLCore;

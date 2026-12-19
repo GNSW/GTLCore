@@ -20,4 +20,16 @@ public interface StateFamily<K> {
 
     /** Exact nominal return after one use; null means that the entity is consumed. */
     K nominalAfterOne(K state);
+
+    /**
+     * Optional certificate for ordinary tool wear. All participating rules of
+     * this implementation must share one strict order. Every nominal transition
+     * either consumes the item, keeps the exact key, moves forward to another
+     * accepted state, or emits a listed terminal outside the state domain.
+     * The guarantee covers unseen intermediate states and mixed rules too.
+     * A lower bound on capacity alone cannot establish this property.
+     *
+     * @return immutable possible terminal products, or null for exact traversal
+     */
+    default java.util.Set<K> monotoneWearTerminals() { return null; }
 }

@@ -13,7 +13,7 @@ public final class RegisteredPatternIndex {
 
     private static final long MAX_INDEX_BYTES = 64L << 20;
 
-    private final Set<IPatternDetails> removals = new LinkedHashSet<>(), oversized = new HashSet<>();
+    private final Set<IPatternDetails> removals = new LinkedHashSet<>(), oversized = new LinkedHashSet<>();
     private final Map<IPatternDetails, Declaration> declarations = new HashMap<>();
     private final PatternIndexMap<AEKey, List<IPatternDetails>> primary = new PatternIndexMap<>(), secondary = new PatternIndexMap<>();
     private final PatternIndexMap<Object, List<IPatternDetails>> primaryFamilies = new PatternIndexMap<>(), allFamilies = new PatternIndexMap<>();
@@ -40,7 +40,7 @@ public final class RegisteredPatternIndex {
             update(previous, false);
             retainedBytes -= previous.bytes();
         }
-        if (oversized.contains(pattern)) return;
+        oversized.remove(pattern);
         invalidate();
         var outputs = pattern.getOutputs();
         // Registration must never abort an AE provider update. Reject planning
@@ -88,6 +88,11 @@ public final class RegisteredPatternIndex {
         batch.secondary.apply(secondary);
         batch.primaryFamilies.apply(primaryFamilies);
         batch.allFamilies.apply(allFamilies);
+        // Replacement mounts can temporarily exceed the limit until the
+        // coalesced unmounts settle. Retry against the net registry size.
+        if (!removals.isEmpty() && !oversized.isEmpty()) {
+            for (var pattern : List.copyOf(oversized)) changed(pattern, true);
+        }
         removals.clear();
         if (!oversized.isEmpty()) throw new PlanningBudget.Exhausted(PlanningBudget.Limit.GRAPH_LIMIT, "byproduct_index_size");
         if (view == null) view = new ByproductPatternIndex(primary.snapshot(), secondary.snapshot(),

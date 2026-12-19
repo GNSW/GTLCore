@@ -1,0 +1,7 @@
+{
+  "variants": {
+    "": {
+      "model": "kubejs:block/create_aggregatione_core"
+    }
+  }
+}

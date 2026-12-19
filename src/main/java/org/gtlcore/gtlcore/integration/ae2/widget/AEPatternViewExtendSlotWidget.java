@@ -2,14 +2,22 @@ package org.gtlcore.gtlcore.integration.ae2.widget;
 
 import com.gregtechceu.gtceu.integration.ae2.gui.widget.slot.AEPatternViewSlotWidget;
 
+import com.lowdragmc.lowdraglib.LDLib;
 import com.lowdragmc.lowdraglib.gui.modular.ModularUIGuiContainer;
+import com.lowdragmc.lowdraglib.jei.ClickableIngredient;
+import com.lowdragmc.lowdraglib.jei.JEIPlugin;
 import com.lowdragmc.lowdraglib.side.item.IItemTransfer;
 
 import net.minecraft.client.Minecraft;
 import net.minecraft.network.FriendlyByteBuf;
 import net.minecraft.world.inventory.Slot;
+import net.minecraft.world.item.ItemStack;
+import net.minecraftforge.fluids.FluidStack;
 
+import appeng.api.stacks.AEFluidKey;
+import appeng.api.stacks.GenericStack;
 import com.mojang.blaze3d.platform.InputConstants;
+import mezz.jei.api.forge.ForgeTypes;
 import org.jetbrains.annotations.Nullable;
 
 public class AEPatternViewExtendSlotWidget extends AEPatternViewSlotWidget {
@@ -36,6 +44,28 @@ public class AEPatternViewExtendSlotWidget extends AEPatternViewSlotWidget {
     @Override
     protected Slot createSlot(IItemTransfer itemHandler, int index) {
         return new ExtendWidgetSlotItemTransfer(itemHandler, index, 0, 0);
+    }
+
+    @Override
+    public Object getXEIIngredientOverMouse(double mouseX, double mouseY) {
+        // 流体主输出的样板在槽里显示成 AE2 的 WrappedGenericStack 包装物，JEI 悬停到的是它、查不到配方，
+        // 这里解包成真实流体再交给 JEI。
+        if (LDLib.isJeiLoaded() && JEIPlugin.jeiHelpers != null && getHandler() != null &&
+                isMouseOverElement(mouseX, mouseY)) {
+            ItemStack shown = getRealStack(getHandler().getItem());
+            GenericStack unwrapped = GenericStack.unwrapItemStack(shown);
+            if (unwrapped != null && unwrapped.what() instanceof AEFluidKey fluidKey) {
+                Object ingredient = JEIPlugin.jeiHelpers.getIngredientManager()
+                        .createTypedIngredient(ForgeTypes.FLUID_STACK, new FluidStack(fluidKey.getFluid(), 1))
+                        .map(typed -> new ClickableIngredient<>(typed,
+                                getPosition().x, getPosition().y, getSize().width, getSize().height))
+                        .orElse(null);
+                if (ingredient != null) {
+                    return ingredient;
+                }
+            }
+        }
+        return super.getXEIIngredientOverMouse(mouseX, mouseY);
     }
 
     @Override

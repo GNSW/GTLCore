@@ -2,7 +2,9 @@ package org.gtlcore.gtlcore.integration.ae2.pattern;
 
 import org.gtlcore.gtlcore.GTLCore;
 
+import com.gregtechceu.gtceu.api.machine.MachineDefinition;
 import com.gregtechceu.gtceu.api.recipe.GTRecipeType;
+import com.gregtechceu.gtceu.api.registry.GTRegistries;
 
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.nbt.ListTag;
@@ -12,9 +14,14 @@ import net.minecraft.network.chat.Component;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.world.item.ItemStack;
 
+import org.apache.commons.lang3.StringUtils;
+import org.jetbrains.annotations.Nullable;
+
 import java.util.Collection;
+import java.util.HashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 
 public final class PatternQuickUploadMetadata {
@@ -108,7 +115,48 @@ public final class PatternQuickUploadMetadata {
     }
 
     public static Component recipeTypeName(ResourceLocation recipeTypeId) {
-        return Component.translatable(recipeTypeId.getNamespace() + "." + recipeTypeId.getPath());
+        String fallback = StringUtils.capitalize(recipeTypeId.getPath().replace('_', ' '));
+        MachineDefinition machine = recipeMachine(recipeTypeId);
+        if (machine == null) return Component.translatableWithFallback(recipeTypeId.toLanguageKey(), fallback);
+        // Resolve both keys in the receiving client's language, including on dedicated servers.
+        return Component.translatableWithFallback(recipeTypeId.toLanguageKey(), "%s",
+                Component.translatableWithFallback(machine.getDescriptionId(), fallback));
+    }
+
+    @Nullable
+    public static MachineDefinition recipeMachine(ResourceLocation id) {
+        return RecipeMachines.BY_TYPE.get(id);
+    }
+
+    // Build the same recipe-to-machine associations used by JEI after GT has registered its machines.
+    private static class RecipeMachines {
+
+        private static final Map<ResourceLocation, MachineDefinition> BY_TYPE = new HashMap<>();
+
+        static {
+            // Some add-ons register synthetic types separately from their machine's recipe list.
+            // Use unambiguous machine names only as a display fallback, never for routing.
+            Map<String, MachineDefinition> byName = new HashMap<>();
+            for (MachineDefinition machine : GTRegistries.MACHINES) {
+                String name = machine.getId().getPath();
+                byName.put(name, byName.containsKey(name) ? null : machine);
+                var types = machine.getRecipeTypes();
+                if (types == null) continue;
+                for (var type : types) {
+                    if (type == null || type.registryName == null) continue;
+                    if (machine.getId().getPath().equals(type.registryName.getPath())) BY_TYPE.put(type.registryName, machine);
+                    else BY_TYPE.putIfAbsent(type.registryName, machine);
+                }
+            }
+            for (GTRecipeType type : GTRegistries.RECIPE_TYPES) {
+                var id = type.registryName;
+                if (id == null || BY_TYPE.containsKey(id)) continue;
+                String name = StringUtils.removeEnd(id.getPath(), "_type");
+                var machine = GTRegistries.MACHINES.get(new ResourceLocation(id.getNamespace(), name));
+                if (machine == null) machine = byName.get(name);
+                if (machine != null) BY_TYPE.put(id, machine);
+            }
+        }
     }
 
     private static boolean isValidRecipeTypeId(ResourceLocation recipeTypeId) {

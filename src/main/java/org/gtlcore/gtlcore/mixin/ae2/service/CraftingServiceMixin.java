@@ -1,3 +1,9 @@
+/*
+ * The transfinite crafting CPU scheduling integration in this file is adapted from
+ * AdvancedAE's MixinCraftingService (https://github.com/pedroksl/AdvancedAE, forge/1.20.1),
+ * licensed under LGPL-3.0. Adapted for GTCEu multiblock controllers and GTLCore's graph routing.
+ * See THIRD_PARTY_NOTICES.md for details.
+ */
 package org.gtlcore.gtlcore.mixin.ae2.service;
 
 import org.gtlcore.gtlcore.common.machine.multiblock.electric.TransfiniteComputationArrayMachine;
@@ -104,6 +110,11 @@ public abstract class CraftingServiceMixin implements IMaxFastCraftingProviderVe
         cir.setReturnValue(CraftingEngineRouter.begin(
                 this.gtlcore$graphCatalog, this.grid, (CraftingService) (Object) this,
                 level, requester, what, amount, strategy));
+    }
+
+    @Override
+    public Set<AEKey> gtlcore$emittableSnapshot() {
+        return ((org.gtlcore.gtlcore.integration.ae2.storage.TerminalCraftables) craftingProviders).gtlcore$emittableSnapshot();
     }
 
     @Override

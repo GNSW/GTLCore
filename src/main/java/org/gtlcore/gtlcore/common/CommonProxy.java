@@ -3,6 +3,7 @@ package org.gtlcore.gtlcore.common;
 import org.gtlcore.gtlcore.GTLCore;
 import org.gtlcore.gtlcore.common.data.*;
 import org.gtlcore.gtlcore.common.data.machines.GeneratorMachine;
+import org.gtlcore.gtlcore.common.machine.multiblock.part.ae.PatternBufferProxyUIFactory;
 import org.gtlcore.gtlcore.config.ConfigHolder;
 import org.gtlcore.gtlcore.integration.ae2.InfinityCellGuiHandler;
 import org.gtlcore.gtlcore.integration.ae2.storage.CircuitInfinityCellHandler;
@@ -13,6 +14,11 @@ import org.gtlcore.gtlcore.integration.ae2.wireless.GTLWirelessAeContent;
 import org.gtlcore.gtlcore.integration.ae2.wireless.WirelessAeNetworkRuntime;
 import org.gtlcore.gtlcore.integration.ae2.wireless.WirelessAePackets;
 import org.gtlcore.gtlcore.integration.ftbu.AreaShape;
+import org.gtlcore.gtlcore.integration.kjs.C2Pack;
+import org.gtlcore.gtlcore.integration.kjs.content.C2Content;
+import org.gtlcore.gtlcore.integration.kjs.events.C2Events;
+import org.gtlcore.gtlcore.integration.kjs.recipes.C2Recipes;
+import org.gtlcore.gtlcore.integration.kjs.world.C2World;
 import org.gtlcore.gtlcore.network.GTLNetworkHandler;
 import org.gtlcore.gtlcore.network.InfiniteSprayCanPackets;
 
@@ -24,11 +30,14 @@ import com.gregtechceu.gtceu.api.machine.MachineDefinition;
 import com.gregtechceu.gtceu.api.recipe.GTRecipeType;
 import com.gregtechceu.gtceu.api.recipe.condition.RecipeConditionType;
 
+import com.lowdragmc.lowdraglib.gui.factory.UIFactory;
+
 import net.minecraft.resources.ResourceLocation;
 import net.minecraftforge.common.MinecraftForge;
 import net.minecraftforge.eventbus.api.IEventBus;
 import net.minecraftforge.fml.event.lifecycle.FMLClientSetupEvent;
 import net.minecraftforge.fml.event.lifecycle.FMLCommonSetupEvent;
+import net.minecraftforge.fml.event.lifecycle.FMLLoadCompleteEvent;
 import net.minecraftforge.fml.javafmlmod.FMLJavaModLoadingContext;
 
 import appeng.api.storage.StorageCells;
@@ -41,8 +50,16 @@ public class CommonProxy {
     public CommonProxy() {
         CommonProxy.init();
         IEventBus eventBus = FMLJavaModLoadingContext.get().getModEventBus();
+        C2World.register(eventBus);
+        if (C2Pack.ENABLED) {
+            eventBus.addListener(C2Pack::addPack);
+            C2Content.register(eventBus);
+            C2Events.register(eventBus);
+            eventBus.addListener((FMLLoadCompleteEvent event) -> event.enqueueWork(C2Recipes::prepare));
+        }
         REGISTRATE.registerEventListeners(eventBus);
         GTLStats.register(eventBus);
+        GTLEntities.register(eventBus);
         GTLRecipes.register(eventBus);
         GTLPlushies.register(eventBus);
         GTLStructureContent.register(eventBus);
@@ -72,6 +89,7 @@ public class CommonProxy {
         GTLCreativeModeTabs.init();
         ConfigHolder.init();
         AreaShape.register();
+        UIFactory.register(PatternBufferProxyUIFactory.INSTANCE);
         // 触发内置结构预设加载（读取 classpath 下的 platforms/*.mbs）
         org.gtlcore.gtlcore.common.structure.registry.StructureTemplateRegistry.presetCount();
     }

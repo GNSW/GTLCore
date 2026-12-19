@@ -213,22 +213,32 @@ public final class MachineMonitorEntries {
 
     /** Keeps Jade's long-count wire format; the monitor retains the richer rows as well. */
     public static void writeJadeOutputs(CompoundTag data, GTRecipe recipe) {
+        writeJadeOutputs(data, List.of(recipe));
+    }
+
+    public static void writeJadeOutputs(CompoundTag data, List<GTRecipe> recipes) {
         ListTag items = new ListTag(), fluids = new ListTag();
-        for (var tag : outputs(recipe)) {
+        ListTag chancedItems = new ListTag(), chancedFluids = new ListTag();
+        ListTag rows = new ListTag();
+        for (GTRecipe recipe : recipes) rows.addAll(outputs(recipe));
+        for (var tag : merge(rows)) {
             var row = (CompoundTag) tag;
             if (row.getBoolean("Tick")) continue;
+            boolean chanced = row.getInt("Chance") < row.getInt("MaxChance");
             var alternatives = row.getList("Items", Tag.TAG_COMPOUND);
             if (!alternatives.isEmpty()) {
                 var item = alternatives.getCompound(0).copy();
                 item.putLong("Count", row.getLong("Amount"));
-                items.add(item);
+                (chanced ? chancedItems : items).add(item);
             } else {
                 var fluid = row.getList("Fluids", Tag.TAG_COMPOUND).getCompound(0).copy();
                 fluid.putLong("Amount", row.getLong("Amount"));
-                fluids.add(fluid);
+                (chanced ? chancedFluids : fluids).add(fluid);
             }
         }
         if (!items.isEmpty()) data.put("OutputItems", items);
         if (!fluids.isEmpty()) data.put("OutputFluids", fluids);
+        if (!chancedItems.isEmpty()) data.put("ChancedOutputItems", chancedItems);
+        if (!chancedFluids.isEmpty()) data.put("ChancedOutputFluids", chancedFluids);
     }
 }

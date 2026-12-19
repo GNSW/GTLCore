@@ -191,7 +191,7 @@ public final class JeiMeInventoryTooltip {
         }
     }
 
-    private static Optional<String> toSearchText(ITypedIngredient<?> ingredient) {
+    static Optional<String> toSearchText(ITypedIngredient<?> ingredient) {
         Optional<ItemStack> item = ingredient.getIngredient(VanillaTypes.ITEM_STACK);
         if (item.isPresent()) {
             return toSearchText(item.get());

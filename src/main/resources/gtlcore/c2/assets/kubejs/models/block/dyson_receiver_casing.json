@@ -1,0 +1,12 @@
+{
+  "parent": "minecraft:block/cube",
+  "textures": {
+    "particle": "kubejs:block/dyson_receiver_casing",
+    "up": "kubejs:block/dyson_receiver_casing",
+    "down": "kubejs:block/dyson_receiver_casing",
+    "north": "kubejs:block/dyson_receiver_casing_side",
+    "south": "kubejs:block/dyson_receiver_casing_side",
+    "east": "kubejs:block/dyson_receiver_casing_side",
+    "west": "kubejs:block/dyson_receiver_casing_side"
+  }
+}

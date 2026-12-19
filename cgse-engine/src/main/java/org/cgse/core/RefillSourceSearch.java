@@ -37,7 +37,7 @@ final class RefillSourceSearch<K> implements AutoCloseable {
     private GraphRecipe<K> recipe;
     private K key;
     private boolean outputs, multihop;
-    private boolean scanComplete, boundChoicesSeen, declined;
+    private boolean scanComplete, boundChoicesSeen, declined, singleSourceReplacement;
     private int boundSources;
     private int jointSources, pairFirst, pairSecond = 1;
     private boolean jointChoicesSeen, reversePair;
@@ -53,6 +53,9 @@ final class RefillSourceSearch<K> implements AutoCloseable {
     private RefillFrontier.Comparison<K> comparison;
     private boolean ranked, allocated;
     private boolean baselineTried;
+    private final K refillInput;
+    private int refillSources, otherSources, fundedSources;
+    private boolean stockChoice, stockTried;
     private boolean ordinaryWord = true, normalizing;
     private boolean completeTargetTrial, mixedTrialAccepted;
     private long memory;
@@ -88,6 +91,8 @@ final class RefillSourceSearch<K> implements AutoCloseable {
         this.external = external; this.excluded = excluded; this.force = force; this.ignoreTargetStock = ignoreTargetStock;
         this.budget = budget; started = budget.nodes(); retainedFailure = budget.failureDetail();
         this.reallocate = reallocate; this.joint = joint; order = completedOrder; borrowedOrder = completedOrder != null;
+        refillInput = budget.nextEnabled() && !reallocate && !joint && original.missingExact().size() == 1 ?
+                original.missingExact().keySet().iterator().next() : null;
         ranked = borrowedOrder;
         // Long unused routes owe the same original/candidate verification as
         // bound mixtures. Size their complete analysis too; a fixed 1024 scan
@@ -178,7 +183,8 @@ final class RefillSourceSearch<K> implements AutoCloseable {
                 key = ports.next();
                 if (external.contains(key) || compiler.producers(key).size() < 2 || seen.contains(key)) break;
                 reserve(96); seen.add(key);
-                multihop = false; boundSources = jointSources = 0; local.clear(); sources = compiler.producers(key).iterator(); phase = Phase.SOURCES;
+                multihop = false; boundSources = jointSources = refillSources = otherSources = fundedSources = 0;
+                local.clear(); sources = compiler.producers(key).iterator(); phase = Phase.SOURCES;
             }
             case SOURCES -> {
                 if (!sources.hasNext()) {
@@ -196,6 +202,18 @@ final class RefillSourceSearch<K> implements AutoCloseable {
                         source.outputs().getOrDefault(key, 0L) <= source.inputs().getOrDefault(key, 0L)) break;
                 var binding = original.recipes().get(source.id());
                 if (binding != null && !binding.equals(source)) break;
+                if (refillInput != null && !stockChoice && RefillBatchCounts.ordinary(source, key)) {
+                    if (source.inputs().containsKey(refillInput)) refillSources++;
+                    else {
+                        otherSources++;
+                        var port = source.inputs().entrySet().iterator().next();
+                        if (PlanningInventory.exactAmount(stock, port.getKey()).compareTo(BigInteger.valueOf(port.getValue())) >= 0)
+                            fundedSources++;
+                    }
+                    // A lone purchase source with only one affordable
+                    // alternative is already covered by ordinary splitting.
+                    stockChoice = refillSources > 1 && otherSources > 0 || refillSources == 1 && fundedSources > 1;
+                }
                 if (binding != null) boundSources = Math.min(2, boundSources + 1);
                 if (source.outputs().size() > 1) jointSources = Math.min(2, jointSources + 1);
                 // Discovery of unused routes retains its old queue. A separate
@@ -269,7 +287,17 @@ final class RefillSourceSearch<K> implements AutoCloseable {
                     if (!nextCombination()) return finish();
                     next++;
                 } else {
-                    if (next == choices.size()) return finish();
+                    if (next == choices.size()) {
+                        // Keep all existing trials first. Spend finite stock
+                        // separately for each ingredient before minimizing
+                        // the one material the current bill still purchases.
+                        if (!stockChoice || stockTried) return finish();
+                        stockTried = true; choice = null;
+                        expansion = MissingMaterialExpansion.sourceAlternative(compiler, boundary, stock, external, excluded,
+                                force, ignoreTargetStock, budget, order, credit, Map.of()).refillInput(refillInput);
+                        phase = Phase.EXPAND;
+                        break;
+                    }
                     choice = choices.get(next++);
                     previousPreference = preferred.put(choice.key(), choice.source().id());
                 }
@@ -284,7 +312,7 @@ final class RefillSourceSearch<K> implements AutoCloseable {
 
     private boolean beginTrials() {
         ports = inputs = null; sources = null; local.clear();
-        if (choices.isEmpty()) return finish();
+        if (choices.isEmpty() && !stockChoice) return finish();
         normalizing = ordinaryWord && !reallocate && !joint;
         reserve(1024);
         var funded = GraphPlan.ownedRefill(original, original.steps(), original.recipes(), original.initialExact(), Map.of(),
@@ -301,6 +329,11 @@ final class RefillSourceSearch<K> implements AutoCloseable {
             result = candidate; accepted++;
             // The retained word still owns its builders after the child closes.
             memory += expansion.takeResultCharge();
+            if (!joint && !reallocate && scanComplete && !boundChoicesSeen) {
+                // An interruption while checking must leave eligibility open.
+                singleSourceReplacement = false;
+                if (ordinaryWord) singleSourceReplacement = hasDistinctOutputs();
+            }
         }
         if (tryCompleteTarget) {
             // The ordinary stock mixture remains the incumbent. Only an
@@ -371,10 +404,29 @@ final class RefillSourceSearch<K> implements AutoCloseable {
         return true;
     }
     GraphPlan<K> result() { return result; }
-    /** Discovery describes the old word. An accepted replacement may bind a
-     * second producer, so its existing reallocation pass must recheck that
-     * derived eligibility. A truncated scan also remains inconclusive. */
-    boolean mayReallocate() { return !declined && (!scanComplete || boundChoicesSeen || accepted > 0); }
+    /** A replacement retains the old recipe bindings, including unused ones.
+     * Check short, flat words directly. Larger words, coproducts and any
+     * ambiguous overlap still get the ordinary reallocation pass. */
+    private boolean hasDistinctOutputs() {
+        if (!(result.steps() instanceof PlanStep.Sequence word) || word.children().size() > MAX_CHOICES + 1)
+            return false;
+        // Discovery is finished. Its scratch keys no longer carry evidence.
+        seen.clear();
+        for (var step : word.children()) {
+            budget.check();
+            if (step instanceof PlanStep.Sequence empty && empty.children().isEmpty()) continue;
+            if (!(step instanceof PlanStep.Batch batch)) return false;
+            var source = result.recipes().get(batch.recipe());
+            if (source == null || source.inputs().size() != 1 || source.outputs().size() != 1 ||
+                    !source.configurationInputs().isEmpty() || !seen.add(source.outputs().keySet().iterator().next()))
+                return false;
+        }
+        return true;
+    }
+
+    boolean mayReallocate() {
+        return !declined && (!scanComplete || boundChoicesSeen || accepted > 0 && !singleSourceReplacement);
+    }
     boolean mayJoint() { return !declined && jointChoicesSeen; }
     RefillProducerOrder<K> completedOrder() { return ranked ? order : null; }
     private void reserve(long bytes) { budget.reserve(bytes); memory += bytes; }

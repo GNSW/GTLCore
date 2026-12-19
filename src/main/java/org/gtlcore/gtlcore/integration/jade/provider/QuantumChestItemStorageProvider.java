@@ -60,7 +60,7 @@ public enum QuantumChestItemStorageProvider implements IServerExtensionProvider<
             displayTag.remove(LONG_AMOUNT_TAG);
             if (displayTag.isEmpty()) displayStack.setTag(null);
         }
-        return new ItemView(displayStack, NumberUtils.formatLong(amount));
+        return new ItemView(displayStack, amount == Long.MAX_VALUE ? "∞" : NumberUtils.formatLong(amount));
     }
 
     @Override

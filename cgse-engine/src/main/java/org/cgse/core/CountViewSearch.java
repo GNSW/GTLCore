@@ -18,7 +18,7 @@ final class CountViewSearch implements AutoCloseable {
     private final List<Search> searches = new ArrayList<>();
     private final CountPortfolioPolicy policy = new CountPortfolioPolicy();
     private Search active;
-    private long work, until;
+    private long work, until, compiledUntil;
     private boolean infeasible;
     private BigInteger[] counts;
     private long candidateSequence;
@@ -30,6 +30,7 @@ final class CountViewSearch implements AutoCloseable {
     private boolean relaxationNeighborhoodAttempted;
     private boolean packingCoreAttempted;
     private boolean equalitySupportAttempted, equalityDomainsAttempted, equalityMessageAttempted;
+    private boolean earlyEqualityMessage;
     private final Set<CountModelViews.View> partitionViews = Collections.newSetFromMap(new IdentityHashMap<>());
     private final Set<CountModelViews.View> wideAllocationViews = Collections.newSetFromMap(new IdentityHashMap<>());
     private long commonWork, reportedCommonWork, restorationWork;
@@ -38,6 +39,7 @@ final class CountViewSearch implements AutoCloseable {
     void mode(CountPortfolioPolicy.Mode mode) {
         CountPortfolioPolicy.Mode previous = policy.mode();
         policy.mode(mode);
+        if (mode != previous) compiledUntil = 0;
         if (previous == CountPortfolioPolicy.Mode.PROOF && mode != CountPortfolioPolicy.Mode.PROOF)
             for (var view : models.available())
                 if (searches.stream().anyMatch(search -> search.view == view) && binary(view)) addSearch(view, Engine.JUMP);
@@ -223,10 +225,28 @@ final class CountViewSearch implements AutoCloseable {
         this.budget = budget;
     }
 
+    // The initial compiled portfolio already has a fixed grant. If the
+    // ordinary quarter-request handoff interrupts a productive LCG search,
+    // let the portfolio use up to a third of the original remaining work
+    // inside that grant. Capture both deadlines once, never on resumption.
+    void resumeCompiled(long allowance) {
+        long remaining = budget.remainingWork();
+        resume(allowance);
+        if (!budget.nextEnabled() || models.reduced() == null ||
+                policy.mode() != CountPortfolioPolicy.Mode.FIRST_WITNESS) return;
+        // Keep the ordinary handoff when a dense elimination of the
+        // remaining coordinates looks affordable. Its cubic work estimate
+        // only affects ordering, never eligibility or a negative result.
+        long free = models.reduced().shape().unfixed();
+        if (free * free * free > remaining)
+            compiledUntil = saturatedAdd(work, Math.min(allowance, remaining / 3));
+    }
+
     void resume(long allowance) {
         if (allowance <= 0 || infeasible) throw new IllegalStateException("Invalid view search continuation");
         counts = null;
-        until = work + Math.min(allowance, budget.remainingWork() / 4);
+        compiledUntil = 0;
+        until = saturatedAdd(work, Math.min(allowance, budget.remainingWork() / 4));
         // An adopted specialist must not suppress the proving engines' first
         // visit. Once those exist, do not rescan domains at every handoff.
         for (var view : models.available()) if (searches.stream().noneMatch(search -> search.view == view && search.engine == Engine.LCG)) {
@@ -562,7 +582,14 @@ final class CountViewSearch implements AutoCloseable {
     }
 
     boolean step() {
-        if (counts != null || infeasible || work >= until) return true;
+        if (counts != null || infeasible) return true;
+        if (work >= until) {
+            if (work >= compiledUntil || searches.stream().noneMatch(search ->
+                    search.engine == Engine.LCG && !search.done && search.scheduling.eligible &&
+                    search.progress > 0 && policy.idleSlices(search.scheduling) == 0)) return true;
+            until = compiledUntil;
+            budget.note("count_view_continuation", "productive_lcg; remaining=" + (until - work));
+        }
         long before = budget.threadWork();
         boolean completedSlice = false;
         boolean rejectedRestoration = false;
@@ -718,24 +745,30 @@ final class CountViewSearch implements AutoCloseable {
             Engine engine = discrete ? Engine.EQUALITY_DOMAINS : Engine.EQUALITY_SUPPORT;
             Search arm = new Search(view, policy.add(view.shape().cost(), engine), engine);
             arm.scope = domains; arm.specialist = search; searches.add(arm);
+            if (!discrete) earlyEqualityMessage = true;
             return true;
         }
         return false;
     }
 
     private boolean addEqualityMessage() {
-        if (equalityMessageAttempted || !models.compiledAlternatives() || budget.nodes() < 16_777_216 ||
+        if (equalityMessageAttempted || !models.compiledAlternatives() ||
                 policy.mode() == CountPortfolioPolicy.Mode.PROOF || budget.proofJournal() != null) return false;
-        equalityMessageAttempted = true;
+        boolean early = budget.nodes() < 16_777_216;
+        if (early && !earlyEqualityMessage) return false;
+        earlyEqualityMessage = false;
+        if (!early) equalityMessageAttempted = true;
         // Preserve the cheap exact and supported paths before trying a different
         // value ordering. Declared bounds keep this private candidate independent
         // of arrival timing of shared facts; every result still passes restoration.
         for (var view : models.available()) {
             if (view.shape().variables() <= 128 || view.shape().variables() > 512 ||
                     view.shape().terms() > 12L * view.shape().variables() || view.shape().vectorAllocation()) continue;
+            if (early && !CountMessageSearch.wideEqualities(view, budget)) continue;
             var candidate = CountMessageSearch.create(view.rows(), view.lower(), view.upper(), budget,
                     CountPortfolioPolicy.MIN_QUANTUM);
             if (candidate == null) continue;
+            equalityMessageAttempted = true;
             Search arm = new Search(view, policy.add(view.shape().cost(), Engine.EQUALITY_MESSAGE), Engine.EQUALITY_MESSAGE);
             arm.scope = new CountModelViews.Domains(view.lower(), view.upper(), 0);
             arm.specialist = candidate;

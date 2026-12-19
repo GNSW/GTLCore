@@ -55,6 +55,7 @@ import appeng.menu.me.common.IncrementalUpdateHelper;
 import appeng.menu.me.crafting.CraftAmountMenu;
 import appeng.menu.me.crafting.CraftConfirmMenu;
 import appeng.menu.me.crafting.CraftingPlanSummary;
+import org.cgse.core.EngineInfo;
 import org.jetbrains.annotations.Nullable;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
@@ -82,6 +83,24 @@ public abstract class CraftConfirmMenuMixin extends AEBaseMenu implements IConfi
     @Unique
     @GuiSync(101)
     private String gtlcore$planningFailure = "";
+
+    @Unique
+    @GuiSync(104)
+    private String gtlcore$planningStatus = "";
+
+    @Unique
+    @GuiSync(105)
+    private String gtlcore$engineVersion = "";
+
+    @Override
+    public String gtlcore$engineVersion() {
+        return gtlcore$engineVersion;
+    }
+
+    @Override
+    public String gtlcore$planningStatus() {
+        return gtlcore$planningStatus;
+    }
 
     @Unique
     @GuiSync(103)
@@ -180,11 +199,25 @@ public abstract class CraftConfirmMenuMixin extends AEBaseMenu implements IConfi
                 }
             }
         }
-        if (job instanceof GraphPlanningRequest request &&
-                request.noticeDue(ConfigHolder.INSTANCE.interaction.ae2GraphPlannerNoticeAfterMs) && getPlayer() instanceof ServerPlayer player) {
-            var phase = request.budget().phase().name().toLowerCase(java.util.Locale.ROOT);
-            player.displayClientMessage(Component.translatable("gtlcore.ae.graph.planning_status",
-                    Component.translatable("gtlcore.ae.graph.phase." + phase), request.budget().elapsedNanos() / 1_000_000_000L), true);
+        if (isClientSide()) return;
+        // Sync the loaded server engine even for a plan that finished before
+        // the first menu tick. Keep the version visible after planning ends.
+        gtlcore$engineVersion = job instanceof GraphPlanningRequest || result instanceof AeGraphPlan ? EngineInfo.version() : "";
+        if (!(job instanceof GraphPlanningRequest request) || request.isDone()) {
+            gtlcore$planningStatus = "";
+            return;
+        }
+        var display = ConfigHolder.INSTANCE.interaction;
+        boolean next = request.budget().nextEnabled();
+        if (request.noticeDue(0, next ? display.ae2CgseNextProgressMs : 1000)) {
+            long delay = (next ? display.ae2CgseNextRateDelayMs : display.ae2GraphPlannerNoticeAfterMs) * 1_000_000L;
+            var sample = request.sampleProgress(request.budget().elapsedNanos() >= delay);
+            var phase = sample.phase().name().toLowerCase(java.util.Locale.ROOT);
+            var status = Component.translatable("gtlcore.ae.graph.planning_rate",
+                    sample.fallback() ? "ACYCLIC " : "", Component.translatable("gtlcore.ae.graph.phase." + phase),
+                    sample.elapsedSeconds(), sample.compilationRate(), sample.searchRate(),
+                    sample.usedMiB(), sample.limitMiB());
+            gtlcore$planningStatus = Component.Serializer.toJson(status);
         }
     }
 

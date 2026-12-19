@@ -50,10 +50,12 @@ public final class ManipulatorNetwork implements ICraftingRequester {
             tag.putString("Dimension", pos.dimension().location().toString());
             tag.putLong("Pos", pos.pos().asLong());
             stack.getOrCreateTag().put("ManipulatorNetwork", tag);
+            stack.removeTagKey("ManipulatorBindNext");
         }
 
         public void unlink(ItemStack stack) {
             stack.removeTagKey("ManipulatorNetwork");
+            stack.removeTagKey("ManipulatorBindNext");
         }
     };
 
@@ -72,7 +74,8 @@ public final class ManipulatorNetwork implements ICraftingRequester {
     }
 
     public static IGrid grid(ServerPlayer player, ItemStack stack) {
-        var access = accessPoint(player, stack.getOrCreateTag().getCompound("ManipulatorNetwork"));
+        if (!stack.hasTag()) return null;
+        var access = accessPoint(player, stack.getTag().getCompound("ManipulatorNetwork"));
         return access == null || access.getGrid() == null || !access.getGrid().getEnergyService().isNetworkPowered() ? null : access.getGrid();
     }
 
@@ -100,6 +103,7 @@ public final class ManipulatorNetwork implements ICraftingRequester {
             CompoundTag entry = (CompoundTag) t;
             ICraftingLink link = new CraftingLink(entry.getCompound("Link"), this);
             AEKey key = AEKey.fromTagGeneric(entry.getCompound("Key"));
+            if (key == null) throw new IllegalArgumentException("mm.error.saved_data");
             links.put(link, key);
             ManipulatorResources.add(outstanding, key, entry.getLong("Amount"));
         }
@@ -275,11 +279,11 @@ public final class ManipulatorNetwork implements ICraftingRequester {
     public static boolean charge(ItemStack tool, IGrid grid, long eu) {
         var electric = GTCapabilityHelper.getElectricItem(tool);
         if (electric == null) return false;
+        if (eu > electric.getMaxCharge()) throw new IllegalArgumentException("mm.error.energy_overflow");
         long local = electric.discharge(eu, electric.getTier(), true, false, true);
         long missing = eu - local;
         if (missing > 0) {
             if (grid == null) return false;
-            if (eu > electric.getMaxCharge()) return false;
             double ae = PowerUnits.FE.convertTo(PowerUnits.AE, (double) missing * FeCompat.ratio(true));
             if (!Double.isFinite(ae) || grid.getEnergyService().extractAEPower(ae, Actionable.SIMULATE, PowerMultiplier.ONE) < ae) return false;
             double taken = grid.getEnergyService().extractAEPower(ae, Actionable.MODULATE, PowerMultiplier.ONE);

@@ -3,6 +3,7 @@ package org.gtlcore.gtlcore.mixin.gtm;
 import org.gtlcore.gtlcore.GTLCore;
 import org.gtlcore.gtlcore.config.ConfigHolder;
 import org.gtlcore.gtlcore.integration.jei.GTRecipeJeiTiming;
+import org.gtlcore.gtlcore.integration.jei.RecipeWidgetMetadata;
 
 import com.gregtechceu.gtceu.api.machine.MachineDefinition;
 import com.gregtechceu.gtceu.api.recipe.GTRecipe;
@@ -51,6 +52,13 @@ public abstract class GTRecipeTypeCategoryMixin {
         }
         ci.cancel();
 
+        try (var ignored = RecipeWidgetMetadata.open()) {
+            gtlcore$registerRecipeTypes(registration);
+        }
+    }
+
+    @Unique
+    private static void gtlcore$registerRecipeTypes(IRecipeRegistration registration) {
         var connection = Objects.requireNonNull(Minecraft.getInstance().getConnection());
         var recipeManager = connection.getRecipeManager();
         int registeredTypes = 0;

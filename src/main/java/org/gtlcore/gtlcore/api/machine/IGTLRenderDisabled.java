@@ -14,7 +14,7 @@ public interface IGTLRenderDisabled {
 
     boolean gtlcore$isRenderDisabled();
 
-    void gtlcore$toggleRenderDisabled();
+    void gtlcore$setRenderDisabled(boolean disabled);
 
     static boolean isRenderDisabled(Object machine) {
         return machine instanceof IGTLRenderDisabled disabled && disabled.gtlcore$isRenderDisabled();
@@ -25,7 +25,7 @@ public interface IGTLRenderDisabled {
                 new ItemStackTexture(Items.ENDER_EYE),
                 new ItemStackTexture(Items.ENDER_PEARL),
                 machine::gtlcore$isRenderDisabled,
-                (clickData, pressed) -> machine.gtlcore$toggleRenderDisabled())
+                (clickData, pressed) -> machine.gtlcore$setRenderDisabled(pressed))
                 .setTooltipsSupplier(pressed -> List.of(Component.translatable(
                         pressed ? "gtlcore.machine.render_disabled" : "gtlcore.machine.render_enabled"))));
     }

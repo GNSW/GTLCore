@@ -114,6 +114,7 @@ public abstract class ComputationProgressMixin implements ComputationProgress {
 
     @Inject(method = "saveCustomPersistedData", at = @At("TAIL"), remap = false)
     private void gtlcore$saveResearch(CompoundTag tag, boolean forDrop, CallbackInfo ci) {
+        if (forDrop) return;
         var recipe = ((RecipeLogic) (Object) this).getLastRecipe();
         if (recipe == null || !recipe.data.getBoolean("duration_is_total_cwu")) return;
         CompoundTag research = new CompoundTag();

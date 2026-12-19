@@ -16,6 +16,10 @@ public interface IGTRecipe {
 
     void setRealParallels(long realParallels);
 
+    long getTheoreticalParallels();
+
+    void setTheoreticalParallels(long theoreticalParallels);
+
     int getBatchSize();
 
     void setBatchSize(int batchSize);

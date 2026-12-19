@@ -29,14 +29,14 @@ import appeng.api.crafting.PatternDetailsHelper;
 import appeng.api.stacks.AEFluidKey;
 import appeng.api.stacks.AEItemKey;
 import appeng.api.stacks.GenericStack;
-import appeng.blockentity.crafting.IMolecularAssemblerSupportedPattern;
+import appeng.crafting.pattern.AECraftingPattern;
 import appeng.crafting.pattern.AEProcessingPattern;
-import appeng.crafting.pattern.CraftingPatternItem;
-import appeng.crafting.pattern.SmithingTablePatternItem;
-import appeng.crafting.pattern.StonecuttingPatternItem;
+import appeng.crafting.pattern.AESmithingTablePattern;
+import appeng.crafting.pattern.AEStonecuttingPattern;
 import it.unimi.dsi.fastutil.objects.Object2LongMap;
 import it.unimi.dsi.fastutil.objects.Object2LongMaps;
 import it.unimi.dsi.fastutil.objects.Object2LongOpenHashMap;
+import org.jetbrains.annotations.Nullable;
 
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -49,8 +49,12 @@ public final class PatternQuickUploadRecipeTypeResolver {
     private PatternQuickUploadRecipeTypeResolver() {}
 
     public static Set<ResourceLocation> findRecipeTypeIds(ServerPlayer player, ItemStack patternStack) {
-        IPatternDetails pattern = PatternDetailsHelper.decodePattern(patternStack, player.level());
-        ResourceLocation molecularRecipeTypeId = getMolecularRecipeTypeId(patternStack, pattern);
+        return resolve(player, patternStack, PatternDetailsHelper.decodePattern(patternStack, player.level()), null);
+    }
+
+    public static Set<ResourceLocation> resolve(ServerPlayer player, ItemStack patternStack, IPatternDetails pattern,
+                                                @Nullable ResourceLocation transferredType) {
+        ResourceLocation molecularRecipeTypeId = getMolecularRecipeTypeId(pattern);
         if (molecularRecipeTypeId != null) {
             return Set.of(molecularRecipeTypeId);
         }
@@ -58,6 +62,13 @@ public final class PatternQuickUploadRecipeTypeResolver {
             GTLCore.LOGGER.debug("{} resolver rejected unsupported pattern {}", LOG_PREFIX, patternStack.getHoverName().getString());
             return Set.of();
         }
+        // Only a freshly encoded processing pattern belongs to the current JEI/REI transfer.
+        if (transferredType != null) {
+            GTLCore.LOGGER.debug("{} using transferred processing type {}", LOG_PREFIX, transferredType);
+            return expandProxiedRecipeTypeIds(transferredType);
+        }
+        var stored = PatternQuickUploadMetadata.readRecipeTypeIds(patternStack);
+        if (!stored.isEmpty()) return stored;
         return findRecipeTypeIds(player.server.getRecipeManager(), processingPattern);
     }
 
@@ -72,6 +83,7 @@ public final class PatternQuickUploadRecipeTypeResolver {
         if (recipeTypeId == null) {
             return Set.of();
         }
+        if (GTRegistries.RECIPE_TYPES.get(recipeTypeId) != null) return Set.of(recipeTypeId);
         Set<ResourceLocation> recipeTypeIds = new LinkedHashSet<>();
         for (GTRecipeType gtRecipeType : GTRegistries.RECIPE_TYPES.values()) {
             if (gtRecipeType.registryName == null) {
@@ -96,19 +108,11 @@ public final class PatternQuickUploadRecipeTypeResolver {
                         recipeTypeId.equals(recipeTypeId(RecipeType.STONECUTTING)));
     }
 
-    private static ResourceLocation getMolecularRecipeTypeId(ItemStack patternStack, IPatternDetails pattern) {
-        if (!(pattern instanceof IMolecularAssemblerSupportedPattern)) {
-            return null;
-        }
-        if (patternStack.getItem() instanceof CraftingPatternItem) {
-            return recipeTypeId(RecipeType.CRAFTING);
-        }
-        if (patternStack.getItem() instanceof SmithingTablePatternItem) {
-            return recipeTypeId(RecipeType.SMITHING);
-        }
-        if (patternStack.getItem() instanceof StonecuttingPatternItem) {
-            return recipeTypeId(RecipeType.STONECUTTING);
-        }
+    @Nullable
+    private static ResourceLocation getMolecularRecipeTypeId(IPatternDetails pattern) {
+        if (pattern instanceof AECraftingPattern) return recipeTypeId(RecipeType.CRAFTING);
+        if (pattern instanceof AESmithingTablePattern) return recipeTypeId(RecipeType.SMITHING);
+        if (pattern instanceof AEStonecuttingPattern) return recipeTypeId(RecipeType.STONECUTTING);
         return null;
     }
 

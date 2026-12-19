@@ -6,6 +6,7 @@ package org.cgse.core;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicLongArray;
+import java.util.function.Supplier;
 
 /** Optional, bounded, exclusive cost attribution. It never changes a planning allowance. */
 public final class PlanningCostTrace {
@@ -15,7 +16,7 @@ public final class PlanningCostTrace {
         SUPPORT_NEIGHBORHOOD, ALLOCATION, INTEGER_COUNTS, STOCK_WITNESS, SEED_OPTIMIZATION, FALLBACK, PLAN_REUSE
     }
 
-    public enum Stage { OTHER, PREPARE, SEARCH, RESTORE, SCHEDULE, ASSEMBLE, VERIFY, FORCE_CHECK, CLEANUP }
+    public enum Stage { OTHER, PREPARE, SEARCH, RESTORE, SCHEDULE, ASSEMBLE, VERIFY, FORCE_CHECK, CLEANUP, SNAPSHOT }
 
     public record Context(Origin origin, Stage stage) {}
 
@@ -30,6 +31,28 @@ public final class PlanningCostTrace {
     private static final int STAGES = Stage.values().length;
     private final AtomicLongArray totals = new AtomicLongArray(Origin.values().length * STAGES * 3);
     private final ThreadLocal<Scope> current = new ThreadLocal<>();
+
+    private final Supplier<PlanningBudget.Phase> workerPhase;
+
+    public PlanningCostTrace() { this(null); }
+
+    PlanningCostTrace(Supplier<PlanningBudget.Phase> workerPhase) {
+        this.workerPhase = workerPhase;
+    }
+
+    private static Stage stage(PlanningBudget.Phase phase) {
+        return switch (phase) {
+            case SNAPSHOT -> Stage.SNAPSHOT;
+            case BUILD, ANALYSE -> Stage.PREPARE;
+            case SOLVE -> Stage.SEARCH;
+            case VERIFY -> Stage.VERIFY;
+            default -> Stage.OTHER;
+        };
+    }
+
+    static Context unscoped(PlanningBudget.Phase phase) {
+        return new Context(Origin.UNATTRIBUTED, stage(phase));
+    }
 
     Scope enter(Origin origin, Stage stage) {
         Scope parent = current.get();
@@ -49,7 +72,10 @@ public final class PlanningCostTrace {
 
     void charge(long ticks, boolean compilation) {
         Scope scope = current.get();
-        if (scope == null) add(index(Origin.UNATTRIBUTED, Stage.OTHER) + (compilation ? 1 : 0), ticks);
+        if (scope == null) {
+            Stage stage = workerPhase == null ? Stage.OTHER : stage(workerPhase.get());
+            add(index(Origin.UNATTRIBUTED, stage) + (compilation ? 1 : 0), ticks);
+        }
         else if (compilation) scope.compilation = sum(scope.compilation, ticks);
         else scope.search = sum(scope.search, ticks);
     }

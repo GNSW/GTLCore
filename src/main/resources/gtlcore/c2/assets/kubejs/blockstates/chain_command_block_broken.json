@@ -1,0 +1,7 @@
+{
+  "variants": {
+    "": {
+      "model": "kubejs:block/chain_command_block_broken"
+    }
+  }
+}

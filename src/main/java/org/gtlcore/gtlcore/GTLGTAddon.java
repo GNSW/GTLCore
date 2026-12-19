@@ -8,6 +8,7 @@ import org.gtlcore.gtlcore.data.recipe.chemistry.MixerRecipes;
 import org.gtlcore.gtlcore.data.recipe.processing.Lanthanidetreatment;
 import org.gtlcore.gtlcore.data.recipe.processing.SkyTearsAndGregHeart;
 import org.gtlcore.gtlcore.data.recipe.processing.StoneDustProcess;
+import org.gtlcore.gtlcore.integration.kjs.world.C2World;
 
 import com.gregtechceu.gtceu.api.addon.GTAddon;
 import com.gregtechceu.gtceu.api.addon.IGTAddon;
@@ -62,6 +63,17 @@ public class GTLGTAddon implements IGTAddon {
     @Override
     public void registerTagPrefixes() {
         GTLTagPrefix.init();
+        C2World.registerPrefixes();
+    }
+
+    @Override
+    public void registerWorldgenLayers() {
+        C2World.registerLayer();
+    }
+
+    @Override
+    public void registerOreVeins() {
+        C2World.registerVeins();
     }
 
     @Override

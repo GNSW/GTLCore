@@ -61,6 +61,7 @@ public final class PreviewCandidatePanel extends WidgetGroup {
 
     public void setGroups(List<Group> groups) {
         this.groups = List.copyOf(groups);
+        content.setScrollYOffset(0);
         dirty = true;
         if (isVisible()) rebuild();
     }
@@ -102,7 +103,8 @@ public final class PreviewCandidatePanel extends WidgetGroup {
     public void drawInBackground(GuiGraphics graphics, int mouseX, int mouseY, float partialTicks) {
         super.drawInBackground(graphics, mouseX, mouseY, partialTicks);
         var font = Minecraft.getInstance().font;
-        graphics.drawString(font, Component.translatable("gui.gtlcore.preview.candidates"),
+        var title = Component.translatable("gui.gtlcore.preview.candidates");
+        graphics.drawString(font, font.plainSubstrByWidth(title.getString(), close.getSelfPosition().x - PANEL_PADDING * 2),
                 getPositionX() + PANEL_PADDING, getPositionY() + 8, ChatFormatting.DARK_GRAY.getColor(), false);
         if (groups.isEmpty()) {
             int y = content.getPositionY() + PADDING;

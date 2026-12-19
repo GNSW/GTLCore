@@ -18,93 +18,130 @@ import java.util.Map;
 import java.util.TreeMap;
 import java.util.regex.Pattern;
 
-/** Explicit in-game enrollment for text added with the normal FTB structure editor. */
+/** In-game enrollment for newly authored text and key migration for copied quest objects. */
 final class QuestTranslationEnrollment {
 
     private static final Pattern REFERENCE = Pattern.compile("\\{[A-Za-z0-9_./:-]+}");
     private final String prefix;
     private final Map<String, String> source;
+    private final boolean enrollNewText;
     private final Map<String, String> additions = new TreeMap<>();
     private final Map<String, String> copies = new TreeMap<>();
+    private final List<Change> changes = new ArrayList<>();
     private String objectPrefix;
 
-    private QuestTranslationEnrollment(QuestTranslationCatalog.Snapshot snapshot) {
+    private QuestTranslationEnrollment(QuestTranslationCatalog.Snapshot snapshot, boolean enrollNewText) {
         prefix = snapshot.keyPrefix();
         source = new TreeMap<>(snapshot.source());
+        this.enrollNewText = enrollNewText;
     }
 
     static int enroll(Object file, QuestTranslationCatalog catalog, MinecraftServer server) throws IOException {
-        var enrollment = new QuestTranslationEnrollment(catalog.snapshot("en_us", true));
+        var enrollment = new QuestTranslationEnrollment(catalog.snapshot("en_us", true), true);
         try {
-            Class<?> baseClass = Class.forName("dev.ftb.mods.ftbquests.quest.QuestObjectBase");
-            var kindMethod = baseClass.getMethod("getObjectType");
-            var idField = baseClass.getField("id");
             var objects = new LinkedHashSet<Object>();
             objects.add(file);
             objects.addAll((Collection<?>) file.getClass().getMethod("getAllObjects").invoke(file));
-            var changes = new ArrayList<Change>();
-            for (Object object : objects) {
-                String type = ((Enum<?>) kindMethod.invoke(object)).name();
-                String kind = switch (type) {
-                    case "FILE" -> "book";
-                    case "CHAPTER_GROUP" -> "group";
-                    default -> type.toLowerCase(Locale.ROOT);
-                };
-                if (type.equals("NULL")) continue;
-                String id = type.equals("FILE") ? "root" : String.format(Locale.ROOT, "%016x", idField.getLong(object));
-                List<String> fields = switch (type) {
-                    case "FILE" -> List.of("title", "lock_message");
-                    case "CHAPTER" -> List.of("title", "subtitle");
-                    case "QUEST" -> List.of("title", "subtitle", "description");
-                    default -> List.of("title");
-                };
-                enrollment.objectPrefix = enrollment.prefix + kind + "." + id + ".";
-                var changed = new ArrayList<FieldChange>();
-                for (String name : fields) {
-                    String member = switch (name) {
-                        case "title" -> "rawTitle";
-                        case "subtitle" -> "rawSubtitle";
-                        case "description" -> "rawDescription";
-                        case "lock_message" -> "lockMessage";
-                        default -> name;
-                    };
-                    Field field = field(object.getClass(), member);
-                    Object original = field.get(object);
-                    Object translated = enrollment.value(original, enrollment.objectPrefix + name);
-                    if (!original.equals(translated)) changed.add(new FieldChange(field, translated));
+            enrollment.prepare(objects);
+            return enrollment.commit(file, catalog, server, true);
+        } catch (ReflectiveOperationException | RuntimeException e) {
+            throw new IOException("Cannot enroll FTB quest text; check the installed FTB Quests version", e);
+        }
+    }
+
+    /** Detaches generated keys copied with a newly created object without enrolling unrelated plain text. */
+    static int migrateCopy(Object copied, Object file, QuestTranslationCatalog catalog, MinecraftServer server) throws IOException {
+        var enrollment = new QuestTranslationEnrollment(catalog.snapshot("en_us", true), false);
+        try {
+            var objects = new LinkedHashSet<Object>();
+            objects.add(copied);
+            for (String getter : List.of("getTasks", "getRewards")) {
+                Object related;
+                try {
+                    related = copied.getClass().getMethod(getter).invoke(copied);
+                } catch (NoSuchMethodException ignored) {
+                    continue;
                 }
-                if (!changed.isEmpty()) changes.add(new Change(object, changed));
+                if (related instanceof Collection<?> collection) objects.addAll(collection);
             }
-            // Persist text first: a failed quest save can leave unused entries, never dangling new references.
-            catalog.addSource(enrollment.additions);
-            catalog.copyTranslations(enrollment.copies);
-            for (Change change : changes) {
-                for (FieldChange field : change.fields) {
-                    if (field.value instanceof List<?> paragraphs) {
-                        @SuppressWarnings("unchecked")
-                        List<String> target = (List<String>) field.field.get(change.object);
-                        target.clear();
-                        for (Object paragraph : paragraphs) target.add((String) paragraph);
-                    } else {
-                        field.field.set(change.object, field.value);
-                    }
+            enrollment.prepare(objects);
+            enrollment.commit(file, catalog, server, false);
+            return enrollment.copies.size();
+        } catch (ReflectiveOperationException | RuntimeException e) {
+            throw new IOException("Cannot migrate copied FTB quest text; check the installed FTB Quests version", e);
+        }
+    }
+
+    private void prepare(Collection<Object> objects) throws ReflectiveOperationException, IOException {
+        Class<?> baseClass = Class.forName("dev.ftb.mods.ftbquests.quest.QuestObjectBase");
+        var kindMethod = baseClass.getMethod("getObjectType");
+        var idField = baseClass.getField("id");
+        for (Object object : objects) {
+            String type = ((Enum<?>) kindMethod.invoke(object)).name();
+            String kind = switch (type) {
+                case "FILE" -> "book";
+                case "CHAPTER_GROUP" -> "group";
+                default -> type.toLowerCase(Locale.ROOT);
+            };
+            if (type.equals("NULL")) continue;
+            String id = type.equals("FILE") ? "root" : String.format(Locale.ROOT, "%016x", idField.getLong(object));
+            List<String> fields = switch (type) {
+                case "FILE" -> List.of("title", "lock_message");
+                case "CHAPTER" -> List.of("title", "subtitle");
+                case "QUEST" -> List.of("title", "subtitle", "description");
+                default -> List.of("title");
+            };
+            objectPrefix = prefix + kind + "." + id + ".";
+            var changed = new ArrayList<FieldChange>();
+            for (String name : fields) {
+                String member = switch (name) {
+                    case "title" -> "rawTitle";
+                    case "subtitle" -> "rawSubtitle";
+                    case "description" -> "rawDescription";
+                    case "lock_message" -> "lockMessage";
+                    default -> name;
+                };
+                Field field = field(object.getClass(), member);
+                Object original = field.get(object);
+                Object translated = value(original, objectPrefix + name);
+                if (!original.equals(translated)) changed.add(new FieldChange(field, translated));
+            }
+            if (!changed.isEmpty()) changes.add(new Change(object, changed));
+        }
+    }
+
+    private int commit(Object file, QuestTranslationCatalog catalog, MinecraftServer server, boolean sendEdits)
+                                                                                                                throws ReflectiveOperationException, IOException {
+        // Persist text first: a failed quest save can leave unused entries, never dangling new references.
+        catalog.addSource(additions);
+        catalog.copyTranslations(copies);
+        Class<?> baseClass = Class.forName("dev.ftb.mods.ftbquests.quest.QuestObjectBase");
+        for (Change change : changes) {
+            for (FieldChange field : change.fields) {
+                if (field.value instanceof List<?> paragraphs) {
+                    @SuppressWarnings("unchecked")
+                    List<String> target = (List<String>) field.field.get(change.object);
+                    target.clear();
+                    for (Object paragraph : paragraphs) target.add((String) paragraph);
+                } else {
+                    field.field.set(change.object, field.value);
                 }
-                baseClass.getMethod("clearCachedData").invoke(change.object);
             }
-            if (!changes.isEmpty()) {
-                file.getClass().getMethod("clearCachedData").invoke(file);
-                file.getClass().getMethod("markDirty").invoke(file);
-                file.getClass().getMethod("saveNow").invoke(file);
+            baseClass.getMethod("clearCachedData").invoke(change.object);
+        }
+        if (!changes.isEmpty()) {
+            file.getClass().getMethod("clearCachedData").invoke(file);
+            file.getClass().getMethod("markDirty").invoke(file);
+            file.getClass().getMethod("saveNow").invoke(file);
+            if (sendEdits) {
                 Class<?> response = Class.forName("dev.ftb.mods.ftbquests.net.EditObjectResponseMessage");
                 for (Change change : changes) {
                     Object packet = response.getConstructor(baseClass).newInstance(change.object);
                     response.getMethod("sendToAll", MinecraftServer.class).invoke(packet, server);
                 }
             }
-            return enrollment.additions.size();
-        } catch (ReflectiveOperationException | RuntimeException e) {
-            throw new IOException("Cannot enroll FTB quest text; check the installed FTB Quests version", e);
         }
+        return additions.size();
     }
 
     private static Field field(Class<?> type, String name) throws NoSuchFieldException {
@@ -176,7 +213,7 @@ final class QuestTranslationEnrollment {
                 throw new IOException("Invalid rich text at " + base, e);
             }
         }
-        return "{" + put(base, text) + "}";
+        return enrollNewText ? "{" + put(base, text) + "}" : text;
     }
 
     private String copyKey(String key) throws IOException {
@@ -214,7 +251,7 @@ final class QuestTranslationEnrollment {
 
     private JsonElement component(JsonElement value, String base, int[] ordinal) throws IOException {
         if (value.isJsonPrimitive() && value.getAsJsonPrimitive().isString()) {
-            if (value.getAsString().isEmpty()) return value;
+            if (!enrollNewText || value.getAsString().isEmpty()) return value;
             JsonObject translated = new JsonObject();
             translated.addProperty("translate", put(textKey(base, ordinal), value.getAsString()));
             return translated;
@@ -227,7 +264,7 @@ final class QuestTranslationEnrollment {
             if (object.has("translate") && object.get("translate").isJsonPrimitive()) {
                 object.addProperty("translate", copyKey(object.get("translate").getAsString()));
             }
-            if (object.has("text") && !object.get("text").getAsString().isEmpty()) {
+            if (enrollNewText && object.has("text") && !object.get("text").getAsString().isEmpty()) {
                 if (object.has("translate")) throw new IOException("Rich text contains both text and translate");
                 String key = put(textKey(base, ordinal), object.remove("text").getAsString());
                 object.addProperty("translate", key);

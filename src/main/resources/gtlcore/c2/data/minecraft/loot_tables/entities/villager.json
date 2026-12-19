@@ -1,0 +1,27 @@
+{
+  "type": "minecraft:entity",
+  "pools": [
+    {
+      "rolls": 1,
+      "entries": [
+        {
+          "type": "minecraft:item",
+          "name": "minecraft:end_crystal",
+          "weight": 1,
+          "conditions": [{ "condition": "minecraft:killed_by_player" }]
+        },
+        {
+          "type": "minecraft:item",
+          "name": "gtceu:ulv_primitive_magic_energy",
+          "weight": 2,
+          "conditions": [{ "condition": "minecraft:killed_by_player" }]
+        },
+        {
+          "type": "minecraft:item",
+          "name": "usclb:inkandquill",
+          "weight": 3
+        }
+      ]
+    }
+  ]
+}

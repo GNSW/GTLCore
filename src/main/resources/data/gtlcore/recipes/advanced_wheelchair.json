@@ -1,0 +1,14 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "category": "misc",
+  "pattern": [
+    "R R",
+    "MWM"
+  ],
+  "key": {
+    "R": { "item": "gtceu:aluminium_rotor" },
+    "M": { "item": "gtceu:mv_electric_motor" },
+    "W": { "item": "gtlcore:wheelchair" }
+  },
+  "result": { "item": "gtlcore:advanced_wheelchair" }
+}

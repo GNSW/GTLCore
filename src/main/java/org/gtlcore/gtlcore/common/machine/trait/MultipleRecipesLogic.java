@@ -39,7 +39,9 @@ public class MultipleRecipesLogic extends RecipeLogic implements ILockRecipe, IR
 
     private final BiPredicate<CompoundTag, IRecipeLogicMachine> dataCheck;
 
-    private static final int MAX_THREADS = 64;
+    public static final int MAX_THREADS = 64;
+
+    public static final String ACTUAL_PARALLELS_KEY = "gtlcore:actual_parallels";
 
     @Override
     public ListTag monitorInputs() {
@@ -115,6 +117,7 @@ public class MultipleRecipesLogic extends RecipeLogic implements ILockRecipe, IR
         output.outputs.put(ItemRecipeCapability.CAP, new ObjectArrayList<>());
         output.outputs.put(FluidRecipeCapability.CAP, new ObjectArrayList<>());
         double totalEu = 0;
+        long usedParallels = 0;
         long remain = (long) this.parallel.getMaxParallel() * MAX_THREADS;
         double euMultiplier = getEuMultiplier();
 
@@ -125,12 +128,13 @@ public class MultipleRecipesLogic extends RecipeLogic implements ILockRecipe, IR
             if (p <= 0) continue;
             else if (p > 1) match = match.copy(IAdvancedContentModifier.preciseMultiplier(p), false);
             ((IGTRecipe) match).setRealParallels(p);
-            // p 来自 ME 库存快照；若网络已经付不起放大后的输入，真实抽取会先扣走一部分再失败，
-            // 而真实抽取无法回滚。先做一次纯模拟校验，失败就跳过该配方，不消耗任何物品。
-            if (!matchConsumedRecipeInput(machine, match)) continue;
+            // 按放大后的完整输入选仓。概率处理会复制配方，实扣仍须使用本次命中的仓和样板槽。
+            var input = prepareRecipeInput(machine, match);
+            if (input == null) continue;
             match = getRecipeOutputChance(machine, match);
-            if (handleRecipeInput(machine, match)) {
+            if (input.consume(match)) {
                 monitorInputs.addAll(MachineMonitorEntries.inputs(match));
+                usedParallels += p;
                 remain -= p;
                 totalEu += getTotalEuOfRecipe(match) * euMultiplier;
                 var item = match.outputs.get(ItemRecipeCapability.CAP);
@@ -153,6 +157,7 @@ public class MultipleRecipesLogic extends RecipeLogic implements ILockRecipe, IR
         IGTRecipe.of(output).setHasTick(true);
         // Display metadata only: never add already-consumed inputs to the executable task.
         output.data.put(MachineMonitorEntries.BATCH_INPUTS, MachineMonitorEntries.merge(monitorInputs));
+        output.data.putLong(ACTUAL_PARALLELS_KEY, usedParallels);
         return output;
     }
 

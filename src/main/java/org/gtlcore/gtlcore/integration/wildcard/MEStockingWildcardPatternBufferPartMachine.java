@@ -115,6 +115,7 @@ public class MEStockingWildcardPatternBufferPartMachine extends MEPatternBufferP
     @Persisted
     private int syncOffset;
     @DescSynced
+    @Getter
     @Setter
     protected int page = 1;
 

@@ -325,16 +325,22 @@ final class CountExecution<K> implements AutoCloseable {
     }
 
     private Proof<K> proof(Pool<K> pool, Use use) {
+        var guard = firingGuard(use.recipe(), use.delta(), use.residual(), pool.stock(), pool.gains());
+        return new Proof<>(use.recipe(), pool.materials(), use.delta().signum() < 0, guard);
+    }
+
+    /** All indices, including the gains, must belong to the same immutable count view. */
+    static CountGuard firingGuard(int recipe, BigInteger delta, BigInteger residual,
+                                  BigInteger stock, Map<Integer, BigInteger> gains) {
         Map<Integer, BigInteger> terms = new LinkedHashMap<>();
-        pool.gains().forEach((key, value) -> { if (key != use.recipe()) terms.put(key, value.negate()); });
-        if (use.delta().signum() < 0) terms.put(use.recipe(), use.delta().negate());
+        gains.forEach((key, value) -> { if (key != recipe) terms.put(key, value.negate()); });
+        if (delta.signum() < 0) terms.put(recipe, delta.negate());
         // Before the FIRST use, this recipe cannot fund its own input. Before
         // its LAST use, its earlier net losses must also be funded. All OTHER
         // net losses are ignored and all other gains granted at once.
         // x_i>0 => -sum(other positive delta*x)-min(delta_i,0)*x_i
         // <= stock-min(input_i,output_i).
-        var guard = new CountGuard(use.recipe(), new ExactLinearProgram.Constraint(terms, pool.stock().subtract(use.residual())));
-        return new Proof<>(use.recipe(), pool.materials(), use.delta().signum() < 0, guard);
+        return new CountGuard(recipe, new ExactLinearProgram.Constraint(terms, stock.subtract(residual)));
     }
 
     synchronized List<Proof<K>> proofs() {

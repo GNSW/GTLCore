@@ -15,7 +15,7 @@ final class CountPackingExchange implements AutoCloseable {
     private final PlanningBudget budget;
     private final int[] rejected, rejectedPoint;
     private final long[] slack, seedChange, query, prefix, leftLimit;
-    private final long seed;
+    private final long seed, transfer;
     private final int size, dimensions, split, points, leafSize, rightRadius;
     private final CountPackingValues vectors;
     private final long[] masks, minimum, maximum, spread, stricter;
@@ -35,6 +35,11 @@ final class CountPackingExchange implements AutoCloseable {
     }
     /** A separate, explicitly bounded domain; the legacy symmetric radius is unchanged. */
     CountPackingExchange(long[][] a, long[] b, long seed, PlanningBudget budget, int radius, long flexible, int otherRadius) {
+        this(a, b, seed, budget, radius, flexible, otherRadius, false);
+    }
+
+    CountPackingExchange(long[][] a, long[] b, long seed, PlanningBudget budget, int radius, long flexible,
+                         int otherRadius, boolean allowTransfer) {
         if (radius < 1 || radius > 4) throw new IllegalArgumentException("Exchange radius");
         if (otherRadius != -1 && (otherRadius < 1 || otherRadius > 4)) throw new IllegalArgumentException("Right exchange radius");
         if (a.length == 0) throw new IllegalArgumentException("Empty exchange face");
@@ -62,16 +67,31 @@ final class CountPackingExchange implements AutoCloseable {
                 throw new IllegalArgumentException("Unbounded flexible exchange");
         }
         rightRadius = otherRadius < 0 ? radius : otherRadius;
-        points = combinations;
-        // Retain only lower node bounds for one-sided queries. Upper activities
-        // are build scratch; root spreads guide partitioning without tree storage.
-        // Median splits need a power-of-two leaf bound, including partial leaves.
-        int leaves = 1;
-        while (leaves * leafSize < points) leaves <<= 1;
-        int capacity = 2 * leaves;
+        // Keep every 2+2 pair. Also index a second copy of each 0/1-paid
+        // left subset with the cheapest paid right bit flipped. Pairing it
+        // with two disjoint right flips reaches a 1+3 exchange without
+        // enumerating triples or enlarging the streamed half.
+        long movable = ~flexible & (-1L << split) & (-1L >>> (64 - size));
+        int extra = 0;
+        if (allowTransfer && radius == 2 && rightRadius == 2 && flexible != 0 && movable != 0) {
+            int leftFree = Long.bitCount(flexible & ((1L << split) - 1));
+            int copies = combinations(split, 1, leftFree, budget);
+            if (copies <= 65536 - combinations) extra = copies;
+        }
         boolean compact = CountPackingValues.canPack(a, 0, split, budget);
-        long bytes = 8192L + points * (16L + (compact ? 4L : 8L) * dimensions) + capacity * (28L + 8L * dimensions) + 32L * size * dimensions;
-        if (!budget.tryReserve(bytes)) {
+        boolean extendedCompact = compact && (extra == 0 ||
+                CountPackingValues.canPack(a, 0, Long.numberOfTrailingZeros(movable) + 1, budget));
+        long bytes = workspace(combinations + extra, extendedCompact);
+        boolean reserved = budget.tryReserve(bytes);
+        if (extra != 0 && !reserved) {
+            extra = 0;
+            bytes = workspace(combinations, compact);
+            reserved = budget.tryReserve(bytes);
+        }
+        transfer = extra == 0 ? 0 : Long.lowestOneBit(movable);
+        points = combinations + extra;
+        int capacity = capacity(points);
+        if (!reserved) {
             complete = true;
             vectors = null;
             slack = seedChange = query = prefix = leftLimit = masks = minimum = maximum = spread = stricter = null;
@@ -125,7 +145,7 @@ final class CountPackingExchange implements AutoCloseable {
                 budget.operations(PlanningBudget.Operation.INTEGER, 64, rightRadius + 1);
                 for (long value : best) leftLimit[r] -= value;
             }
-            vectors = new CountPackingValues(points * dimensions, compact);
+            vectors = new CountPackingValues(points * dimensions, transfer == 0 ? compact : extendedCompact);
             masks = new long[points];
             order = new int[points];
             minimum = new long[capacity * dimensions];
@@ -150,6 +170,27 @@ final class CountPackingExchange implements AutoCloseable {
         }
 
     }
+    private int capacity(int count) {
+        // Median splits need a power-of-two leaf bound, including partial leaves.
+        int leaves = 1;
+        while (leaves * leafSize < count) leaves <<= 1;
+        return 2 * leaves;
+    }
+
+    private long workspace(int count, boolean compact) {
+        return 8192L + count * (16L + (compact ? 4L : 8L) * dimensions) +
+                capacity(count) * (28L + 8L * dimensions) + 32L * size * dimensions;
+    }
+
+    private void add(long mask, long[] values, int offset) {
+        if (leftLimit != null && CountPackingQuery.reject(values, offset, leftLimit, dimensions - 1, budget) >= 0) return;
+        masks[cursor] = mask;
+        order[cursor] = cursor;
+        budget.operations(PlanningBudget.Operation.SCAN, 0, dimensions);
+        vectors.put(values, offset, cursor * dimensions, dimensions);
+        cursor++;
+    }
+
     boolean step() {
         if (complete) return true;
         budget.checkpoint();
@@ -165,13 +206,16 @@ final class CountPackingExchange implements AutoCloseable {
             }
 
             updatePrefix();
-            if (leftLimit != null && CountPackingQuery.reject(prefix, subsets.count * dimensions, leftLimit, dimensions - 1, budget) >= 0) return false;
-            masks[cursor] = mask;
-            order[cursor] = cursor;
-            budget.operations(PlanningBudget.Operation.SCAN, 0, dimensions);
-            vectors.put(prefix, subsets.count * dimensions, cursor * dimensions, dimensions);
-
-            cursor++;
+            int offset = subsets.count * dimensions;
+            if (transfer != 0 && subsets.costs[subsets.count] < 2) {
+                int bit = Long.numberOfTrailingZeros(transfer);
+                budget.operations(PlanningBudget.Operation.INTEGER, 64, dimensions);
+                for (int r = 0; r < dimensions; r++)
+                    query[r] = prefix[offset + r] + seedChange[r * size + bit];
+                // The ordinary right envelope still bounds its disjoint subset.
+                add(mask | transfer, query, 0);
+            }
+            add(mask, prefix, offset);
             return false;
         }
 
@@ -223,6 +267,12 @@ final class CountPackingExchange implements AutoCloseable {
             int pointRejection = CountPackingQuery.reject(vectors, id * dimensions, query, pointFirst, budget);
             if (pointRejection >= 0) rejectedPoint[id] = pointRejection + 1;
             else {
+                // The transferred coordinate has a single physical owner.
+                // A duplicated flip would pass the sums but cancel under XOR.
+                if (transfer != 0) {
+                    budget.operation(PlanningBudget.Operation.SCAN, 0);
+                    if ((masks[id] & rightMask) != 0) continue;
+                }
                 assignment = seed ^ masks[id] ^ rightMask;
                 feasible = complete = true;
                 return true;

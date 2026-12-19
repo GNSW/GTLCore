@@ -5,15 +5,17 @@ package org.cgse.core;
 
 import java.math.BigInteger;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 /** Integral slot marginals to canonical firings, without enumerating the firing count. */
 final class CapturedAllocationRecovery<K> implements AutoCloseable {
 
     private final CapturedRecipe<K> recipe;
-    private final CapturedRecipeDomain<K> domain;
+    private final CapturedRecipeDomain<K>.Encoder domain;
     private final PlanningBudget budget;
     private final BigInteger firings;
     private final List<List<Integer>> candidates = new ArrayList<>();
@@ -24,10 +26,15 @@ final class CapturedAllocationRecovery<K> implements AutoCloseable {
     private int[] position;
     private BigInteger decomposed = BigInteger.ZERO;
     private long memory;
-    private boolean done;
+    private boolean done, sourcePairing;
 
     /** For mixed slots amounts are copies; for indivisible slots they are whole firings. */
     CapturedAllocationRecovery(CapturedRecipe<K> recipe, CapturedRecipeDomain<K> domain,
+                               BigInteger firings, List<Map<Integer, BigInteger>> allocation, PlanningBudget budget) {
+        this(recipe, domain.encoder(), firings, allocation, budget);
+    }
+
+    CapturedAllocationRecovery(CapturedRecipe<K> recipe, CapturedRecipeDomain<K>.Encoder domain,
                                BigInteger firings, List<Map<Integer, BigInteger>> allocation, PlanningBudget budget) {
         if (firings.signum() <= 0 || allocation.size() != recipe.inputs().size())
             throw new IllegalArgumentException("Invalid integral allocation shape");
@@ -57,6 +64,209 @@ final class CapturedAllocationRecovery<K> implements AutoCloseable {
                 candidates.add(ids); counts.add(amounts); groups.add(Map.of()); remaining[slot] = BigInteger.ZERO;
             }
         } catch (RuntimeException | Error failure) { close(); throw failure; }
+    }
+
+    /**
+     * Prefer a first firing payable out of this snapshot. Work on the positive
+     * marginals only. Charge repeated keys against one purse, without crediting
+     * outputs until the ordinary schedule has actually run. A failed greedy
+     * choice says nothing about startup. A later trial rotates one of the
+     * remaining slot runs against the first variable slot, preserving counts.
+     */
+    int prioritize(Map<K, Long> stock, Set<K> external, Map<K, BigInteger> credit, int retry) {
+        return prioritize(stock, external, credit, retry, Map.of());
+    }
+
+    int prioritize(Map<K, Long> stock, Set<K> external, Map<K, BigInteger> credit, int retry,
+                   Map<K, List<Integer>> producers) {
+        return prioritize(stock, external, credit, retry, producers, false);
+    }
+
+    int prioritize(Map<K, Long> stock, Set<K> external, Map<K, BigInteger> credit, int retry,
+                   Map<K, List<Integer>> producers, boolean sourceFirst) {
+        if (done) return 0;
+        long bytes = 192L * candidates.size();
+        if (!budget.tryReserve(bytes)) return 0;
+        try {
+            int alternatives = 0;
+            int anchor = -1;
+            var paid = new LinkedHashMap<K, BigInteger>();
+            for (int slot = 0; slot < candidates.size(); slot++) {
+                budget.compilationCheck();
+                var input = recipe.inputs().get(slot);
+                var ids = candidates.get(slot);
+                var amounts = counts.get(slot);
+                int selected = 0;
+                for (int i = 0; i < ids.size(); i++) {
+                    budget.compilationCheck();
+                    var stack = input.candidates().get(ids.get(i)).stack();
+                    var key = stack.what();
+                    if (mixed(slot) && amounts.get(i).compareTo(BigInteger.valueOf(input.multiplier())) < 0)
+                        continue;
+                    if (external.contains(key)) { selected = i; break; }
+                    var cost = BigInteger.valueOf(stack.amount()).multiply(BigInteger.valueOf(input.multiplier()));
+                    var next = paid.getOrDefault(key, BigInteger.ZERO).add(cost);
+                    if (next.compareTo(PlanningInventory.exactAmount(stock, key)
+                            .add(credit.getOrDefault(key, BigInteger.ZERO))) <= 0) {
+                        paid.put(key, next);
+                        selected = i;
+                        break;
+                    }
+                }
+                Collections.swap(ids, 0, selected);
+                Collections.swap(amounts, 0, selected);
+                if (ids.size() > 1) {
+                    if (anchor < 0) anchor = slot;
+                    else alternatives += ids.size() - 1;
+                }
+            }
+            if (alternatives == 0) return 0;
+            if (!producers.isEmpty() && credit.isEmpty() &&
+                    alignSources(anchor, stock, external, producers, retry == (sourceFirst ? 0 : 1))) {
+                // Only the first flexible pattern may promote this permutation.
+                // Its first retry then restores the old greedy pairing, and
+                // every later rotation retains its original index.
+                sourcePairing = true;
+                alternatives++;
+                if (retry <= 1) return alternatives;
+                retry--;
+            }
+            for (int slot = anchor + 1; retry > 0 && slot < candidates.size(); slot++) {
+                budget.compilationCheck();
+                var ids = candidates.get(slot);
+                if (retry < ids.size()) {
+                    Collections.swap(ids, 0, retry);
+                    Collections.swap(counts.get(slot), 0, retry);
+                    break;
+                }
+                retry -= ids.size() - 1;
+            }
+            return alternatives;
+        } finally { budget.release(bytes); }
+    }
+
+    boolean hasSourcePairing() { return sourcePairing; }
+
+    // Peel off one firing. Marginals count copies for mixed inputs and
+    // whole firings for indivisible ones. The encoder expects stack copies.
+    void firstBatch(List<Map<Integer, Integer>> columns, Map<Integer, Long> copies) {
+        if (done || copies.isEmpty()) return;
+        for (int slot = 0; slot < candidates.size(); slot++) {
+            budget.check();
+            var ids = candidates.get(slot);
+            if (ids.size() < 2 || columns.get(slot).isEmpty()) continue;
+            var batch = new LinkedHashMap<Integer, Long>();
+            var amounts = counts.get(slot);
+            for (int j = 0; j < ids.size(); j++) {
+                budget.check();
+                int id = ids.get(j);
+                var take = copies.get(columns.get(slot).get(id));
+                if (take == null) continue;
+                batch.put(id, mixed(slot) ? take : recipe.inputs().get(slot).multiplier());
+                amounts.set(j, amounts.get(j).subtract(BigInteger.valueOf(take)));
+            }
+            if (!batch.isEmpty()) {
+                groups.set(slot, batch);
+                remaining[slot] = BigInteger.ONE;
+            }
+        }
+    }
+
+    /** Couple slot runs by their first optimistic availability layer.
+     * This permutes complete (candidate, count) pairs and creates no stock. */
+    void prioritizeArrivals(Map<K, Integer> layers) {
+        if (done) return;
+        for (int i = 0; i < candidates.size(); i++) {
+            budget.check();
+            var ids = candidates.get(i);
+            if (ids.size() < 2) continue;
+            var input = recipe.inputs().get(i);
+            var values = counts.get(i);
+            var order = new ArrayList<Integer>(ids.size());
+            for (int j = 0; j < ids.size(); j++) { budget.check(); order.add(j); }
+            order.sort(java.util.Comparator.comparingInt(j -> {
+                budget.check();
+                return layers.getOrDefault(input.candidates().get(ids.get(j)).stack().what(), 0);
+            }));
+            var reordered = new ArrayList<Integer>(ids.size());
+            var amounts = new ArrayList<BigInteger>(ids.size());
+            for (int j : order) {
+                budget.check();
+                reordered.add(ids.get(j));
+                amounts.add(values.get(j));
+            }
+            candidates.set(i, reordered);
+            counts.set(i, amounts);
+        }
+    }
+
+    // Co-products of one producer arrive together. When all variable
+    // slots have the same run length per source, aligning those runs
+    // gives one binding per source without enumerating any combinations.
+    // Source identity suggests a pairing only. It credits no inventory.
+    private boolean alignSources(int anchor, Map<K, Long> stock, Set<K> external,
+                                 Map<K, List<Integer>> producers, boolean apply) {
+        int width = candidates.get(anchor).size();
+        long bytes = 256L + 256L * width + 64L * candidates.size();
+        for (int slot = anchor; slot < candidates.size(); slot++) {
+            budget.compilationCheck();
+            int size = candidates.get(slot).size();
+            if (size > 1 && size != width) return false;
+            bytes += 32L * size;
+        }
+        if (!budget.tryReserve(bytes)) return false;
+        try {
+            var positions = new LinkedHashMap<Integer, Integer>();
+            var runs = new BigInteger[width];
+            var order = new int[candidates.size()][];
+            boolean changed = false;
+            for (int slot = anchor; slot < candidates.size(); slot++) {
+                budget.compilationCheck();
+                var ids = candidates.get(slot);
+                if (ids.size() == 1) continue;
+                var input = recipe.inputs().get(slot);
+                var copies = BigInteger.valueOf(mixed(slot) ? input.multiplier() : 1);
+                order[slot] = new int[width];
+                for (int i = 0; i < width; i++) {
+                    budget.compilationCheck();
+                    var key = input.candidates().get(ids.get(i)).stack().what();
+                    if (external.contains(key)) return false;
+                    int source = -1;
+                    if (PlanningInventory.exactAmount(stock, key).signum() > 0) {
+                        // Never displace the stock choice made above.
+                        if (i != 0) return false;
+                    } else {
+                        var providers = producers.get(key);
+                        if (providers == null || providers.size() != 1) return false;
+                        source = providers.get(0);
+                    }
+                    var count = counts.get(slot).get(i).divideAndRemainder(copies);
+                    if (count[1].signum() != 0) return false;
+                    if (slot == anchor) {
+                        if (positions.putIfAbsent(source, i) != null) return false;
+                        runs[i] = count[0];
+                    }
+                    var at = positions.get(source);
+                    if (at == null || order[slot][at] != 0 || !runs[at].equals(count[0])) return false;
+                    order[slot][at] = i + 1;
+                    changed |= i != at;
+                }
+            }
+            if (changed && apply) for (int slot = anchor + 1; slot < candidates.size(); slot++) {
+                budget.compilationCheck();
+                if (order[slot] == null) continue;
+                var ids = new ArrayList<Integer>(width);
+                var amounts = new ArrayList<BigInteger>(width);
+                for (int index : order[slot]) {
+                    budget.compilationCheck();
+                    ids.add(candidates.get(slot).get(index - 1));
+                    amounts.add(counts.get(slot).get(index - 1));
+                }
+                candidates.set(slot, ids);
+                counts.set(slot, amounts);
+            }
+            return changed;
+        } finally { budget.release(bytes); }
     }
 
     boolean step() {

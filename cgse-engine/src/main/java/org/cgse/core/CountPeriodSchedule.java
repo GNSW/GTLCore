@@ -35,7 +35,10 @@ final class CountPeriodSchedule<K> implements AutoCloseable {
     private int[] selected, heads, links, parents, moves, ready, blocked, traceParents, traceActions;
     private long[] hashes, reserves;
     private List<PlanStep> body;
-    private PlanStep candidate, witness;
+    private PlanStep prefix, candidate, witness;
+    private SequenceSummary<K> prefixSummary;
+    private boolean checkingPrefix;
+    private UniqueRegionPeriod<K> reverse;
     private SummaryComputation<K> summary;
     private Iterator<Map.Entry<K, BigInteger>> requirements;
 
@@ -77,7 +80,28 @@ final class CountPeriodSchedule<K> implements AutoCloseable {
             if (!selectComponent()) return true;
             topology.close(); topology = null;
             phase = 1; cursor = 0;
+            if (prefix != null && members.length == 1) {
+                // A single feedback recipe already defines its primitive
+                // word. The complete prefix check also handles wide amounts.
+                summarize(new PlanStep.Batch(model.recipes.get(members[0]).id(), 1));
+            } else if (prefix != null) {
+                checkingPrefix = true;
+                summary = new SummaryComputation<>(prefix, bindings(), budget);
+                phase = 6;
+            } else if (budget.nextEnabled()) reverse = UniqueRegionPeriod.fixed(model, members, counts, null, budget);
             return false;
+        }
+        if (reverse != null) {
+            if (!reverse.step()) return false;
+            var choice = reverse.result();
+            reverse.close();
+            reverse = null;
+            // Replay the complete Repeat plus its tail using the same verifier
+            // as the beam. No proof is produced by a failed reverse attempt.
+            if (choice != null) {
+                summarize(choice.body());
+                return false;
+            }
         }
         if (phase == 1) {
             if (cursor < members.length) {
@@ -143,15 +167,7 @@ final class CountPeriodSchedule<K> implements AutoCloseable {
                 cursor = traceParents[cursor]; return false;
             }
             scan(body.size()); Collections.reverse(body);
-            var program = new ArrayList<PlanStep>();
-            program.add(PlanStep.repeat(new PlanStep.Sequence(body), repetitions));
-            for (int id : tail) { budget.check(); program.add(PlanStep.batch(model.recipes.get(id).id(), counts[id])); }
-            candidate = new PlanStep.Sequence(program);
-            var recipes = new LinkedHashMap<String, GraphRecipe<K>>();
-            for (int i = 0; i < counts.length; i++) if (counts[i].signum() > 0) {
-                budget.check(); recipes.put(model.recipes.get(i).id(), model.recipes.get(i));
-            }
-            summary = new SummaryComputation<>(candidate, recipes, budget); phase = 6;
+            summarize(new PlanStep.Sequence(body));
             return false;
         }
         if (phase == 6) {
@@ -163,11 +179,44 @@ final class CountPeriodSchedule<K> implements AutoCloseable {
             var need = requirements.next();
             if (!model.external.contains(need.getKey()) &&
                     need.getValue().compareTo(PlanningInventory.exactAmount(model.stock, need.getKey())) > 0)
-                return stop("complete_repeat_unfunded");
+                return stop(checkingPrefix ? "unfunded_prefix" : "complete_repeat_unfunded");
+            return false;
+        }
+        if (checkingPrefix) {
+            // The prefix runs once and may spend competing inputs. Start the
+            // cycle from its net balance, then verify the whole word again.
+            prefixSummary = summary.result();
+            summary.close(); summary = null; requirements = null;
+            checkingPrefix = false;
+            reverse = UniqueRegionPeriod.fixed(model, members, counts, prefixSummary, budget);
+            phase = 1;
             return false;
         }
         witness = candidate;
         return stop("verified_repeat");
+    }
+
+    private void summarize(PlanStep period) {
+        var program = new ArrayList<PlanStep>();
+        if (prefix != null) program.add(prefix);
+        program.add(PlanStep.repeat(period, repetitions));
+        for (int id : tail) { budget.check(); program.add(PlanStep.batch(model.recipes.get(id).id(), counts[id])); }
+        candidate = new PlanStep.Sequence(program);
+        if (prefixSummary == null) summary = new SummaryComputation<>(candidate, bindings(), budget);
+        else {
+            var known = new IdentityHashMap<PlanStep, SequenceSummary<K>>();
+            known.put(prefix, prefixSummary);
+            summary = new SummaryComputation<>(candidate, bindings(), budget, known);
+        }
+        phase = 6;
+    }
+
+    private Map<String, GraphRecipe<K>> bindings() {
+        var recipes = new LinkedHashMap<String, GraphRecipe<K>>();
+        for (int i = 0; i < counts.length; i++) if (counts[i].signum() > 0) {
+            budget.check(); recipes.put(model.recipes.get(i).id(), model.recipes.get(i));
+        }
+        return recipes;
     }
 
     private boolean selectComponent() {
@@ -182,15 +231,30 @@ final class CountPeriodSchedule<K> implements AutoCloseable {
             }
         }
         if (cyclic == -1) { stop("acyclic_multiset"); return false; }
+        var before = new ArrayList<Integer>();
         var cycle = new ArrayList<Integer>(); var after = new ArrayList<Integer>();
         repetitions = BigInteger.ZERO;
         for (int i = 0; i < counts.length; i++) if (counts[i].signum() > 0) {
             budget.check();
-            if (components[i] < cyclic) { stop("upstream_prefix"); return false; }
-            if (components[i] == cyclic) { cycle.add(i); repetitions = repetitions.gcd(counts[i]); }
+            if (components[i] < cyclic) {
+                if (!budget.nextEnabled()) { stop("upstream_prefix"); return false; }
+                before.add(i);
+            } else if (components[i] == cyclic) { cycle.add(i); repetitions = repetitions.gcd(counts[i]); }
             else after.add(i);
         }
-        if (cycle.size() > MAX_RECIPES || repetitions.compareTo(BigInteger.ONE) <= 0) { stop("no_short_period"); return false; }
+        if (cycle.size() > MAX_RECIPES || repetitions.compareTo(BigInteger.ONE) <= 0 &&
+                (before.isEmpty() || cycle.size() != 1)) { stop("no_short_period"); return false; }
+        if (!before.isEmpty()) {
+            if (!reserve(1024L + 384L * before.size() + 256L * components.length)) { stop("prefix_workspace"); return false; }
+            before.sort((a, b) -> { scan(1); return Integer.compare(components[a], components[b]); });
+            var steps = new ArrayList<PlanStep>(before.size());
+            for (int id : before) {
+                budget.check();
+                steps.add(PlanStep.batch(model.recipes.get(id).id(), counts[id]));
+            }
+            prefix = new PlanStep.Sequence(steps);
+            budget.note("count_period_schedule", "prefix=" + before.size() + "; members=" + cycle.size());
+        }
         members = cycle.stream().mapToInt(Integer::intValue).toArray(); primitive = new int[members.length];
         for (int i = 0; i < members.length; i++) {
             budget.check();
@@ -239,6 +303,7 @@ final class CountPeriodSchedule<K> implements AutoCloseable {
         keys = List.copyOf(keyIds.keySet()); initial = new long[m]; minimum = new long[m]; changes = new long[m];
         for (int i = 0; i < m; i++) {
             budget.check(); BigInteger held = PlanningInventory.exactAmount(model.stock, keys.get(i));
+            if (prefixSummary != null) held = held.add(prefixSummary.delta(keys.get(i)));
             if (held.signum() < 0 || held.compareTo(BigInteger.valueOf(COMPACT_MAX)) > 0) { stop("wide_stock"); return false; }
             initial[i] = held.longValueExact(); minimum[i] = minima.getOrDefault(keys.get(i), 0L);
         }
@@ -373,8 +438,10 @@ final class CountPeriodSchedule<K> implements AutoCloseable {
 
     @Override public void close() {
         if (topology != null) { topology.close(); topology = null; }
+        if (reverse != null) { reverse.close(); reverse = null; }
         if (summary != null) { summary.close(); summary = null; }
         budget.release(memory); memory = 0;
+        prefix = null; prefixSummary = null; requirements = null;
         beam = nextBeam = null; actions = null; affected = consumers = null;
         parents = moves = links = heads = traceParents = traceActions = null;
         keyIds.clear(); minima.clear();

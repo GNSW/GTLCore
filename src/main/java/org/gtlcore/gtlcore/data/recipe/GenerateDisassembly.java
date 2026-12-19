@@ -8,20 +8,63 @@ import com.gregtechceu.gtceu.api.capability.recipe.ItemRecipeCapability;
 import com.gregtechceu.gtceu.api.recipe.chance.logic.ChanceLogic;
 import com.gregtechceu.gtceu.api.recipe.content.Content;
 import com.gregtechceu.gtceu.api.recipe.ingredient.FluidIngredient;
+import com.gregtechceu.gtceu.api.recipe.ingredient.SizedIngredient;
 import com.gregtechceu.gtceu.common.data.GTRecipeTypes;
+import com.gregtechceu.gtceu.core.mixins.IngredientAccessor;
+import com.gregtechceu.gtceu.core.mixins.TagValueAccessor;
 import com.gregtechceu.gtceu.data.recipe.builder.GTRecipeBuilder;
 
 import net.minecraft.data.recipes.FinishedRecipe;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.item.crafting.Ingredient;
+import net.minecraftforge.common.crafting.conditions.ICondition;
 
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.function.Consumer;
 
 import static org.gtlcore.gtlcore.common.data.GTLRecipeTypes.DISASSEMBLY_RECIPES;
 import static org.gtlcore.gtlcore.common.data.GTLRecipes.DISASSEMBLY_RECORD;
 
 public class GenerateDisassembly {
+
+    // Keep the base catalog read-only when a new world's native recipes are published.
+    public static Consumer<FinishedRecipe> forWorld(ICondition.IContext context, Consumer<FinishedRecipe> sink) {
+        return new WorldSink(sink, new HashSet<>(DISASSEMBLY_RECORD), context);
+    }
+
+    private record WorldSink(Consumer<FinishedRecipe> sink, Set<String> seen,
+                             ICondition.IContext context)
+            implements Consumer<FinishedRecipe> {
+
+        @Override
+        public void accept(FinishedRecipe recipe) {
+            sink.accept(recipe);
+        }
+    }
+
+    // During recipe loading the live registry still has the previous world's tags.
+    // Resolve tag ingredients from Forge's current reload before taking the first match.
+    private static ItemStack firstItem(Ingredient ingredient, Consumer<FinishedRecipe> sink) {
+        if (sink instanceof WorldSink world) {
+            int count = ingredient instanceof SizedIngredient sized ? sized.getAmount() : 1;
+            var inner = ingredient instanceof SizedIngredient sized ? sized.getInner() : ingredient;
+            if (inner.getClass() == Ingredient.class && inner instanceof IngredientAccessor access) {
+                for (var value : access.getValues()) {
+                    if (value instanceof TagValueAccessor tag) {
+                        for (var holder : world.context().getTag(tag.getTag())) return new ItemStack(holder, count);
+                    } else {
+                        for (var stack : value.getItems()) return stack.copyWithCount(count);
+                    }
+                }
+                return ItemStack.EMPTY;
+            }
+        }
+        var items = ingredient.getItems();
+        return items.length == 0 ? ItemStack.EMPTY : items[0];
+    }
 
     private static final String[] inputItem = { "suprachronal_", "_circuit", "_processor", "_assembly",
             "_computer", "_mainframe", "circuit_resonatic_" };
@@ -46,10 +89,8 @@ public class GenerateDisassembly {
             GTLCore.LOGGER.atError().log("配方{}没有输出", r.id);
             return;
         }
-        ItemStack[] outputs = ItemRecipeCapability.CAP
-                .of(c.get(0).getContent()).getItems();
-        if (outputs.length == 0) return;
-        ItemStack output = outputs[0];
+        ItemStack output = firstItem(ItemRecipeCapability.CAP.of(c.get(0).getContent()), p);
+        if (output.isEmpty()) return;
         String id = Registries.getItemId(output);
         boolean cal = r.recipeType == GTRecipeTypes.get("circuit_assembly_line");
         if (isExcludeItems(id, outputItem)) return;
@@ -57,18 +98,13 @@ public class GenerateDisassembly {
                 .inputItems(output)
                 .duration(1)
                 .EUt(1);
-        if (DISASSEMBLY_RECORD.remove(id) && !cal) {
-            DISASSEMBLY_RECORD.add(id);
-        } else {
-            DISASSEMBLY_RECORD.add(id);
+        var seen = p instanceof WorldSink world ? world.seen() : DISASSEMBLY_RECORD;
+        if (seen.add(id) || cal) {
             List<Content> itemList = r.input.getOrDefault(ItemRecipeCapability.CAP, null);
             List<Content> fluidList = r.input.getOrDefault(FluidRecipeCapability.CAP, null);
             if (itemList != null) {
                 itemList.forEach(content -> {
-                    ItemStack[] items = ItemRecipeCapability.CAP
-                            .of(content.getContent()).getItems();
-                    if (items.length == 0) return;
-                    ItemStack item = items[0];
+                    ItemStack item = firstItem(ItemRecipeCapability.CAP.of(content.getContent()), p);
                     if (content.chance == ChanceLogic.getMaxChancedValue() && !item.isEmpty() && !item.hasTag()) {
                         if (cal || !isExcludeItems(Registries.getItemId(item), inputItem)) {
                             builder.outputItems(item);

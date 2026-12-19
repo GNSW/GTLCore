@@ -1,6 +1,7 @@
 package org.gtlcore.gtlcore.client;
 
 import org.gtlcore.gtlcore.GTLCore;
+import org.gtlcore.gtlcore.client.fix.ShaderHighlightOverlay;
 import org.gtlcore.gtlcore.common.item.UltimateTerminalBehavior;
 import org.gtlcore.gtlcore.network.GTLNetworkHandler;
 import org.gtlcore.gtlcore.network.packet.CStructureDetect;
@@ -40,6 +41,7 @@ public final class StructureDetectClient {
         if (!(MetaMachine.getMachine(mc.level, pos) instanceof IMultiController)) return;
         event.setCanceled(true);
         event.setSwingHand(false);
+        ShaderHighlightOverlay.markController(mc.level, pos);
         GTLNetworkHandler.INSTANCE.sendToServer(new CStructureDetect(pos));
     }
 

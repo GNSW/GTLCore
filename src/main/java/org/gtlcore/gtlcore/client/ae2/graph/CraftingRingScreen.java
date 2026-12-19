@@ -14,16 +14,19 @@ import net.minecraft.client.renderer.RenderType;
 import net.minecraft.network.chat.Component;
 
 import appeng.api.client.AEKeyRendering;
+import appeng.api.stacks.AEFluidKey;
 import appeng.api.stacks.AEKey;
 import appeng.api.stacks.GenericStack;
 import appeng.client.gui.AESubScreen;
 import appeng.client.gui.Icon;
 import appeng.client.gui.StackWithBounds;
 import appeng.client.gui.me.crafting.CraftConfirmScreen;
+import appeng.client.gui.widgets.AETextField;
 import appeng.client.gui.widgets.IconButton;
 import appeng.client.gui.widgets.TabButton;
 import appeng.menu.me.crafting.CraftConfirmMenu;
 import org.cgse.core.*;
+import org.lwjgl.glfw.GLFW;
 
 import java.math.BigInteger;
 import java.util.*;
@@ -44,7 +47,9 @@ public final class CraftingRingScreen extends AESubScreen<CraftConfirmMenu, Craf
     private int total = -1, graphRows = -1, requested = -1, mode = 1, page, nodePage;
     private long lastRequest, retryAfter;
     private CompletableFuture<Model> loading;
-    private CompletableFuture<PlanGraphLayout<AEKey>> fullLoading;
+    private CompletableFuture<GraphDiagramView> fullLoading, foldedLoading;
+    private GraphDiagramView diagram;
+    private boolean recipesOnly;
     private CompletableFuture<PlanDependencyLayout.View> treeLoading;
     private Model model;
     private PlanGraphLayout<AEKey> fullLayout;
@@ -55,6 +60,9 @@ public final class CraftingRingScreen extends AESubScreen<CraftConfirmMenu, Craf
     private final Button[] tabs = new Button[4];
     private final Button previous, next, reset, backFocus;
     private final Button missingButton, screenshotButton;
+    private AETextField searchField;
+    private Button previousResult, nextResult, foldButton;
+    private GraphItemSearch search;
     private boolean missingOnly = GraphViewSettings.get().missingOnlyByDefault;
     private int selectedEntry;
     private GraphDiagramExporter.Job export;
@@ -90,7 +98,7 @@ public final class CraftingRingScreen extends AESubScreen<CraftConfirmMenu, Craf
                          Map<String, GraphRingView.Row> byRecipe, Map<AEKey, GraphRingView.Row> byResource,
                          PlanDependencyLayout<AEKey> dependencies, int root,
                          Map<AEKey, BigInteger> crafted, Map<AEKey, BigInteger> used, Set<AEKey> initialInputs,
-                         int[][] incidentLinks, Set<Integer> sourceCycles) {}
+                         Set<Integer> sourceCycles) {}
 
     private static final class ToolButton extends IconButton {
 
@@ -151,6 +159,28 @@ public final class CraftingRingScreen extends AESubScreen<CraftConfirmMenu, Craf
         style.getGeneratedBackground().setHeight(imageHeight);
         super.init();
         diagramCache.close();
+        String query = searchField == null ? "" : searchField.getValue();
+        searchField = addRenderableWidget(new AETextField(style, font, getGuiLeft() + 10, getGuiTop() + 27, searchWidth(), 12));
+        searchField.setBordered(false);
+        searchField.setPlaceholder(text("search_hint"));
+        searchField.setMaxLength(80);
+        searchField.setValue(query);
+        // EditBox also calls its responder when only the caret moves.
+        searchField.setResponder(value -> {
+            if (search != null && !search.hasQuery(value)) search = null;
+        });
+        previousResult = addRenderableWidget(Button.builder(Component.literal("<"), b -> moveResult(-1))
+                .bounds(getGuiLeft() + imageWidth - 162, getGuiTop() + 26, 16, 14).build());
+        nextResult = addRenderableWidget(Button.builder(Component.literal(">"), b -> moveResult(1))
+                .bounds(getGuiLeft() + imageWidth - 144, getGuiTop() + 26, 16, 14).build());
+        foldButton = addRenderableWidget(Button.builder(text("fold"), b -> {
+            recipesOnly = !recipesOnly;
+            diagram = null;
+            fullLayout = null;
+            search = null;
+            dragging = false;
+            hoveredNode = -1;
+        }).bounds(getGuiLeft() + imageWidth - 126, getGuiTop() + 26, 44, 14).build());
     }
 
     @Override
@@ -209,12 +239,16 @@ public final class CraftingRingScreen extends AESubScreen<CraftConfirmMenu, Craf
         for (int i = 0; i < tabs.length; i++) tabs[i].active = i != mode;
         previous.active = model != null && page > 0;
         next.active = model != null && page + 1 < pageCount();
-        reset.visible = backFocus.visible = mode == 1;
+        reset.visible = mode == 1;
+        backFocus.visible = mode == 1 && page == 0;
+        foldButton.visible = mode == 1 && page > 0 && model != null && !model.recipes().isEmpty();
+        foldButton.setMessage(text(recipesOnly ? "unfold" : "fold"));
         reset.active = model != null;
         backFocus.active = model != null && page == 0 && !history.isEmpty();
         missingButton.active = model != null;
         missingButton.setMessage(text(missingOnly ? "show_all" : "missing_only"));
-        screenshotButton.active = model != null && tree != null && !tree.entries().isEmpty() && export == null;
+        screenshotButton.active = model != null && tree != null && !tree.entries().isEmpty() && export == null &&
+                (mode != 1 || page == 0 || fullLayout != null);
         if (export != null && export.done()) export = null;
         if (treeLoading != null && treeLoading.isDone()) {
             try {
@@ -222,12 +256,13 @@ public final class CraftingRingScreen extends AESubScreen<CraftConfirmMenu, Craf
                 filteredNodes.clear();
                 for (var entry : tree.entries()) filteredNodes.set(entry.node());
                 selectedEntry = 0;
-                resetView();
+                if (page == 0 || missingOnly) resetView();
             } catch (RuntimeException e) {
                 error = "LAYOUT_FAILED";
             }
             treeLoading = null;
         }
+        updateSearch();
         if (planId == null || error != null || !((GraphPlanMenu) menu).gtlcore$planningFailure().isEmpty()) return;
         long now = System.nanoTime();
         if ((total < 0 || rows.size() < total) && now >= retryAfter &&
@@ -254,18 +289,59 @@ public final class CraftingRingScreen extends AESubScreen<CraftConfirmMenu, Craf
         if (model != null && rows.size() == total && total <= 20_000 && (cached == null || !cached.id().equals(planId)))
             cached = new Cache(planId, target, graphRows, List.copyOf(rows), model);
         if (model != null && mode == 1 && page > 0 && fullLayout == null) {
-            if (fullLoading == null) {
-                var source = model;
-                fullLoading = CompletableFuture.supplyAsync(() -> new PlanGraphLayout<>(source.topology()));
-            } else if (fullLoading.isDone()) {
+            var pending = recipesOnly ? foldedLoading : fullLoading;
+            if (pending == null) {
+                var source = model.topology();
+                boolean fold = recipesOnly;
+                pending = CompletableFuture.supplyAsync(() -> new GraphDiagramView(source, fold));
+                if (fold) foldedLoading = pending;
+                else fullLoading = pending;
+            }
+            if (pending.isDone()) {
                 try {
-                    fullLayout = fullLoading.join();
+                    diagram = pending.join();
+                    fullLayout = diagram.layout;
                     resetView();
                 } catch (RuntimeException e) {
                     error = "LAYOUT_FAILED";
                 }
             }
         }
+    }
+
+    private int searchWidth() {
+        // AETextField draws a fixed texture with a 126px centre and two 1px borders.
+        return Math.min(128, imageWidth - 174);
+    }
+
+    private void updateSearch() {
+        boolean visible = mode == 1 && page == 1 && model != null && error == null;
+        searchField.setVisible(visible);
+        previousResult.visible = nextResult.visible = visible;
+        if (!visible && searchField.isFocused()) setFocused(null);
+        if (!visible || fullLayout == null || (missingOnly && tree == null) || searchField.getValue().isBlank()) {
+            search = null;
+        } else {
+            if (search == null) search = new GraphItemSearch(searchField.getValue(), diagram.searchKeys, missingOnly ? filteredNodes : null, diagram.original);
+            if (search.advance()) moveResult(0);
+        }
+        previousResult.active = nextResult.active = search != null && search.current() >= 0;
+    }
+
+    private void moveResult(int direction) {
+        if (search == null || fullLayout == null) return;
+        int node = search.move(direction);
+        if (node < 0) return;
+        var point = fullLayout.points().get(node);
+        zoom = Math.max(1, zoom);
+        panX = viewWidth() / 2.0 - point.x() * zoom;
+        panY = viewHeight() / 2.0 - point.y() * zoom;
+    }
+
+    @Override
+    public void containerTick() {
+        super.containerTick();
+        if (searchField != null && searchField.isVisible()) searchField.tick();
     }
 
     private void synchronizePlan() {
@@ -290,9 +366,14 @@ public final class CraftingRingScreen extends AESubScreen<CraftConfirmMenu, Craf
         lastRequest = retryAfter = 0;
         loading = null;
         fullLoading = null;
+        foldedLoading = null;
+        diagram = null;
+        recipesOnly = false;
         treeLoading = null;
         model = null;
         fullLayout = null;
+        search = null;
+        if (searchField != null) searchField.setValue("");
         tree = null;
         error = null;
         hits.clear();
@@ -374,22 +455,9 @@ public final class CraftingRingScreen extends AESubScreen<CraftConfirmMenu, Craf
             if (row != null && row.seed() == 0 && row.count().signum() > 0) initialInputs.add(key);
         }
         int root = topology.nodes().stream().filter(node -> target.equals(node.resource())).mapToInt(PlanTopology.Node::id).findFirst().orElse(-1);
-        int[] degree = new int[topology.nodes().size()];
-        for (var edge : topology.edges()) {
-            degree[edge.from()]++;
-            degree[edge.to()]++;
-        }
-        int[][] incident = new int[degree.length][];
-        for (int i = 0; i < degree.length; i++) incident[i] = new int[degree[i]];
-        Arrays.fill(degree, 0);
-        for (int i = 0; i < topology.edges().size(); i++) {
-            var edge = topology.edges().get(i);
-            incident[edge.from()][degree[edge.from()]++] = i;
-            incident[edge.to()][degree[edge.to()]++] = i;
-        }
         return new Model(topology, topology.groups().stream().filter(PlanTopology.Group::cyclic).toList(),
                 List.copyOf(resources), List.copyOf(recipes), Map.copyOf(byRecipe), Map.copyOf(byResource), new PlanDependencyLayout<>(topology), root,
-                Map.copyOf(crafted), Map.copyOf(used), Set.copyOf(initialInputs), incident,
+                Map.copyOf(crafted), Map.copyOf(used), Set.copyOf(initialInputs),
                 GraphRingProjection.sourceCycleGroups(topology, byRecipe));
     }
 
@@ -409,7 +477,7 @@ public final class CraftingRingScreen extends AESubScreen<CraftConfirmMenu, Craf
             int x = imageWidth / 2;
             AEKeyRendering.drawInGui(minecraft, graphics, x, 7, target.what());
             graphics.drawString(font, font.plainSubstrByWidth(target.what().getDisplayName().getString(), imageWidth - x - 56), x + 20, 11, INK, false);
-            hits.add(new Hit(x, 6, imageWidth - x - 30, 18, List.of(target.what().getDisplayName(), text("exact", Long.toString(target.amount())))));
+            hits.add(new Hit(x, 6, imageWidth - x - 30, 18, List.of(target.what().getDisplayName(), text("exact", exactAmount(target.what(), BigInteger.valueOf(target.amount()))))));
         }
         String planningFailure = ((GraphPlanMenu) menu).gtlcore$planningFailure();
         if (!planningFailure.isEmpty()) centered(graphics, Component.translatable(planningFailure), 128, 0xFFAE3030);
@@ -430,6 +498,15 @@ public final class CraftingRingScreen extends AESubScreen<CraftConfirmMenu, Craf
             String cycleCaption = page >= 2 && page - 2 < model.rings().size() && model.sourceCycles().contains(model.rings().get(page - 2).id()) ? "source_cycle_index" : "cycle_index";
             Component footer = mode == 1 ? text(page == 0 ? "tree_view" : page == 1 ? "all_graph" : cycleCaption, page - 1, model.rings().size()) :
                     text("page", page + 1, pageCount());
+            if (mode == 1 && page == 1 && search != null) {
+                String status = search.status();
+                int space = imageWidth - 172 - searchWidth();
+                if (font.width(status) + 4 <= space) {
+                    graphics.drawString(font, status, 10 + searchWidth() + (space - font.width(status)) / 2, 29, INK, false);
+                } else {
+                    footer = Component.literal(status + "  ·  ").append(footer);
+                }
+            }
             String caption = font.plainSubstrByWidth(footer.getString(), imageWidth - 72);
             centered(graphics, Component.literal(caption), imageHeight - 18, INK);
             hits.add(new Hit(36, imageHeight - 23, imageWidth - 72, 18, List.of(footer)));
@@ -461,19 +538,20 @@ public final class CraftingRingScreen extends AESubScreen<CraftConfirmMenu, Craf
     }
 
     private void drawResources(GuiGraphics graphics) {
-        int initialX = imageWidth * 3 / 5, seedX = imageWidth * 4 / 5, missingX = imageWidth - 15;
+        int spacing = Math.max(44, (imageWidth - 30) / 5);
+        int missingX = imageWidth - 15, seedX = missingX - spacing, initialX = seedX - spacing;
         graphics.drawString(font, text("column_material"), 14, 31, MUTED, false);
         right(graphics, text("column_initial").getString(), initialX, 31, MUTED);
         right(graphics, text("column_seed").getString(), seedX, 31, SEED);
         right(graphics, text("column_missing").getString(), missingX, 31, MUTED);
-        hits.add(new Hit(initialX + 4, 28, seedX - initialX - 4, 14, GraphSeedStatus.tooltip(seedProof)));
+        if (seedProof != null) hits.add(new Hit(initialX + 4, 28, seedX - initialX - 4, 14, GraphSeedStatus.tooltip(seedProof)));
         var resources = resources();
         for (int i = page * listRows(); i < Math.min(resources.size(), (page + 1) * listRows()); i++) {
             var row = resources.get(i);
             int y = VIEW_Y + 4 + (i % listRows()) * 20;
             if (i % 2 == 0) graphics.fill(11, y - 2, imageWidth - 11, y + 18, 0xFFE0E0E2);
             icon(graphics, row.icon().what(), 15, y, resourceTooltip(row.icon().what()));
-            graphics.drawString(font, font.plainSubstrByWidth(row.icon().what().getDisplayName().getString(), initialX - 96), 36, y + 4, INK, false);
+            graphics.drawString(font, font.plainSubstrByWidth(row.icon().what().getDisplayName().getString(), initialX - 36 - spacing), 36, y + 4, INK, false);
             right(graphics, compact(row.count()), initialX, y + 4, INK);
             right(graphics, compact(row.seed()), seedX, y + 4, row.seed() > 0 ? SEED : MUTED);
             right(graphics, compact(row.missing()), missingX, y + 4, row.missing().signum() > 0 ? 0xFFAE3030 : MUTED);
@@ -485,27 +563,32 @@ public final class CraftingRingScreen extends AESubScreen<CraftConfirmMenu, Craf
         return missingOnly ? model.resources().stream().filter(row -> row.missing().signum() > 0).toList() : model.resources();
     }
 
+    private static String exactAmount(AEKey key, BigInteger amount) {
+        // Keep the exact base-unit amount, including totals larger than a long.
+        return String.format(Locale.ROOT, "%,d", amount) + (key instanceof AEFluidKey ? " mB" : "");
+    }
+
     private List<Component> resourceTooltip(AEKey key) {
         return tooltips.computeIfAbsent(key, ignored -> {
             List<Component> lines = new ArrayList<>(AEKeyRendering.getTooltip(key));
             var resource = model.byResource().get(key);
-            if (target.what().equals(key)) lines.add(text("exact", Long.toString(target.amount())));
+            if (target.what().equals(key)) lines.add(text("exact", exactAmount(key, BigInteger.valueOf(target.amount()))));
             if (resource != null) {
-                lines.add(text("initial", resource.count().toString()));
-                lines.add(text("stored", resource.count().subtract(resource.missing()).max(BigInteger.ZERO).toString()));
-                if (resource.seed() > 0) {
-                    lines.add(text("seed", Long.toString(resource.seed())));
-                    lines.addAll(GraphSeedStatus.tooltip(seedProof));
-                }
+                lines.add(text("initial", exactAmount(key, resource.count())));
+                lines.add(text("stored", exactAmount(key, resource.count().subtract(resource.missing()).max(BigInteger.ZERO))));
+                if (resource.missing().signum() > 0) lines.add(text("missing", exactAmount(key, resource.missing())));
+                if (resource.seed() > 0) lines.add(text("seed", exactAmount(key, BigInteger.valueOf(resource.seed()))));
                 if (model.initialInputs().contains(key)) lines.add(text("initial_input_help"));
                 if (resource.missing().signum() > 0) {
-                    lines.add(text("missing", resource.missing().toString()));
                     lines.addAll(org.gtlcore.gtlcore.integration.ae2.graph.GraphMissingStatus.tooltip(resource.missingSourceMask()));
                 }
             }
-            if (model.crafted().containsKey(key)) lines.add(text("crafted", model.crafted().get(key).toString()));
-            if (model.used().containsKey(key)) lines.add(text("used", model.used().get(key).toString()));
-            if (!model.crafted().containsKey(key)) lines.add(text("external_leaf"));
+            var produced = model.crafted().get(key);
+            var consumed = model.used().get(key);
+            if (produced == null) lines.add(text("external_leaf"));
+            else if (produced.signum() == 0) lines.add(text("reference_supply"));
+            else lines.add(text("crafted", exactAmount(key, produced)));
+            if (consumed != null && consumed.signum() > 0) lines.add(text("used", exactAmount(key, consumed)));
             lines.add(text("recipe_click_hint"));
             if (model.crafted().containsKey(key)) lines.add(text("focus_hint"));
             return List.copyOf(lines);
@@ -537,6 +620,7 @@ public final class CraftingRingScreen extends AESubScreen<CraftConfirmMenu, Craf
     }
 
     void refreshTree() {
+        search = null;
         if (model == null || focus == null) return;
         var selected = focus;
         var source = model;
@@ -566,10 +650,27 @@ public final class CraftingRingScreen extends AESubScreen<CraftConfirmMenu, Craf
                 y >= getGuiTop() + VIEW_Y && y < getGuiTop() + VIEW_Y + viewHeight();
     }
 
+    private boolean folded() {
+        return mode == 1 && page > 0 && diagram != null && diagram.original != null;
+    }
+
+    private PlanTopology.Node<AEKey> visibleNode(int id) {
+        return (folded() ? diagram.topology : model.topology()).nodes().get(id);
+    }
+
     private void drawGraph(GuiGraphics graphics, int mouseX, int mouseY) {
-        Component hint = text(missingOnly ? "missing_only" : "browse_hint");
-        graphics.drawString(font, font.plainSubstrByWidth(hint.getString(), imageWidth - 105), 12, 31, MUTED, false);
-        hits.add(new Hit(12, 29, imageWidth - 105, 13, List.of(hint, text("seed_legend"), text("recipe_click_hint"), text("focus_hint"))));
+        boolean preview = GraphViewSettings.get().showRecipePreview;
+        String foldHint = preview ? "fold_hint" : "fold_hint_hidden";
+        Component hint = text(missingOnly ? "missing_only" : folded() ? foldHint : "browse_hint");
+        if (foldButton.visible) hits.add(new Hit(imageWidth - 126, 26, 44, 14, List.of(text(foldHint))));
+        if (page == 1) {
+            if (!searchField.isFocused()) hits.add(new Hit(10, 26, searchWidth(), 14, List.of(text("search_help"), hint,
+                    text("seed_legend"), text("recipe_click_hint"), text("focus_hint"))));
+        } else {
+            int hintWidth = imageWidth - (foldButton.visible ? 142 : 116);
+            graphics.drawString(font, font.plainSubstrByWidth(hint.getString(), hintWidth), 12, 31, MUTED, false);
+            hits.add(new Hit(12, 29, hintWidth, 13, List.of(hint, text("seed_legend"), text("recipe_click_hint"), text("focus_hint"))));
+        }
         hoveredNode = hoveredEntry = -1;
         if (model.topology().nodes().isEmpty()) {
             centered(graphics, text("no_recipes"), 128, INK);
@@ -609,12 +710,18 @@ public final class CraftingRingScreen extends AESubScreen<CraftConfirmMenu, Craf
             graphics.drawString(font, text("drawing", diagramCache.progress()), VIEW_X + 4, VIEW_Y + 4, MUTED, false);
         }
         if (hoveredNode >= 0) {
-            var node = model.topology().nodes().get(hoveredNode);
+            var node = visibleNode(hoveredNode);
+            // Keep picking and highlighting active even while the card is hidden.
+            if (node.recipe() != null && !GraphViewSettings.get().recipePreview(hasShiftDown())) return;
+            if (folded()) {
+                drawRecipePreview(graphics, model.byRecipe().get(node.recipe()), mouseX, mouseY);
+                return;
+            }
             List<Component> tooltip = new ArrayList<>(node.resource() == null ? recipeTooltip(model.byRecipe().get(node.recipe())) : resourceTooltip(node.resource()));
             if (hoveredEntry >= 0) {
                 var entry = tree.entries().get(hoveredEntry);
                 if (entry.kind() != PlanDependencyLayout.Kind.NORMAL) tooltip.add(text("reference_" + entry.kind().name().toLowerCase(Locale.ROOT)));
-                if (entry.edge() >= 0) tooltip.add(text("per_run", Long.toString(model.topology().edges().get(entry.edge()).perRun())));
+                if (entry.edge() >= 0) tooltip.add(text("per_run", String.format(Locale.ROOT, "%,d", model.topology().edges().get(entry.edge()).perRun())));
             }
             hits.add(new Hit(mouseX - getGuiLeft(), mouseY - getGuiTop(), 1, 1, tooltip));
         }
@@ -687,7 +794,7 @@ public final class CraftingRingScreen extends AESubScreen<CraftConfirmMenu, Craf
     }
 
     private boolean includeNode(int id, int group) {
-        return (!missingOnly || filteredNodes.get(id)) && (group < 0 || model.topology().groupOf(id) == group);
+        return (!missingOnly || filteredNodes.get(diagram.originalId(id))) && (group < 0 || diagram.topology.groupOf(id) == group);
     }
 
     private boolean includeLink(int id, int group) {
@@ -703,7 +810,7 @@ public final class CraftingRingScreen extends AESubScreen<CraftConfirmMenu, Craf
             if (page > 0 && zoom >= 0.25) {
                 int group = page < 2 ? -1 : fullLayout.rings().get(page - 2).group();
                 double half = Math.max(0.35, 0.5 / (zoom * minecraft.getWindow().getGuiScale()));
-                for (int id : model.incidentLinks()[hoveredNode]) if (includeLink(id, group) && fullLayout.links().get(id).bounds().intersects(viewport))
+                for (int id : diagram.incident[hoveredNode]) if (includeLink(id, group) && fullLayout.links().get(id).bounds().intersects(viewport))
                     drawLink(graphics, id, viewport, true, zoom, half);
                 graphics.flush();
             }
@@ -718,6 +825,9 @@ public final class CraftingRingScreen extends AESubScreen<CraftConfirmMenu, Craf
             var p = tree.entries().get(selectedEntry).point();
             if (new PlanGraphLayout.Box(p.x() - 13, p.y() - 13, 26, 26).intersects(viewport))
                 graphics.renderOutline((int) p.x() - 13, (int) p.y() - 13, 26, 26, 0xFF468C98);
+        } else if (page == 1 && search != null && search.current() >= 0) {
+            var p = fullLayout.points().get(search.current());
+            graphics.renderOutline((int) p.x() - 14, (int) p.y() - 14, 28, 28, 0xFF007A80);
         }
     }
 
@@ -787,7 +897,7 @@ public final class CraftingRingScreen extends AESubScreen<CraftConfirmMenu, Craf
     }
 
     private BigInteger nodeAmount(int id) {
-        var node = model.topology().nodes().get(id);
+        var node = visibleNode(id);
         if (node.recipe() != null) return model.byRecipe().get(node.recipe()).count();
         if (node.resource().equals(target.what())) return BigInteger.valueOf(target.amount());
         return model.used().getOrDefault(node.resource(), model.crafted().getOrDefault(node.resource(), BigInteger.ZERO));
@@ -795,30 +905,32 @@ public final class CraftingRingScreen extends AESubScreen<CraftConfirmMenu, Craf
 
     private void drawLink(GuiGraphics graphics, int id, PlanGraphLayout.Box viewport, boolean selected, double scale, double half) {
         var link = fullLayout.links().get(id);
-        var from = model.topology().nodes().get(link.edge().from());
-        var to = model.topology().nodes().get(link.edge().to());
-        var recipe = model.byRecipe().get(from.recipe() != null ? from.recipe() : to.recipe());
-        int color = selected ? 0xFF237E92 : recipe != null && recipe.count().signum() == 0 ? SOURCE : link.cyclic() ? ACCENT : 0xFF909096;
+        var from = diagram.topology.nodes().get(link.edge().from());
+        var to = diagram.topology.nodes().get(link.edge().to());
+        boolean source = from.recipe() != null && model.byRecipe().get(from.recipe()).count().signum() == 0 ||
+                to.recipe() != null && model.byRecipe().get(to.recipe()).count().signum() == 0;
+        int color = selected ? 0xFF237E92 : source ? SOURCE : link.cyclic() ? ACCENT : 0xFF909096;
         var points = link.path();
-        for (int i = 1; i < points.size(); i++) stroke(graphics, points.get(i - 1).x(), points.get(i - 1).y(), points.get(i).x(), points.get(i).y(), color, viewport, half);
-        if (scale >= 0.5 || selected) {
-            var end = points.get(points.size() - 1);
-            var before = points.get(points.size() - 2);
-            double dx = end.x() - before.x(), dy = end.y() - before.y(), length = Math.hypot(dx, dy);
-            if (length > 0.001) {
-                double ux = dx / length * 4, uy = dy / length * 4;
-                stroke(graphics, end.x(), end.y(), end.x() - ux - uy * 0.7, end.y() - uy + ux * 0.7, color, viewport, half);
-                stroke(graphics, end.x(), end.y(), end.x() - ux + uy * 0.7, end.y() - uy - ux * 0.7, color, viewport, half);
-            }
+        if (folded() && (from.resource() != null || to.resource() != null)) {
+            var join = fullLayout.points().get(from.resource() != null ? from.id() : to.id());
+            var end = points.get(from.resource() != null ? 0 : points.size() - 1);
+            stroke(graphics, join.x(), join.y(), end.x(), end.y(), color, viewport, half);
         }
-        if (selected && scale >= 0.5) {
+        RingLinkPainter.draw(link, diagram.incoming[to.id()], from.recipe() != null, color, selected, scale, half,
+                (ax, ay, bx, by, tint, radius) -> stroke(graphics, ax, ay, bx, by, tint, viewport, radius));
+        if (selected && scale >= 0.5 && !folded()) {
             var p = points.get(points.size() / 2);
             graphics.drawString(font, compact(link.edge().perRun()), (int) p.x() + 2, (int) p.y() - 9, INK, false);
         }
     }
 
     private void drawNode(GuiGraphics graphics, int id, PlanGraphLayout.Point p, boolean hovered, double scale) {
-        var node = model.topology().nodes().get(id);
+        var node = visibleNode(id);
+        if (folded() && node.resource() != null) {
+            // Only very large many-to-many connections need a junction.
+            graphics.fill((int) p.x() - 2, (int) p.y() - 2, (int) p.x() + 2, (int) p.y() + 2, ACCENT);
+            return;
+        }
         int x = (int) p.x() - 8, y = (int) p.y() - 8;
         var resource = node.resource() == null ? null : model.byResource().get(node.resource());
         boolean seed = resource != null && resource.seed() > 0;
@@ -828,6 +940,7 @@ public final class CraftingRingScreen extends AESubScreen<CraftConfirmMenu, Craf
         graphics.renderOutline(x - 3, y - 3, 22, 22, seed ? SEED : initial ? INITIAL : hovered ? ACCENT : 0xFF777580);
         // Spatial culling limits work. A zoom threshold must not turn materials into empty boxes.
         if (node.resource() != null) AEKeyRendering.drawInGui(minecraft, graphics, x, y, node.resource());
+        else if (folded()) AEKeyRendering.drawInGui(minecraft, graphics, x, y, model.byRecipe().get(node.recipe()).icon().what());
         else Icon.CRAFT_HAMMER.getBlitter().dest(x, y).blit(graphics);
         if (seed || initial || source) {
             graphics.fill(x - 4, y - 5, x + 8, y + 4, seed ? SEED : source ? SOURCE : INITIAL);
@@ -877,12 +990,56 @@ public final class CraftingRingScreen extends AESubScreen<CraftConfirmMenu, Craf
         for (int i = nodePage * ioRows(); i < Math.min(stacks.size(), nodePage * ioRows() + ioRows()); i++) {
             var stack = stacks.get(i);
             int y = 64 + (i % ioRows()) * 18;
-            var tooltip = List.of(stack.what().getDisplayName(), text("per_run", Long.toString(stack.amount())),
-                    text("total", BigInteger.valueOf(stack.amount()).multiply(runs).toString()));
+            var perRun = text("per_run", exactAmount(stack.what(), BigInteger.valueOf(stack.amount())));
+            var tooltip = runs.signum() == 0 ? List.of(stack.what().getDisplayName(), perRun, text("cycle_source")) :
+                    List.of(stack.what().getDisplayName(), perRun, text("total", exactAmount(stack.what(), BigInteger.valueOf(stack.amount()).multiply(runs))));
             icon(graphics, stack.what(), x, y, tooltip);
-            graphics.drawString(font, font.plainSubstrByWidth(stack.what().getDisplayName().getString(), columnWidth - 58), x + 20, y + 4, INK, false);
-            right(graphics, compact(stack.amount()), x + columnWidth, y + 4, ACCENT);
+            String count = compact(stack.amount());
+            int nameWidth = Math.max(0, columnWidth - 24 - font.width(count));
+            graphics.drawString(font, font.plainSubstrByWidth(stack.what().getDisplayName().getString(), nameWidth), x + 20, y + 4, INK, false);
+            right(graphics, count, x + columnWidth, y + 4, ACCENT);
             hits.add(new Hit(x + 20, y, columnWidth - 18, 17, tooltip));
+        }
+    }
+
+    /** Only the hovered recipe pays for drawing ingredient icons. The detail tab keeps every slot. */
+    private void drawRecipePreview(GuiGraphics graphics, GraphRingView.Row row, int mouseX, int mouseY) {
+        int room = Math.max(2, Math.min(10, (height - 76) / 18));
+        int outputs = Math.min(row.outputs().size(), Math.max(1, room / 2));
+        int inputs = Math.min(row.inputs().size(), room - outputs);
+        outputs = Math.min(row.outputs().size(), room - inputs);
+        int w = Math.min(208, Math.max(mouseX, width - mouseX) - 16);
+        int h = 66 + 18 * (inputs + outputs);
+        int x = (mouseX < width / 2 ? mouseX + 11 : mouseX - 11 - w) - getGuiLeft();
+        int y = Math.max(4, Math.min(height - h - 4, mouseY - 16)) - getGuiTop();
+        graphics.pose().pushPose();
+        try {
+            graphics.pose().translate(x, y, 300);
+            graphics.fill(0, 0, w, h, 0xF614111B);
+            graphics.renderOutline(0, 0, w, h, 0xFF786296);
+            graphics.drawString(font, font.plainSubstrByWidth(row.icon().what().getDisplayName().getString(), w - 12), 6, 5, 0xFFFFFFFF, false);
+            String runs = row.count().signum() == 0 ? text("cycle_source").getString() : text("runs", compact(row.count())).getString();
+            graphics.drawString(font, font.plainSubstrByWidth(runs, w - 12), 6, 16, 0xFFD2CDE2, false);
+            drawPreviewSlots(graphics, row.inputs(), inputs, 30, w, "inputs", 0xFFF2C899);
+            drawPreviewSlots(graphics, row.outputs(), outputs, 44 + inputs * 18, w, "outputs", 0xFF90E0CF);
+            graphics.drawString(font, font.plainSubstrByWidth(text("click_detail").getString(), w - 12), 6, h - 12, 0xFFAAA6BD, false);
+            graphics.flush();
+        } finally {
+            graphics.pose().popPose();
+        }
+    }
+
+    private void drawPreviewSlots(GuiGraphics graphics, List<GenericStack> stacks, int shown, int top, int w, String label, int color) {
+        graphics.drawString(font, text(label), 6, top, color, false);
+        if (stacks.size() > shown) right(graphics, "+" + (stacks.size() - shown), w - 6, top, color);
+        for (int i = 0; i < shown; i++) {
+            var stack = stacks.get(i);
+            int y = top + 10 + 18 * i;
+            AEKeyRendering.drawInGui(minecraft, graphics, 6, y, stack.what());
+            String count = formatCount(BigInteger.valueOf(stack.amount()), 9) + (stack.what() instanceof AEFluidKey ? " mB" : "");
+            int nameWidth = Math.max(0, w - 36 - font.width(count));
+            graphics.drawString(font, font.plainSubstrByWidth(stack.what().getDisplayName().getString(), nameWidth), 25, y + 4, 0xFFF0EDF4, false);
+            right(graphics, count, w - 6, y + 4, color);
         }
     }
 
@@ -891,7 +1048,7 @@ public final class CraftingRingScreen extends AESubScreen<CraftConfirmMenu, Craf
     }
 
     private static Component recipeRuns(GraphRingView.Row row) {
-        return row.count().signum() == 0 ? text("cycle_source") : text("runs", row.count().toString());
+        return row.count().signum() == 0 ? text("cycle_source") : text("runs", String.format(Locale.ROOT, "%,d", row.count()));
     }
 
     private static String compact(long amount) {
@@ -899,8 +1056,20 @@ public final class CraftingRingScreen extends AESubScreen<CraftConfirmMenu, Craf
     }
 
     private static String compact(BigInteger amount) {
-        return amount.compareTo(BigInteger.valueOf(10_000)) < 0 ? amount.toString() : new java.math.BigDecimal(amount)
-                .round(new java.math.MathContext(3, java.math.RoundingMode.DOWN)).stripTrailingZeros().toEngineeringString();
+        return formatCount(amount, 6);
+    }
+
+    /** Non-negative plan counts. Keep three significant digits without rounding stock up. */
+    private static String formatCount(BigInteger amount, int plainDigits) {
+        String digits = amount.toString();
+        int n = digits.length();
+        if (n <= 3) return digits;
+        if (n <= 6) return digits.substring(0, n - 3) + "," + digits.substring(n - 3);
+        if (n <= plainDigits) return digits.substring(0, n - 6) + "," + digits.substring(n - 6, n - 3) + "," + digits.substring(n - 3);
+        int end = 3;
+        while (end > 1 && digits.charAt(end - 1) == '0') end--;
+        String fraction = end == 1 ? "" : "." + digits.substring(1, end);
+        return digits.charAt(0) + fraction + "e" + (n - 1);
     }
 
     private void drawSteps(GuiGraphics graphics) {
@@ -956,6 +1125,13 @@ public final class CraftingRingScreen extends AESubScreen<CraftConfirmMenu, Craf
 
     @Override
     public boolean mouseClicked(double x, double y, int button) {
+        if (searchField.isVisible() && searchField.isMouseOver(x, y)) {
+            setFocused(searchField);
+            if (button == 1) searchField.setValue("");
+            else searchField.mouseClicked(x, y, button);
+            return true;
+        }
+        if (searchField.isFocused()) setFocused(null);
         if (mode == 3 && model != null && button == 0 && x >= getGuiLeft() + VIEW_X && x < getGuiLeft() + VIEW_X + viewWidth() &&
                 y >= getGuiTop() + VIEW_Y + 4 && y < getGuiTop() + VIEW_Y + viewHeight()) {
             int index = graphRows + page * stepRows() + (int) ((y - getGuiTop() - VIEW_Y - 4) / 16);
@@ -1018,8 +1194,8 @@ public final class CraftingRingScreen extends AESubScreen<CraftConfirmMenu, Craf
             int group = page < 2 ? -1 : fullLayout.rings().get(page - 2).group();
             for (int id : fullLayout.visibleNodes(area)) {
                 var point = fullLayout.points().get(id);
-                if (missingOnly && !filteredNodes.get(id)) continue;
-                if ((group < 0 || group == model.topology().groupOf(id)) && Math.abs(mx - point.x()) <= 11 && Math.abs(my - point.y()) <= 11)
+                if (!includeNode(id, group) || folded() && diagram.topology.nodes().get(id).recipe() == null) continue;
+                if (Math.abs(mx - point.x()) <= 11 && Math.abs(my - point.y()) <= 11)
                     return new Selection(id, -1, point);
             }
         }
@@ -1030,7 +1206,8 @@ public final class CraftingRingScreen extends AESubScreen<CraftConfirmMenu, Craf
     public StackWithBounds getStackUnderMouse(double x, double y) {
         var selection = pick(x, y);
         if (selection == null) return null;
-        var key = model.topology().nodes().get(selection.node()).resource();
+        var node = visibleNode(selection.node());
+        var key = folded() ? model.byRecipe().get(node.recipe()).icon().what() : node.resource();
         if (key == null) return null;
         int left = (int) (getGuiLeft() + VIEW_X + panX + (selection.point().x() - 11) * zoom);
         int top = (int) (getGuiTop() + VIEW_Y + panY + (selection.point().y() - 11) * zoom);
@@ -1038,6 +1215,7 @@ public final class CraftingRingScreen extends AESubScreen<CraftConfirmMenu, Craf
     }
 
     private void open(int id, boolean uses, boolean focusOnly) {
+        if (folded()) id = diagram.originalId(id);
         var node = model.topology().nodes().get(id);
         if (focusOnly && model.dependencies().hasDependencies(id)) {
             page = 0;
@@ -1052,6 +1230,19 @@ public final class CraftingRingScreen extends AESubScreen<CraftConfirmMenu, Craf
 
     @Override
     public boolean keyPressed(int key, int scanCode, int modifiers) {
+        if (mode == 1 && page == 1 && searchField.isVisible()) {
+            if (key == GLFW.GLFW_KEY_F && hasControlDown()) {
+                setFocused(searchField);
+                searchField.selectAll();
+                return true;
+            }
+            if (searchField.isFocused()) {
+                if (key == GLFW.GLFW_KEY_ESCAPE) setFocused(null);
+                else if (key == GLFW.GLFW_KEY_ENTER || key == GLFW.GLFW_KEY_KP_ENTER) moveResult(hasShiftDown() ? -1 : 1);
+                else searchField.keyPressed(key, scanCode, modifiers);
+                return true;
+            }
+        }
         if (mode == 1 && page == 0 && tree != null && !tree.entries().isEmpty()) {
             if (key == 259) {
                 previousFocus();
@@ -1113,8 +1304,9 @@ public final class CraftingRingScreen extends AESubScreen<CraftConfirmMenu, Craf
         } else if (fullLayout != null) {
             int group = page < 2 ? -1 : fullLayout.rings().get(page - 2).group();
             BitSet included = new BitSet();
-            for (var node : model.topology().nodes()) if ((group < 0 || model.topology().groupOf(node.id()) == group) && (!missingOnly || filteredNodes.get(node.id()))) {
+            for (var node : diagram.topology.nodes()) if (includeNode(node.id(), group)) {
                 included.set(node.id());
+                if (folded() && node.recipe() == null) continue;
                 nodes.add(exportNode(node.id(), fullLayout.points().get(node.id()), "NORMAL"));
             }
             for (var link : fullLayout.links()) if (included.get(link.edge().from()) && included.get(link.edge().to())) {
@@ -1129,12 +1321,12 @@ public final class CraftingRingScreen extends AESubScreen<CraftConfirmMenu, Craf
     }
 
     private GraphDiagramExporter.Node exportNode(int id, PlanGraphLayout.Point point, String reference) {
-        var node = model.topology().nodes().get(id);
+        var node = visibleNode(id);
         var row = node.resource() == null ? null : model.byResource().get(node.resource());
         var key = node.resource() == null ? model.byRecipe().get(node.recipe()).icon().what() : node.resource();
         String label = node.resource() == null ? text("recipe_for", key.getDisplayName()).getString() : key.getDisplayName().getString();
         var amount = nodeAmount(id);
-        return new GraphDiagramExporter.Node(point.x(), point.y(), node.resource() == null ? null : key, label, compact(amount), amount.toString(),
+        return new GraphDiagramExporter.Node(point.x(), point.y(), node.resource() == null && !folded() ? null : key, label, compact(amount), amount.toString(),
                 row != null && row.missing().signum() > 0, row != null && row.seed() > 0,
                 node.resource() != null && model.initialInputs().contains(key) ? row.count().toString() : "", reference);
     }

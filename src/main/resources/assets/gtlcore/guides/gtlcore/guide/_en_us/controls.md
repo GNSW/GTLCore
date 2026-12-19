@@ -21,7 +21,7 @@ While selecting points or working, press G (or your menu key) to open the menu. 
 
 * **Right-click a block surface**: select the adjacent block position outside that face.
 * **Sneak + tap and release right-click**: select the targeted block itself. You can also aim at air to fill in a point; check the preview and coordinates.
-* **Sneak + hold right-click for 1.5 seconds**: start or resume a task. A ring beside the crosshair shows the startup progress. Keep holding right-click to work; release it to pause.
+* **Sneak and hold right-click for 1.5 seconds** to start or resume a task. A ring beside the crosshair shows progress. Once the task starts, you can release the button. Choose **Task controls → Pause** to stop work.
 
 ## **Selection shortcuts**
 

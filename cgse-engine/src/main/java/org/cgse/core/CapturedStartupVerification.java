@@ -6,8 +6,8 @@ import java.math.BigInteger;
 import java.util.*;
 
 /** Publication guard for a word produced by a restricted captured-domain arm.
- * The word's bindings do not describe all producers. Expand a bounded, complete
- * finite ancestor domain before applying the common startup necessary condition.
+ * The word's bindings do not describe all producers. Discover the full finite
+ * ancestor graph before applying the startup necessary condition.
  * An unfinished check declines this proposal; it is never a negative proof.
  */
 final class CapturedStartupVerification<K> implements AutoCloseable {
@@ -23,6 +23,7 @@ final class CapturedStartupVerification<K> implements AutoCloseable {
     private record StateUse<K>(int entry, int slot, StateFamily<K> family) {}
     private final boolean stateFamilies;
     private final Set<K> known = new LinkedHashSet<>();
+    private final Set<K> ordinaryProducts = new LinkedHashSet<>();
     private final List<StateUse<K>> uses = new ArrayList<>();
     private final IdentityHashMap<StateFamily<K>, List<CapturedRecipe.Candidate<K>>> states = new IdentityHashMap<>();
     private final Map<K, List<Integer>> stateProducers = new LinkedHashMap<>();
@@ -31,6 +32,7 @@ final class CapturedStartupVerification<K> implements AutoCloseable {
     private Iterator<GraphRecipe<K>> wordRecipes;
     private Iterator<K> wordInputs, wordOutputs;
     private int scanningEntry, scanningInput, scanningCandidate, scanningOutput, use;
+    private int afterExpansion;
     private Iterator<K> stateKeys;
     private StateFamily<K> activeFamily;
     private final Set<StateFamily<K>> slotFamilies = Collections.newSetFromMap(new IdentityHashMap<>());
@@ -44,6 +46,8 @@ final class CapturedStartupVerification<K> implements AutoCloseable {
     private StateFamily<K> boundaryFamily;
     private final Set<StateFamily<K>> acyclicWear = Collections.newSetFromMap(new IdentityHashMap<>());
     private final List<GraphRecipe<K>> available = new ArrayList<>();
+    private final List<CapturedRecipe<K>> alternatives = new ArrayList<>();
+    private CapturedStartupClosure<K> closure;
     private final Set<K> seen = new LinkedHashSet<>();
     private final Deque<K> pending = new ArrayDeque<>();
     private final List<K> consumed = new ArrayList<>();
@@ -54,7 +58,8 @@ final class CapturedStartupVerification<K> implements AutoCloseable {
     private SequenceSummary<K> summary;
     private Iterator<K> roots;
     private List<Integer> sources = List.of();
-    private int source, variants, ports, phase;
+    private int source, variants, phase;
+    private long ports;
     private CapturedRecipeDomain<K> domain;
     private CapturedCatalog.Entry<K> entry;
     private Iterator<K> dependencies;
@@ -69,7 +74,11 @@ final class CapturedStartupVerification<K> implements AutoCloseable {
         this.entries = entries; this.producers = producers; this.plan = plan;
         this.stock = stock; this.external = external; this.budget = budget;
         this.stateFamilies = stateFamilies;
-        started = budget.nodes(); allowance = Math.min(131072, budget.remainingWork() / 2);
+        started = budget.nodes();
+        // NEXT visits finite ancestor edges, including alternative returns.
+        // Charge the order for those edges and keep room for another trial.
+        long remaining = budget.remainingWork() / 2;
+        allowance = budget.nextEnabled() ? remaining : Math.min(131072, remaining);
         computation = new SummaryComputation<>(plan.steps(), plan.recipes(), budget);
         if (stateFamilies) { stockKeys = stock.keySet().iterator(); wordRecipes = plan.recipes().values().iterator(); phase = -2; }
         if (!plan.preserveSeeds()) { accepted = done = true; reason = "ordinary_order"; }
@@ -100,13 +109,24 @@ final class CapturedStartupVerification<K> implements AutoCloseable {
             } else if (phase == 2) expand();
             else if (phase == 4) checkRetained();
             else if (phase == 5) {
+                if (!stateClosure.inspectContracts()) return false;
+                if (!stateClosure.monotone() && !stateClosure.complete() && use < uses.size()) {
+                    afterExpansion = 5;
+                    phase = -1;
+                    return false;
+                }
                 if (!stateClosure.step()) return false;
                 if (!stateClosure.complete()) return decline("state_return_limit");
                 thresholdRoot = thresholdEntry = thresholdInput = thresholdCandidate = 0;
                 thresholdFinal = null; thresholdRecipe = thresholdSlot = BigInteger.ZERO;
-                phase = 4;
-            }
-            else if (guard.step()) {
+                phase = stateClosure.monotone() ? 6 : 4;
+            } else if (phase == 6) {
+                if (stateClosure.inspectIsolation(ordinaryProducts)) phase = 4;
+            } else if (closure != null) {
+                if (!closure.step()) return false;
+                accepted = closure.accepted(); done = true;
+                reason = accepted ? "checked_slot_producers" : "unresolved_slot_startup";
+            } else if (guard.step()) {
                 accepted = guard.lost().isEmpty(); done = true;
                 reason = accepted ? "checked_finite_producers" : "lost_startup";
             }
@@ -139,6 +159,10 @@ final class CapturedStartupVerification<K> implements AutoCloseable {
         if (thresholdRoot == consumed.size()) { accepted = done = true; reason = "retained_physical_startup"; return; }
         K key = consumed.get(thresholdRoot);
         if (thresholdFinal == null) {
+            // Without any incoming production edge, strictly ordered wear
+            // cannot restart an earlier tool state. In particular, two tools
+            // with consecutive damage values are not a production cycle.
+            if (stateClosure != null && stateClosure.isolatedWear(key)) { thresholdRoot++; return; }
             boolean produced = producers.containsKey(key) || stateProducers.containsKey(key) ||
                     stateFamilies && (stateClosure == null || stateClosure.returns(key));
             if (!produced) for (var family : states.keySet()) {
@@ -158,6 +182,11 @@ final class CapturedStartupVerification<K> implements AutoCloseable {
             if (thresholdRecipe.compareTo(thresholdFinal) > 0) {
                 if (stateFamilies && stateClosure == null) {
                     stateClosure = new CapturedStateReturnClosure<>(states, budget); phase = 5;
+                } else if (use < uses.size()) {
+                    // A manufactured, repaired or otherwise connected state
+                    // still requires every physical candidate and return edge.
+                    afterExpansion = 2;
+                    phase = -1;
                 } else phase = 2;
                 return;
             }
@@ -177,8 +206,24 @@ final class CapturedStartupVerification<K> implements AutoCloseable {
 
     private void remember(K key) {
         if (key == null || known.contains(key)) return;
-        if (known.size() == MAX_PORTS || !reserve(96)) { decline("state_boundary_limit"); return; }
+        if (!budget.nextEnabled() && known.size() == MAX_PORTS || !reserve(96)) { decline("state_boundary_limit"); return; }
         known.add(key);
+    }
+
+    private void ordinaryProduct(K key) {
+        if (key != null && !ordinaryProducts.contains(key) && reserve(64)) ordinaryProducts.add(key);
+    }
+
+    /** A declared callback that differs from the family's one-step contract
+     * is an ordinary production edge, even if the key looks like a tool. */
+    static <K> K ordinaryReturn(CapturedRecipe.Candidate<K> candidate) {
+        var family = candidate.family();
+        K after = candidate.remaining();
+        if (family == null || after == null) return after;
+        K before = candidate.stack().what();
+        if (family.monotoneWearTerminals() != null && (!family.accepts(before) ||
+                family.capacity(before) <= 0 || !after.equals(family.nominalAfterOne(before)))) return after;
+        return null;
     }
 
     /** Only exact physical states enter this boundary. A family identifier is
@@ -194,17 +239,29 @@ final class CapturedStartupVerification<K> implements AutoCloseable {
         if (wordRecipes.hasNext()) {
             var recipe = wordRecipes.next(); wordInputs = recipe.inputs().keySet().iterator(); wordOutputs = recipe.outputs().keySet().iterator(); return;
         }
-        if (scanningEntry == entries.size()) { phase = -1; return; }
+        if (scanningEntry == entries.size()) {
+            // Check the consumed roots against the original family contracts
+            // first. A certified isolated wear chain does not need a Cartesian
+            // scan over every intermediate state and every fuzzy alternative.
+            slotFamilies.clear();
+            phase = 0;
+            return;
+        }
         var recipe = entries.get(scanningEntry).recipe();
-        if (scanningOutput < recipe.outputs().size()) { remember(recipe.outputs().get(scanningOutput++).what()); return; }
+        if (scanningOutput < recipe.outputs().size()) {
+            var output = recipe.outputs().get(scanningOutput++).what();
+            remember(output); ordinaryProduct(output); return;
+        }
         if (scanningInput < recipe.inputs().size()) {
             var input = recipe.inputs().get(scanningInput);
             if (scanningCandidate < input.candidates().size()) {
                 var candidate = input.candidates().get(scanningCandidate++);
                 remember(candidate.stack().what()); remember(candidate.remaining());
                 var family = candidate.family();
+                ordinaryProduct(ordinaryReturn(candidate));
                 if (family != null) {
                     if (candidate.stack().amount() != 1 || candidate.configuration() || candidate.reusable()) { decline("unsupported_state_rule"); return; }
+                    if (!states.containsKey(family) && reserve(128)) states.put(family, new ArrayList<>());
                     if (slotFamilies.add(family) && reserve(128)) uses.add(new StateUse<>(scanningEntry, scanningInput, family));
                 }
             } else { scanningInput++; scanningCandidate = 0; slotFamilies.clear(); }
@@ -238,11 +295,10 @@ final class CapturedStartupVerification<K> implements AutoCloseable {
             } else { activeFamily = null; stateKeys = null; }
             return;
         }
-        if (use == uses.size()) { phase = 0; return; }
+        if (use == uses.size()) { phase = afterExpansion; return; }
         var value = uses.get(use);
-        if (!states.containsKey(value.family())) {
-            if (!reserve(128)) return;
-            states.put(value.family(), new ArrayList<>()); activeFamily = value.family(); stateKeys = known.iterator(); return;
+        if (slotFamilies.add(value.family())) {
+            activeFamily = value.family(); stateKeys = known.iterator(); return;
         }
         use++; applyingUse = value; applyingStates = states.get(value.family()).iterator();
     }
@@ -252,12 +308,13 @@ final class CapturedStartupVerification<K> implements AutoCloseable {
             if (dependencies.hasNext()) discover(dependencies.next());
             else dependencies = null;
         } else if (domain != null) {
+            // NEXT handles all multi-choice ancestors as slot domains below.
             if (domain.hasNext()) {
-                if (++variants > MAX_VARIANTS) { decline("variant_limit"); return; }
+                if (!budget.nextEnabled() && ++variants > MAX_VARIANTS) { decline("variant_limit"); return; }
                 BigInteger ordinal = domain.coveredPrefix();
                 var value = domain.next();
                 ports += value.slots().size() + value.outputs().size();
-                if (ports > MAX_PORTS || !reserve(256L + 64L * (value.slots().size() + value.outputs().size()))) {
+                if (!budget.nextEnabled() && ports > MAX_PORTS || !reserve(256L + 64L * (value.slots().size() + value.outputs().size()))) {
                     decline("port_limit"); return;
                 }
                 var recipe = new GraphRecipe<>(entry.id() + "#startup#" + ordinal, entry.binding(), value.slots(), value.outputs());
@@ -268,22 +325,40 @@ final class CapturedStartupVerification<K> implements AutoCloseable {
             int index = sources.get(source++);
             if (!selected.add(index)) return;
             if (!reserve(96)) return;
-            if (selected.size() > MAX_SOURCES) { decline("source_limit"); return; }
+            if (!budget.nextEnabled() && selected.size() > MAX_SOURCES) {
+                decline("source_limit"); return;
+            }
             entry = entries.get(index);
             var captured = entry.recipe();
             if (stateChoices.containsKey(index)) {
                 var inputs = new ArrayList<CapturedRecipe.Input<K>>();
                 for (int slot = 0; slot < captured.inputs().size(); slot++) {
                     budget.compilationCheck(); var input = captured.inputs().get(slot);
+                    var additions = stateChoices.get(index).getOrDefault(slot, Set.of());
+                    if (!reserve(96L + 64L * (input.candidates().size() + (long) additions.size()))) return;
                     var candidates = new LinkedHashSet<>(input.candidates());
-                    candidates.addAll(stateChoices.get(index).getOrDefault(slot, Set.of()));
-                    if (!reserve(96L + 64L * candidates.size())) return;
+                    candidates.addAll(additions);
                     inputs.add(new CapturedRecipe.Input<>(input.multiplier(), List.copyOf(candidates), input.mode()));
                 }
                 captured = new CapturedRecipe<>(inputs, captured.outputs(), captured.external(), true);
             }
+            if (budget.nextEnabled() && captured.size() > 1) {
+                // Discover even inaccessible choices. Omitting an alternative
+                // producer here could classify a spent seed as raw supply.
+                long edges = captured.outputs().size();
+                for (var input : captured.inputs()) {
+                    budget.check();
+                    edges += input.candidates().size();
+                }
+                if (!reserve(256L + 96L * edges)) return;
+                ports += edges;
+                alternatives.add(captured);
+                dependencies = captured.candidateDependencies();
+                entry = null;
+                return;
+            }
             domain = captured.domain(budget); retained.add(domain);
-            if (domain.size().compareTo(BigInteger.valueOf(MAX_VARIANTS - variants)) > 0) {
+            if (!budget.nextEnabled() && domain.size().compareTo(BigInteger.valueOf(MAX_VARIANTS - variants)) > 0) {
                 decline("variant_limit"); return;
             }
         } else if (wearBoundary != null) {
@@ -325,8 +400,12 @@ final class CapturedStartupVerification<K> implements AutoCloseable {
             // unused finite producers supplement rather than replace bindings.
             if (!reserve(64L * plan.recipes().size())) return;
             available.addAll(plan.recipes().values());
-            guard = new SeedStartupGuard<>(available, summary, stock, plan.seeds(), external,
-                    plan.target(), plan.amount(), budget);
+            if (alternatives.isEmpty()) {
+                guard = new SeedStartupGuard<>(available, summary, stock, plan.seeds(), external,
+                        plan.target(), plan.amount(), budget);
+            } else {
+                closure = new CapturedStartupClosure<>(alternatives, available, consumed, plan, summary, stock, external, budget);
+            }
             phase = 3;
         }
     }
@@ -343,12 +422,15 @@ final class CapturedStartupVerification<K> implements AutoCloseable {
     @Override public void close() {
         computation.close();
         if (guard != null) guard.close(); guard = null;
+        if (closure != null) closure.close(); closure = null;
+        alternatives.clear();
         if (wearBoundary != null) wearBoundary.close(); wearBoundary = null;
         if (stateClosure != null) stateClosure.close(); stateClosure = null;
         for (var value : retained) value.close(); retained.clear(); domain = null;
         budget.release(memory); memory = 0;
         available.clear(); seen.clear(); pending.clear(); selected.clear(); consumed.clear();
-        known.clear(); uses.clear(); states.clear(); stateProducers.clear(); stateChoices.clear();
+        known.clear(); ordinaryProducts.clear();
+        uses.clear(); states.clear(); stateProducers.clear(); stateChoices.clear();
         slotFamilies.clear(); applyingStates = null; applyingUse = null;
         acyclicWear.clear(); boundaryFamily = null;
     }

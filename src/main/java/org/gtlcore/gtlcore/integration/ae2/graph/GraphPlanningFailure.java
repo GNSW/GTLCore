@@ -1,6 +1,7 @@
 package org.gtlcore.gtlcore.integration.ae2.graph;
 
 import org.cgse.core.GraphPlan;
+import org.cgse.core.PlanningBudget;
 import org.cgse.core.PlanningFailure;
 
 import java.util.Collections;
@@ -19,6 +20,8 @@ public final class GraphPlanningFailure extends PlanningFailure {
     public static String messageKey(Throwable error) {
         var seen = Collections.newSetFromMap(new IdentityHashMap<Throwable, Boolean>());
         for (Throwable cause = error; cause != null && seen.add(cause); cause = cause.getCause()) {
+            if (cause instanceof PlanningBudget.Exhausted stop && stop.site() != PlanningBudget.LimitSite.OTHER)
+                return "gtlcore.ae.graph.failure." + stop.site().name().toLowerCase(Locale.ROOT);
             if (cause instanceof GraphSnapshotChanged) return "gtlcore.ae.graph.failure.snapshot_changed";
             if (cause instanceof PlanningFailure failure && INVENTORY_PRECISION_LIMIT.equals(failure.detail())) {
                 return "gtlcore.ae.graph.failure." + INVENTORY_PRECISION_LIMIT;

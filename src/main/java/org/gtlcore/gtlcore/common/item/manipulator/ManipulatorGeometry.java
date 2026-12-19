@@ -5,6 +5,9 @@ import net.minecraft.core.Direction;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.block.state.properties.Property;
 
+import appeng.block.crafting.PatternProviderBlock;
+import appeng.block.crafting.PushDirection;
+
 import java.util.HashMap;
 import java.util.Map;
 
@@ -116,11 +119,12 @@ public final class ManipulatorGeometry {
 
     public static BlockState state(BlockState original, ManipulatorSettings s) {
         if (s.rotation[0] == 0 && s.rotation[2] == 0 && !s.mirror[1]) {
+            if (s.rotation[1] == 0 && !s.mirror[0] && !s.mirror[2]) return original;
             BlockState result = original;
             if (s.mirror[0]) result = result.mirror(net.minecraft.world.level.block.Mirror.FRONT_BACK);
             if (s.mirror[2]) result = result.mirror(net.minecraft.world.level.block.Mirror.LEFT_RIGHT);
             for (int i = 0; i < s.rotation[1]; i++) result = result.rotate(net.minecraft.world.level.block.Rotation.COUNTERCLOCKWISE_90);
-            return result;
+            return orientAe(original, result, s);
         }
         BlockState result = original;
         Map<String, Comparable<?>> values = new HashMap<>();
@@ -140,6 +144,15 @@ public final class ManipulatorGeometry {
             values.put(name, value);
         }
         for (Property<?> property : original.getProperties()) result = set(result, property, values.get(property.getName()));
+        return orientAe(original, result, s);
+    }
+
+    private static BlockState orientAe(BlockState original, BlockState result, ManipulatorSettings s) {
+        if (original.hasProperty(PatternProviderBlock.PUSH_DIRECTION)) {
+            var push = original.getValue(PatternProviderBlock.PUSH_DIRECTION);
+            return push == PushDirection.ALL ? result : result.setValue(PatternProviderBlock.PUSH_DIRECTION,
+                    PushDirection.fromDirection(direction(push.getDirection(), s)));
+        }
         if (original.getBlock() instanceof appeng.block.AEBaseBlock) {
             var orientation = appeng.api.orientation.BlockOrientation.get(original);
             var strategy = appeng.api.orientation.IOrientationStrategy.get(original);

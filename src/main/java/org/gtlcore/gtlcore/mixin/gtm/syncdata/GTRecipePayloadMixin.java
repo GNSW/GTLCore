@@ -31,6 +31,7 @@ public abstract class GTRecipePayloadMixin extends ObjectTypedPayload<GTRecipe> 
         tag.putString("id", payload.id.toString());
         tag.put("recipe", GTRecipeSerializer.CODEC.encodeStart(NbtOps.INSTANCE, payload).result().orElse(new CompoundTag()));
         tag.putLong("realParallels", IGTRecipe.of(payload).getRealParallels());
+        tag.putLong("theoreticalParallels", IGTRecipe.of(payload).getTheoreticalParallels());
         tag.putInt("batchSize", IGTRecipe.of(payload).getBatchSize());
         tag.putInt("ocTier", payload.ocTier);
         return tag;
@@ -43,6 +44,7 @@ public abstract class GTRecipePayloadMixin extends ObjectTypedPayload<GTRecipe> 
             if (payload != null) {
                 payload.id = new ResourceLocation(compoundTag.getString("id"));
                 IGTRecipe.of(payload).setRealParallels(compoundTag.contains("realParallels") ? compoundTag.getLong("realParallels") : 1);
+                IGTRecipe.of(payload).setTheoreticalParallels(compoundTag.contains("theoreticalParallels") ? compoundTag.getLong("theoreticalParallels") : 0);
                 IGTRecipe.of(payload).setBatchSize(compoundTag.contains("batchSize") ? compoundTag.getInt("batchSize") : 1);
                 payload.ocTier = compoundTag.getInt("ocTier");
             }
@@ -71,6 +73,7 @@ public abstract class GTRecipePayloadMixin extends ObjectTypedPayload<GTRecipe> 
         buf.writeLong(IGTRecipe.of(this.payload).getRealParallels());
         buf.writeInt(IGTRecipe.of(this.payload).getBatchSize());
         buf.writeInt(this.payload.ocTier);
+        buf.writeLong(IGTRecipe.of(this.payload).getTheoreticalParallels());
     }
 
     @Override
@@ -83,6 +86,9 @@ public abstract class GTRecipePayloadMixin extends ObjectTypedPayload<GTRecipe> 
                 if (buf.isReadable()) {
                     IGTRecipe.of(this.payload).setBatchSize(buf.readInt());
                     this.payload.ocTier = buf.readInt();
+                    if (buf.isReadable()) {
+                        IGTRecipe.of(this.payload).setTheoreticalParallels(buf.readLong());
+                    }
                 }
             }
         } else {

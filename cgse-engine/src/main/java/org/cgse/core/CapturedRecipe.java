@@ -117,7 +117,15 @@ public final class CapturedRecipe<K> {
 
     boolean external() { return external; }
 
-    boolean captureBounded() { return captureBounded; }
+    /** Incomplete host capture is distinct from a complete but large alternative domain. */
+    public boolean captureBounded() { return captureBounded; }
+
+    /** Frozen entities and references, independent of the Cartesian product of slot choices. */
+    public int structuralSize() {
+        long references = 1L + outputs.size() + inputs.size();
+        for (var input : inputs) references += input.candidates().size();
+        return (int) Math.min(Integer.MAX_VALUE, references);
+    }
 
     boolean mixed(Input<K> input) {
         return switch (input.mode()) {
@@ -197,7 +205,7 @@ public final class CapturedRecipe<K> {
                     Input<K> input = inputs.get(slot);
                     long picks = input.mode() == InputMode.LEGACY ? Math.min(9, Math.max(1, input.multiplier())) :
                             mixed(input) ? Math.min(input.candidates().size(), Math.max(1, input.multiplier())) : 1;
-                    budget.reserve(32L * choices[slot] * (1 + picks));
+                    budget.reserveExpansion(32L * choices[slot] * (1 + picks));
                     List<List<Picked<K>>> selected = new ArrayList<>();
                     for (Candidate<K> candidate : input.candidates()) {
                         if (selected.size() == choices[slot]) break;
@@ -213,7 +221,7 @@ public final class CapturedRecipe<K> {
             int slotCount = 0;
             for (int slot = 0; slot < indices.length; slot++) slotCount += selections.get(slot).get(indices[slot]).size();
             // Include possible return entries before allocating maps or encoded recipes.
-            budget.reserve(256L + 64L * (2L * slotCount + outputs.size()));
+            budget.reserveExpansion(256L + 64L * (2L * slotCount + outputs.size()));
             List<GraphRecipe.Slot<K>> slots = new ArrayList<>(slotCount);
             Map<K, Long> produced = new LinkedHashMap<>();
             for (var output : outputs) produced.merge(output.what(), output.amount(), CheckedAmounts::add);

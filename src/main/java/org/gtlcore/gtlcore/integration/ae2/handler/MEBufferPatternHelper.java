@@ -130,8 +130,13 @@ public class MEBufferPatternHelper {
             filteredInputs.add(0, GenericStack.fromItemStack(IntCircuitBehaviour.stack(circuitConfig)));
         }
 
-        return PatternDetailsHelper.encodeProcessingPattern(
+        ItemStack encoded = PatternDetailsHelper.encodeProcessingPattern(
                 filteredInputs.toArray(new GenericStack[0]), processingPattern.getSparseOutputs());
+        // AE owns the input and output lists. Keep the stored stack's name,
+        // unrelated mod data and capabilities, without mutating the inventory in place.
+        ItemStack edited = originalPatternStack.copy();
+        edited.getOrCreateTag().merge(encoded.getOrCreateTag());
+        return edited;
     }
 
     /**

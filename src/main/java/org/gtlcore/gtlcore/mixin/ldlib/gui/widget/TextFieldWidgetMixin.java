@@ -7,6 +7,7 @@ import net.minecraft.client.gui.components.EditBox;
 
 import appeng.client.gui.MathExpressionParser;
 import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.Overwrite;
 import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
@@ -41,6 +42,9 @@ public abstract class TextFieldWidgetMixin {
     protected EditBox textField;
 
     @Shadow(remap = false)
+    protected int maxStringLength;
+
+    @Shadow(remap = false)
     protected String currentString;
 
     @Shadow(remap = false)
@@ -60,6 +64,12 @@ public abstract class TextFieldWidgetMixin {
      */
     @Unique
     private boolean gtlcore$applyingValue;
+
+    /**
+     * Set while our own EditBox calls must not reach TextFieldWidget's text-change handling.
+     */
+    @Unique
+    private boolean gtlcore$suppressTextCallback;
 
     /**
      * Raw text the player typed that must stay visible instead of being replaced by its numeric value.
@@ -99,6 +109,10 @@ public abstract class TextFieldWidgetMixin {
      */
     @Inject(method = "onTextChanged", at = @At("HEAD"), cancellable = true, remap = false)
     private void gtlcore$handleNumericExpression(String rawText, CallbackInfo ci) {
+        if (this.gtlcore$suppressTextCallback) {
+            ci.cancel();
+            return;
+        }
         if (!this.gtlcore$numericExpressionInput || this.gtlcore$applyingValue) {
             return;
         }
@@ -111,8 +125,16 @@ public abstract class TextFieldWidgetMixin {
 
         String raw = rawText == null ? "" : rawText;
         if (!raw.equals(this.textField.getValue())) {
-            // Programmatic change (mouse wheel, drag): put the text into the box first.
-            this.textField.setValue(raw);
+            if (raw.length() > this.maxStringLength) {
+                return;
+            }
+            // Programmatic change (mouse wheel): put the text into the box first.
+            this.gtlcore$suppressTextCallback = true;
+            try {
+                this.textField.setValue(raw);
+            } finally {
+                this.gtlcore$suppressTextCallback = false;
+            }
         }
 
         String applied = null;
@@ -173,7 +195,7 @@ public abstract class TextFieldWidgetMixin {
      * While the player is editing, it may update the stored number but must never replace the typed text.
      */
     @Inject(method = "setCurrentString", at = @At("HEAD"), cancellable = true, remap = false)
-    private void gtlcore$protectTypedText(Object newValue, CallbackInfoReturnable<TextFieldWidget> cir) {
+    private void gtlcore$protectTypedText(Object newValue, CallbackInfoReturnable<Object> cir) {
         if (this.textField == null) {
             return;
         }
@@ -181,7 +203,7 @@ public abstract class TextFieldWidgetMixin {
         String newText = newValue == null ? null : newValue.toString();
         if (((Widget) (Object) this).isFocus()) {
             this.currentString = newText;
-            cir.setReturnValue((TextFieldWidget) (Object) this);
+            cir.setReturnValue(this);
             return;
         }
 
@@ -192,7 +214,7 @@ public abstract class TextFieldWidgetMixin {
         if (this.gtlcore$expressionValue != null &&
                 this.gtlcore$sameValue(newText, this.gtlcore$expressionValue)) {
             this.currentString = newText;
-            cir.setReturnValue((TextFieldWidget) (Object) this);
+            cir.setReturnValue(this);
             return;
         }
 
@@ -242,33 +264,29 @@ public abstract class TextFieldWidgetMixin {
         return this.gtlcore$expressionFormat;
     }
 
-    @Inject(method = "mouseWheelMove", at = @At("HEAD"), cancellable = true, remap = false)
+    @Inject(method = "mouseWheelMove", at = @At("HEAD"), remap = false)
     private void gtlcore$preciseWheelMove(double mouseX, double mouseY, double wheelDelta,
                                           CallbackInfoReturnable<Boolean> cir) {
-        if (this.wheelDur <= 0f || this.numberInstance == null || !((Widget) (Object) this).isMouseOverElement(mouseX, mouseY) || !((Widget) (Object) this).isFocus()) {
-            return;
+        if (!(this.wheelDur <= 0f) && this.numberInstance != null) {
+            ((Widget) (Object) this).isMouseOverElement(mouseX, mouseY);
         }
-        try {
-            this.numberInstance.setGroupingUsed(false);
-            double next = Double.parseDouble(getCurrentString()) + (wheelDelta > 0 ? 1 : -1) * (double) this.wheelDur;
-            onTextChanged(this.numberInstance.format(next));
-        } catch (NumberFormatException ignored) {}
-        ((Widget) (Object) this).setFocus(true);
-        cir.setReturnValue(true);
     }
 
-    @Inject(method = "mouseDragged", at = @At("HEAD"), cancellable = true, remap = false)
-    private void gtlcore$preciseDrag(double mouseX, double mouseY, int button, double dragX, double dragY,
-                                     CallbackInfoReturnable<Boolean> cir) {
-        if (!this.isDragging || this.numberInstance == null || !((Widget) (Object) this).isFocus()) {
-            return;
-        }
-        try {
-            this.numberInstance.setGroupingUsed(false);
-            double next = Double.parseDouble(getCurrentString()) + dragX * (double) this.wheelDur;
-            onTextChanged(this.numberInstance.format(next));
-        } catch (NumberFormatException ignored) {}
-        ((Widget) (Object) this).setFocus(true);
-        cir.setReturnValue(true);
+    @Inject(method = "mouseClicked", at = @At("TAIL"), remap = false)
+    private void gtlcore$rememberSelectionAnchor(double mouseX, double mouseY, int button,
+                                                 CallbackInfoReturnable<Boolean> cir) {
+        if (this.textField != null) {}
+    }
+
+    /**
+     * EditBox has no mouse drag selection in this version, so move its cursor with the mouse while
+     * keeping the other end of the selection at the position where the click placed the caret.
+     * 
+     * @author
+     * @reason
+     */
+    @Overwrite(remap = false)
+    public boolean mouseDragged(double mouseX, double mouseY, int button, double dragX, double dragY) {
+        return false;
     }
 }

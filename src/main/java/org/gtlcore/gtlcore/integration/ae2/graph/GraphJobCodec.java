@@ -26,15 +26,17 @@ import java.util.Set;
 public final class GraphJobCodec {
 
     public static final String NBT_KEY = "gtlcoreGraphJob";
-    private static final int SCHEMA = 11;
+    private static final int GRAPH_SCHEMA = 11;
+    private static final int JIT_SCHEMA = 12;
     private static final int MAX_ENTRIES = 100_000;
 
     private GraphJobCodec() {}
 
     public static CompoundTag write(GraphJobRuntime.Snapshot<AEKey> state) {
         CompoundTag tag = new CompoundTag();
-        tag.putInt("schemaVersion", SCHEMA);
-        tag.putString("engineKind", "graph");
+        boolean jit = state.backend() == GraphJobRuntime.Backend.JIT_GRAPH;
+        tag.putInt("schemaVersion", jit ? JIT_SCHEMA : GRAPH_SCHEMA);
+        tag.putString("engineKind", jit ? "jit-graph" : "graph");
         GraphPlan<AEKey> plan = state.plan();
         tag.put("target", plan.target().toTagGeneric());
         tag.putLong("amount", plan.amount());
@@ -145,8 +147,12 @@ public final class GraphJobCodec {
     public static GraphJobRuntime.Snapshot<AEKey> read(CompoundTag tag) {
         ResourceKeys keys = new ResourceKeys();
         int schema = tag.getInt("schemaVersion");
-        if ((schema < 1 || schema > SCHEMA) || !tag.getString("engineKind").equals("graph"))
-            throw new IllegalArgumentException("Unsupported graph task schema");
+        String kind = tag.getString("engineKind");
+        GraphJobRuntime.Backend backend;
+        if (schema >= 1 && schema <= GRAPH_SCHEMA && kind.equals("graph")) backend = GraphJobRuntime.Backend.GRAPH;
+        else if (schema == JIT_SCHEMA && kind.equals("jit-graph") && tag.contains("pendingSteps", Tag.TAG_COMPOUND))
+            backend = GraphJobRuntime.Backend.JIT_GRAPH;
+        else throw new IllegalArgumentException("Unsupported graph task schema or missing JIT cursor");
         if (schema >= 11 && !tag.contains("needsStateReplan", Tag.TAG_BYTE))
             throw new IllegalArgumentException("Missing state return barrier");
         Map<String, GraphRecipe<AEKey>> recipes = new LinkedHashMap<>();
@@ -250,7 +256,7 @@ public final class GraphJobCodec {
                 GraphJobRuntime.State.valueOf(tag.getString("state")), tag.getBoolean("suspended"), tag.getString("reason"), obligations, recovery, committed,
                 schema >= 7 ? exactAmounts(tag, "deferredExternal", keys) : Map.of(),
                 schema >= 10 && tag.contains("pendingSteps", Tag.TAG_COMPOUND) ? step(tag.getCompound("pendingSteps"), 0) : null,
-                schema >= 11 && tag.getBoolean("needsStateReplan"));
+                schema >= 11 && tag.getBoolean("needsStateReplan"), backend);
     }
 
     private static ListTag exactAmounts(Map<AEKey, BigInteger> amounts) {

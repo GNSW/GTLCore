@@ -15,7 +15,7 @@ If an unfinished task exists, holding right-click resumes that task. Changing th
 
 ## **Pausing**
 
-Release right-click or choose "**Task controls → Pause**" to stop world edits while preserving progress. Sneak and hold right-click to continue. Tasks restored after a normal restart also require manual resuming.
+Once started, the task continues when you release right-click. Choose **Task controls → Pause** to stop world edits and keep your progress. Work also pauses if the tool leaves your inventory or you switch into or out of Creative mode. Return the tool to your inventory, switch back to the original game mode and sneak and hold right-click to resume. Tasks also need to be resumed after a server restart.
 
 Pausing does not cancel AE requests already calculating or submitted. Use "Plans and orders → Cancel auto orders" to stop automatic orders.
 
@@ -23,11 +23,13 @@ Pausing does not cancel AE requests already calculating or submitted. Use "Plans
 
 Choose "**Task controls → Cancel**" to stop further construction and associated requests and return materials held in escrow. **Completed world edits remain**.
 
-Fluids that cannot be returned stay in escrow. Provide network space or a suitable container. The tool blocks new tasks until the old task's escrow has been fully returned.
+Returns happen in batches. Items that cannot be delivered or dropped and fluids without a suitable container stay in escrow. Make room for them before starting a new task.
+
+If you lose a tool or put it in storage, use **Task controls → Claim escrow** on another manipulator. This returns escrow from all your paused tasks whose tools are outside your inventory, trying the current tool's network first. Claim again if a balance remains. The original tasks and undo records are preserved. Resuming work may require resupplying the materials you claimed.
 
 ## **Undoing a task**
 
-Choose "**Task controls → Undo task**". After the ready message appears, sneak and hold right-click to undo. Release right-click to pause.
+Choose **Task controls → Undo task**. After the ready message appears, sneak and hold right-click to undo. Choose **Task controls → Pause** to pause undo.
 
 Undo restores original blocks, device data, and recorded connections in reverse construction order. Materials are settled for each step:
 

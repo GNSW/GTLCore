@@ -90,7 +90,7 @@ side = "BOTH"
 [[dependencies.${mod_id}]]
 modId = "wildcard_pattern"
 mandatory = false
-versionRange = "[0.1.2,)"
+versionRange = "[0.2.1-gtl,)"
 ordering = "AFTER"
 side = "BOTH"
 

@@ -9,18 +9,20 @@ import appeng.menu.me.crafting.CraftConfirmMenu;
 
 public final class GraphViewSettingsScreen extends AESubScreen<CraftConfirmMenu, CraftingRingScreen> {
 
-    private final AECheckbox compact, amounts, screenshot, missing;
+    private final AECheckbox compact, amounts, preview, screenshot, missing;
 
     public GraphViewSettingsScreen(CraftingRingScreen parent) {
         super(parent, "/screens/gtl_crafting_view_settings.json");
         compact = widgets.addCheckbox("compact", text("compact_layout"), this::save);
         amounts = widgets.addCheckbox("amounts", text("show_amounts"), this::save);
+        preview = widgets.addCheckbox("preview", text("show_recipe_preview"), this::save);
         screenshot = widgets.addCheckbox("screenshot", text("screenshot_amounts"), this::save);
         missing = widgets.addCheckbox("missing", text("missing_default"), this::save);
         widgets.addButton("back", Component.translatable("gui.back"), this::returnToParent);
         var settings = GraphViewSettings.get();
         compact.setSelected(settings.compact);
         amounts.setSelected(settings.showAmounts);
+        preview.setSelected(settings.showRecipePreview);
         screenshot.setSelected(settings.screenshotAmounts);
         missing.setSelected(settings.missingOnlyByDefault);
     }
@@ -31,12 +33,14 @@ public final class GraphViewSettingsScreen extends AESubScreen<CraftConfirmMenu,
 
     private void save() {
         var settings = GraphViewSettings.get();
+        boolean relayout = settings.compact != compact.isSelected();
         settings.compact = compact.isSelected();
         settings.showAmounts = amounts.isSelected();
+        settings.showRecipePreview = preview.isSelected();
         settings.screenshotAmounts = screenshot.isSelected();
         settings.missingOnlyByDefault = missing.isSelected();
         settings.save();
-        getParent().refreshTree();
+        if (relayout) getParent().refreshTree();
     }
 
     @Override

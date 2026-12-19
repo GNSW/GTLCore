@@ -4,6 +4,7 @@ import org.gtlcore.gtlcore.api.recipe.BatchProcessing;
 import org.gtlcore.gtlcore.api.recipe.IAdvancedContentModifier;
 import org.gtlcore.gtlcore.api.recipe.IGTRecipe;
 import org.gtlcore.gtlcore.api.recipe.IParallelLogic;
+import org.gtlcore.gtlcore.api.recipe.RecipeMultiplierTracker;
 
 import com.gregtechceu.gtceu.api.capability.recipe.IRecipeCapabilityHolder;
 import com.gregtechceu.gtceu.api.capability.recipe.RecipeCapability;
@@ -68,6 +69,7 @@ public abstract class ParallelLogicMixin {
      */
     @Overwrite(remap = false)
     public static @NotNull Pair<GTRecipe, Integer> doParallelRecipes(@NotNull GTRecipe currentRecipe, @NotNull IRecipeLogicMachine machine, int parallelAmount, boolean modifyDuration) {
+        RecipeMultiplierTracker.captureTheoreticalParallel(machine.self(), parallelAmount);
         int multiplierByInputs = getMaxRecipeMultiplier(currentRecipe, machine, parallelAmount);
         if (multiplierByInputs == 0) {
             return Pair.of(currentRecipe, 1);

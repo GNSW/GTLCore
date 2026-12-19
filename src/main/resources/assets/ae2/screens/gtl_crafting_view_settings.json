@@ -3,10 +3,11 @@
   "includes": ["common/common.json"],
   "generatedBackground": {"width": 230, "height": 162},
   "widgets": {
-    "compact": {"left": 14, "top": 36, "width": 200, "height": 14},
-    "amounts": {"left": 14, "top": 56, "width": 200, "height": 14},
-    "screenshot": {"left": 14, "top": 76, "width": 200, "height": 14},
-    "missing": {"left": 14, "top": 96, "width": 200, "height": 14},
+    "compact": {"left": 14, "top": 30, "width": 200, "height": 14},
+    "amounts": {"left": 14, "top": 48, "width": 200, "height": 14},
+    "preview": {"left": 14, "top": 66, "width": 200, "height": 14},
+    "screenshot": {"left": 14, "top": 84, "width": 200, "height": 14},
+    "missing": {"left": 14, "top": 102, "width": 200, "height": 14},
     "back": {"left": 75, "top": 128, "width": 80, "height": 20}
   }
 }

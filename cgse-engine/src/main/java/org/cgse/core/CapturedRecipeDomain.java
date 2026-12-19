@@ -5,11 +5,14 @@ package org.cgse.core;
 
 import java.math.BigInteger;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.NoSuchElementException;
 import java.util.Map;
 import java.util.TreeMap;
+import java.util.function.BiFunction;
+import java.util.function.Function;
 
 /**
  * Exact lazy Cartesian domain. Ordinals are stable within one immutable capture.
@@ -68,6 +71,22 @@ public final class CapturedRecipeDomain<K> implements AutoCloseable {
         }
     }
 
+    // Search gets a one-way encoding view. Only capture owners and physical
+    // verification have a cursor or can resolve an arbitrary ordinal.
+    final class Encoder implements AutoCloseable {
+        BigInteger ordinal(List<Map<Integer, Long>> allocation) {
+            return CapturedRecipeDomain.this.ordinal(allocation);
+        }
+        BigInteger payable(Function<K, BigInteger> capacity) {
+            return CapturedRecipeDomain.this.payable(capacity);
+        }
+        long resolvedBytes() { return CapturedRecipeDomain.this.resolvedBytes(); }
+        long resolveScratch() { return CapturedRecipeDomain.this.resolveScratch(); }
+        @Override public void close() { CapturedRecipeDomain.this.close(); }
+    }
+
+    Encoder encoder() { return new Encoder(); }
+
     public BigInteger size() { return size; }
 
     /** Captured alternatives may themselves have been cut off by the host. */
@@ -82,6 +101,59 @@ public final class CapturedRecipeDomain<K> implements AutoCloseable {
         var result = resolve(next);
         next = next.add(ONE);
         return result;
+    }
+
+    /**
+     * Select one firing against a private inventory. Null capacity denotes
+     * unlimited supply. Failure of this probe is inconclusive. In
+     * particular no return, including a reusable read, funds a sibling slot.
+     * The original slot coordinates are retained even for mixed stacks.
+     */
+    BigInteger payable(Function<K, BigInteger> capacity) {
+        if (closed) throw new IllegalStateException("Closed candidate domain");
+        long scratch = 256L + 192L * choices.length;
+        reserve(scratch);
+        try {
+            var left = new LinkedHashMap<K, BigInteger>();
+            var allocation = new ArrayList<Map<Integer, Long>>(choices.length);
+            for (var input : recipe.inputs()) {
+                budget.check();
+                long need = input.multiplier();
+                boolean shared = false;
+                var selected = new LinkedHashMap<Integer, Long>();
+                for (int i = 0; i < input.candidates().size() && need > 0; i++) {
+                    budget.check();
+                    var stack = input.candidates().get(i).stack();
+                    if (stack.amount() <= 0) return null;
+                    K key = stack.what();
+                    var have = left.get(key);
+                    if (have != null) shared = true;
+                    else have = capacity.apply(key);
+                    var unit = BigInteger.valueOf(stack.amount());
+                    if (have != null && have.compareTo(unit) < 0) continue;
+                    long take = have == null ? need : have.divide(unit).min(BigInteger.valueOf(need)).longValueExact();
+                    if (take <= 0 || take < need && !mixed(input)) continue;
+                    reserve(256);
+                    scratch += 256;
+                    selected.put(i, take);
+                    if (have != null) left.put(key, have.subtract(unit.multiply(BigInteger.valueOf(take))));
+                    need -= take;
+                }
+                if (need != 0) {
+                    if (!shared || !budget.nextEnabled()) return null;
+                    try (var match = rematch((key, maximum) -> capacity.apply(key))) {
+                        while (!match.step()) budget.checkpoint();
+                        return match.result();
+                    }
+                }
+                allocation.add(selected);
+            }
+            return ordinal(allocation);
+        } finally { release(scratch); }
+    }
+
+    CapturedInputAllocation<K> rematch(BiFunction<K, BigInteger, BigInteger> capacity) {
+        return CapturedInputAllocation.rematch(recipe, this, capacity, budget);
     }
 
     /** Restore an independently solved slot allocation to its canonical variant. */
@@ -112,26 +184,144 @@ public final class CapturedRecipeDomain<K> implements AutoCloseable {
             }
             if (copies != input.multiplier() || (!mixed(input) && selected.size() != 1))
                 throw new IllegalArgumentException("Illegal mixing or multiplicity");
-            BigInteger rank;
-            if (selected.size() == 1) rank = BigInteger.valueOf(selected.firstKey());
-            else {
-                int n = input.candidates().size(), start = 0;
-                long left = input.multiplier();
-                boolean first = true;
-                rank = BigInteger.valueOf(n);
-                for (var e : selected.entrySet()) {
-                    long minimumTail = first ? 1 : 0;
-                    for (int at = start; at < e.getKey(); at++)
-                        rank = rank.add(tails(n - at - 1, minimumTail, left - 1));
-                    rank = rank.add(tails(n - e.getKey() - 1, minimumTail, left - e.getValue() - 1));
-                    start = e.getKey() + 1;
-                    left -= e.getValue();
-                    first = false;
-                }
-            }
-            ordinal = ordinal.multiply(choices[slot]).add(rank);
+            ordinal = ordinal.multiply(choices[slot]).add(rank(input, selected));
         }
         return ordinal;
+    }
+
+    private BigInteger rank(CapturedRecipe.Input<K> input, TreeMap<Integer, Long> selected) {
+        if (selected.size() == 1) return BigInteger.valueOf(selected.firstKey());
+        int n = input.candidates().size(), start = 0;
+        long left = input.multiplier();
+        boolean first = true;
+        var rank = BigInteger.valueOf(n);
+        for (var e : selected.entrySet()) {
+            long minimumTail = first ? 1 : 0;
+            for (int at = start; at < e.getKey(); at++)
+                rank = rank.add(tails(n - at - 1, minimumTail, left - 1));
+            rank = rank.add(tails(n - e.getKey() - 1, minimumTail, left - e.getValue() - 1));
+            start = e.getKey() + 1;
+            left -= e.getValue();
+            first = false;
+        }
+        return rank;
+    }
+
+    /**
+     * Fixed physical self-edges cannot survive any ordering. Remove those
+     * choices per slot before expanding the product, retaining the ORIGINAL
+     * ordinals for binding, replay and coverage. A reusable logical return is
+     * absent from recipe.outputs(). Other return/slot interactions still pass
+     * through concrete resolution and the all-ports domain check.
+     */
+    final class AcyclicSlots {
+        private final int[][] allowed;
+        private final BigInteger[] radices;
+        private BigInteger count = ONE;
+
+        private AcyclicSlots() {
+            reserve(128L + choices.length * 32L + integerBytes(size.bitLength()));
+            allowed = new int[choices.length][];
+            radices = choices.clone();
+            var physical = new HashSet<K>();
+            long scratch = 96L * recipe.outputs().size() + compositionScratch + 6L * integerBytes(size.bitLength() + 64L);
+            reserve(scratch);
+            try {
+                for (var output : recipe.outputs()) {
+                    budget.compilationCheck();
+                    physical.add(output.what());
+                }
+                for (int slot = 0; slot < choices.length; slot++) {
+                    var input = recipe.inputs().get(slot);
+                    int kept = 0;
+                    for (var option : input.candidates()) {
+                        budget.compilationCheck();
+                        if (!physical.contains(option.stack().what())) kept++;
+                    }
+                    if (kept == 0) {
+                        // One representative retains evidence of the excluded
+                        // producer for diagnostics. It cannot enter the DAG.
+                        count = ONE;
+                        return;
+                    }
+                    if (kept != input.candidates().size()) {
+                        reserve(48L + 4L * kept + integerBytes(choices[slot].bitLength()));
+                        var indexes = allowed[slot] = new int[kept];
+                        int position = 0;
+                        for (int i = 0; i < input.candidates().size(); i++) {
+                            budget.compilationCheck();
+                            if (!physical.contains(input.candidates().get(i).stack().what())) indexes[position++] = i;
+                        }
+                        radices[slot] = mixed(input) ? compositions(kept, input.multiplier()) : BigInteger.valueOf(kept);
+                    }
+                    count = count.multiply(radices[slot]);
+                }
+            } finally { release(scratch); }
+        }
+
+        BigInteger size() { return count; }
+
+        BigInteger original(BigInteger position) {
+            long scratch = compositionScratch + 8L * integerBytes(size.bitLength() + 64L);
+            reserve(scratch);
+            try {
+                BigInteger ordinal = BigInteger.ZERO, stride = ONE;
+                for (int slot = choices.length - 1; slot >= 0; slot--) {
+                    budget.compilationCheck();
+                    var qr = position.divideAndRemainder(radices[slot]);
+                    position = qr[0];
+                    var choice = qr[1];
+                    int[] indexes = allowed[slot];
+                    if (indexes != null) {
+                        if (choice.compareTo(BigInteger.valueOf(indexes.length)) < 0)
+                            choice = BigInteger.valueOf(indexes[choice.intValueExact()]);
+                        else {
+                            var input = recipe.inputs().get(slot);
+                            long bytes = 112L * Math.min(input.multiplier(), indexes.length);
+                            reserve(bytes);
+                            try {
+                                var selected = new TreeMap<Integer, Long>();
+                                unrankMixed(indexes.length, input.multiplier(), choice, (i, copies) -> selected.put(indexes[i], copies));
+                                choice = rank(input, selected);
+                            } finally { release(bytes); }
+                        }
+                    }
+                    ordinal = ordinal.add(choice.multiply(stride));
+                    stride = stride.multiply(choices[slot]);
+                }
+                return ordinal;
+            } finally { release(scratch); }
+        }
+    }
+
+    AcyclicSlots acyclicSlots() {
+        if (size.compareTo(ONE) <= 0) return null;
+        long before = memory;
+        var projection = new AcyclicSlots();
+        if (!projection.size().equals(size)) return projection;
+        release(memory - before);
+        return null;
+    }
+
+    /**
+     * Exchange the last differing slot of two valid bindings. The digit is
+     * the entire slot (including a mixed composition), never a single item.
+     * With fewer than two differing slots the exchange would just permute
+     * the firings. Neither lookup changes the covered prefix.
+     */
+    BigInteger exchangeShift(BigInteger a, BigInteger b) {
+        if (size.bitLength() > 4096) return BigInteger.ZERO;
+        BigInteger stride = ONE;
+        for (int i = choices.length - 1; i >= 0 && !a.equals(b); i--) {
+            budget.compilationCheck();
+            var left = a.divideAndRemainder(choices[i]);
+            var right = b.divideAndRemainder(choices[i]);
+            if (!left[1].equals(right[1])) return left[0].equals(right[0]) ? BigInteger.ZERO :
+                    right[1].subtract(left[1]).multiply(stride);
+            stride = stride.multiply(choices[i]);
+            a = left[0]; b = right[0];
+        }
+        return BigInteger.ZERO;
     }
 
     /** Random access does not claim coverage of the skipped ordinals. */
@@ -139,18 +329,43 @@ public final class CapturedRecipeDomain<K> implements AutoCloseable {
         if (closed) throw new IllegalStateException("Closed candidate domain");
         if (ordinal.signum() < 0 || ordinal.compareTo(size) >= 0) throw new IndexOutOfBoundsException(ordinal.toString());
         budget.compilationCheck();
-        long scratch = compositionScratch + 6L * integerBytes(size.bitLength() + 64L) + 64L * choices.length;
+        long scratch = resolveScratch();
         reserve(scratch);
         try {
             return resolveReserved(ordinal);
         } finally { release(scratch); }
     }
 
-    private CapturedRecipe.Resolved<K> resolveReserved(BigInteger ordinal) {
+    long resolveScratch() {
+        return compositionScratch + 6L * integerBytes(size.bitLength() + 64L) + 64L * choices.length;
+    }
+
+    /** Stack-scoped resolution only. No other retained domain allocation may
+     * intervene before the caller takes ownership of the reservation. */
+    long markResolved() {
+        if (closed) throw new IllegalStateException("Closed candidate domain");
+        return memory;
+    }
+
+    /** Transfer without temporarily releasing the shared planning account.
+     * The recipient releases exactly the returned bytes at end of use. */
+    long transferResolved(long mark) {
+        if (closed) throw new IllegalStateException("Closed candidate domain");
+        if (mark <= 0 || mark > memory) throw new IllegalArgumentException("Invalid resolution mark");
+        long bytes = memory - mark;
+        memory = mark;
+        return bytes;
+    }
+
+    long resolvedBytes() {
         long maxSlots = 0;
         for (var input : recipe.inputs()) maxSlots += mixed(input) ? Math.min(input.multiplier(), input.candidates().size()) : 1;
         // Includes resolved slots/returns, GraphRecipe's aggregate maps, and index references.
-        long bytes = 512L + 256L * (maxSlots + recipe.outputs().size()) + 16L * choices.length;
+        return 512L + 256L * (maxSlots + recipe.outputs().size()) + 16L * choices.length;
+    }
+
+    private CapturedRecipe.Resolved<K> resolveReserved(BigInteger ordinal) {
+        long bytes = resolvedBytes();
         reserve(bytes);
         try {
             BigInteger[] selected = new BigInteger[choices.length];
@@ -173,35 +388,9 @@ public final class CapturedRecipeDomain<K> implements AutoCloseable {
                 if (rank.compareTo(BigInteger.valueOf(candidates.size())) < 0) {
                     add(slots, outputs, slot, candidates.get(rank.intValueExact()), input.multiplier());
                 } else {
-                    // Singles precede the old descending-copy DFS of mixed weak compositions.
-                    rank = rank.subtract(BigInteger.valueOf(candidates.size()));
-                    int start = 0;
-                    long left = input.multiplier();
-                    boolean first = true;
-                    while (left > 0) {
-                        boolean found = false;
-                        for (int at = start; at < candidates.size() && !found; at++) {
-                            budget.compilationCheck();
-                            int remaining = candidates.size() - at - 1;
-                            long minimumTail = first ? 1 : 0;
-                            BigInteger block = tails(remaining, minimumTail, left - 1);
-                            if (rank.compareTo(block) >= 0) { rank = rank.subtract(block); continue; }
-                            long low = minimumTail, high = left - 1;
-                            while (low < high) {
-                                budget.compilationCheck();
-                                long middle = low + (high - low) / 2;
-                                if (rank.compareTo(tails(remaining, minimumTail, middle)) < 0) high = middle;
-                                else low = middle + 1;
-                            }
-                            rank = rank.subtract(tails(remaining, minimumTail, low - 1));
-                            add(slots, outputs, slot, candidates.get(at), left - low);
-                            left = low;
-                            start = at + 1;
-                            first = false;
-                            found = true;
-                        }
-                        if (!found) throw new IllegalStateException("Invalid mixed candidate rank");
-                    }
+                    int index = slot;
+                    unrankMixed(candidates.size(), input.multiplier(), rank,
+                            (at, copies) -> add(slots, outputs, index, candidates.get(at), copies));
                 }
             }
             return new CapturedRecipe.Resolved<>(slots, outputs);
@@ -219,6 +408,39 @@ public final class CapturedRecipeDomain<K> implements AutoCloseable {
         slots.add(new GraphRecipe.Slot<>(candidate.stack().what(), amount, slot, candidate.configuration(), candidate.reusable()));
         if (candidate.reusable()) outputs.merge(candidate.stack().what(), amount, CheckedAmounts::add);
         if (candidate.remaining() != null) outputs.merge(candidate.remaining(), copies, CheckedAmounts::add);
+    }
+
+    private interface Selection { void add(int at, long copies); }
+
+    /** Singles precede the descending-copy DFS of mixed weak compositions. */
+    private void unrankMixed(int n, long left, BigInteger rank, Selection selection) {
+        rank = rank.subtract(BigInteger.valueOf(n));
+        int start = 0;
+        boolean first = true;
+        while (left > 0) {
+            boolean found = false;
+            for (int at = start; at < n && !found; at++) {
+                budget.compilationCheck();
+                int remaining = n - at - 1;
+                long minimumTail = first ? 1 : 0;
+                BigInteger block = tails(remaining, minimumTail, left - 1);
+                if (rank.compareTo(block) >= 0) { rank = rank.subtract(block); continue; }
+                long low = minimumTail, high = left - 1;
+                while (low < high) {
+                    budget.compilationCheck();
+                    long middle = low + (high - low) / 2;
+                    if (rank.compareTo(tails(remaining, minimumTail, middle)) < 0) high = middle;
+                    else low = middle + 1;
+                }
+                rank = rank.subtract(tails(remaining, minimumTail, low - 1));
+                selection.add(at, left - low);
+                left = low;
+                start = at + 1;
+                first = false;
+                found = true;
+            }
+            if (!found) throw new IllegalStateException("Invalid mixed candidate rank");
+        }
     }
 
     private boolean mixed(CapturedRecipe.Input<K> input) {

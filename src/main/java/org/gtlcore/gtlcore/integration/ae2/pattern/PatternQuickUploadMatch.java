@@ -7,7 +7,8 @@ public record PatternQuickUploadMatch<T>(Status status, List<T> candidates) {
     public enum Status {
         NONE,
         UNIQUE,
-        AMBIGUOUS
+        AMBIGUOUS,
+        MANUAL
     }
 
     public static <T> PatternQuickUploadMatch<T> select(List<T> candidates) {

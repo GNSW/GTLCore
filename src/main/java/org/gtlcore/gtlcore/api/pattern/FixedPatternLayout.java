@@ -27,6 +27,24 @@ public final class FixedPatternLayout {
         return true;
     }
 
+    /**
+     * 组变体：组内各片按 U1 U2 … 的顺序紧跟，重复一份再前进 {@code size} 片。
+     * {@code groupRepetitions} 是每组的次数，无组信息时每组一片，与上面的逐片版本逐字等价。
+     */
+    public static boolean match(PatternGroups groups, int[] groupRepetitions, int startZ, SliceMatcher matcher) {
+        int z = startZ;
+        for (int group = 0; group < groups.count(); group++) {
+            int first = groups.start(group);
+            int size = groups.size(group);
+            for (int repeat = 0; repeat < groupRepetitions[group]; repeat++) {
+                for (int offset = 0; offset < size; offset++, z++) {
+                    if (!matcher.match(first + offset, z)) return false;
+                }
+            }
+        }
+        return true;
+    }
+
     @FunctionalInterface
     public interface SliceMatcher {
 

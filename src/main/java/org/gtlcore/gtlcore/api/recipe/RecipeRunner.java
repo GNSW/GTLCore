@@ -5,6 +5,7 @@ import org.gtlcore.gtlcore.api.recipe.chance.LongChanceLogic;
 import org.gtlcore.gtlcore.api.recipe.ingredient.LongIngredient;
 
 import com.gregtechceu.gtceu.api.capability.recipe.*;
+import com.gregtechceu.gtceu.api.machine.feature.IRecipeLogicMachine;
 import com.gregtechceu.gtceu.api.recipe.GTRecipe;
 import com.gregtechceu.gtceu.api.recipe.chance.boost.ChanceBoostFunction;
 import com.gregtechceu.gtceu.api.recipe.content.Content;
@@ -41,7 +42,7 @@ public final class RecipeRunner {
             return RecipeResult.SUCCESS;
         }
 
-        return handleContentsInternal(io, recipe, holder, recipeContent, simulated, strategy) ? RecipeResult.SUCCESS : io == IO.IN ? RecipeResult.FAIL_INPUT : simulated ? generateOutputFailReason(recipeContent) : RecipeResult.fail(null);
+        return handleContentsInternal(io, recipe, holder, recipeContent, simulated, strategy, null) ? RecipeResult.SUCCESS : io == IO.IN ? RecipeResult.FAIL_INPUT : simulated ? generateOutputFailReason(recipeContent) : RecipeResult.fail(null);
     }
 
     private static Reference2ObjectOpenHashMap<RecipeCapability<?>, List<Object>> fillContent(
@@ -95,7 +96,7 @@ public final class RecipeRunner {
 
     private static boolean handleContentsInternal(IO capIO, GTRecipe recipe, IRecipeCapabilityHolder holder,
                                                   Reference2ObjectOpenHashMap<RecipeCapability<?>, List<Object>> recipeContent,
-                                                  boolean simulated, RecipeCacheStrategy strategy) {
+                                                  boolean simulated, RecipeCacheStrategy strategy, @Nullable InputMatch match) {
         if (!(holder instanceof IRecipeCapabilityMachine machine)) {
             return false;
         }
@@ -111,14 +112,22 @@ public final class RecipeRunner {
             RecipeExtractionScope scope = simulated ? null : RecipeExtractionScope.beginShared();
             try {
                 boolean ok;
-                if (strategy == RecipeCacheStrategy.NO_CACHE) {
+                if (scope != null && match != null) {
+                    int checkpoint = scope.checkpoint();
+                    ok = false;
+                    try {
+                        ok = match.extract(machine, recipe, recipeContent);
+                    } finally {
+                        if (!ok) scope.rollbackTo(checkpoint);
+                    }
+                } else if (strategy == RecipeCacheStrategy.NO_CACHE) {
                     ok = machine.isDistinct() ?
                             handleInputDistinctNocache(machine, recipe, recipeContent, simulated) :
                             handleInputNotDistinctNocache(machine, recipe, recipeContent, simulated);
                 } else {
                     ok = machine.isDistinct() ?
-                            handleInputDistinct(machine, recipe, recipeContent, simulated, strategy) :
-                            handleInputNotDistinct(machine, recipe, recipeContent, simulated, strategy);
+                            handleInputDistinct(machine, recipe, recipeContent, simulated, strategy, match) :
+                            handleInputNotDistinct(machine, recipe, recipeContent, simulated, strategy, match);
                 }
                 if (scope != null && ok) {
                     scope.commit();
@@ -141,10 +150,65 @@ public final class RecipeRunner {
     // Input
     // ========================================
 
+    /** Local to one check/consume pair. The output chance pass may copy GTRecipe but retains its inputs. */
+    public static final class InputMatch {
+
+        private final IRecipeLogicMachine holder;
+        private final Map<RecipeCapability<?>, List<Content>> inputs;
+        private @Nullable IRecipeHandlePart part;
+        private int slot = -1;
+        private boolean distinct;
+        private @Nullable RecipeHandlePart shared;
+        private boolean used;
+
+        InputMatch(IRecipeLogicMachine holder, GTRecipe recipe) {
+            this.holder = holder;
+            this.inputs = recipe.inputs;
+        }
+
+        private void select(IRecipeHandlePart part, int slot) {
+            this.part = part;
+            this.slot = slot;
+        }
+
+        boolean check(GTRecipe recipe) {
+            if (holder instanceof IRecipeCapabilityMachine machine) {
+                distinct = machine.isDistinct();
+                if (!distinct) shared = machine.getSharedRecipeHandlePart();
+            }
+            return run(recipe, true);
+        }
+
+        public boolean consume(GTRecipe recipe) {
+            if (used) return false;
+            used = true;
+            if (recipe.inputs != inputs) return false;
+            if (RecipeRunnerHelper.usesNativeIO(holder)) return RecipeRunnerHelper.handleRecipeInput(holder, recipe);
+            return run(recipe, false);
+        }
+
+        private boolean run(GTRecipe recipe, boolean simulate) {
+            var contents = fillContent(inputs, recipe, holder, simulate ? Collections.emptyMap() : holder.getRecipeLogic().getChanceCaches(), simulate);
+            boolean ok = contents.isEmpty() || handleContentsInternal(IO.IN, recipe, holder, contents, simulate, RecipeCacheStrategy.HANDLE_PART_CACHE_ONLY, this);
+            RecipeResult.of(holder, ok ? RecipeResult.SUCCESS : RecipeResult.FAIL_INPUT);
+            return ok;
+        }
+
+        private boolean extract(IRecipeCapabilityMachine machine, GTRecipe recipe,
+                                Reference2ObjectOpenHashMap<RecipeCapability<?>, List<Object>> contents) {
+            if (machine.isDistinct() != distinct) return false;
+            if (part instanceof MEPatternRecipeHandlePart me) return me.consumeSlot(recipe, contents, slot);
+            if (!(part instanceof RecipeHandlePart normal)) return false;
+            if (distinct) return normal.handleRecipe(IO.IN, recipe, contents, false).isEmpty();
+            return shared == machine.getSharedRecipeHandlePart() && tryNotDistinctFluid(shared, recipe, contents, false) &&
+                    tryNotDistinctItem(normal, recipe, contents, false);
+        }
+    }
+
     @SuppressWarnings("DuplicatedCode")
     private static boolean handleInputDistinct(IRecipeCapabilityMachine machine, GTRecipe recipe,
                                                Reference2ObjectOpenHashMap<RecipeCapability<?>, List<Object>> recipeContent,
-                                               boolean simulated, RecipeCacheStrategy strategy) {
+                                               boolean simulated, RecipeCacheStrategy strategy, @Nullable InputMatch match) {
         // Priority 1: Try all cached handlers (active is first in iterator)
         for (var it = machine.getAllCachedRecipeHandlesIter(recipe); it.hasNext();) {
             var handler = it.next();
@@ -157,6 +221,7 @@ public final class RecipeRunner {
                         if (slot == -2) machine.tryAddAndActiveRhp(recipe, cachedMEPart);
                         else machine.tryAddAndActiveMERhp(cachedMEPart, recipe, slot);
                     }
+                    if (match != null) match.select(cachedMEPart, slot);
                     return true;
                 }
                 gtlcore$rollback(checkpoint);
@@ -167,6 +232,7 @@ public final class RecipeRunner {
                     if (simulated && strategy.cacheToHandlePartMap) {
                         machine.tryAddAndActiveRhp(recipe, cachedNormalPart);
                     }
+                    if (match != null) match.select(cachedNormalPart, -1);
                     return true;
                 }
                 gtlcore$rollback(checkpoint);
@@ -184,6 +250,7 @@ public final class RecipeRunner {
                 if (simulated && strategy.cacheToHandlePartMap) {
                     machine.tryAddAndActiveMERhp(part, recipe, slot);
                 }
+                if (match != null) match.select(part, slot);
                 return true;
             }
             gtlcore$rollback(checkpoint);
@@ -198,6 +265,7 @@ public final class RecipeRunner {
                 if (simulated && strategy.cacheToHandlePartMap) {
                     machine.tryAddAndActiveRhp(recipe, part);
                 }
+                if (match != null) match.select(part, -1);
                 return true;
             }
             gtlcore$rollback(checkpoint);
@@ -221,7 +289,7 @@ public final class RecipeRunner {
     @SuppressWarnings("DuplicatedCode")
     private static boolean handleInputNotDistinct(IRecipeCapabilityMachine machine, GTRecipe recipe,
                                                   Reference2ObjectOpenHashMap<RecipeCapability<?>, List<Object>> recipeContent,
-                                                  boolean simulated, RecipeCacheStrategy strategy) {
+                                                  boolean simulated, RecipeCacheStrategy strategy, @Nullable InputMatch match) {
         boolean fluidHandleResult = false;
         boolean hasFluidTry = false;
 
@@ -237,6 +305,7 @@ public final class RecipeRunner {
                         if (slot == -2) machine.tryAddAndActiveRhp(recipe, cachedMEPart);
                         else machine.tryAddAndActiveMERhp(cachedMEPart, recipe, slot);
                     }
+                    if (match != null) match.select(cachedMEPart, slot);
                     return true;
                 }
                 gtlcore$rollback(checkpoint);
@@ -250,6 +319,7 @@ public final class RecipeRunner {
                     if (simulated && strategy.cacheToHandlePartMap) {
                         machine.tryAddAndActiveRhp(recipe, cachedNormalPart);
                     }
+                    if (match != null) match.select(cachedNormalPart, -1);
                     return true;
                 }
                 gtlcore$rollback(checkpoint);
@@ -271,6 +341,7 @@ public final class RecipeRunner {
                 if (simulated && strategy.cacheToHandlePartMap) {
                     machine.tryAddAndActiveMERhp(part, recipe, slot);
                 }
+                if (match != null) match.select(part, slot);
                 return true;
             }
             gtlcore$rollback(checkpoint);
@@ -295,6 +366,7 @@ public final class RecipeRunner {
             if (simulated && strategy.cacheToHandlePartMap) {
                 machine.tryAddAndActiveRhp(recipe, sharedPart);
             }
+            if (match != null) match.select(sharedPart, -1);
             return true;
         }
 
@@ -306,6 +378,7 @@ public final class RecipeRunner {
                 if (simulated && strategy.cacheToHandlePartMap) {
                     machine.tryAddAndActiveRhp(recipe, part);
                 }
+                if (match != null) match.select(part, -1);
                 return true;
             }
             gtlcore$rollback(checkpoint);
@@ -318,6 +391,7 @@ public final class RecipeRunner {
                 if (simulated && strategy.cacheToHandlePartMap) {
                     machine.tryAddAndActiveRhp(recipe, sharedPart);
                 }
+                if (match != null) match.select(sharedPart, -1);
                 return true;
             }
             gtlcore$rollback(checkpoint);

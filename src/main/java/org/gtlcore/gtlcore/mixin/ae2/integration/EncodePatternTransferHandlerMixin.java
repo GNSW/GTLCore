@@ -1,16 +1,14 @@
 package org.gtlcore.gtlcore.mixin.ae2.integration;
 
-import org.gtlcore.gtlcore.api.gui.PatternPreviewWidget;
 import org.gtlcore.gtlcore.client.gui.EncodePatternErrorModify;
 import org.gtlcore.gtlcore.client.gui.PatterEncodingTermMenuModify;
 import org.gtlcore.gtlcore.integration.ae2.pattern.MultiblockPatternEncoding;
 import org.gtlcore.gtlcore.integration.ae2.pattern.VirtualIngredientEncoding;
+import org.gtlcore.gtlcore.integration.jei.PreviewJeiTransfer;
 
 import com.gregtechceu.gtceu.api.recipe.GTRecipe;
 import com.gregtechceu.gtceu.integration.jei.multipage.MultiblockInfoWrapper;
 import com.gregtechceu.gtceu.integration.jei.recipe.GTRecipeWrapper;
-
-import com.lowdragmc.lowdraglib.gui.widget.Widget;
 
 import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.core.registries.BuiltInRegistries;
@@ -25,7 +23,10 @@ import com.llamalad7.mixinextras.sugar.Local;
 import it.unimi.dsi.fastutil.objects.ObjectArrayList;
 import mezz.jei.api.gui.ingredient.IRecipeSlotsView;
 import mezz.jei.api.recipe.transfer.IRecipeTransferError;
+import mezz.jei.api.recipe.transfer.IRecipeTransferHandlerHelper;
+import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.ModifyArg;
@@ -37,13 +38,26 @@ import java.util.List;
 @SuppressWarnings("all")
 public class EncodePatternTransferHandlerMixin {
 
+    @Shadow(remap = false)
+    @Final
+    private IRecipeTransferHandlerHelper helper;
+
     @Inject(method = "transferRecipe(Lappeng/menu/me/items/PatternEncodingTermMenu;Ljava/lang/Object;Lmezz/jei/api/gui/ingredient/IRecipeSlotsView;Lnet/minecraft/world/entity/player/Player;ZZ)Lmezz/jei/api/recipe/transfer/IRecipeTransferError;",
             at = @At("HEAD"),
+            cancellable = true,
             remap = false)
     private void rememberRecipeTypeForQuickUpload(PatternEncodingTermMenu menu, Object recipeBase,
                                                   IRecipeSlotsView recipeSlots, Player player, boolean maxTransfer,
                                                   boolean doTransfer,
                                                   CallbackInfoReturnable<IRecipeTransferError> cir) {
+        var preview = recipeBase instanceof MultiblockInfoWrapper wrapper ? PreviewJeiTransfer.preview(wrapper) : null;
+        if (preview != null) {
+            var error = PreviewJeiTransfer.capacityError(menu, preview.patternInputs());
+            if (error != null) {
+                cir.setReturnValue(helper.createUserErrorWithTooltip(error));
+                return;
+            }
+        }
         if (!doTransfer || !(menu instanceof PatterEncodingTermMenuModify menuModify)) {
             return;
         }
@@ -112,8 +126,8 @@ public class EncodePatternTransferHandlerMixin {
                remap = false)
     public List<List<GenericStack>> multiBlockInputFilter(List<List<GenericStack>> genericIngredients, @Local(name = "recipeBase") Object recipeBase) {
         if (!(recipeBase instanceof MultiblockInfoWrapper wrapper)) return genericIngredients;
-        Widget widget = wrapper.getWidget();
-        return widget instanceof PatternPreviewWidget preview ? preview.patternInputs() : MultiblockPatternEncoding.inputs(genericIngredients);
+        var preview = PreviewJeiTransfer.preview(wrapper);
+        return preview != null ? preview.patternInputs() : MultiblockPatternEncoding.inputs(genericIngredients);
     }
 
     @ModifyArg(method = "transferRecipe(Lappeng/menu/me/items/PatternEncodingTermMenu;Ljava/lang/Object;Lmezz/jei/api/gui/ingredient/IRecipeSlotsView;Lnet/minecraft/world/entity/player/Player;ZZ)Lmezz/jei/api/recipe/transfer/IRecipeTransferError;",
@@ -123,7 +137,8 @@ public class EncodePatternTransferHandlerMixin {
                remap = false)
     public List<GenericStack> multiBlockOutputImport(List<GenericStack> genericIngredients, @Local(name = "recipeBase") Object recipeBase) {
         if (!(recipeBase instanceof MultiblockInfoWrapper miw)) return genericIngredients;
-        return MultiblockPatternEncoding.outputs(miw.definition);
+        var preview = PreviewJeiTransfer.preview(miw);
+        return preview != null ? preview.patternOutputs() : MultiblockPatternEncoding.outputs(miw.definition);
     }
 
     private static ResourceLocation gtlcore$getRecipeTypeId(Object recipeBase) {

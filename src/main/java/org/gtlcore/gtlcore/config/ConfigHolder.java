@@ -117,11 +117,6 @@ public class ConfigHolder {
         public boolean jeiTagGrouping = true;
 
         @Configurable
-        @Configurable.Comment("config.gtlcore.option.recipeTreeCraftDelayTicks.comment")
-        @Configurable.Range(min = 1, max = 100)
-        public int recipeTreeCraftDelayTicks = 5;
-
-        @Configurable
         @Configurable.Range(min = 0, max = 2000)
         @Configurable.Comment("config.gtlcore.option.jeiGroupHoverDelay.comment")
         public int jeiGroupHoverDelay = 200;
@@ -184,6 +179,12 @@ public class ConfigHolder {
     }
 
     public static class GameplayOptions {
+
+        @Configurable
+        @Configurable.DecimalRange(min = 1.0, max = 10.0)
+        @Configurable.Synchronized
+        @Configurable.Comment("config.gtlcore.option.wheelchairSpeedMultiplier.comment")
+        public double wheelchairSpeedMultiplier = 1.0;
 
         @Configurable
         public boolean disableDrift = true;
@@ -303,6 +304,31 @@ public class ConfigHolder {
         @Configurable
         @Configurable.Comment("config.gtlcore.option.ae2CraftingEngine.comment")
         public AECraftingEngine ae2CraftingEngine = AECraftingEngine.GRAPH;
+
+        @Configurable
+        @Configurable.Comment("config.gtlcore.option.ae2CgseNext.comment")
+        public boolean ae2CgseNext = true;
+
+        @Configurable
+        @Configurable.Comment("config.gtlcore.option.ae2CgseNextUnitFlow.comment")
+        public boolean ae2CgseNextUnitFlow = true;
+
+        @Configurable
+        @Configurable.Comment("config.gtlcore.option.ae2JitGraph.comment")
+        public boolean ae2JitGraph = true;
+
+        @Configurable
+        @Configurable.Comment("config.gtlcore.option.ae2JitGraphTemplates.comment")
+        public boolean ae2JitGraphTemplates = true;
+
+        @Configurable
+        @Configurable.Comment("config.gtlcore.option.ae2JitGraphAdvanced.comment")
+        public boolean ae2JitGraphAdvanced = true;
+
+        @Configurable
+        @Configurable.Range(min = 1)
+        @Configurable.Comment("config.gtlcore.option.ae2JitGraphWorkers.comment")
+        public int ae2JitGraphWorkers = Math.max(1, Math.min(2, Runtime.getRuntime().availableProcessors() - 2));
 
         @Configurable
         @Configurable.Comment("config.gtlcore.option.ae2GraphIntelligentScheduling.comment")
@@ -523,6 +549,16 @@ public class ConfigHolder {
         @Configurable.Range(min = 1, max = 600000)
         @Configurable.Comment("config.gtlcore.option.ae2GraphPlannerNoticeAfterMs.comment")
         public int ae2GraphPlannerNoticeAfterMs = 2000;
+
+        @Configurable
+        @Configurable.Range(min = 100, max = 5000)
+        @Configurable.Comment("config.gtlcore.option.ae2CgseNextProgressMs.comment")
+        public int ae2CgseNextProgressMs = 500;
+
+        @Configurable
+        @Configurable.Range(min = 0, max = 60000)
+        @Configurable.Comment("config.gtlcore.option.ae2CgseNextRateDelayMs.comment")
+        public int ae2CgseNextRateDelayMs = 500;
 
         @Configurable
         @Configurable.Comment("config.gtlcore.option.blackBlockList.comment")

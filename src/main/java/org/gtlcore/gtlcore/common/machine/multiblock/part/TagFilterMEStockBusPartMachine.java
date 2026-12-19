@@ -1,6 +1,7 @@
 package org.gtlcore.gtlcore.common.machine.multiblock.part;
 
 import org.gtlcore.gtlcore.api.gui.TagFilterConfigurator;
+import org.gtlcore.gtlcore.api.machine.trait.MEPart.IMEAutoRequestPart;
 import org.gtlcore.gtlcore.api.machine.trait.MEPart.IModifiableSyncOffset;
 import org.gtlcore.gtlcore.api.machine.trait.MEStock.ExportOnlyAEConfigureItemSlot;
 import org.gtlcore.gtlcore.api.machine.trait.MEStock.IMESlot;
@@ -57,7 +58,8 @@ import javax.annotation.ParametersAreNonnullByDefault;
 @Setter
 @MethodsReturnNonnullByDefault
 @ParametersAreNonnullByDefault
-public class TagFilterMEStockBusPartMachine extends MEInputBusPartMachine implements IModifiableSyncOffset {
+public class TagFilterMEStockBusPartMachine extends MEInputBusPartMachine
+                                            implements IModifiableSyncOffset, IMEAutoRequestPart {
 
     protected static final ManagedFieldHolder MANAGED_FIELD_HOLDER = new ManagedFieldHolder(TagFilterMEStockBusPartMachine.class,
             MEInputBusPartMachine.MANAGED_FIELD_HOLDER);
@@ -74,6 +76,8 @@ public class TagFilterMEStockBusPartMachine extends MEInputBusPartMachine implem
     @Setter
     @Persisted
     private boolean isCountSort = false;
+
+    private int autoPullSyncCounter;
 
     public TagFilterMEStockBusPartMachine(IMachineBlockEntity holder, Object... args) {
         super(holder, args);
@@ -106,9 +110,12 @@ public class TagFilterMEStockBusPartMachine extends MEInputBusPartMachine implem
     @Override
     public void autoIO() {
         super.autoIO();
-        if (getOffsetTimer() % 50 == 0) {
-            refreshList();
-            syncME();
+        if (isWorkingEnabled() && isOnline() && shouldSyncME()) {
+            if (++autoPullSyncCounter >= getAutoPullSyncPeriods()) {
+                autoPullSyncCounter = 0;
+                refreshList();
+                syncME();
+            }
         }
     }
 
@@ -133,6 +140,8 @@ public class TagFilterMEStockBusPartMachine extends MEInputBusPartMachine implem
             }
             slot.setStock(null);
         }
+        IMEAutoRequestPart.gtlcore$tickAutoRequest(this, this.getLevel(), grid, this.actionSource,
+                this.aeItemHandler.getInventory());
     }
 
     private void refreshList() {
@@ -322,6 +331,7 @@ public class TagFilterMEStockBusPartMachine extends MEInputBusPartMachine implem
                     if (ingredient instanceof LongIngredient li) amount = li.getActualAmount();
                     else if (ingredient instanceof SizedIngredient si) amount = si.getAmount();
                     else amount = 1;
+                    long originalAmount = amount;
                     if (amount < 1) listIterator.remove();
                     else {
                         for (int i = 0, configListSize = configList.size(); i < configListSize; i++) {
@@ -350,6 +360,13 @@ public class TagFilterMEStockBusPartMachine extends MEInputBusPartMachine implem
                             if (amount <= 0L) {
                                 listIterator.remove();
                                 break;
+                            }
+                        }
+                        if (amount > 0 && amount < originalAmount) {
+                            if (ingredient instanceof LongIngredient li) {
+                                li.setActualAmount(amount);
+                            } else if (ingredient instanceof SizedIngredient si) {
+                                listIterator.set(LongIngredient.create(si.getInner(), amount));
                             }
                         }
                     }

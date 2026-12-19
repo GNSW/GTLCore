@@ -5,6 +5,8 @@ import com.gregtechceu.gtceu.api.pattern.TraceabilityPredicate;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 
+import org.jetbrains.annotations.Nullable;
+
 /**
  * Read-only view of the package-private data a {@link com.gregtechceu.gtceu.api.pattern.BlockPattern}
  * uses while matching a structure.
@@ -24,4 +26,10 @@ public interface BlockPatternAccessor {
                                              Direction facing,
                                              Direction upwardsFacing,
                                              boolean isFlipped);
+
+    /** 组重复布局；未登记组的 pattern 为 null（等价于每片自成一组）。 */
+    @Nullable
+    PatternGroups gtlcore$groups();
+
+    void gtlcore$setGroups(@Nullable PatternGroups groups);
 }

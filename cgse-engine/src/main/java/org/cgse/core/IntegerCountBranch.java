@@ -58,6 +58,7 @@ final class IntegerCountBranch<K> implements AutoCloseable {
     boolean scalingResuming, preferScaleResume = true;
     boolean splitWitness;
     CountDiophantine diophantine;
+    boolean equationScout;
     CountStructureSearch structural;
     CountStructureSearch parkedStructural;
     boolean structureScouted, structureEarly, structureResuming, preferStructureResume;
@@ -525,6 +526,15 @@ final class IntegerCountBranch<K> implements AutoCloseable {
             counts = reduction.expand(diophantine.counts());
             if (viewSearch == null || !viewSearch.retain(reduction, diophantine)) diophantine.close();
             diophantine = null;
+            if (equationScout) {
+                equationScout = false;
+                if (counts == null) beginMatchingScout();
+                else {
+                    viewCandidateStage = 11;
+                    beginScheduling();
+                }
+                return;
+            }
             if (counts != null) beginScheduling();
             else if (current.isEmpty() && !structureScouted) structural = new CountStructureSearch(reduction.rows(), reduction.lower(), reduction.upper(), budget, 4_500_000);
             else if (current.isEmpty()) afterStructure();
@@ -1078,14 +1088,10 @@ final class IntegerCountBranch<K> implements AutoCloseable {
             else {
                 if (!matchingScouted && current.isEmpty()) {
                     matchingScouted = true;
-                    long allowance = CountMeetInMiddle.scoutWork(reduction.rows(), reduction.lower(), reduction.upper(), budget);
-                    if (allowance > 0) {
-                        matchingScout = true;
-                        matching = new CountMeetInMiddle(reduction.rows(), reduction.lower(), reduction.upper(), budget, allowance).retained();
-                        return;
-                    }
-                }
-                beginCompiledPortfolio();
+                    diophantine = CountDiophantine.wideBalanceScout(reduction, budget);
+                    if (diophantine != null) equationScout = true;
+                    else beginMatchingScout();
+                } else beginCompiledPortfolio();
             }
             return;
         }
@@ -1308,6 +1314,14 @@ final class IntegerCountBranch<K> implements AutoCloseable {
         else beginLinear();
     }
 
+    private void beginMatchingScout() {
+        long allowance = CountMeetInMiddle.scoutWork(reduction.rows(), reduction.lower(), reduction.upper(), budget);
+        if (allowance > 0) {
+            matchingScout = true;
+            matching = new CountMeetInMiddle(reduction.rows(), reduction.lower(), reduction.upper(), budget, allowance).retained();
+        } else beginCompiledPortfolio();
+    }
+
     private void beginCompiledPortfolio() {
         if (!structureScouted && current.isEmpty()) {
             structureScouted = structureEarly = true;
@@ -1329,7 +1343,7 @@ final class IntegerCountBranch<K> implements AutoCloseable {
             modelViews.addReduced(reduction);
             viewSearch.commonWork(budget.threadWork() - compilationStarted);
             if (!CountBoolean.preferred(reduction.rows(), reduction.lower(), reduction.upper(), budget)) {
-                viewSearch.resume(262144);
+                viewSearch.resumeCompiled(262144);
                 viewStage = 2;
                 return;
             }
@@ -2136,6 +2150,8 @@ final class IntegerCountBranch<K> implements AutoCloseable {
         else if (continuation == 9) lpActive = true;
         // Completion or rejection returns to the same ordinary packing stack.
         else if (continuation == 10) return;
+        // An algebraic balance may have no physical order. Keep the original matching opportunity.
+        else if (continuation == 11) beginMatchingScout();
         // Stage 1 resumes compilation, preserving the untouched original model.
     }
 

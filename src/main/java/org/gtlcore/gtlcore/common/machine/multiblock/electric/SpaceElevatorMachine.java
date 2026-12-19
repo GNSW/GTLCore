@@ -146,6 +146,7 @@ public class SpaceElevatorMachine extends TierCasingMachine
     }
 
     @Override
+    @OnlyIn(Dist.CLIENT)
     public @NotNull List<ModuleRenderInfo> getModulesForRendering() {
         return List.of(
                 new ModuleRenderInfo(

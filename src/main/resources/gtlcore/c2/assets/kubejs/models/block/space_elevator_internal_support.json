@@ -1,0 +1,12 @@
+{
+  "parent": "minecraft:block/cube",
+  "textures": {
+    "particle": "gtlcore:block/structure",
+    "up": "gtlcore:block/structure",
+    "down": "gtlcore:block/structure",
+    "north": "kubejs:block/internal_support",
+    "south": "kubejs:block/internal_support",
+    "east": "kubejs:block/internal_support",
+    "west": "kubejs:block/internal_support"
+  }
+}

@@ -48,7 +48,7 @@ public class MEPatternRecipeHandlePart extends MEIORecipeHandlePart<IMEPatternTr
     }
 
     public void setLastRecipe2Slot(@NotNull GTRecipe gTRecipe, int slot) {
-        recipes2SlotsMap.put(gTRecipe, slot);
+        recipes2SlotsMap.putFirst(gTRecipe, slot);
     }
 
     public void restoreMachineCache(BiConsumer<GTRecipe, IRecipeHandlePart> consumer) {
@@ -76,10 +76,22 @@ public class MEPatternRecipeHandlePart extends MEIORecipeHandlePart<IMEPatternTr
         return this.<I, S>getMECapability(cap).getStackMapFromFirstAvailableSlot(recipes2SlotsMap.getValues(recipe));
     }
 
+    /** Consume only the slot selected by the complete input check. */
+    public boolean consumeSlot(GTRecipe recipe, Reference2ObjectMap<RecipeCapability<?>, List<Object>> contents, int slot) {
+        if (slot < 0) return false;
+        var items = contents.get(ItemRecipeCapability.CAP);
+        var fluids = contents.get(FluidRecipeCapability.CAP);
+        if (contents.size() != (items == null ? 0 : 1) + (fluids == null ? 0 : 1)) return false;
+        if (items != null) itemHandler.initMEHandleContents(recipe, items, false);
+        if (fluids != null) fluidHandler.initMEHandleContents(recipe, fluids, false);
+        return (items == null || itemHandler.meHandleRecipe(recipe, false, slot)) &&
+                (fluids == null || fluidHandler.meHandleRecipe(recipe, false, slot));
+    }
+
     /**
      * List<Object> won't be empty
      * 
-     * @return fail: -1, success and hasCache: -2, success and unCache: slot
+     * @return the matched slot, or -1 on failure
      */
     public int handleRecipe(GTRecipe recipe,
                             Reference2ObjectMap<RecipeCapability<?>, List<Object>> contents,
@@ -100,8 +112,25 @@ public class MEPatternRecipeHandlePart extends MEIORecipeHandlePart<IMEPatternTr
         if (hasItem) itemHandler.initMEHandleContents(recipe, itemContent, simulate);
         if (hasFluid) fluidHandler.initMEHandleContents(recipe, fluidContent, simulate);
 
+        // Check both rolled costs on one slot before either handler consumes stock and clears its prepared entries.
+        boolean precheckBoth = !simulate && hasItem && hasFluid;
+        IntSet cachedSlots = recipes2SlotsMap.getValues(recipe);
+        int slot = trySlots(recipe, cachedSlots, hasItem, hasFluid, simulate || precheckBoth);
+        if (slot < 0) return -1;
+
+        if (precheckBoth) {
+            if (!itemHandler.meHandleRecipe(recipe, false, slot)) return -1;
+            if (!fluidHandler.meHandleRecipe(recipe, false, slot)) return -1;
+        }
+
+        if (setSlotCache && !cachedSlots.contains(slot) && !meTrait.hasCacheInSlot(slot)) {
+            meTrait.setSlotCacheRecipe(slot, recipe);
+        }
+        return slot;
+    }
+
+    private int trySlots(GTRecipe recipe, IntSet cachedSlots, boolean hasItem, boolean hasFluid, boolean simulate) {
         // Priority 2: Try all cached slots
-        IntSet cachedSlots = this.recipes2SlotsMap.getValues(recipe);
         if (!cachedSlots.isEmpty()) {
             for (int slot : cachedSlots) {
                 if (hasItem && !itemHandler.meHandleRecipe(recipe, simulate, slot)) continue;
@@ -115,9 +144,6 @@ public class MEPatternRecipeHandlePart extends MEIORecipeHandlePart<IMEPatternTr
             if (cachedSlots.contains(slot)) continue;
             if (hasItem && !itemHandler.meHandleRecipe(recipe, simulate, slot)) continue;
             if (hasFluid && !fluidHandler.meHandleRecipe(recipe, simulate, slot)) continue;
-
-            // all success, then cache
-            if (!meTrait.hasCacheInSlot(slot) && setSlotCache) meTrait.setSlotCacheRecipe(slot, recipe);
             return slot;
         }
 

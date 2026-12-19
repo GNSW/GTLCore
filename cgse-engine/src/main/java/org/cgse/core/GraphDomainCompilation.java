@@ -5,7 +5,7 @@ package org.cgse.core;
 import java.util.*;
 
 /**
- * Resumable, inventory-independent domain selection. A target-first DFS orders
+ * Resumable domain selection. A target-first DFS discovers and initially orders
  * materials after their candidate inputs. All physical coproducts of an active
  * recipe reserve their position while its inputs are visited; producer back
  * edges through those coproducts are deferred without losing their closure.
@@ -16,8 +16,9 @@ import java.util.*;
  *
  * This is a deterministic acyclic subset, not an exhaustive union of individually
  * acyclic plans. In a strongly connected region it preserves compatible source
- * alternatives instead of deleting the whole region. Work and storage are linear
- * in visited recipe ports; the all-input/all-output test uses extrema, not pairs.
+ * alternatives instead of deleting the whole region. NEXT uses request-local
+ * ranks inside structural components. Only the ordering changes: every binding
+ * is still filtered with the same linear all-input/all-output extrema test.
  */
 public final class GraphDomainCompilation<K> implements AutoCloseable {
     private final GraphCompiler<K> compiler;
@@ -40,6 +41,13 @@ public final class GraphDomainCompilation<K> implements AutoCloseable {
     private int phase, cursor, rank, maxInput, minOutput;
     private long memory;
     private boolean closed;
+    private AcyclicOrientation<K> orientation;
+    private boolean needsOrientation;
+    private long ports;
+    private AcyclicUnitFlow.Hint<K> unitFlow;
+    private record Request<K>(K target, long amount, Map<K, Long> stock, Set<K> external,
+                              Map<K, Long> seeds, boolean force) {}
+    private Request<K> request;
 
     private static final class Frame<K> {
         final K key;
@@ -73,14 +81,68 @@ public final class GraphDomainCompilation<K> implements AutoCloseable {
         }
     }
 
+    GraphDomainCompilation(GraphCompiler<K> compiler, K target, long amount, Map<K, Long> stock,
+                           Set<K> external, Map<K, Long> requiredSeeds, boolean forceCraft,
+                           GraphMode mode, PlanningBudget budget) {
+        this(compiler, target, requiredSeeds.keySet(), mode, budget);
+        if (mode == GraphMode.ACYCLIC && (budget.nextEnabled() || budget.acyclicUnitFlow()))
+            request = new Request<>(target, amount, stock, external, requiredSeeds, forceCraft);
+    }
+
+    private void orient() {
+        if (request == null || recipes.isEmpty()) { phase = 2; return; }
+        if (budget.acyclicUnitFlow() && request.seeds().isEmpty()) {
+            var hint = AcyclicUnitFlow.propose(recipes, request.stock(), request.external(), Map.of(),
+                    request.target(), request.amount(), request.force(), budget);
+            if (hint != null && hint.order().size() == order.size()) {
+                // The optional block has at most 64 keys and a delivery.
+                long bytes = 512L + 128L * (hint.counts().size() + hint.order().size() + hint.missing().size());
+                if (budget.tryReserve(bytes)) {
+                    memory += bytes;
+                    int id = 0;
+                    for (K key : hint.order()) {
+                        budget.compilationCheck();
+                        if (order.replace(key, id++) == null) throw new IllegalStateException("Foreign flow key");
+                    }
+                    unitFlow = hint;
+                    phase = 2;
+                    return;
+                }
+            }
+        }
+        // A completed DFS without a back edge or displaced coproduct already
+        // respects every port. Do not tax ordinary DAGs for another partition.
+        if (!needsOrientation) { phase = 2; return; }
+        long estimate = 544L * order.size() + 384L * recipes.size() + 32L * ports;
+        if (estimate > budget.availableBytes()) {
+            budget.note("acyclic_orientation", "structural_fallback; memory=" + estimate);
+            phase = 2;
+            return;
+        }
+        orientation = new AcyclicOrientation<>(order, recipes, request.target(), request.amount(),
+                request.stock(), request.external(), request.seeds(), request.force(), budget);
+        phase = 5;
+    }
+
+    /** A positive proposal only. The owner must recover and verify it against the filtered catalog. */
+    AcyclicUnitFlow.Hint<K> unitFlowHint() {
+        if (result == null) throw new IllegalStateException("Domain compilation incomplete");
+        return unitFlow;
+    }
+
     private void reserve(long bytes) {
         budget.reserve(bytes);
         memory += bytes;
     }
 
     private void enter(K key) {
-        if (order.containsKey(key)) return;
+        Integer previous = order.get(key);
+        if (previous != null) {
+            if (previous < 0) needsOrientation = true;
+            return;
+        }
         if (activeOutputs.containsKey(key)) {
+            needsOrientation = true;
             // This dependency is a coproduct of an ancestor recipe whose inputs
             // are still being ordered. Visiting it now would rank the back edge
             // before that recipe and discard an otherwise ordinary source route.
@@ -110,7 +172,7 @@ public final class GraphDomainCompilation<K> implements AutoCloseable {
                     if (extras.hasNext()) {
                         K key = extras.next();
                         if (!order.containsKey(key)) { reserve(64); order.put(key, rank++); }
-                    } else { phase = 2; }
+                    } else orient();
                 }
                 case 2 -> filter();
                 case 3 -> {
@@ -134,6 +196,13 @@ public final class GraphDomainCompilation<K> implements AutoCloseable {
                         producers.computeIfAbsent(key, ignored -> new ArrayList<>()).add(current);
                     } else { current = null; phase = 2; }
                 }
+                case 5 -> {
+                    if (orientation.step()) {
+                        orientation.close();
+                        orientation = null;
+                        phase = 2;
+                    }
+                }
                 default -> throw new IllegalStateException();
             }
             return false;
@@ -155,6 +224,7 @@ public final class GraphDomainCompilation<K> implements AutoCloseable {
         // coproducts that are not the key through which this recipe was found.
         if (frame.outputs.hasNext()) {
             K key = frame.outputs.next();
+            if (request != null && order.getOrDefault(key, -1) >= 0) needsOrientation = true;
             if (!extraOutputs.contains(key)) { reserve(64); extraOutputs.add(key); }
             if (!activeOutputs.containsKey(key)) reserve(64);
             activeOutputs.merge(key, 1, Integer::sum);
@@ -178,6 +248,7 @@ public final class GraphDomainCompilation<K> implements AutoCloseable {
                 reserve(96);
                 seenRecipes.add(recipe.id());
                 recipes.add(recipe);
+                if (request != null) ports += recipe.inputs().size() + (long) recipe.executionOutputs().size();
                 frame.current = recipe;
                 frame.inputs = recipe.inputs().keySet().iterator();
                 frame.outputs = recipe.executionOutputs().keySet().iterator();
@@ -218,6 +289,10 @@ public final class GraphDomainCompilation<K> implements AutoCloseable {
     @Override public void close() {
         if (closed) return;
         closed = true;
+        if (orientation != null) orientation.close();
+        orientation = null;
+        request = null;
+        unitFlow = null;
         budget.release(memory);
         memory = 0;
         order.clear(); seenRecipes.clear(); recipes.clear(); stack.clear(); extraOutputs.clear();

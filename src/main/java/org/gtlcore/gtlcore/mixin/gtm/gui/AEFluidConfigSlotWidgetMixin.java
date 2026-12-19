@@ -1,12 +1,13 @@
 package org.gtlcore.gtlcore.mixin.gtm.gui;
 
-import org.gtlcore.gtlcore.integration.ae2.MEFluidUnits;
+import org.gtlcore.gtlcore.integration.ae2.MEFluidAmountCache;
 
 import com.gregtechceu.gtceu.integration.ae2.gui.widget.slot.AEFluidConfigSlotWidget;
 
 import appeng.api.stacks.GenericStack;
 import com.llamalad7.mixinextras.sugar.Local;
 import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Constant;
 import org.spongepowered.asm.mixin.injection.ModifyArg;
@@ -17,6 +18,12 @@ import org.spongepowered.asm.mixin.injection.ModifyConstant;
  */
 @Mixin(AEFluidConfigSlotWidget.class)
 public abstract class AEFluidConfigSlotWidgetMixin {
+
+    @Unique
+    private final MEFluidAmountCache gtlcore$configAmount = new MEFluidAmountCache();
+
+    @Unique
+    private final MEFluidAmountCache gtlcore$stockAmount = new MEFluidAmountCache();
 
     @ModifyConstant(method = "mouseWheelMove",
                     constant = @Constant(longValue = 2L),
@@ -30,7 +37,7 @@ public abstract class AEFluidConfigSlotWidgetMixin {
                index = 1,
                remap = false)
     public String configFormat(String str, @Local(ordinal = 0) GenericStack stack) {
-        return MEFluidUnits.formatDisplayAmount(stack.amount());
+        return gtlcore$configAmount.format(stack.amount());
     }
 
     @ModifyArg(method = "drawInBackground",
@@ -38,6 +45,6 @@ public abstract class AEFluidConfigSlotWidgetMixin {
                index = 1,
                remap = false)
     public String stockFormat(String str, @Local(ordinal = 1) GenericStack stack) {
-        return MEFluidUnits.formatDisplayAmount(stack.amount());
+        return gtlcore$stockAmount.format(stack.amount());
     }
 }

@@ -13,7 +13,7 @@ import java.util.*;
 import java.util.concurrent.CompletableFuture;
 import java.util.function.Supplier;
 
-/** Deferred expansion and encoding. Handles stay opaque: no provider, world or pattern callbacks. */
+/** Frozen pattern values. Handles stay opaque: no provider, world or pattern callbacks. */
 public final class CapturedPatternCatalog {
 
     public record Recipe(List<GraphRecipe.Slot<AEKey>> slots, Map<AEKey, Long> outputs) {
@@ -33,6 +33,7 @@ public final class CapturedPatternCatalog {
 
     public record Entry(IPatternDetails handle, PatternFingerprint.Values values, int priority, CapturedPattern pattern) {}
 
+    /** NEXT keeps multi-choice sources symbolic. A concrete index is only needed for singleton catalogs. */
     public record Prepared(GraphCompiler<AEKey> compiler, Map<String, IPatternDetails> bindings,
                            CapturedCatalog<AEKey> candidates) {}
 
@@ -86,7 +87,8 @@ public final class CapturedPatternCatalog {
     void refreshRetainedBytes() {
         Prepared current = prepared;
         if (current == null) return;
-        long bytes = 256L * (size + (long) current.bindings().size()) + current.compiler().cacheMetrics().estimatedBytes();
+        long bytes = 256L * (size + (long) current.bindings().size());
+        if (current.compiler() != null) bytes += current.compiler().cacheMetrics().estimatedBytes();
         if (current.candidates() != null) {
             bytes += current.candidates().retainedCacheBytes();
         }
@@ -105,7 +107,7 @@ public final class CapturedPatternCatalog {
         private final List<CapturedCatalog.Entry<AEKey>> domains = new ArrayList<>();
         private final Set<String> domainBindings = new HashSet<>();
         private boolean domainRequired;
-        private int cursor;
+        private int cursor, singleton;
         private String binding;
         private CapturedPattern.Expansion variants;
         private CompletableFuture<List<List<Encoded>>> parallel;
@@ -132,7 +134,28 @@ public final class CapturedPatternCatalog {
             budget.phase(PlanningBudget.Phase.BUILD);
             while (indexing == null && slice.nextCompilation()) {
                 budget.compilationCheck();
-                if (parallel != null) {
+                if (budget.nextEnabled()) {
+                    if (cursor < capturedEntries.size()) {
+                        Entry entry = capturedEntries.get(cursor++);
+                        binding = fingerprints.of(entry.values());
+                        bindings.putIfAbsent(binding, entry.handle());
+                        priorities.put(binding, entry.priority());
+                        domain(entry, binding);
+                        domainRequired |= entry.pattern().size() != 1;
+                    } else if (domainRequired) {
+                        // No expansion on either the collector or its parallel workers.
+                        // The planner sees the exact candidate domain, including empty slots.
+                        return publish(null);
+                    } else if (singleton < domains.size()) {
+                        // Preserve the reusable index and plan-refresh path for exact catalogs.
+                        var entry = domains.get(singleton++);
+                        try (var input = entry.recipe().domain(budget)) {
+                            var resolved = input.next();
+                            recipes.add(new Recipe(resolved.slots(), resolved.outputs()).encode(entry.binding(), fingerprints));
+                        }
+                    } else indexing = new PreparedCatalog<>(recipes, priorities).build(budget);
+                    continue;
+                } else if (parallel != null) {
                     if (!parallel.isDone()) return false;
                     batches = parallel.join().iterator();
                     parallel = null;
@@ -181,10 +204,14 @@ public final class CapturedPatternCatalog {
                 } else indexing = new PreparedCatalog<>(recipes, priorities).build(budget);
             }
             if (indexing == null || !indexing.advance(slice)) return false;
+            return publish(indexing.result());
+        }
+
+        private boolean publish(GraphCompiler<AEKey> compiler) {
             // Full captured inputs survive preparation when a concrete window is
             // incomplete; ordinary exact catalogs keep their established warm path.
             domains.sort(Comparator.comparingInt((CapturedCatalog.Entry<AEKey> entry) -> priorities.getOrDefault(entry.binding(), 0)).reversed());
-            Prepared complete = new Prepared(indexing.result(), Collections.unmodifiableMap(new LinkedHashMap<>(bindings)),
+            Prepared complete = new Prepared(compiler, Collections.unmodifiableMap(new LinkedHashMap<>(bindings)),
                     domainRequired ? new CapturedCatalog<>(domains, true) : null);
             synchronized (CapturedPatternCatalog.this) {
                 if (prepared == null) {

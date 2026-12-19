@@ -68,6 +68,15 @@ public interface IRecipeCapabilityMachine {
 
     void setDistinct(boolean isDistinct);
 
+    /**
+     * 只有 attachConfigurators 真正挂上隔离按钮的机器才返回 true，Jade 用它决定是否显示隔离状态。
+     */
+    default boolean hasDistinctConfigurator() {
+        return false;
+    }
+
+    default void markDistinctConfigurator() {}
+
     default boolean itemOutPutAlwaysMatch() {
         return false;
     }
@@ -94,6 +103,7 @@ public interface IRecipeCapabilityMachine {
 
     static void attachConfigurators(ConfiguratorPanel configuratorPanel, WorkableElectricMultiblockMachine machine) {
         if (machine instanceof IRecipeCapabilityMachine distinctMachine) {
+            distinctMachine.markDistinctConfigurator();
             configuratorPanel.attachConfigurators(new IFancyConfiguratorButton.Toggle(
                     GuiTextures.BUTTON_DISTINCT_BUSES.getSubTexture(0, 0.5, 1, 0.5),
                     GuiTextures.BUTTON_DISTINCT_BUSES.getSubTexture(0, 0, 1, 0.5),

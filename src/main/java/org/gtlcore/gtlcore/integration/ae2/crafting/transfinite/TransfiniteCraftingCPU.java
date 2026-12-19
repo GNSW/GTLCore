@@ -1,3 +1,9 @@
+/*
+ * Portions of the virtual crafting CPU and capacity-view handling in this file are adapted from
+ * AdvancedAE's AdvCraftingCPU (https://github.com/pedroksl/AdvancedAE, forge/1.20.1),
+ * licensed under LGPL-3.0. Adapted for GTLCore's transfinite computation array.
+ * See THIRD_PARTY_NOTICES.md for details.
+ */
 package org.gtlcore.gtlcore.integration.ae2.crafting.transfinite;
 
 import org.gtlcore.gtlcore.common.machine.multiblock.electric.TransfiniteComputationArrayMachine;

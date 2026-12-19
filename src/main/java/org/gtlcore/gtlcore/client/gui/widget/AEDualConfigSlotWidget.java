@@ -1,6 +1,6 @@
 package org.gtlcore.gtlcore.client.gui.widget;
 
-import org.gtlcore.gtlcore.integration.ae2.MEFluidUnits;
+import org.gtlcore.gtlcore.integration.ae2.MEFluidAmountCache;
 import org.gtlcore.gtlcore.integration.jei.JeiMissingIngredientBookmarks;
 import org.gtlcore.gtlcore.utils.Registries;
 
@@ -57,6 +57,8 @@ public class AEDualConfigSlotWidget extends Widget implements IGhostItemTarget, 
 
     protected AEDualConfigWidget parentWidget;
     protected int index;
+    private final MEFluidAmountCache configAmountCache = new MEFluidAmountCache();
+    private final MEFluidAmountCache stockAmountCache = new MEFluidAmountCache();
     protected final static int REMOVE_ID = 1000;
     protected final static int ITEM_UPDATE_ID = 1001;
     protected final static int FLUID_UPDATE_ID = 1002;
@@ -182,7 +184,7 @@ public class AEDualConfigSlotWidget extends Widget implements IGhostItemTarget, 
                 }
             }
             if (this.parentWidget.isAmountEditingEnabled() && !this.parentWidget.isAutoPull()) {
-                String amount = formatAmount(config);
+                String amount = formatAmount(config, this.configAmountCache);
                 drawStringFixedCorner(graphics, amount, stackX + 17, stackY + 17, 16777215, true, 0.5f);
             }
         }
@@ -199,7 +201,7 @@ public class AEDualConfigSlotWidget extends Widget implements IGhostItemTarget, 
                 }
             }
             if (stock.amount() > 0) {
-                drawStringFixedCorner(graphics, formatAmount(stock),
+                drawStringFixedCorner(graphics, formatAmount(stock, this.stockAmountCache),
                         stackX + 17, stackY + 18 + 17, 16777215, true, 0.5f);
             }
             if (mouseOverConfig(mouseX, mouseY)) {
@@ -210,9 +212,9 @@ public class AEDualConfigSlotWidget extends Widget implements IGhostItemTarget, 
         }
     }
 
-    private static String formatAmount(GenericStack stack) {
+    private static String formatAmount(GenericStack stack, MEFluidAmountCache fluidAmountCache) {
         if (stack.what() instanceof AEFluidKey) {
-            return MEFluidUnits.formatDisplayAmount(stack.amount());
+            return fluidAmountCache.format(stack.amount());
         }
         return TextFormattingUtil.formatLongToCompactString(stack.amount(), COMPACT_AMOUNT_MAX_LENGTH);
     }

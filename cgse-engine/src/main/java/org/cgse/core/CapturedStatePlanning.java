@@ -5,6 +5,7 @@ package org.cgse.core;
 
 import java.math.BigInteger;
 import java.util.ArrayList;
+import java.util.IdentityHashMap;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -53,7 +54,7 @@ final class CapturedStatePlanning<K> implements AutoCloseable {
     private final long amount, started = System.nanoTime();
     private final Map<K, Long> stock, seeds;
     private final Set<K> external;
-    private final boolean preserve, force;
+    private final boolean preserve, force, allowParallelTools;
     private final PlanningBudget budget;
     private final long workStarted, allowance;
     private final Map<String, StateFamily<K>> families = new LinkedHashMap<>();
@@ -82,6 +83,7 @@ final class CapturedStatePlanning<K> implements AutoCloseable {
     private CapturedProposalRepair<Key<K>> proposalRepair;
     private CapturedStateExpansion<K> expansion;
     private GraphPlan<Key<K>> proposed;
+    private GraphRecipe<Key<K>> parallelRecipe;
     private PlanCursor cursor;
     private PlanStep restorationWord;
     private StateEntityAllocation<K> allocation;
@@ -109,6 +111,10 @@ final class CapturedStatePlanning<K> implements AutoCloseable {
     private PlanCursor.LoopBoundary loopAnchor, declinedLoop;
     private boolean loopEvidence;
     private AllocationSearch.Candidate<K> assembly;
+    private final Map<StateFamily<K>, List<CapturedRecipe.Candidate<K>>> wearRules = new IdentityHashMap<>();
+    private final Set<K> ordinaryProducts = new LinkedHashSet<>();
+    private CapturedStateReturnClosure<K> wear;
+    private boolean inspectWear;
     private PlanVerification<K> verification;
     private ForceCraftProof<K> production;
     private PlanningBudget.CandidateObservation observation;
@@ -134,8 +140,16 @@ final class CapturedStatePlanning<K> implements AutoCloseable {
 
     CapturedStatePlanning(List<CapturedCatalog.Entry<K>> entries, K target, long amount, Map<K, Long> stock,
                           Set<K> external, Map<K, Long> seeds, boolean preserve, boolean force, PlanningBudget budget, long maximumWork) {
+        this(entries, target, amount, stock, external, seeds, preserve, force, budget, maximumWork, CatalystPolicy.MINIMAL);
+    }
+
+    CapturedStatePlanning(List<CapturedCatalog.Entry<K>> entries, K target, long amount, Map<K, Long> stock,
+                          Set<K> external, Map<K, Long> seeds, boolean preserve, boolean force, PlanningBudget budget,
+                          long maximumWork, CatalystPolicy policy) {
         this.entries = entries; this.target = target; this.amount = amount; this.stock = stock;
         this.external = external; this.seeds = seeds; this.preserve = preserve; this.force = force; this.budget = budget;
+        allowParallelTools = budget.nextEnabled() && policy.parallelism() > 1;
+        inspectWear = budget.nextEnabled() && preserve;
         workStarted = budget.nodes(); allowance = Math.min(maximumWork, budget.remainingWork() / 2);
         if (allowance < 1024) { stop(Reason.LOCAL_WORK_LIMIT); return; }
         if (!reserve(2048)) return;
@@ -242,13 +256,25 @@ final class CapturedStatePlanning<K> implements AutoCloseable {
             if (!captureStarted) {
                 budget.compilationCheck(); captureStarted = true;
             } else if (captureOutput < recipe.outputs().size()) {
-                budget.compilationScan(); rememberKey(recipe.outputs().get(captureOutput++).what());
+                budget.compilationScan();
+                K key = recipe.outputs().get(captureOutput++).what();
+                if (rememberKey(key) && inspectWear) ordinaryProduct(key);
             } else if (captureInput < recipe.inputs().size()) {
                 var choices = recipe.inputs().get(captureInput).candidates();
                 if (captureCandidate < choices.size()) {
                     budget.compilationCheck(); var choice = choices.get(captureCandidate++);
                     if (!rememberKey(choice.stack().what()) || choice.remaining() != null && !rememberKey(choice.remaining())) return;
                     var family = choice.family();
+                    if (inspectWear) {
+                        ordinaryProduct(CapturedStartupVerification.ordinaryReturn(choice));
+                        if (family != null) {
+                            if (choice.configuration() || choice.reusable() || choice.stack().amount() != 1) inspectWear = false;
+                            else if (!wearRules.containsKey(family)) {
+                                if (!budget.tryReserve(96)) inspectWear = false;
+                                else { memory += 96; wearRules.put(family, List.of()); }
+                            }
+                        }
+                    }
                     if (family != null) {
                         String id = family.id();
                         if (id == null || id.isEmpty()) throw new IllegalArgumentException("Empty state family identity");
@@ -260,6 +286,9 @@ final class CapturedStatePlanning<K> implements AutoCloseable {
             } else {
                 budget.compilationScan(); captureSource++; captureOutput = captureInput = captureCandidate = 0; captureStarted = false;
             }
+        } else if (inspectWear) {
+            if (wear == null) wear = new CapturedStateReturnClosure<>(wearRules, budget);
+            if (wear.inspectContracts() && wear.inspectIsolation(ordinaryProducts)) inspectWear = false;
         } else {
             budget.compilationCheck(); captured = true; captureStock = null; captureExternal = null;
             if (budget.proofJournal() != null) budget.proofJournal().markIncomplete();
@@ -415,14 +444,27 @@ final class CapturedStatePlanning<K> implements AutoCloseable {
             restoreWork += budget.threadWork() - before;
             assembly = new AllocationSearch.Candidate<>(new PlanStep.Sequence(program), restored, target, amount, stock,
                     seeds, external, preserve, force, false, budget, started);
+            assembly.isolatedWear = wear;
             return;
         }
         try { restore(batch); }
         finally { restoreWork += budget.threadWork() - before; restoreCalls++; }
     }
 
+    // A worn key reached by a second tool is not a source of new entities.
+    // The concrete recipe graph loses that distinction for simultaneous slots.
+    // Exempt only automatic restart roots. Explicit seeds remain in assembly,
+    // and the outer capture still checks producers omitted by a support trial.
+    private void ordinaryProduct(K key) {
+        if (key == null || ordinaryProducts.contains(key)) return;
+        if (!budget.tryReserve(96)) { inspectWear = false; return; }
+        memory += 96;
+        ordinaryProducts.add(key);
+    }
+
     private void restore(PlanStep.Batch batch) {
-        var recipe = proposed.recipes().get(batch.recipe());
+        var recipe = parallelRecipe != null && parallelRecipe.id().equals(batch.recipe()) ?
+                parallelRecipe : proposed.recipes().get(batch.recipe());
         if (!recipe.id().equals(cycleVariant)) {
             clearCycle(); cycleVariant = recipe.id(); cycleDisabled = false;
         }
@@ -969,6 +1011,7 @@ final class CapturedStatePlanning<K> implements AutoCloseable {
             // It is captured once, never renewed by steps, retries or workers.
             replay.replayCompletionAllowance = Math.max(0, allowance - (replay.workStarted - workStarted));
             replay.captured = true; replay.prepared = true; replay.captureStock = null; replay.captureExternal = null;
+            replay.wear = wear;
             replay.families.putAll(families); replay.sources.putAll(sources); replay.activations.putAll(activations);
             replay.proposed = candidate; replay.replayAdditional = new LinkedHashMap<>(additional);
             replay.restoreInitialFree();
@@ -1502,6 +1545,7 @@ final class CapturedStatePlanning<K> implements AutoCloseable {
 
     private void startRestoration(PlanStep word) {
         restorationWord = word; cursor = new PlanCursor(word);
+        parallelRecipe = null;
         for (var value : proposed.patternTimesExact().entrySet()) {
             budget.check();
             String binding = proposed.recipes().get(value.getKey()).binding();
@@ -1509,6 +1553,9 @@ final class CapturedStatePlanning<K> implements AutoCloseable {
             if (!unclaimed.containsKey(binding) && !reserve(224)) return;
             unclaimed.merge(binding, value.getValue(), BigInteger::add);
         }
+        if (allowParallelTools && !replayOnly && replayAdditional == null && !searchingOrder &&
+                unclaimed.size() == 1 && proposed.patternTimesExact().size() == 2 && seeds.isEmpty())
+            pairStockedTools();
         if (replayAdditional != null) for (var value : replayAdditional.entrySet()) {
             budget.check();
             if (!reserve(320)) return;
@@ -1517,6 +1564,63 @@ final class CapturedStatePlanning<K> implements AutoCloseable {
             if (!claim(value.getKey(), activating, value.getValue())) { stop(Reason.ACTIVATION_OWNERSHIP); return; }
         }
         observation = budget.observeCandidate(PlanningBudget.CandidateOrigin.ALLOCATION);
+    }
+
+    /**
+     * A single activation can cover the whole order, but forces every dispatch
+     * to wait for the same entity. For one repeated operation with one tool
+     * input, an identical spare can pay for a second independent dispatch.
+     * Never manufacture a spare, take it from another operation or infer an
+     * actual return. Restoration still pays and verifies each physical use.
+     */
+    private void pairStockedTools() {
+        var activation = unclaimed.entrySet().iterator().next();
+        if (!BigInteger.ONE.equals(activation.getValue())) return;
+        K original = activations.get(activation.getKey()).state();
+        for (var action : proposed.patternTimesExact().entrySet()) {
+            if (action.getValue().compareTo(BigInteger.TWO) < 0 || action.getValue().bitLength() > 63) continue;
+            var recipe = proposed.recipes().get(action.getKey());
+            var source = sources.get(recipe.binding());
+            if (source == null) return;
+            int index = -1;
+            for (int i = 0; i < recipe.slots().size(); i++) {
+                budget.compilationCheck();
+                var slot = recipe.slots().get(i);
+                if (slot.key().family() == null) continue;
+                if (index >= 0 || slot.key().entity() || slot.amount() != 1 || slot.inputSlot() < 0) return;
+                index = i;
+            }
+            if (index < 0) return;
+            var selected = families.get(recipe.slots().get(index).key().family());
+            if (selected == null || selected.monotoneWearTerminals() == null || !selected.accepts(original) ||
+                    original.equals(selected.nominalAfterOne(original))) return;
+            int slot = recipe.slots().get(index).inputSlot();
+            var input = source.recipe().inputs().get(slot);
+            if (input.multiplier() != 1) return;
+            for (var candidate : input.candidates()) {
+                budget.compilationCheck();
+                K state = candidate.stack().what();
+                var rule = candidate.family() == null ? null : families.get(candidate.family().id());
+                if (rule == null || candidate.configuration() || candidate.reusable() || candidate.stack().amount() != 1 ||
+                        stock.getOrDefault(state, 0L) < 2 || external.contains(state) || state.equals(target) ||
+                        recipe.inputs().containsKey(Key.physical(state)) || recipe.outputs().containsKey(Key.physical(state)) ||
+                        rule.monotoneWearTerminals() == null || !rule.accepts(state) ||
+                        rule.capacity(state) < action.getValue().longValueExact() || state.equals(rule.nominalAfterOne(state)))
+                    continue;
+                long bytes = 512L + 128L * (recipe.slots().size() + recipe.outputs().size());
+                if (!budget.tryReserve(bytes)) return;
+                memory += bytes;
+                if (!spend(state, BigInteger.TWO)) return;
+                var slots = new ArrayList<>(recipe.slots());
+                slots.set(index, new GraphRecipe.Slot<>(Key.capacity(rule.id()), 1, slot));
+                parallelRecipe = new GraphRecipe<>(recipe.id(), recipe.binding(), slots, recipe.outputs());
+                // The selected activation is replaced, not added to the pair.
+                advanced.put(activation.getKey(), BigInteger.ONE);
+                activation.setValue(BigInteger.ZERO);
+                pool(rule).put(state, BigInteger.TWO);
+                return;
+            }
+        }
     }
 
     private boolean claim(String binding, Activation<K> activating, BigInteger count) {
@@ -1800,6 +1904,8 @@ final class CapturedStatePlanning<K> implements AutoCloseable {
     @Override public void close() {
         finishObservation(PlanningBudget.CandidateOutcome.ABANDONED);
         if (activationReplay != null) activationReplay.close(); activationReplay = null;
+        if (!replayOnly && wear != null) wear.close();
+        wear = null; wearRules.clear(); ordinaryProducts.clear();
         if (supportRepair != null) supportRepair.close(); supportRepair = null;
         budget.release(supportMemory); supportMemory = 0;
         if (replayFailure != null) replayFailure.close(); replayFailure = null;

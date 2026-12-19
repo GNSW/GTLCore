@@ -1,0 +1,12 @@
+{
+  "parent": "minecraft:block/cube",
+  "textures": {
+    "particle": "kubejs:block/speeding_pipe_side",
+    "up": "kubejs:block/speeding_pipe_top",
+    "down": "kubejs:block/speeding_pipe_top",
+    "north": "kubejs:block/speeding_pipe_side",
+    "south": "kubejs:block/speeding_pipe_side",
+    "east": "kubejs:block/speeding_pipe_side",
+    "west": "kubejs:block/speeding_pipe_side"
+  }
+}

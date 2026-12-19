@@ -5,7 +5,7 @@ package org.cgse.core;
 import java.math.BigInteger;
 import java.util.*;
 
-/** Small verified supply archive. Incomparable prices never choose the primary bill. */
+/** Bounded archive. Display priority and removal have distinct partial orders. */
 final class RefillFrontier<K> {
     private final PlanningBudget budget;
     private GraphPlan<K> primary, published, candidate;
@@ -13,13 +13,16 @@ final class RefillFrontier<K> {
     private final boolean[] removed = new boolean[5];
     private Comparison<K> comparison;
     private int at;
-    private boolean promote;
+    private boolean promote, preferTrade;
 
     RefillFrontier(GraphPlan<K> primary, PlanningBudget budget) {
         this.primary = published = primary; this.budget = budget;
         if (!primary.alternatives().isEmpty()) throw new IllegalArgumentException("Existing frontier must be retained by its owner");
     }
-    void offer(GraphPlan<K> plan) {
+    void offer(GraphPlan<K> plan) { offer(plan, false); }
+
+    void offer(GraphPlan<K> plan, boolean preferTrade) {
+        this.preferTrade = preferTrade;
         if (!plan.alternatives().isEmpty()) throw new IllegalArgumentException("Nested refill frontier");
         candidate = plan; at = -1; promote = false; Arrays.fill(removed, false);
         comparison = new Comparison<>(candidate, primary, budget);
@@ -27,15 +30,26 @@ final class RefillFrontier<K> {
     boolean step() {
         if (candidate == null) return true;
         if (!comparison.step()) return false;
-        if (comparison.rightDominates()) { candidate = null; comparison = null; return true; }
+        // Equal vectors are one archive entry. Prefer a completed canonical
+        // result over its early conditional copy without changing its proof.
+        if (comparison.rightDominates() && !(at < 0 && comparison.leftDominates() &&
+                primary.conditionalPreview() && !candidate.conditionalPreview())) {
+            candidate = null;
+            comparison = null;
+            return true;
+        }
         removed[at + 1] = comparison.leftDominates();
-        if (at < 0) promote = comparison.leftDominates() || comparison.improvesMissing() || candidate.feasible() && !primary.feasible();
+        if (at < 0) promote = comparison.leftDominates() || comparison.improvesMissing() ||
+                candidate.feasible() && !primary.feasible() || preferTrade && !comparison.worsensMissing();
         if (++at < options.size()) { comparison = new Comparison<>(candidate, options.get(at), budget); return false; }
         // At most four options: this is a constant-sized publication, after all
         // comparisons have completed. Interrupted comparisons cannot mutate it.
         for (int i = options.size() - 1; i >= 0; i--) if (removed[i + 1]) options.remove(i);
         if (promote) {
-            if (!removed[0] && options.size() < 4) options.add(primary);
+            if (!removed[0]) {
+                if (options.size() == 4) options.remove(3);
+                options.add(0, primary);
+            }
             primary = candidate;
         } else if (options.size() < 4) options.add(candidate);
         published = options.isEmpty() ? primary : primary.withAlternatives(options);
@@ -86,5 +100,6 @@ final class RefillFrontier<K> {
         boolean leftDominates() { return !rightBetter; }
         boolean rightDominates() { return !leftBetter; }
         boolean improvesMissing() { return missingLess && !missingMore; }
+        boolean worsensMissing() { return missingMore && !missingLess; }
     }
 }

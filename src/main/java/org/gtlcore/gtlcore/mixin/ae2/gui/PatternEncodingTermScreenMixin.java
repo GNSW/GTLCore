@@ -102,11 +102,6 @@ public abstract class PatternEncodingTermScreenMixin<T extends AEBaseMenu> exten
     @Inject(method = "mouseClicked", at = @At("HEAD"), cancellable = true)
     private void gtlcore$handlePatternQuickUploadClick(double mouseX, double mouseY, int button,
                                                        CallbackInfoReturnable<Boolean> cir) {
-        if (gtlcore$isPatternEncodingTermScreen() &&
-                PatternQuickUploadSelectionOverlay.mouseClicked(mouseX, mouseY, button, this.width, this.height)) {
-            cir.setReturnValue(true);
-            return;
-        }
         if (button == 0 && gtlcore$isQuickUploadUndoHit(mouseX, mouseY)) {
             gtlcore$triggerQuickUploadUndo();
             cir.setReturnValue(true);
@@ -123,46 +118,11 @@ public abstract class PatternEncodingTermScreenMixin<T extends AEBaseMenu> exten
         }
     }
 
-    @Inject(method = "mouseDragged", at = @At("HEAD"), cancellable = true)
-    private void gtlcore$handlePatternQuickUploadSelectionDrag(double mouseX, double mouseY, int button,
-                                                               double dragX, double dragY,
-                                                               CallbackInfoReturnable<Boolean> cir) {
-        if (gtlcore$isPatternEncodingTermScreen() &&
-                PatternQuickUploadSelectionOverlay.mouseDragged(mouseY, this.width, this.height)) {
-            cir.setReturnValue(true);
-        }
-    }
-
-    @Inject(method = "mouseReleased", at = @At("HEAD"), cancellable = true)
-    private void gtlcore$handlePatternQuickUploadSelectionRelease(double mouseX, double mouseY, int button,
-                                                                  CallbackInfoReturnable<Boolean> cir) {
-        if (gtlcore$isPatternEncodingTermScreen() && PatternQuickUploadSelectionOverlay.mouseReleased()) {
-            cir.setReturnValue(true);
-        }
-    }
-
-    @Inject(method = "mouseScrolled", at = @At("HEAD"), cancellable = true)
-    private void gtlcore$handlePatternQuickUploadSelectionScroll(double mouseX, double mouseY, double delta,
-                                                                 CallbackInfoReturnable<Boolean> cir) {
-        if (gtlcore$isPatternEncodingTermScreen() &&
-                PatternQuickUploadSelectionOverlay.mouseScrolled(mouseX, mouseY, delta, this.width, this.height)) {
-            cir.setReturnValue(true);
-        }
-    }
-
     @Inject(method = "render", at = @At("TAIL"))
     private void gtlcore$renderPatternQuickUploadSelection(GuiGraphics graphics, int mouseX, int mouseY,
                                                            float partialTick, CallbackInfo ci) {
         if (gtlcore$isPatternEncodingTermScreen()) {
-            PatternQuickUploadSelectionOverlay.render(graphics, this.width, this.height, mouseX, mouseY);
-        }
-    }
-
-    @Inject(method = "renderTooltips", at = @At("HEAD"), cancellable = true, remap = false)
-    private void gtlcore$suppressPatternQuickUploadBaseTooltips(GuiGraphics graphics, int mouseX, int mouseY,
-                                                                CallbackInfo ci) {
-        if (gtlcore$isPatternEncodingTermScreen() && PatternQuickUploadSelectionOverlay.isOpen()) {
-            ci.cancel();
+            PatternQuickUploadSelectionOverlay.renderDuplicateNotice(graphics, this.width);
         }
     }
 
@@ -223,8 +183,7 @@ public abstract class PatternEncodingTermScreenMixin<T extends AEBaseMenu> exten
             this.gtlcore$quickUploadUndoButton.setVisibility(showUndoButton);
         }
 
-        boolean visible = !PatternQuickUploadSelectionOverlay.isOpen() &&
-                this.menu instanceof PatternEncodingTermMenu patternMenu &&
+        boolean visible = this.menu instanceof PatternEncodingTermMenu patternMenu &&
                 gtlcore$isQuickUploadMode(patternMenu.getMode());
         this.gtlcore$quickUploadButton.setVisibility(visible);
         this.gtlcore$quickUploadUndoButton.setVisibility(visible && this.gtlcore$quickUploadUndoHitWidth > 0);

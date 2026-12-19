@@ -10,6 +10,8 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.BiFunction;
+import java.util.function.Function;
 
 /**
  * Optional factorized stock view for a fixed number of firings. Only its positive allocations
@@ -21,9 +23,8 @@ final class CapturedInputAllocation<K> implements AutoCloseable {
     private record Variable(int slot, int candidate) {}
 
     private final CapturedRecipe<K> recipe;
-    private final CapturedRecipeDomain<K> domain;
-    private final Map<K, Long> stock;
-    private final Set<K> external;
+    private final CapturedRecipeDomain<K>.Encoder domain;
+    private final Function<K, BigInteger> available;
     private final PlanningBudget budget;
     private final long firings;
     private final List<Variable> variables = new ArrayList<>();
@@ -34,7 +35,7 @@ final class CapturedInputAllocation<K> implements AutoCloseable {
     private CountLcg search;
     private int slot, candidate;
     private long memory;
-    private boolean built, done;
+    private boolean built, done, repricing;
     private List<BigInteger> results = List.of();
     private CapturedAllocationRecovery<K> recovery;
 
@@ -45,18 +46,45 @@ final class CapturedInputAllocation<K> implements AutoCloseable {
 
     CapturedInputAllocation(CapturedRecipe<K> recipe, CapturedRecipeDomain<K> domain, Map<K, Long> stock,
                            Set<K> external, long firings, PlanningBudget budget) {
+        this(recipe, domain, key -> external.contains(key) ? null : PlanningInventory.exactAmount(stock, key), firings, budget);
+        if (recipe.inputs().size() > 256 || budget.remainingWork() < 8192 || !reserve(512)) done = true;
+    }
+
+    private CapturedInputAllocation(CapturedRecipe<K> recipe, CapturedRecipeDomain<K> domain,
+                                    Function<K, BigInteger> available, long firings, PlanningBudget budget) {
         if (firings <= 0) throw new IllegalArgumentException("Non-positive firing count");
         this.recipe = recipe;
-        this.domain = domain;
-        this.stock = stock;
-        this.external = external;
+        this.domain = domain.encoder();
+        this.available = available;
         this.budget = budget;
         this.firings = firings;
-        if (recipe.inputs().size() > 256 || budget.remainingWork() < 8192 || !reserve(512)) done = true;
+    }
+
+    // A rematch owns its scratch until close, including when the caller yields
+    // mid-flow. Only an overdrawn, full heterogeneous flow needs integer pricing.
+    private CapturedFiringMatch<K>.Binding binding;
+
+    static <K> CapturedInputAllocation<K> rematch(CapturedRecipe<K> recipe, CapturedRecipeDomain<K> domain,
+            BiFunction<K, BigInteger, BigInteger> capacity, PlanningBudget budget) {
+        var balances = new LinkedHashMap<K, BigInteger>();
+        var work = new CapturedInputAllocation<>(recipe, domain, balances::get, 1, budget);
+        try {
+            if (!work.reserve(1536L + 512L * recipe.inputs().size())) work.done = true;
+            else work.binding = new CapturedFiringMatch<K>(budget).new Binding(recipe, balances, capacity, work::reserve);
+            return work;
+        } catch (RuntimeException | Error failure) { work.close(); throw failure; }
     }
 
     boolean step() {
         if (done) return true;
+        if (binding != null) {
+            if (!binding.step()) return false;
+            var allocation = binding.result();
+            if (allocation != null) results = List.of(domain.ordinal(allocation));
+            repricing = binding.needsPrices();
+            binding = null;
+            return done = !repricing;
+        }
         if (recovery != null) {
             if (recovery.step()) {
                 results = recovery.results(); recovery.close(); recovery = null; done = true;
@@ -84,7 +112,7 @@ final class CapturedInputAllocation<K> implements AutoCloseable {
             else {
                 for (var e : resources.entrySet()) {
                     budget.compilationCheck();
-                    rows.add(new ExactLinearProgram.Constraint(e.getValue(), PlanningInventory.exactAmount(stock, e.getKey())));
+                    rows.add(new ExactLinearProgram.Constraint(e.getValue(), available.apply(e.getKey())));
                 }
                 built = true;
             }
@@ -110,15 +138,16 @@ final class CapturedInputAllocation<K> implements AutoCloseable {
             long copies = mix ? 1 : input.multiplier();
             BigInteger amount = BigInteger.valueOf(value.stack().amount()).multiply(BigInteger.valueOf(copies));
             if (amount.signum() <= 0 || amount.bitLength() > 63) return;
-            if (!external.contains(value.stack().what()) && amount.compareTo(PlanningInventory.exactAmount(stock, value.stack().what())) > 0) return;
-            if (variables.size() >= 1024 || !reserve(768)) { done = true; return; }
+            var balance = available.apply(value.stack().what());
+            if (balance != null && amount.compareTo(balance) > 0) return;
+            if ((!repricing && variables.size() >= 1024) || !reserve(768)) { done = true; return; }
             int id = variables.size();
             variables.add(new Variable(slot, at));
             BigInteger maximum = BigInteger.valueOf(mix ? input.multiplier() : 1).multiply(BigInteger.valueOf(firings));
-            if (!external.contains(value.stack().what())) maximum = maximum.min(PlanningInventory.exactAmount(stock, value.stack().what()).divide(amount));
+            if (balance != null) maximum = maximum.min(balance.divide(amount));
             upper.add(maximum);
             slotTerms.put(id, BigInteger.ONE);
-            if (!external.contains(value.stack().what())) resources.computeIfAbsent(value.stack().what(), ignored -> new LinkedHashMap<>()).put(id, amount);
+            if (balance != null) resources.computeIfAbsent(value.stack().what(), ignored -> new LinkedHashMap<>()).put(id, amount);
         } else {
             if (slotTerms.isEmpty() || !reserve(256)) { done = true; return; }
             BigInteger total = BigInteger.valueOf(mix ? input.multiplier() : 1).multiply(BigInteger.valueOf(firings));
@@ -144,6 +173,7 @@ final class CapturedInputAllocation<K> implements AutoCloseable {
 
     @Override
     public void close() {
+        binding = null;
         if (search != null) search.close();
         search = null;
         if (recovery != null) recovery.close();

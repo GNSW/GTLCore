@@ -1,5 +1,6 @@
 package org.gtlcore.gtlcore.common.machine.multiblock.part;
 
+import org.gtlcore.gtlcore.api.machine.trait.MEPart.IMEAutoRequestPart;
 import org.gtlcore.gtlcore.api.machine.trait.MEPart.IModifiableSyncOffset;
 import org.gtlcore.gtlcore.api.machine.trait.MEStock.IOptimizedMEList;
 import org.gtlcore.gtlcore.client.gui.widget.AEDualConfigWidget;
@@ -35,7 +36,7 @@ import appeng.api.storage.MEStorage;
 import lombok.Setter;
 import org.jetbrains.annotations.NotNull;
 
-public class MEDualInputHatchPartMachine extends MEInputBusPartMachine implements IModifiableSyncOffset {
+public class MEDualInputHatchPartMachine extends MEInputBusPartMachine implements IModifiableSyncOffset, IMEAutoRequestPart {
 
     private static final ManagedFieldHolder MANAGED_FIELD_HOLDER = new ManagedFieldHolder(
             MEDualInputHatchPartMachine.class, MEInputBusPartMachine.MANAGED_FIELD_HOLDER);
@@ -121,6 +122,14 @@ public class MEDualInputHatchPartMachine extends MEInputBusPartMachine implement
         if (changed && this.aeFluidHandler instanceof IOptimizedMEList optimized) {
             optimized.setChanged(true);
         }
+        IMEAutoRequestPart.gtlcore$tickAutoRequest(this, this.getLevel(), grid, this.actionSource,
+                this.aeItemHandler.getInventory(), this.aeFluidHandler.getInventory());
+    }
+
+    @Override
+    public boolean gtlcore$syncsAutoRequestFromBus() {
+        // 物品和流体在总成自己的 syncME 中一起汇总，父类只同步物品，不能在那里先下单。
+        return false;
     }
 
     @Override

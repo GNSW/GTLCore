@@ -34,13 +34,28 @@ public record ModuleRenderInfo(
                                @NotNull Direction hostUp,
                                @NotNull Direction moduleFront,
                                @NotNull Direction moduleUp,
-                               @NotNull MultiblockMachineDefinition moduleDefinition) {
+                               @NotNull MultiblockMachineDefinition moduleDefinition,
+                               boolean flipped) {
+
+    /**
+     * 翻转状态：主机放在地上后对着正面用扳手右键两下，会把 upwardsFacing 取反（
+     * MultiblockControllerMachine#onWrenchClick），结构因此绕正面轴滚 180°。
+     * 这个状态没法用模块朝向表达——UPWARDS_FACING_PROPERTY 只接受水平四向。
+     */
+    public ModuleRenderInfo(@NotNull BlockPos worldOffset,
+                            @NotNull Direction hostFront,
+                            @NotNull Direction hostUp,
+                            @NotNull Direction moduleFront,
+                            @NotNull Direction moduleUp,
+                            @NotNull MultiblockMachineDefinition moduleDefinition) {
+        this(worldOffset, hostFront, hostUp, moduleFront, moduleUp, moduleDefinition, false);
+    }
 
     public ModuleRenderInfo(@NotNull BlockPos worldOffset,
                             @NotNull Direction moduleFront,
                             @NotNull Direction moduleUp,
                             @NotNull MultiblockMachineDefinition moduleDefinition) {
-        this(worldOffset, Direction.NORTH, Direction.UP, moduleFront, moduleUp, moduleDefinition);
+        this(worldOffset, Direction.NORTH, Direction.UP, moduleFront, moduleUp, moduleDefinition, false);
     }
 
     public ModuleRenderInfo(@NotNull BlockPos worldOffset,
@@ -206,11 +221,43 @@ public record ModuleRenderInfo(
      * @return 方块的新朝向
      */
     public static Direction calculateBlockFacing(Direction originalFace, Direction newModuleFront) {
-        if (originalFace.getAxis() == Direction.Axis.Y) {
-            return originalFace;
-        }
+        return calculateBlockFacing(originalFace, newModuleFront, false);
+    }
 
-        return applyBlockRotation(originalFace, newModuleFront);
+    public static Direction calculateBlockFacing(Direction originalFace, Direction newModuleFront, boolean flipped) {
+        Direction face = originalFace.getAxis() == Direction.Axis.Y ? originalFace : applyBlockRotation(originalFace, newModuleFront);
+        return flipped ? rollFace(face, newModuleFront) : face;
+    }
+
+    /**
+     * 绕正面轴滚 180°，用在翻转的模块上：正面轴上的两个方向不变，另外两个轴各自互换。
+     * 不能借 {@link #rotateByFrontAxis} 算——那四个分支是在已 yaw 的坐标系里定的离散映射，
+     * 对单个方向向量套用会转错轴。
+     */
+    private static Direction rollFace(Direction face, Direction front) {
+        return switch (front.getAxis()) {
+            case X -> switch (face) {
+                case UP -> Direction.DOWN;
+                case DOWN -> Direction.UP;
+                case NORTH -> Direction.SOUTH;
+                case SOUTH -> Direction.NORTH;
+                default -> face;
+            };
+            case Z -> switch (face) {
+                case UP -> Direction.DOWN;
+                case DOWN -> Direction.UP;
+                case EAST -> Direction.WEST;
+                case WEST -> Direction.EAST;
+                default -> face;
+            };
+            case Y -> switch (face) {
+                case EAST -> Direction.WEST;
+                case WEST -> Direction.EAST;
+                case NORTH -> Direction.SOUTH;
+                case SOUTH -> Direction.NORTH;
+                default -> face;
+            };
+        };
     }
 
     private static Direction applyBlockRotation(Direction face, Direction targetFront) {
@@ -222,6 +269,10 @@ public record ModuleRenderInfo(
     }
 
     public static BlockPos applyGTTransform(BlockPos localOffset, Direction moduleFront, Direction moduleUp) {
+        return applyGTTransform(localOffset, moduleFront, moduleUp, false);
+    }
+
+    public static BlockPos applyGTTransform(BlockPos localOffset, Direction moduleFront, Direction moduleUp, boolean flipped) {
         BlockPos offsetRotated = switch (moduleFront) {
             case NORTH, UP, DOWN -> localOffset.rotate(Rotation.NONE);
             case SOUTH -> localOffset.rotate(Rotation.CLOCKWISE_180);
@@ -236,6 +287,16 @@ public record ModuleRenderInfo(
             case WEST -> Rotation.COUNTERCLOCKWISE_90;
             default -> Rotation.NONE;
         };
+        // 翻转 = 在 up 推出来的旋转上再加 180°。必须替换旋转而不是在结果上再乘一次：
+        // rotateByFrontAxis 的四个分支是离散查表，不是同一组基变换的组合，叠乘会转错轴。
+        if (flipped) {
+            rotation = switch (rotation) {
+                case NONE -> Rotation.CLOCKWISE_180;
+                case CLOCKWISE_90 -> Rotation.COUNTERCLOCKWISE_90;
+                case CLOCKWISE_180 -> Rotation.NONE;
+                case COUNTERCLOCKWISE_90 -> Rotation.CLOCKWISE_90;
+            };
+        }
         return rotateByFrontAxis(offsetRotated, moduleFront, rotation);
     }
 

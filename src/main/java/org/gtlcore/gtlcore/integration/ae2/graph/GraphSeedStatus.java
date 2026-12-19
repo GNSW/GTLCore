@@ -1,5 +1,6 @@
 package org.gtlcore.gtlcore.integration.ae2.graph;
 
+import net.minecraft.ChatFormatting;
 import net.minecraft.network.FriendlyByteBuf;
 import net.minecraft.network.chat.Component;
 
@@ -7,6 +8,7 @@ import org.cgse.core.GraphPlan;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 
 /** Display proof scope without presenting an incumbent as a certified optimum. */
 public final class GraphSeedStatus {
@@ -33,15 +35,28 @@ public final class GraphSeedStatus {
         return new GraphPlan.SeedOptimality(lower, types, cardinality, quantities, (scope & 1) != 0, (scope & 2) != 0);
     }
 
+    /** Final inventory and the total refill bill cannot establish a startup deficit. */
+    public static List<Component> retentionTooltip(long retained, boolean fluid, boolean needsRefill) {
+        if (retained <= 0) return List.of();
+        String amount = String.format(Locale.ROOT, "%,d", retained);
+        Component reserve = Component.translatable(fluid ? "gtlcore.ae.graph.preserved_fluid" : "gtlcore.ae.graph.preserved_seed",
+                amount).withStyle(ChatFormatting.AQUA);
+        return needsRefill ? List.of(reserve, Component.translatable("gtlcore.ae.graph.refill_includes_reserve").withStyle(ChatFormatting.GRAY)) :
+                List.of(reserve);
+    }
+
     public static List<Component> tooltip(GraphPlan.SeedOptimality proof) {
-        if (proof == null) return List.of(Component.translatable("gtlcore.ae.graph.seed_unproven"));
+        if (proof == null) return List.of();
         List<Component> lines = new ArrayList<>();
         lines.add(proof.cardinalityProven() ? Component.translatable("gtlcore.ae.graph.seed_types_proven", proof.types()) :
                 proof.lowerTypeBound() > 0 ? Component.translatable("gtlcore.ae.graph.seed_types_bound", proof.types(), proof.lowerTypeBound()) :
                         Component.translatable("gtlcore.ae.graph.seed_types_unproven", proof.types()));
-        lines.add(Component.translatable(proof.quantitiesParetoProven() ? "gtlcore.ae.graph.seed_quantities_proven" : "gtlcore.ae.graph.seed_quantities_unproven"));
-        lines.add(Component.translatable(proof.baseMaterialTradeoff() ? "gtlcore.ae.graph.seed_scope_material_tradeoff" :
-                proof.fundedPreview() ? "gtlcore.ae.graph.seed_scope_refill" : "gtlcore.ae.graph.seed_scope_stock"));
+        if (proof.quantitiesParetoProven()) lines.add(Component.translatable("gtlcore.ae.graph.seed_quantities_proven"));
+        if (proof.baseMaterialTradeoff()) {
+            lines.add(Component.translatable("gtlcore.ae.graph.seed_scope_material_tradeoff"));
+        } else if (proof.lowerTypeBound() > 0 || proof.cardinalityProven() || proof.quantitiesParetoProven()) {
+            lines.add(Component.translatable(proof.fundedPreview() ? "gtlcore.ae.graph.seed_scope_refill" : "gtlcore.ae.graph.seed_scope_stock"));
+        }
         return lines;
     }
 }

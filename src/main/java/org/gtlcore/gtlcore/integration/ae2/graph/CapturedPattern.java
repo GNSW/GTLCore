@@ -56,6 +56,14 @@ public final class CapturedPattern {
         return delegate.size();
     }
 
+    int structuralSize() {
+        return delegate.structuralSize();
+    }
+
+    boolean captureBounded() {
+        return delegate.captureBounded();
+    }
+
     public boolean bounded() {
         return delegate.bounded();
     }

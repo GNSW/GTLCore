@@ -8,4 +8,9 @@ import java.util.Set;
 public interface TerminalCraftables {
 
     Set<AEKey> gtlcore$terminalCraftables();
+
+    /** Implementations exposing a separate emitter set can skip the entire craftable registry. */
+    default Set<AEKey> gtlcore$emittableSnapshot() {
+        return gtlcore$terminalCraftables();
+    }
 }

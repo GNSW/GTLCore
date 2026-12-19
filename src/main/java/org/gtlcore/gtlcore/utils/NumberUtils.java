@@ -14,6 +14,9 @@ public class NumberUtils {
 
     private static final double[] TABLE = new double[128];
 
+    // DecimalFormat is not thread-safe, so each formatting thread needs its own instance.
+    private static final ThreadLocal<DecimalFormat> FORMATTER = ThreadLocal.withInitial(() -> new DecimalFormat("#.##"));
+
     public static final String[] UNITS = { "", "K", "M", "G", "T", "P", "E", "Z", "Y", "B", "N", "D" };
 
     public static final int[] NEAREST = { 1, 2, 4, 4, 4, 8, 8, 8, 8, 8, 8, 16, 16, 16, 16, 16 };
@@ -33,7 +36,7 @@ public class NumberUtils {
     }
 
     public static String formatLong(long number) {
-        DecimalFormat df = new DecimalFormat("#.##");
+        DecimalFormat df = FORMATTER.get();
         double temp = number;
         int unitIndex = 0;
         while (temp >= 1000 && unitIndex < UNITS.length - 1) {
@@ -44,7 +47,7 @@ public class NumberUtils {
     }
 
     public static String formatDouble(double number) {
-        DecimalFormat df = new DecimalFormat("#.##");
+        DecimalFormat df = FORMATTER.get();
         double temp = number;
         int unitIndex = 0;
         while (temp >= 1000 && unitIndex < UNITS.length - 1) {

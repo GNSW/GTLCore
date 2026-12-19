@@ -1,6 +1,8 @@
 package org.gtlcore.gtlcore.mixin.gtm.registry;
 
 import org.gtlcore.gtlcore.api.machine.trait.IRecipeCapabilityMachine;
+import org.gtlcore.gtlcore.api.recipe.IGTRecipe;
+import org.gtlcore.gtlcore.api.recipe.RecipeExtensionCopier;
 import org.gtlcore.gtlcore.api.recipe.RecipeMultiplierTracker;
 import org.gtlcore.gtlcore.api.recipe.RecipeResult;
 import org.gtlcore.gtlcore.api.recipe.RecipeRunnerHelper;
@@ -55,6 +57,7 @@ public abstract class GTRecipeModifiersMixin {
                     if (RecipeHelper.getRecipeEUtTier(recipe) > coilMachine.getTier()) return null;
 
                     GTRecipe modifiedRecipe = recipe.copy();
+                    RecipeExtensionCopier.copy(recipe, modifiedRecipe);
                     double durationMultiplier = Math.max(MIN_EBF_DURATION_MULTIPLIER,
                             (double) requiredTemperature / blastFurnaceTemperature);
                     modifiedRecipe.duration = Math.max(1, (int) (recipe.duration * durationMultiplier));
@@ -123,9 +126,12 @@ public abstract class GTRecipeModifiersMixin {
     public static Pair<GTRecipe, Integer> fastParallel(MetaMachine machine, @NotNull GTRecipe recipe, int maxParallel,
                                                        boolean modifyDuration) {
         if (machine instanceof IRecipeCapabilityHolder holder) {
+            RecipeMultiplierTracker.captureTheoreticalParallel(machine, maxParallel);
             while (maxParallel > 0) {
                 var copied = recipe.copy(ContentModifier.multiplier(maxParallel), modifyDuration);
                 if (RecipeRunnerHelper.matchRecipe(holder, copied) && copied.matchTickRecipe(holder).isSuccess()) {
+                    IGTRecipe.of(copied).setRealParallels(NumberUtils.saturatedMultiply(
+                            IGTRecipe.of(recipe).getRealParallels(), maxParallel));
                     return Pair.of(copied, maxParallel);
                 }
                 maxParallel /= 2;

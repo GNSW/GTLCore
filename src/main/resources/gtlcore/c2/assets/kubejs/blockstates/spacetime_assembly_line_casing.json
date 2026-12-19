@@ -1,0 +1,7 @@
+{
+  "variants": {
+    "": {
+      "model": "kubejs:block/spacetime_assembly_line_casing"
+    }
+  }
+}

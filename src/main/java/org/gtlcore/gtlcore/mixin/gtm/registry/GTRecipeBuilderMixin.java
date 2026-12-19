@@ -1,6 +1,7 @@
 package org.gtlcore.gtlcore.mixin.gtm.registry;
 
 import org.gtlcore.gtlcore.config.ConfigHolder;
+import org.gtlcore.gtlcore.integration.kjs.recipes.GeneratedRecipeBatch;
 
 import com.gregtechceu.gtceu.api.recipe.GTRecipeType;
 import com.gregtechceu.gtceu.common.data.GTRecipeTypes;
@@ -10,6 +11,8 @@ import com.gregtechceu.gtceu.utils.GTUtil;
 import net.minecraft.nbt.CompoundTag;
 
 import com.google.gson.JsonObject;
+import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
+import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import lombok.experimental.Accessors;
 import org.jetbrains.annotations.NotNull;
 import org.spongepowered.asm.mixin.Mixin;
@@ -19,6 +22,8 @@ import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
+
+import java.util.IdentityHashMap;
 
 import static org.gtlcore.gtlcore.common.data.GTLRecipeTypes.*;
 
@@ -38,6 +43,23 @@ public abstract class GTRecipeBuilderMixin {
     @Shadow(remap = false)
     public GTRecipeBuilder duration(int duration) {
         return null;
+    }
+
+    // Builders have four chance maps and two tick maps that typically hold zero
+    // or one capability. Keep the normal input/output maps and their traversal order.
+    @WrapOperation(method = "<init>",
+                   remap = false,
+                   at = {
+                           @At(value = "NEW", target = "()Ljava/util/IdentityHashMap;", ordinal = 1),
+                           @At(value = "NEW", target = "()Ljava/util/IdentityHashMap;", ordinal = 3),
+                           @At(value = "NEW", target = "()Ljava/util/IdentityHashMap;", ordinal = 4),
+                           @At(value = "NEW", target = "()Ljava/util/IdentityHashMap;", ordinal = 5),
+                           @At(value = "NEW", target = "()Ljava/util/IdentityHashMap;", ordinal = 6),
+                           @At(value = "NEW", target = "()Ljava/util/IdentityHashMap;", ordinal = 7)
+                   },
+                   require = 0)
+    private static IdentityHashMap<?, ?> gtlcore$smallMap(Operation<IdentityHashMap<?, ?>> create) {
+        return GeneratedRecipeBatch.current() == null ? create.call() : new IdentityHashMap<>(1);
     }
 
     @Unique
@@ -74,5 +96,7 @@ public abstract class GTRecipeBuilderMixin {
     @Inject(method = "toJson", at = @At("TAIL"), remap = false)
     public void toJson(JsonObject json, CallbackInfo ci) {
         json.addProperty("duration", gTLCore$getDuration());
+        var batch = GeneratedRecipeBatch.current();
+        if (batch != null && ((Object) this).getClass() == GTRecipeBuilder.class) batch.built(json);
     }
 }

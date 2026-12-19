@@ -280,6 +280,13 @@ public final class GraphCompiler<K> {
         return new GraphDomainCompilation<>(this, target, additional, mode, budget);
     }
 
+    /** Borrow frozen request inputs for this solve only. Never cache the orientation. */
+    GraphDomainCompilation<K> beginDomain(K target, long amount, Map<K, Long> stock, Set<K> external,
+                                          Map<K, Long> requiredSeeds, boolean forceCraft,
+                                          GraphMode mode, PlanningBudget budget) {
+        return new GraphDomainCompilation<>(this, target, amount, stock, external, requiredSeeds, forceCraft, mode, budget);
+    }
+
     public List<GraphRecipe<K>> producers(K key) {
         return producers.getOrDefault(key, List.of());
     }

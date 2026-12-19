@@ -1,5 +1,6 @@
 package org.gtlcore.gtlcore.mixin.gtm.ae.machine;
 
+import org.gtlcore.gtlcore.api.machine.trait.MEPart.IMEAutoRequestPart;
 import org.gtlcore.gtlcore.api.machine.trait.MEPart.IModifiableSyncOffset;
 import org.gtlcore.gtlcore.api.machine.trait.MEStock.IOptimizedMEList;
 import org.gtlcore.gtlcore.utils.MachineUtil;
@@ -15,21 +16,45 @@ import appeng.api.networking.IGridNodeListener;
 import appeng.api.stacks.GenericStack;
 import org.jetbrains.annotations.NotNull;
 import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.Overwrite;
 import org.spongepowered.asm.mixin.Shadow;
+import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
-import org.spongepowered.asm.mixin.injection.Constant;
 import org.spongepowered.asm.mixin.injection.Inject;
-import org.spongepowered.asm.mixin.injection.ModifyConstant;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
 import java.util.function.Predicate;
 
 @Mixin(MEStockingHatchPartMachine.class)
-public abstract class MEStockingHatchPartMachineMixin extends MEInputHatchPartMachine implements IModifiableSyncOffset {
+public abstract class MEStockingHatchPartMachineMixin extends MEInputHatchPartMachine
+                                                      implements IModifiableSyncOffset, IMEAutoRequestPart {
 
     @Shadow(remap = false)
     public abstract void setAutoPullTest(Predicate<GenericStack> autoPullTest);
+
+    @Shadow(remap = false)
+    private boolean autoPull;
+
+    @Shadow(remap = false)
+    private void refreshList() {
+        throw new AssertionError();
+    }
+
+    @Unique
+    private int gtlcore$autoPullSyncCounter;
+
+    @Inject(method = "syncME", at = @At("RETURN"), remap = false)
+    private void gtlcore$tickAutoRequest(CallbackInfo ci) {
+        if (!IMEAutoRequestPart.gtlcore$isAutoRequestSupported(this)) {
+            if (this.gtlcore$isAutoRequestEnabled()) this.gtlcore$setAutoRequestEnabled(false);
+            return;
+        }
+        var grid = this.getMainNode().getGrid();
+        if (grid == null) return;
+        IMEAutoRequestPart.gtlcore$tickAutoRequest(this, this.getLevel(), grid, this.actionSource,
+                this.aeFluidHandler.getInventory());
+    }
 
     public MEStockingHatchPartMachineMixin(IMachineBlockEntity holder, Object... args) {
         super(holder, args);
@@ -78,12 +103,22 @@ public abstract class MEStockingHatchPartMachineMixin extends MEInputHatchPartMa
         }
     }
 
-    @ModifyConstant(
-                    method = "autoIO",
-                    constant = @Constant(longValue = 100),
-                    remap = false)
-    private long replaceOffset(long constant) {
-        return getOffset() == 0 ? constant : getOffset();
+    /**
+     * @author gtlcore
+     * @reason cadence is owned by {@code shouldSyncME()}; the legacy {@code % 100} gate
+     *         would be evaluated against the same timer and could never align once the
+     *         coordinate phase was added, so keep only the central sync gate.
+     */
+    @Overwrite(remap = false)
+    public void autoIO() {
+        super.autoIO();
+        if (autoPull && isWorkingEnabled() && isOnline() && shouldSyncME()) {
+            if (++gtlcore$autoPullSyncCounter >= getAutoPullSyncPeriods()) {
+                gtlcore$autoPullSyncCounter = 0;
+                refreshList();
+                syncME();
+            }
+        }
     }
 
     @Inject(method = "writeConfigToTag",

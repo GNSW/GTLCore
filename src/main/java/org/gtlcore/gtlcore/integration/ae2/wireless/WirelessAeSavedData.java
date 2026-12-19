@@ -574,7 +574,8 @@ public class WirelessAeSavedData extends SavedData {
     public record MemberKey(GlobalPos pos, Direction side) {
 
         public static MemberKey of(ResourceKey<Level> dimension, BlockPos pos, Direction side) {
-            return new MemberKey(GlobalPos.of(dimension, pos), side);
+            // 调用方可能传入复用的 MutableBlockPos，存进 HashMap/HashSet 后坐标漂移会让键失效
+            return new MemberKey(GlobalPos.of(dimension, pos.immutable()), side);
         }
 
         public BlockPos blockPos() {

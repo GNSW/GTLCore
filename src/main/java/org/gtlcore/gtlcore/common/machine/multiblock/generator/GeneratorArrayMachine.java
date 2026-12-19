@@ -1,8 +1,11 @@
 package org.gtlcore.gtlcore.common.machine.multiblock.generator;
 
+import org.gtlcore.gtlcore.api.machine.multiblock.IParallelInfo;
 import org.gtlcore.gtlcore.api.recipe.IGTRecipe;
+import org.gtlcore.gtlcore.api.recipe.RecipeMultiplierTracker;
 import org.gtlcore.gtlcore.common.data.GTLRecipeTypes;
 import org.gtlcore.gtlcore.common.machine.trait.GeneratorArrayRecipeLogic;
+import org.gtlcore.gtlcore.utils.NumberUtils;
 
 import com.gregtechceu.gtceu.api.GTValues;
 import com.gregtechceu.gtceu.api.capability.recipe.EURecipeCapability;
@@ -58,7 +61,7 @@ import javax.annotation.ParametersAreNonnullByDefault;
 
 @ParametersAreNonnullByDefault
 @MethodsReturnNonnullByDefault
-public class GeneratorArrayMachine extends WorkableElectricMultiblockMachine implements IMachineLife {
+public class GeneratorArrayMachine extends WorkableElectricMultiblockMachine implements IMachineLife, IParallelInfo {
 
     private static final String GENERATION_EUT = "gtlcore:generator_array_eut";
 
@@ -212,6 +215,25 @@ public class GeneratorArrayMachine extends WorkableElectricMultiblockMachine imp
     }
 
     @Override
+    public long getTheoreticalParallel() {
+        if (!isFormed) return 0;
+        int generators = machineStorage.storage.getStackInSlot(0).getCount();
+        return generators > 0 ? generators * 2L : 0;
+    }
+
+    @Override
+    public long getActualParallel() {
+        if (!isFormed || !getRecipeLogic().isWorking()) return 0;
+        GTRecipe recipe = getRecipeLogic().getLastRecipe();
+        if (recipe == null) return 0;
+        long generatorOutput = GTValues.V[getOverclockTier()] * getAmperage(getTier());
+        long generatedPower = recipe.data.getLong(GENERATION_EUT);
+        if (generatorOutput <= 0 || generatedPower <= 0) return 0;
+        // Jade 显示额定发电机等效并行数，不是配方放大倍数。
+        return Math.min(generatedPower / generatorOutput, getTheoreticalParallel());
+    }
+
+    @Override
     public int getOverclockTier() {
         MachineDefinition machineDefinition = getMachineDefinition();
         return machineDefinition == null ? getDefinition().getTier() : machineDefinition.getTier();
@@ -286,6 +308,7 @@ public class GeneratorArrayMachine extends WorkableElectricMultiblockMachine imp
                 long EUt = RecipeHelper.getOutputEUt(recipe);
                 if (EUt > 0) {
                     int maxParallel = (int) (GTValues.V[generatorArrayMachine.getOverclockTier()] * a * 2 * getAmperage(generatorArrayMachine.getTier()) / EUt);
+                    RecipeMultiplierTracker.captureTheoreticalParallel(machine, maxParallel);
                     int multipliers = 0;
                     for (RecipeCapability<?> cap : recipe.inputs.keySet()) {
                         if (cap instanceof FluidRecipeCapability fluidRecipeCapability) {
@@ -294,6 +317,8 @@ public class GeneratorArrayMachine extends WorkableElectricMultiblockMachine imp
                     }
                     if (multipliers <= 0) return null;
                     GTRecipe paraRecipe = recipe.copy(ContentModifier.multiplier(multipliers), false);
+                    IGTRecipe.of(paraRecipe).setRealParallels(NumberUtils.saturatedMultiply(
+                            IGTRecipe.of(recipe).getRealParallels(), multipliers));
                     paraRecipe.duration = paraRecipe.duration * getEfficiency(generatorArrayMachine.getRecipeType(), generatorArrayMachine.getTier()) / 100;
                     generatorArrayMachine.prepareRecipeOutput(paraRecipe);
                     return paraRecipe;

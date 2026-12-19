@@ -17,6 +17,7 @@ final class WirelessAeStyle {
     static final int MUTED_TEXT = 0xFF5A5A5A;
     static final int TEXT_FIELD_TEXT = 0xFFFFFFFF;
     static final int TEXT_FIELD_UNEDITABLE = 0xFFAAAAAA;
+    static final int TEXT_FIELD_HEIGHT = 20;
     static final int WARNING_TEXT = 0xFFA33A2A;
     static final int ONLINE_TEXT = 0xFF245F68;
     static final int AE2_SCROLLBAR_WIDTH = Scrollbar.SMALL.handleWidth();
@@ -80,12 +81,17 @@ final class WirelessAeStyle {
         drawPanelFrame(graphics, x, y, width, height, PANEL_SHADOW, PANEL_SHADE);
     }
 
+    static void drawAe2Panel(GuiGraphics graphics, int x, int y, int width, int height) {
+        // background.png has a one-pixel outline and two pixels of bevel on each side.
+        drawNineSlice(graphics, AE2_BACKGROUND, x, y, width, height, PANEL_TEXTURE_SIZE, PANEL_TEXTURE_SIZE, 3);
+    }
+
     static void drawInsetPanel(GuiGraphics graphics, int x, int y, int width, int height) {
         drawNineSlice(graphics, INSET_PANEL, x, y, width, height, 120, 52, 4);
     }
 
     static void drawTextField(GuiGraphics graphics, int x, int y, int width) {
-        drawNineSlice(graphics, TEXT_FIELD, x, y, width, 20, 120, 20, 3);
+        drawNineSlice(graphics, TEXT_FIELD, x, y, width, TEXT_FIELD_HEIGHT, 120, 20, 3);
     }
 
     static void drawAe2TextField(GuiGraphics graphics, int x, int y, int width) {

@@ -36,6 +36,7 @@ final class StateEntityMatching<K> implements AutoCloseable {
     private int depth, unmet, failedSlot;
     private long memory;
     private boolean done, feasible, flowing, totalShortage, hallDeficit;
+    private boolean maximize, partial;
     private boolean partialEligibility, relaxationTried, relaxing, failedFlow;
     private boolean packingTried, wholeKeyFailure;
     private boolean preferenceLoss;
@@ -151,6 +152,19 @@ final class StateEntityMatching<K> implements AutoCloseable {
 
     private static boolean whole(StateEntityAllocation.Demand demand) { return !demand.mixed() && demand.amount() > 1; }
 
+    /** Only for terminal, splittable demand. Exhaust the augmenting paths
+     * even when some inventory is missing. A partial flow is never feasible. */
+    void maximizeAvailable() {
+        if (fixed != 0 || priority != null || flowing || maximize) throw new IllegalStateException("Not a fresh unit flow");
+        maximize = true;
+        if (totalShortage) totalShortage = done = false;
+    }
+
+    List<StateEntityAllocation.Pick<K>> availablePicks() {
+        if (!maximize || !done) throw new IllegalStateException("Unfinished unit flow");
+        return result;
+    }
+
     /** One branch/undo or integral augmentation; quantities never expand into entities. */
     boolean step() {
         budget.checkpoint();
@@ -228,9 +242,13 @@ final class StateEntityMatching<K> implements AutoCloseable {
                 repairPreference = null; repairCost = null;
                 if (costRepair != null) { result.clear(); return false; }
             }
-            feasible = done = true; return true;
+            feasible = !partial;
+            done = true; return true;
         }
         if (augment(unmet)) return false;
+        // Later augmentations can reroute existing assignments through this
+        // demand but cannot free a new source of supply for it.
+        if (maximize) { partial = true; unmet++; return false; }
         failedSlot = demands.get(unmet).slot();
         if (relaxing || fixed == 0) { hallDeficit = done = true; return true; }
         if (startRelaxation(true)) return false;
@@ -287,6 +305,20 @@ final class StateEntityMatching<K> implements AutoCloseable {
     }
 
     private boolean augment(int root) {
+        // A free adjacent supply is always the first path selected by BFS.
+        // Avoid enqueuing displaced demands until such a path is ruled out.
+        if (fixed == 0 && priority == null && width >= 8 && budget.nextEnabled()) {
+            for (int s = 0; s < width; s++) {
+                budget.check();
+                int edge = root * width + s;
+                if (!allowed[edge] || remaining[s].signum() == 0) continue;
+                long use = remaining[s].min(BigInteger.valueOf(left[root])).longValueExact();
+                remaining[s] = remaining[s].subtract(BigInteger.valueOf(use));
+                flow[edge] = Math.addExact(flow[edge], use);
+                left[root] -= use;
+                return true;
+            }
+        }
         Arrays.fill(parentDemand, -1); Arrays.fill(parentSupply, -1);
         int head = 0, tail = 0; queue[tail++] = root; parentDemand[root] = -2;
         while (head < tail) {
@@ -341,8 +373,10 @@ final class StateEntityMatching<K> implements AutoCloseable {
     /** Failed exact or relaxed residual flow exposes a deficient set.
      * Whole-key branch failures alone are not Hall deficits. Keep feedback
      * small even when the allocation itself is much larger. */
-    Deficit deficit() {
-        if (!done || feasible || memory == 0 || (!totalShortage && !hallDeficit) || demands.size() > 32) return null;
+    Deficit deficit() { return deficit(32); }
+
+    Deficit deficit(int maximumSlots) {
+        if (!done || feasible || memory == 0 || (!totalShortage && !hallDeficit) || demands.size() > maximumSlots) return null;
         var slots = new ArrayList<Integer>();
         BigInteger required = BigInteger.ZERO, available = BigInteger.ZERO;
         for (int d = 0; d < demands.size(); d++) {

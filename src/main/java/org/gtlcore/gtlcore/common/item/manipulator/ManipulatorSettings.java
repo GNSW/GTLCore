@@ -6,6 +6,7 @@ import net.minecraft.nbt.CompoundTag;
 import net.minecraft.nbt.ListTag;
 import net.minecraft.nbt.NbtUtils;
 import net.minecraft.nbt.Tag;
+import net.minecraft.resources.ResourceLocation;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.state.BlockState;
@@ -33,7 +34,7 @@ public final class ManipulatorSettings {
 
         private static Mode byId(int id) {
             for (Mode mode : values()) if (mode.id == id) return mode;
-            return BUILD;
+            return null;
         }
     }
 
@@ -71,13 +72,13 @@ public final class ManipulatorSettings {
     public final List<BlockState> whitelist = new ArrayList<>();
 
     public static ManipulatorSettings read(ItemStack stack) {
-        return read(stack.getOrCreateTag().getCompound("Manipulator"));
+        return stack.hasTag() ? read(stack.getTag().getCompound("Manipulator")) : new ManipulatorSettings();
     }
 
     public static ManipulatorSettings read(CompoundTag tag) {
         var s = new ManipulatorSettings();
         s.mode = Mode.byId(tag.getInt("Mode"));
-        s.shape = Shape.values()[Math.floorMod(tag.getInt("Shape"), Shape.values().length)];
+        if (tag.contains("Shape")) s.shape = Shape.values()[Math.floorMod(tag.getInt("Shape"), Shape.values().length)];
         s.removal = tag.contains("Removal") ? Removal.values()[Math.floorMod(tag.getInt("Removal"), Removal.values().length)] : Removal.REPLACEABLE;
         if (tag.contains("A")) s.a = BlockPos.of(tag.getLong("A"));
         if (tag.contains("B")) s.b = BlockPos.of(tag.getLong("B"));
@@ -92,14 +93,20 @@ public final class ManipulatorSettings {
             s.repeat[i] = Math.max(1, tag.getInt("Repeat" + i));
             s.spacing[i] = tag.getInt("Spacing" + i);
         }
+        boolean missingBlock = false;
         for (int i = 0; i < s.materials.length; i++) {
-            if (tag.contains("Material" + i)) s.materials[i] = NbtUtils.readBlockState(BuiltInRegistries.BLOCK.asLookup(), tag.getCompound("Material" + i));
+            if (!tag.contains("Material" + i)) continue;
+            CompoundTag material = tag.getCompound("Material" + i);
+            if (knownBlock(material)) s.materials[i] = NbtUtils.readBlockState(BuiltInRegistries.BLOCK.asLookup(), material);
+            else missingBlock = true;
         }
         for (Tag entry : tag.getList("Whitelist", Tag.TAG_COMPOUND)) {
-            s.whitelist.add(NbtUtils.readBlockState(BuiltInRegistries.BLOCK.asLookup(), (CompoundTag) entry));
+            if (knownBlock((CompoundTag) entry)) s.whitelist.add(NbtUtils.readBlockState(BuiltInRegistries.BLOCK.asLookup(), (CompoundTag) entry));
+            else missingBlock = true;
         }
-        if (isRemovedMode(tag)) {
-            // A removed mode must never become a build operation on its old selection.
+        if (s.mode == null || missingBlock) {
+            // Never run an old selection with a missing material silently replaced by air.
+            if (s.mode == null) s.mode = Mode.BUILD;
             s.a = null;
             s.b = null;
             s.anchor = null;
@@ -109,6 +116,16 @@ public final class ManipulatorSettings {
             s.paste = false;
         }
         return s;
+    }
+
+    private static boolean knownBlock(CompoundTag tag) {
+        ResourceLocation id = ResourceLocation.tryParse(tag.getString("Name"));
+        return id != null && BuiltInRegistries.BLOCK.containsKey(id);
+    }
+
+    static BlockState readSavedBlock(CompoundTag tag) {
+        if (!knownBlock(tag)) throw new IllegalArgumentException("mm.error.saved_data");
+        return NbtUtils.readBlockState(BuiltInRegistries.BLOCK.asLookup(), tag);
     }
 
     public static boolean isRemovedMode(CompoundTag tag) {
@@ -146,6 +163,12 @@ public final class ManipulatorSettings {
 
     public BlockPos min() {
         return new BlockPos(Math.min(a.getX(), b.getX()), Math.min(a.getY(), b.getY()), Math.min(a.getZ(), b.getZ()));
+    }
+
+    public boolean containsSource(BlockPos pos) {
+        BlockPos local = pos.subtract(min());
+        BlockPos size = size();
+        return local.getX() >= 0 && local.getX() < size.getX() && local.getY() >= 0 && local.getY() < size.getY() && local.getZ() >= 0 && local.getZ() < size.getZ();
     }
 
     public BlockPos size() {

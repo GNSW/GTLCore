@@ -11,16 +11,27 @@ import java.util.function.BiConsumer;
 
 public class GTRecipe2IntBiMultiMap {
 
-    private final Object2ReferenceMap<GTRecipe, IntSet> keyToValues = new Object2ReferenceOpenHashMap<>();
+    private final Object2ReferenceMap<GTRecipe, IntLinkedOpenHashSet> keyToValues = new Object2ReferenceOpenHashMap<>();
     private final Int2ReferenceMap<ObjectSet<@NotNull GTRecipe>> valueToKeys = new Int2ReferenceOpenHashMap<>();
 
     public void put(@NotNull GTRecipe key, int value) {
-        keyToValues.computeIfAbsent(key, k -> new IntArraySet()).add(value);
-        valueToKeys.computeIfAbsent(value, v -> new ObjectArraySet<>()).add(key);
+        put(key, value, false);
+    }
+
+    public void putFirst(@NotNull GTRecipe key, int value) {
+        put(key, value, true);
+    }
+
+    private void put(GTRecipe key, int value, boolean first) {
+        var values = keyToValues.computeIfAbsent(key, k -> new IntLinkedOpenHashSet(2));
+        if (first ? values.addAndMoveToFirst(value) : values.add(value)) {
+            valueToKeys.computeIfAbsent(value, v -> new ObjectArraySet<>()).add(key);
+        }
     }
 
     public IntSet getValues(GTRecipe key) {
-        return keyToValues.getOrDefault(key, IntSets.emptySet());
+        var values = keyToValues.get(key);
+        return values == null ? IntSets.emptySet() : values;
     }
 
     public ObjectSet<GTRecipe> getKeys(int value) {

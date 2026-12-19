@@ -533,7 +533,7 @@ public final class QuestTranslationScreen extends Screen {
         graphics.fill(0, 27, width, 28, 0xFF436174);
     }
 
-    private final class ReadOnlyTextBox extends MultiLineEditBox {
+    private final class ReadOnlyTextBox extends QuestTranslationTextBox {
 
         private ReadOnlyTextBox(int x, int y, int width, int height) {
             super(QuestTranslationScreen.this.font, x, y, width, height, Component.empty(), label("source"));
@@ -552,7 +552,7 @@ public final class QuestTranslationScreen extends Screen {
         }
     }
 
-    private final class EditableTextBox extends MultiLineEditBox {
+    private final class EditableTextBox extends QuestTranslationTextBox {
 
         private EditableTextBox(int x, int y, int width, int height) {
             super(QuestTranslationScreen.this.font, x, y, width, height, label("translation_hint"), label("translation"));

@@ -30,6 +30,37 @@ public final class PreviewNavigation {
         this.scene = scene;
     }
 
+    /** Project the eight occupied bounds corners into the reset view, including their individual depths. */
+    static void fit(SceneWidget scene, float yaw, float pitch, int inset) {
+        var renderer = scene.getRenderer();
+        // Fit what is actually shown. The minimap always uses the whole assembly.
+        var bounds = new PreviewHeight.Bounds();
+        for (var pos : scene.getCore()) {
+            if (!renderer.world.getBlockState(pos).isAir()) bounds.include(pos.getX(), pos.getY(), pos.getZ());
+        }
+        if (bounds.empty) return;
+        scene.useOrtho(false);
+        renderer.getWorldUp().set(0, 1, 0);
+        scene.setCameraYawAndPitch(yaw, pitch);
+        var back = new Vector3f(renderer.getEyePos()).sub(renderer.getLookAt()).normalize();
+        var right = new Vector3f(renderer.getWorldUp()).cross(back).normalize();
+        var up = new Vector3f(back).cross(right);
+        var halfSize = new Vector3f(bounds.maxX - bounds.minX + 1, bounds.maxY - bounds.minY + 1,
+                bounds.maxZ - bounds.minZ + 1).mul(0.5f);
+        var center = new Vector3f(bounds.minX, bounds.minY, bounds.minZ).add(halfSize);
+        double focalLength = scene.getSizeHeight() / (2 * Math.tan(Math.toRadians(((PreviewRendererAccess) renderer).gtlcore$fov()) / 2));
+        double scaleX = focalLength / Math.max(1, scene.getSizeWidth() / 2.0 - inset);
+        double scaleY = focalLength / Math.max(1, scene.getSizeHeight() / 2.0 - inset);
+        double distance = 0;
+        for (int i = 0; i < 8; i++) {
+            var corner = new Vector3f(halfSize).mul((i & 1) == 0 ? -1 : 1, (i & 2) == 0 ? -1 : 1, (i & 4) == 0 ? -1 : 1);
+            double extent = Math.max(Math.abs(corner.dot(right)) * scaleX, Math.abs(corner.dot(up)) * scaleY);
+            distance = Math.max(distance, corner.dot(back) + Math.max(extent, MIN_ZOOM));
+        }
+        scene.setCenter(center);
+        scene.setZoom((float) distance);
+    }
+
     public void begin() {
         orbitDirection = scene.getRenderer().getWorldUp().y() < 0 ? -1 : 1;
     }

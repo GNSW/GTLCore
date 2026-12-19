@@ -1,0 +1,15 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "category": "misc",
+  "pattern": [
+    " W ",
+    "IWI",
+    "RIR"
+  ],
+  "key": {
+    "W": { "tag": "minecraft:wool" },
+    "I": { "tag": "forge:ingots/iron" },
+    "R": { "item": "gtceu:iron_minecart_wheels" }
+  },
+  "result": { "item": "gtlcore:wheelchair" }
+}

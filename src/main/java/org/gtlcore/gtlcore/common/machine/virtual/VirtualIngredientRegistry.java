@@ -29,9 +29,11 @@ import org.apache.logging.log4j.Logger;
 import org.jetbrains.annotations.Nullable;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -39,6 +41,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.function.Function;
+import java.util.function.ToIntFunction;
 
 /**
  * Bounded deduplicated sealed virtual-ingredient registry (items + fluids) with actual serialized NBT byte budgeting
@@ -267,6 +270,18 @@ public final class VirtualIngredientRegistry {
 
     public int size() {
         return core.size();
+    }
+
+    /**
+     * Remaining combined item + fluid entry slots before hitting {@link #MAX_SEALED_ENTRIES}, matching {@code Core}.
+     */
+    public int remainingEntries() {
+        return core.remainingEntries();
+    }
+
+    /** Remaining serialized NBT byte budget before hitting {@code Core}'s total byte cap, matching {@code Core}. */
+    public int remainingNbtBytes() {
+        return core.remainingNbtBytes();
     }
 
     public boolean isEmpty() {
@@ -1036,6 +1051,110 @@ public final class VirtualIngredientRegistry {
         return new NodePos(dim, pos.getX(), pos.getY(), pos.getZ());
     }
 
+    private static final Comparator<AEKey> DETERMINISTIC_PAYLOAD_COMPARATOR = (a, b) -> {
+        if (a == b) return 0;
+        if (a == null) return -1;
+        if (b == null) return 1;
+        int typeCmp = a.getType().getId().toString().compareTo(b.getType().getId().toString());
+        if (typeCmp != 0) return typeCmp;
+        int idCmp = a.getId().toString().compareTo(b.getId().toString());
+        if (idCmp != 0) return idCmp;
+        if (a.equals(b)) return 0;
+        CompoundTag tagA = extractComparisonTag(a);
+        CompoundTag tagB = extractComparisonTag(b);
+        return compareCanonicalTags(tagA, tagB);
+    };
+
+    /**
+     * Restart-invariant total-order comparator over {@link AEKey} payloads: sorts by key-type ID, registry ID, and
+     * key-sorted canonical NBT structure.
+     */
+    public static Comparator<AEKey> deterministicPayloadComparator() {
+        return DETERMINISTIC_PAYLOAD_COMPARATOR;
+    }
+
+    @Nullable
+    private static CompoundTag extractComparisonTag(AEKey key) {
+        if (key instanceof AEItemKey itemKey) {
+            return itemKey.getTag();
+        }
+        if (key instanceof AEFluidKey fluidKey) {
+            return fluidKey.getTag();
+        }
+        return key.toTag();
+    }
+
+    private static int compareCanonicalTags(@Nullable Tag a, @Nullable Tag b) {
+        if (a == b) return 0;
+        if (a == null) return -1;
+        if (b == null) return 1;
+        int typeCmp = Byte.compare(a.getId(), b.getId());
+        if (typeCmp != 0) return typeCmp;
+        if (a instanceof CompoundTag ca && b instanceof CompoundTag cb) {
+            List<String> keysA = new ArrayList<>(ca.getAllKeys());
+            List<String> keysB = new ArrayList<>(cb.getAllKeys());
+            Collections.sort(keysA);
+            Collections.sort(keysB);
+            int limit = Math.min(keysA.size(), keysB.size());
+            for (int i = 0; i < limit; i++) {
+                int keyCmp = keysA.get(i).compareTo(keysB.get(i));
+                if (keyCmp != 0) return keyCmp;
+                int valCmp = compareCanonicalTags(ca.get(keysA.get(i)), cb.get(keysB.get(i)));
+                if (valCmp != 0) return valCmp;
+            }
+            return Integer.compare(keysA.size(), keysB.size());
+        }
+        if (a instanceof ListTag la && b instanceof ListTag lb) {
+            int limit = Math.min(la.size(), lb.size());
+            for (int i = 0; i < limit; i++) {
+                int elemCmp = compareCanonicalTags(la.get(i), lb.get(i));
+                if (elemCmp != 0) return elemCmp;
+            }
+            return Integer.compare(la.size(), lb.size());
+        }
+        return a.toString().compareTo(b.toString());
+    }
+
+    /**
+     * Deterministically selects the subset of {@code sortedCandidates} that cumulatively fit across ordered eligible
+     * grid receivers ({@code receiverFreeEntries[r]} and {@code receiverFreeBytes[r]}), deducting {@code 1} entry and
+     * {@code entryBytes} from the first receiver able to admit each candidate.
+     */
+    public static <K> List<K> selectAdmissibleCandidates(List<K> sortedCandidates,
+                                                         ToIntFunction<K> entryBytesFn,
+                                                         int maxSingleEntryBytes,
+                                                         int[] receiverFreeEntries,
+                                                         int[] receiverFreeBytes) {
+        if (sortedCandidates == null || sortedCandidates.isEmpty() ||
+                receiverFreeEntries == null || receiverFreeBytes == null) {
+            return List.of();
+        }
+        int receiverCount = Math.min(receiverFreeEntries.length, receiverFreeBytes.length);
+        if (receiverCount <= 0) {
+            return List.of();
+        }
+        int[] remEntries = Arrays.copyOf(receiverFreeEntries, receiverCount);
+        int[] remBytes = Arrays.copyOf(receiverFreeBytes, receiverCount);
+        Set<K> seen = new HashSet<>(sortedCandidates.size());
+        List<K> admitted = new ArrayList<>(sortedCandidates.size());
+        for (K candidate : sortedCandidates) {
+            if (candidate == null || !seen.add(candidate)) continue;
+            int entryBytes = entryBytesFn.applyAsInt(candidate);
+            if (entryBytes <= 0 || entryBytes > maxSingleEntryBytes) {
+                continue;
+            }
+            for (int r = 0; r < receiverCount; r++) {
+                if (remEntries[r] > 0 && entryBytes <= remBytes[r]) {
+                    remEntries[r]--;
+                    remBytes[r] -= entryBytes;
+                    admitted.add(candidate);
+                    break;
+                }
+            }
+        }
+        return admitted.isEmpty() ? List.of() : List.copyOf(admitted);
+    }
+
     // ==================== Live Production Core Primitives ====================
 
     /**
@@ -1131,6 +1250,16 @@ public final class VirtualIngredientRegistry {
 
         public int size() {
             return itemBytes.size() + fluidBytes.size();
+        }
+
+        public int remainingEntries() {
+            return Math.max(0, maxEntries - size());
+        }
+
+        public int remainingNbtBytes() {
+            long rem = maxTotalBytes - totalNbtBytes;
+            if (rem <= 0L) return 0;
+            return rem > Integer.MAX_VALUE ? Integer.MAX_VALUE : (int) rem;
         }
 
         public boolean isEmpty() {

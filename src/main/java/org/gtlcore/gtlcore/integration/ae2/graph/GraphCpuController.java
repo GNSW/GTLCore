@@ -1,14 +1,20 @@
 package org.gtlcore.gtlcore.integration.ae2.graph;
 
 import org.gtlcore.gtlcore.GTLCore;
+import org.gtlcore.gtlcore.common.machine.virtual.VirtualSupplyRefundEscrowData;
 import org.gtlcore.gtlcore.config.ConfigHolder;
 import org.gtlcore.gtlcore.integration.ae2.crafting.CraftingDispatchReason;
 import org.gtlcore.gtlcore.integration.ae2.crafting.transfinite.MissingCraftingPlan;
 import org.gtlcore.gtlcore.mixin.ae2.logic.ElapsedTimeTrackerAccessor;
 
 import net.minecraft.nbt.CompoundTag;
+import net.minecraft.nbt.ListTag;
+import net.minecraft.nbt.Tag;
+import net.minecraft.server.MinecraftServer;
+import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.item.Items;
+import net.minecraftforge.server.ServerLifecycleHooks;
 
 import appeng.api.config.Actionable;
 import appeng.api.features.IPlayerRegistry;
@@ -31,6 +37,7 @@ import appeng.me.service.CraftingService;
 import org.cgse.core.*;
 import org.cgse.core.PlanningInventory;
 import org.cgse.core.ReplanCoordinator;
+import org.jetbrains.annotations.Nullable;
 
 import java.util.*;
 
@@ -39,6 +46,30 @@ public final class GraphCpuController {
 
     private static final long STALL_AUDIT_NANOS = 2_000_000_000L;
     private static final int MAX_STALL_REPLANS = 3;
+    private static final int MAX_DEFERRED_VIRTUAL_RETURNS = 1_024;
+    private static final int MAX_RETIRED_VIRTUAL_RETURN_TICKETS = 1_024;
+
+    private static final String TAG_DEFERRED_VIRTUAL_RETURNS = "deferredVirtualReturns";
+    private static final String TAG_RETIRED_VIRTUAL_RETURN_TICKETS = "retiredVirtualReturnTickets";
+    private static final String TAG_TICKET_ID = "ticketId";
+    private static final String TAG_JOB_ID = "jobId";
+    private static final String TAG_KEY = "key";
+    private static final String TAG_AMOUNT = "amount";
+
+    private static final class DeferredVirtualReturn {
+
+        final UUID ticketId;
+        final UUID jobId;
+        final AEKey key;
+        long remaining;
+
+        DeferredVirtualReturn(UUID ticketId, UUID jobId, AEKey key, long remaining) {
+            this.ticketId = ticketId;
+            this.jobId = jobId;
+            this.key = key;
+            this.remaining = remaining;
+        }
+    }
 
     private final GraphCpuHost host;
     private final long[] usedOps = new long[3];
@@ -69,6 +100,11 @@ public final class GraphCpuController {
     private GraphPlan<AEKey> supplyPlan;
     private List<AEKey> wideSupply = List.of();
     private int supplyCursor;
+    private final Map<UUID, DeferredVirtualReturn> deferredVirtualReturns = new LinkedHashMap<>();
+    private final LinkedHashSet<UUID> retiredVirtualReturnTickets = new LinkedHashSet<>();
+    private boolean mirrorReclaimPending;
+    /** Gate for cross-dimension escrow mirror scans so jobs that never used the bridge stay O(1). */
+    private boolean virtualReturnMirrorMayExist;
 
     public GraphCpuController(GraphCpuHost host) {
         this.host = host;
@@ -100,7 +136,7 @@ public final class GraphCpuController {
         PlanVerifier.verify(plan);
         UUID id = UUID.randomUUID();
         CraftingLink cpuLink = new CraftingLink(CraftingCpuHelper.generateLinkData(id, requester == null, false), host.cpu());
-        GtlExecutionAdapter preparedAdapter = new GtlExecutionAdapter(host, cpuLink);
+        GtlExecutionAdapter preparedAdapter = new GtlExecutionAdapter(this, host, cpuLink);
         preparedAdapter.services((CraftingService) grid.getCraftingService(), grid.getEnergyService());
         for (String recipe : plan.patternTimes().keySet()) {
             var selected = plan.recipes().get(recipe);
@@ -166,6 +202,10 @@ public final class GraphCpuController {
         }
         link = cpuLink;
         adapter = preparedAdapter;
+        deferredVirtualReturns.clear();
+        retiredVirtualReturnTickets.clear();
+        mirrorReclaimPending = false;
+        virtualReturnMirrorMayExist = false;
         // A CPU is reused across jobs; diagnostics and dispatch windows belong to
         // this order rather than to the lifetime of the physical CPU.
         tickNanos = 0;
@@ -208,6 +248,7 @@ public final class GraphCpuController {
         runtime.intelligentScheduling(ConfigHolder.INSTANCE.ae.ae2GraphIntelligentScheduling);
         long start = System.nanoTime();
         if (link.isCanceled()) runtime.cancel();
+        pumpDeferredVirtualReturns();
         adapter.services(service, energy);
         updateReplan(service);
         long remaining = Math.max(0, host.dispatchCapacity() - usedOps[0] - usedOps[1] - usedOps[2]);
@@ -309,20 +350,204 @@ public final class GraphCpuController {
         return accepted;
     }
 
+    public boolean canAcceptVirtualBridgeReturn(AEKey wrapperKey, long amount) {
+        if (runtime == null || link == null || wrapperKey == null || amount <= 0L ||
+                link.isCanceled() || runtime.state() == GraphJobRuntime.State.CANCELLING ||
+                runtime.finished()) {
+            return false;
+        }
+        return runtime.accept(wrapperKey, amount, true) >= amount ||
+                deferredVirtualReturns.size() < MAX_DEFERRED_VIRTUAL_RETURNS;
+    }
+
+    public boolean acceptOrDeferVirtualBridgeReturn(@Nullable ServerLevel mirrorLevel, AEKey wrapperKey, long amount) {
+        return acceptOrDeferVirtualBridgeReturnInternal(mirrorLevel, wrapperKey, amount, true);
+    }
+
+    /**
+     * Post-seal safety fallback for callers that already mutated durable state and therefore must not receive a
+     * rejection that would make the CPU restore its input escrow. Identical to
+     * {@link #acceptOrDeferVirtualBridgeReturn} except the deferred-ticket queue cap is relaxed with a warning instead
+     * of failing after sealing. Still returns {@code false} for cancelled/finished/invalid runtimes.
+     */
+    public boolean forceAcceptOrDeferVirtualBridgeReturn(@Nullable ServerLevel mirrorLevel, AEKey wrapperKey,
+                                                         long amount) {
+        return acceptOrDeferVirtualBridgeReturnInternal(mirrorLevel, wrapperKey, amount, false);
+    }
+
+    private boolean acceptOrDeferVirtualBridgeReturnInternal(@Nullable ServerLevel mirrorLevel, AEKey wrapperKey,
+                                                             long amount, boolean enforceQueueCap) {
+        if (runtime == null || link == null || wrapperKey == null || amount <= 0L ||
+                link.isCanceled() || runtime.state() == GraphJobRuntime.State.CANCELLING ||
+                runtime.finished()) {
+            return false;
+        }
+        long accepted = insert(wrapperKey, amount, Actionable.MODULATE);
+        long rem = amount - Math.max(0L, Math.min(amount, accepted));
+        if (rem <= 0L) {
+            return true;
+        }
+        if (enforceQueueCap && deferredVirtualReturns.size() >= MAX_DEFERRED_VIRTUAL_RETURNS) {
+            return false;
+        }
+        if (!enforceQueueCap && deferredVirtualReturns.size() >= MAX_DEFERRED_VIRTUAL_RETURNS) {
+            GTLCore.LOGGER.warn("Deferred virtual bridge return queue exceeded soft cap ({} tickets) for job {}; " +
+                    "admitting post-seal fallback ticket {}", deferredVirtualReturns.size(), link.getCraftingID(),
+                    wrapperKey);
+        }
+        UUID ticketId = UUID.randomUUID();
+        UUID jobId = link.getCraftingID();
+        deferredVirtualReturns.put(ticketId, new DeferredVirtualReturn(ticketId, jobId, wrapperKey, rem));
+        host.dirty();
+        if (mirrorLevel != null) {
+            virtualReturnMirrorMayExist = true;
+            VirtualSupplyRefundEscrowData.get(mirrorLevel).putDeferredVirtualReturn(ticketId, jobId, wrapperKey, rem);
+        }
+        return true;
+    }
+
+    private void pumpDeferredVirtualReturns() {
+        if (runtime == null || link == null) return;
+        UUID jobId = link.getCraftingID();
+        if (link.isCanceled() || runtime.state() == GraphJobRuntime.State.CANCELLING) {
+            if (!deferredVirtualReturns.isEmpty() || mirrorReclaimPending || virtualReturnMirrorMayExist) {
+                deferredVirtualReturns.clear();
+                mirrorReclaimPending = false;
+                purgeJobFromLoadedMirrors(jobId);
+                virtualReturnMirrorMayExist = false;
+                host.dirty();
+            }
+            return;
+        }
+        boolean dirty = false;
+        if (mirrorReclaimPending) {
+            MinecraftServer server = resolveMinecraftServer();
+            if (server != null) {
+                mirrorReclaimPending = false;
+                for (ServerLevel serverLevel : server.getAllLevels()) {
+                    List<VirtualSupplyRefundEscrowData.DeferredReturnRecord> claimed = VirtualSupplyRefundEscrowData
+                            .get(serverLevel).claimDeferredVirtualReturnsForJob(jobId);
+                    if (!claimed.isEmpty()) {
+                        virtualReturnMirrorMayExist = true;
+                    }
+                    for (VirtualSupplyRefundEscrowData.DeferredReturnRecord rec : claimed) {
+                        if (retiredVirtualReturnTickets.contains(rec.ticketId()) ||
+                                deferredVirtualReturns.containsKey(rec.ticketId())) {
+                            continue;
+                        }
+                        AEKey key = AEKey.fromTagGeneric(rec.rawKeyTag());
+                        if (key == null || rec.amount() <= 0L) {
+                            continue;
+                        }
+                        if (deferredVirtualReturns.size() < MAX_DEFERRED_VIRTUAL_RETURNS) {
+                            deferredVirtualReturns.put(rec.ticketId(),
+                                    new DeferredVirtualReturn(rec.ticketId(), jobId, key, rec.amount()));
+                            dirty = true;
+                        } else {
+                            VirtualSupplyRefundEscrowData.get(serverLevel).putDeferredVirtualReturn(
+                                    rec.ticketId(), jobId, rec.rawKeyTag(), rec.amount(), rec.createdAtMillis());
+                        }
+                    }
+                }
+            }
+        }
+        if (!deferredVirtualReturns.isEmpty()) {
+            Iterator<DeferredVirtualReturn> it = deferredVirtualReturns.values().iterator();
+            while (it.hasNext()) {
+                DeferredVirtualReturn rec = it.next();
+                if (rec.remaining <= 0L || rec.key == null) {
+                    it.remove();
+                    recordRetiredTicket(rec.ticketId);
+                    removeTicketFromLoadedMirrors(rec.ticketId);
+                    dirty = true;
+                    continue;
+                }
+                long accepted = insert(rec.key, rec.remaining, Actionable.MODULATE);
+                if (accepted > 0L) {
+                    rec.remaining -= Math.min(rec.remaining, accepted);
+                    dirty = true;
+                    if (rec.remaining <= 0L) {
+                        it.remove();
+                        recordRetiredTicket(rec.ticketId);
+                        removeTicketFromLoadedMirrors(rec.ticketId);
+                    }
+                } else if (runtime.receivable(rec.key) <= 0L) {
+                    it.remove();
+                    recordRetiredTicket(rec.ticketId);
+                    removeTicketFromLoadedMirrors(rec.ticketId);
+                    dirty = true;
+                }
+            }
+        }
+        if (dirty) {
+            host.dirty();
+        }
+    }
+
+    private void recordRetiredTicket(UUID ticketId) {
+        if (retiredVirtualReturnTickets.contains(ticketId)) {
+            return;
+        }
+        while (retiredVirtualReturnTickets.size() >= MAX_RETIRED_VIRTUAL_RETURN_TICKETS) {
+            Iterator<UUID> it = retiredVirtualReturnTickets.iterator();
+            if (!it.hasNext()) break;
+            it.next();
+            it.remove();
+        }
+        retiredVirtualReturnTickets.add(ticketId);
+    }
+
+    private @Nullable MinecraftServer resolveMinecraftServer() {
+        if (host.level() != null && host.level().getServer() != null) {
+            return host.level().getServer();
+        }
+        return ServerLifecycleHooks.getCurrentServer();
+    }
+
+    private void removeTicketFromLoadedMirrors(UUID ticketId) {
+        if (!virtualReturnMirrorMayExist) return;
+        MinecraftServer server = resolveMinecraftServer();
+        if (server == null) return;
+        for (ServerLevel serverLevel : server.getAllLevels()) {
+            VirtualSupplyRefundEscrowData.get(serverLevel).removeDeferredVirtualReturnTicket(ticketId);
+        }
+    }
+
+    private void purgeJobFromLoadedMirrors(@Nullable UUID jobId) {
+        if (jobId == null || !virtualReturnMirrorMayExist) return;
+        MinecraftServer server = resolveMinecraftServer();
+        if (server == null) return;
+        for (ServerLevel serverLevel : server.getAllLevels()) {
+            VirtualSupplyRefundEscrowData.get(serverLevel).purgeDeferredVirtualReturnsForJob(jobId);
+        }
+    }
+
+    private void clearDeferredVirtualReturnsAndPurgeMirror(@Nullable UUID jobId) {
+        deferredVirtualReturns.clear();
+        retiredVirtualReturnTickets.clear();
+        mirrorReclaimPending = false;
+        purgeJobFromLoadedMirrors(jobId);
+        virtualReturnMirrorMayExist = false;
+    }
+
     public void cancel() {
         if (runtime == null) return;
+        UUID jobId = link != null ? link.getCraftingID() : null;
         if (optimization != null) optimization.pause();
         clearReplan();
         link.cancel();
         runtime.cancel();
+        clearDeferredVirtualReturnsAndPurgeMirror(jobId);
         publish(true);
     }
 
     /** Called by the native CPU's breakCluster after it cancels the task. */
     public void handoffCancelledInventory() {
         if (runtime == null || runtime.state() != GraphJobRuntime.State.CANCELLING) return;
+        UUID jobId = link != null ? link.getCraftingID() : null;
         if (ConfigHolder.INSTANCE.diagnostics.ae2GraphDiagnosticLogging) GTLCore.LOGGER.info(
                 "[Graph Crafting] job={} cancelled inventory handed to AE for CPU rebuild/break", link.getCraftingID());
+        clearDeferredVirtualReturnsAndPurgeMirror(jobId);
         runtime.detachCancelledInventory().forEach((key, amount) -> host.orphanInventory().insert(key, amount, Actionable.MODULATE));
         finish();
     }
@@ -348,7 +573,9 @@ public final class GraphCpuController {
     }
 
     private void finish() {
+        UUID jobId = link != null ? link.getCraftingID() : null;
         clearReplan();
+        clearDeferredVirtualReturnsAndPurgeMirror(jobId);
         boolean success = runtime.state() == GraphJobRuntime.State.COMPLETED;
         if (success) link.markDone();
         else link.cancel();
@@ -416,14 +643,60 @@ public final class GraphCpuController {
         stallDispatches = -1;
         stallSinceNanos = 0;
         stallReplans = 0;
+        deferredVirtualReturns.clear();
+        retiredVirtualReturnTickets.clear();
+        mirrorReclaimPending = false;
+        virtualReturnMirrorMayExist = false;
         CompoundTag tag = parent.getCompound(GraphJobCodec.NBT_KEY);
         try {
             runtime = new GraphJobRuntime<>(GraphJobCodec.read(tag));
             link = new CraftingLink(tag.getCompound("link"), host.cpu());
-            adapter = new GtlExecutionAdapter(host, link);
+            adapter = new GtlExecutionAdapter(this, host, link);
             tracker = new ElapsedTimeTracker(tag.getCompound("time"));
             playerId = tag.contains("playerId") ? tag.getInt("playerId") : null;
             for (int i = 0; i < usedOps.length; i++) usedOps[i] = Math.max(0, Math.min(4096, tag.getLong("ops" + i)));
+            UUID activeJobId = link.getCraftingID();
+            if (tag.contains(TAG_RETIRED_VIRTUAL_RETURN_TICKETS, Tag.TAG_LIST)) {
+                ListTag retiredList = tag.getList(TAG_RETIRED_VIRTUAL_RETURN_TICKETS, Tag.TAG_COMPOUND);
+                for (int i = 0; i < retiredList.size() &&
+                        retiredVirtualReturnTickets.size() < MAX_RETIRED_VIRTUAL_RETURN_TICKETS; i++) {
+                    CompoundTag entry = retiredList.getCompound(i);
+                    if (entry.hasUUID(TAG_TICKET_ID)) {
+                        retiredVirtualReturnTickets.add(entry.getUUID(TAG_TICKET_ID));
+                    }
+                }
+            }
+            if (tag.contains(TAG_DEFERRED_VIRTUAL_RETURNS, Tag.TAG_LIST)) {
+                ListTag deferredList = tag.getList(TAG_DEFERRED_VIRTUAL_RETURNS, Tag.TAG_COMPOUND);
+                for (int i = 0; i < deferredList.size() &&
+                        deferredVirtualReturns.size() < MAX_DEFERRED_VIRTUAL_RETURNS; i++) {
+                    try {
+                        CompoundTag entry = deferredList.getCompound(i);
+                        if (!entry.hasUUID(TAG_TICKET_ID)) continue;
+                        UUID ticketId = entry.getUUID(TAG_TICKET_ID);
+                        if (retiredVirtualReturnTickets.contains(ticketId) ||
+                                deferredVirtualReturns.containsKey(ticketId)) {
+                            continue;
+                        }
+                        UUID jobId = entry.hasUUID(TAG_JOB_ID) ? entry.getUUID(TAG_JOB_ID) : activeJobId;
+                        if (!activeJobId.equals(jobId)) continue;
+                        AEKey key = AEKey.fromTagGeneric(entry.getCompound(TAG_KEY));
+                        long amount = entry.getLong(TAG_AMOUNT);
+                        if (key != null && amount > 0L) {
+                            deferredVirtualReturns.put(ticketId,
+                                    new DeferredVirtualReturn(ticketId, jobId, key, amount));
+                        }
+                    } catch (RuntimeException badTicket) {
+                        // A single malformed deferred ticket must never make the whole crafting job unreadable.
+                        GTLCore.LOGGER.warn("Skipped malformed deferred virtual return {} for job {}",
+                                i, activeJobId, badTicket);
+                    }
+                }
+            }
+            if (!deferredVirtualReturns.isEmpty() || !retiredVirtualReturnTickets.isEmpty()) {
+                virtualReturnMirrorMayExist = true;
+            }
+            mirrorReclaimPending = true;
             // Chunk loading is not a live tick. Publishing output/dirty state
             // here can ask GT's holder to synchronously load the same chunk,
             // deadlocking its onLoad callback. Restore only the in-memory
@@ -437,6 +710,10 @@ public final class GraphCpuController {
             if (runtime.backend() == GraphJobRuntime.Backend.JIT_GRAPH) optimization = new JitTemplateService.Order(runtime);
         } catch (RuntimeException e) {
             runtime = null;
+            deferredVirtualReturns.clear();
+            retiredVirtualReturnTickets.clear();
+            mirrorReclaimPending = false;
+            virtualReturnMirrorMayExist = false;
             unreadable = tag.copy(); // preserve data verbatim rather than deleting unknown/corrupt task inventory
             GTLCore.LOGGER.error("Graph task could not be loaded; CPU paused and original NBT retained", e);
         }
@@ -458,6 +735,30 @@ public final class GraphCpuController {
         tag.put("time", tracker.writeToNBT());
         if (playerId != null) tag.putInt("playerId", playerId);
         for (int i = 0; i < usedOps.length; i++) tag.putLong("ops" + i, usedOps[i]);
+        if (!deferredVirtualReturns.isEmpty()) {
+            ListTag deferredList = new ListTag();
+            for (DeferredVirtualReturn rec : deferredVirtualReturns.values()) {
+                if (rec.remaining <= 0L || rec.key == null) continue;
+                CompoundTag entry = new CompoundTag();
+                entry.putUUID(TAG_TICKET_ID, rec.ticketId);
+                entry.putUUID(TAG_JOB_ID, rec.jobId);
+                entry.put(TAG_KEY, rec.key.toTagGeneric());
+                entry.putLong(TAG_AMOUNT, rec.remaining);
+                deferredList.add(entry);
+            }
+            if (!deferredList.isEmpty()) {
+                tag.put(TAG_DEFERRED_VIRTUAL_RETURNS, deferredList);
+            }
+        }
+        if (!retiredVirtualReturnTickets.isEmpty()) {
+            ListTag retiredList = new ListTag();
+            for (UUID ticketId : retiredVirtualReturnTickets) {
+                CompoundTag entry = new CompoundTag();
+                entry.putUUID(TAG_TICKET_ID, ticketId);
+                retiredList.add(entry);
+            }
+            tag.put(TAG_RETIRED_VIRTUAL_RETURN_TICKETS, retiredList);
+        }
         parent.put(GraphJobCodec.NBT_KEY, tag);
         parent.remove("job");
     }

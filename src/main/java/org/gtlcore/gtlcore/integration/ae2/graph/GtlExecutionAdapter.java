@@ -15,6 +15,7 @@ import appeng.crafting.execution.CraftingCpuHelper;
 import appeng.crafting.pattern.AEProcessingPattern;
 import appeng.me.service.CraftingService;
 import org.cgse.core.*;
+import org.jetbrains.annotations.Nullable;
 
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -29,6 +30,7 @@ import java.util.Set;
 /** Main-thread bridge to registered effective patterns and their real provider slots. */
 public final class GtlExecutionAdapter implements GraphJobRuntime.Adapter<AEKey> {
 
+    private final @Nullable GraphCpuController controller;
     private final GraphCpuHost host;
     private final CraftingLink link;
     private final Map<String, IPatternDetails> bindings = new HashMap<>();
@@ -67,6 +69,11 @@ public final class GtlExecutionAdapter implements GraphJobRuntime.Adapter<AEKey>
     private String bindingDetail = "";
 
     public GtlExecutionAdapter(GraphCpuHost host, CraftingLink link) {
+        this(null, host, link);
+    }
+
+    public GtlExecutionAdapter(@Nullable GraphCpuController controller, GraphCpuHost host, CraftingLink link) {
+        this.controller = controller;
         this.host = host;
         this.link = link;
     }
@@ -309,12 +316,12 @@ public final class GtlExecutionAdapter implements GraphJobRuntime.Adapter<AEKey>
                 reason = "PROVIDERS_BUSY";
                 continue;
             }
-            if (!GraphDispatchContext.call(recipe.inputs(), requested, () -> GraphDispatchContext.allowed(provider, selectedPattern))) {
+            if (!GraphDispatchContext.call(controller, recipe.inputs(), requested, () -> GraphDispatchContext.allowed(provider, selectedPattern))) {
                 reason = provider instanceof GraphDispatchPreflight check ? check.gtlcore$graphBlockReason(selectedPattern) : "PROVIDER_REJECTED";
                 continue;
             }
             boolean expanded = GtlDispatchPolicy.expanded(selectedPattern, provider);
-            long batch = GraphDispatchContext.call(recipe.inputs(), requested, () -> {
+            long batch = GraphDispatchContext.call(controller, recipe.inputs(), requested, () -> {
                 long offered = GtlDispatchPolicy.capacity(selectedPattern, provider, requested, expanded);
                 return GraphDispatchContext.capacity(provider, selectedPattern, offered);
             });
@@ -418,7 +425,7 @@ public final class GtlExecutionAdapter implements GraphJobRuntime.Adapter<AEKey>
             host.requesting(key, true);
             ((GraphRequestTracker) service).gtlcore$expectGraphOutput(key);
         }
-        boolean accepted = GraphDispatchContext.call(recipe.inputs(), runs, () -> {
+        boolean accepted = GraphDispatchContext.call(controller, recipe.inputs(), runs, () -> {
             if (!GraphDispatchContext.allowed(selectedProvider, selectedPattern) ||
                     GraphDispatchContext.capacity(selectedProvider, selectedPattern, runs) < runs)
                 return false;

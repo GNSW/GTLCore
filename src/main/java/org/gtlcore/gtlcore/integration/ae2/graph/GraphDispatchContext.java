@@ -8,7 +8,7 @@ import org.jetbrains.annotations.Nullable;
 import java.util.Map;
 import java.util.function.Supplier;
 
-/** Carries graph's stricter production preflight through a pattern relay. */
+/** Carries graph's stricter production preflight and originating CPU controller through a pattern relay. */
 public final class GraphDispatchContext {
 
     private static final ThreadLocal<Boolean> ACTIVE = ThreadLocal.withInitial(() -> false);
@@ -22,6 +22,11 @@ public final class GraphDispatchContext {
 
     public static boolean active() {
         return ACTIVE.get();
+    }
+
+    public static @Nullable GraphCpuController controller() {
+        Batch batch = BATCH.get();
+        return ACTIVE.get() && batch != null ? batch.controller() : null;
     }
 
     public static long operations() {
@@ -41,8 +46,13 @@ public final class GraphDispatchContext {
     }
 
     public static <T> T call(Map<AEKey, Long> inputs, long operations, Supplier<T> action) {
+        return call(controller(), inputs, operations, action);
+    }
+
+    public static <T> T call(@Nullable GraphCpuController controller, Map<AEKey, Long> inputs, long operations,
+                             Supplier<T> action) {
         Batch previous = BATCH.get();
-        BATCH.set(new Batch(inputs, operations));
+        BATCH.set(new Batch(controller, inputs, operations));
         try {
             return call(action);
         } finally {
@@ -62,5 +72,5 @@ public final class GraphDispatchContext {
         }
     }
 
-    private record Batch(Map<AEKey, Long> inputs, long operations) {}
+    private record Batch(@Nullable GraphCpuController controller, Map<AEKey, Long> inputs, long operations) {}
 }

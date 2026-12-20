@@ -13,14 +13,21 @@ import org.gtlcore.gtlcore.common.machine.virtual.VirtualIngredientRegistry.Push
 import org.gtlcore.gtlcore.common.machine.virtual.VirtualIngredientRegistry.RemovalFluidReconciler;
 import org.gtlcore.gtlcore.common.machine.virtual.VirtualSupplyMissingScanner;
 import org.gtlcore.gtlcore.common.machine.virtual.VirtualSupplyRefundEscrowData;
+import org.gtlcore.gtlcore.common.machine.virtual.VirtualSupplyRefundEscrowData.DeferredReturnRecord;
 import org.gtlcore.gtlcore.common.machine.virtual.VirtualSupplyRefundEscrowData.QuarantineRecord;
+import org.gtlcore.gtlcore.integration.ae2.graph.GraphCpuController;
+import org.gtlcore.gtlcore.integration.ae2.graph.GraphDispatchContext;
 
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.nbt.ListTag;
 import net.minecraft.nbt.Tag;
 
+import sun.misc.Unsafe;
+
+import java.lang.reflect.Field;
 import java.util.AbstractCollection;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
@@ -55,6 +62,11 @@ public final class VirtualIngredientRegistryTest {
         testSkyblockMultiTeamEscrowIsolation();
         testQuarantineSecurityKeyIsolation();
         testPagedRegistrySliceBoundaryAndO1ItemSkip();
+        testLegacy288SlotWorldAndDropNbtStructures();
+        testDeferredVirtualReturnMirrorLifecycle();
+        testDeferredVirtualReturnMirrorTimestampEviction();
+        testMultiSupplierCumulativeCapacitySimulation();
+        testGraphDispatchContextControllerPropagation();
         System.out.println("PASS " + checks + " virtual ingredient supply regression checks");
     }
 
@@ -807,6 +819,440 @@ public final class VirtualIngredientRegistryTest {
         out.clear();
         VirtualIngredientRegistry.copyPageSliceInto(forbidIterateItems, core.fluids(), 100, 45, out);
         expect(List.of(), out, "startIndex == total returns empty slice");
+    }
+
+    private static void testLegacy288SlotWorldAndDropNbtStructures() {
+        record RefundEntry(String id, int count, String tagMarker) {}
+
+        for (boolean worldSaveStructure : new boolean[] { true, false }) {
+            String mode = worldSaveStructure ? "world-save inventory.storage.Items" : "dropped-item inventory.Items";
+            ListTag items = new ListTag();
+
+            // Slot 0: 12x real mold with custom NBT -> 1 sealed, 11 refunded.
+            CompoundTag moldNbt = new CompoundTag();
+            moldNbt.putString("marker", "plate_mold_v1");
+            items.add(makeLegacySlot(0, "gtceu:plate_casting_mold", 12, moldNbt));
+
+            // Slot 17: 7x duplicate slot of same real mold -> all 7 refunded in full.
+            items.add(makeLegacySlot(17, "gtceu:plate_casting_mold", 7, moldNbt.copy()));
+
+            // Slot 42: 32x empty unbound virtual_ingredient shells -> all 32 refunded in full.
+            items.add(makeLegacySlot(42, "gtlcore:virtual_ingredient", 32, null));
+
+            // Slot 105: 4x marked virtual_ingredient wrapper -> 1 payload sealed, surplus Count=3 quarantined.
+            CompoundTag markedLensWrapper = new CompoundTag();
+            markedLensWrapper.putString("boundPayload", "gtceu:ruby_lens");
+            markedLensWrapper.putBoolean("marked", true);
+            items.add(makeLegacySlot(105, "gtlcore:virtual_ingredient", 4, markedLensWrapper));
+
+            // Slot 287: 2x duplicate marked wrapper in final 288th slot -> preserved intact in quarantinedLegacySlots.
+            items.add(makeLegacySlot(287, "gtlcore:virtual_ingredient", 2, markedLensWrapper.copy()));
+
+            CompoundTag serializedHandler = new CompoundTag();
+            serializedHandler.putInt("Size", VirtualIngredientRegistry.LEGACY_SLOT_COUNT);
+            serializedHandler.put("Items", items);
+
+            CompoundTag inventoryTag = new CompoundTag();
+            if (worldSaveStructure) {
+                inventoryTag.put("storage", serializedHandler);
+            } else {
+                inventoryTag = serializedHandler;
+            }
+
+            VirtualIngredientRegistry registry = new VirtualIngredientRegistry();
+            Set<String> sealed = new LinkedHashSet<>();
+            List<RefundEntry> refunds = new ArrayList<>();
+
+            LegacyMigrationAdapter<String, RefundEntry> adapter = new LegacyMigrationAdapter<>() {
+
+                @Override
+                public InspectedLegacySlot<String, RefundEntry> inspect(CompoundTag slotTag, int slotIndex) {
+                    String id = slotTag.getString("id");
+                    int count = slotTag.getByte("Count") & 0xFF;
+                    if (id.isEmpty() || "minecraft:air".equals(id) || count <= 0) {
+                        return new InspectedLegacySlot<>(LegacySlotKind.EMPTY_AIR, 0, null, false, null);
+                    }
+                    CompoundTag tag = slotTag.contains("tag", Tag.TAG_COMPOUND) ? slotTag.getCompound("tag") : null;
+                    if ("gtlcore:virtual_ingredient".equals(id)) {
+                        if (tag == null || (!tag.contains("boundPayload") && !tag.getBoolean("marked"))) {
+                            return new InspectedLegacySlot<>(LegacySlotKind.UNBOUND_WRAPPER_SHELL, count, null, true,
+                                    new RefundEntry(id, 1, ""));
+                        }
+                        return new InspectedLegacySlot<>(LegacySlotKind.BOUND_OR_MARKED_WRAPPER, count,
+                                tag.getString("boundPayload"), false, null);
+                    }
+                    String marker = tag != null ? tag.getString("marker") : "";
+                    String payloadKey = marker.isEmpty() ? id : id + "#" + marker;
+                    return new InspectedLegacySlot<>(LegacySlotKind.REAL_ITEM, count, payloadKey, true,
+                            new RefundEntry(id, 1, marker));
+                }
+
+                @Override
+                public boolean isAlreadySealed(String payload) {
+                    return sealed.contains(payload);
+                }
+
+                @Override
+                public boolean trySeal(String payload) {
+                    return sealed.add(payload);
+                }
+
+                @Override
+                public RefundEntry createRefundStack(RefundEntry template, int count) {
+                    return new RefundEntry(template.id(), count, template.tagMarker());
+                }
+            };
+
+            expect(true, registry.migrateLegacyInventoryTagWithAdapter(inventoryTag, adapter, refunds),
+                    mode + " reports migrated=true");
+            expect(Set.of("gtceu:plate_casting_mold#plate_mold_v1", "gtceu:ruby_lens"), sealed,
+                    mode + " seals 1 copy of real item and 1 copy of marked wrapper payload");
+            expect(List.of(
+                    new RefundEntry("gtceu:plate_casting_mold", 11, "plate_mold_v1"),
+                    new RefundEntry("gtceu:plate_casting_mold", 7, "plate_mold_v1"),
+                    new RefundEntry("gtlcore:virtual_ingredient", 32, "")),
+                    refunds,
+                    mode + " refunds Count-1 real items, full duplicate real slots, and full empty shells");
+            List<CompoundTag> quarantined = registry.quarantinedLegacySlotsView();
+            expect(2, quarantined.size(),
+                    mode + " preserves surplus and duplicate marked virtual wrappers in quarantinedLegacySlots");
+            expect(105, quarantined.get(0).getInt("Slot"), mode + " surplus wrapper retains Slot=105");
+            expect((byte) 3, quarantined.get(0).getByte("Count"), mode + " surplus wrapper retains Count=3");
+            expect(287, quarantined.get(1).getInt("Slot"), mode + " duplicate wrapper retains Slot=287");
+            expect((byte) 2, quarantined.get(1).getByte("Count"), mode + " duplicate wrapper retains Count=2");
+        }
+    }
+
+    private static void testDeferredVirtualReturnMirrorLifecycle() {
+        VirtualSupplyRefundEscrowData escrow = new VirtualSupplyRefundEscrowData();
+        expect(true, escrow.isEmpty(), "fresh escrow with zero deferred returns is empty");
+
+        UUID jobA = UUID.fromString("10101010-2020-3030-4040-505050505050");
+        UUID jobB = UUID.fromString("a1a1a1a1-b2b2-c3c3-d4d4-e5e5e5e5e5e5");
+        UUID ticketA1 = UUID.fromString("00000001-0000-0000-0000-000000000001");
+        UUID ticketA2 = UUID.fromString("00000002-0000-0000-0000-000000000002");
+        UUID ticketB1 = UUID.fromString("00000003-0000-0000-0000-000000000003");
+        UUID ticketB2 = UUID.fromString("00000004-0000-0000-0000-000000000004");
+
+        CompoundTag wrapperTag1 = makeWrapperKeyTag("gtceu:plate_casting_mold");
+        CompoundTag wrapperTag2 = makeWrapperKeyTag("gtceu:gear_casting_mold");
+        CompoundTag wrapperTag3 = makeWrapperKeyTag("gtceu:rotor_casting_mold");
+
+        // Reject invalid inputs cleanly.
+        expect(false, escrow.putDeferredVirtualReturn(null, jobA, wrapperTag1, 1L), "null ticketId rejected");
+        expect(false, escrow.putDeferredVirtualReturn(ticketA1, null, wrapperTag1, 1L), "null jobId rejected");
+        expect(false, escrow.putDeferredVirtualReturn(ticketA1, jobA, new CompoundTag(), 1L), "empty keyTag rejected");
+        expect(false, escrow.putDeferredVirtualReturn(ticketA1, jobA, wrapperTag1, 0L), "zero amount rejected");
+
+        // Insert tickets across two concurrent crafting jobs.
+        expect(true, escrow.putDeferredVirtualReturn(ticketA1, jobA, wrapperTag1, 1L), "admit ticketA1 for jobA");
+        expect(true, escrow.putDeferredVirtualReturn(ticketA2, jobA, wrapperTag2, 2L), "admit ticketA2 for jobA");
+        expect(true, escrow.putDeferredVirtualReturn(ticketB1, jobB, wrapperTag3, 1L), "admit ticketB1 for jobB");
+        expect(false, escrow.isEmpty(), "escrow non-empty while deferred virtual returns are mirrored");
+        expect(false, escrow.hasPendingRefunds(),
+                "deferred CPU virtual returns never masquerade as MEStorage pendingRefunds");
+
+        // Duplicate ticketId insertion is idempotent and preserves original ticket record.
+        expect(true, escrow.putDeferredVirtualReturn(ticketA1, jobA, wrapperTag1, 99L),
+                "duplicate ticketId insert returns true idempotently");
+
+        // NBT save/load round-trip preserves all tickets and amounts.
+        CompoundTag saved = escrow.save(new CompoundTag());
+        expect(true, saved.contains("DeferredVirtualReturns", Tag.TAG_LIST),
+                "SavedData persists DeferredVirtualReturns list");
+        VirtualSupplyRefundEscrowData reloaded = VirtualSupplyRefundEscrowData.load(saved);
+        expect(false, reloaded.isEmpty(), "reloaded escrow retains mirrored deferred virtual returns");
+
+        // Single-ticket retirement removes strictly that ticket.
+        expect(false, reloaded.removeDeferredVirtualReturnTicket(null), "null ticket removal returns false");
+        expect(true, reloaded.removeDeferredVirtualReturnTicket(ticketA2), "remove delivered ticketA2");
+        expect(false, reloaded.removeDeferredVirtualReturnTicket(ticketA2), "repeat ticketA2 removal returns false");
+
+        // Claiming for jobA returns strictly jobA's remaining deduplicated ticket without touching concurrent jobB.
+        List<DeferredReturnRecord> claimedJobA = reloaded.claimDeferredVirtualReturnsForJob(jobA);
+        expect(1, claimedJobA.size(), "claimDeferredVirtualReturnsForJob(jobA) claims remaining 1 ticket");
+        expect(ticketA1, claimedJobA.get(0).ticketId(), "claimed ticketId matches ticketA1");
+        expect(jobA, claimedJobA.get(0).jobId(), "claimed jobId matches jobA");
+        expect(1L, claimedJobA.get(0).amount(), "idempotent dedup preserved original amount=1L");
+        expect("gtceu:plate_casting_mold", claimedJobA.get(0).rawKeyTag().getString("payload"),
+                "claimed rawKeyTag round-trips intact");
+        expect(List.of(), reloaded.claimDeferredVirtualReturnsForJob(jobA), "jobA mirror empty after claim");
+        expect(false, reloaded.isEmpty(), "concurrent jobB ticket remains untouched in mirror");
+
+        // Purging jobB on order cancel/finish removes all jobB tickets and leaves escrow completely empty.
+        expect(true, reloaded.putDeferredVirtualReturn(ticketB2, jobB, wrapperTag2, 3L), "admit ticketB2 for jobB");
+        expect(0, reloaded.purgeDeferredVirtualReturnsForJob(jobA), "purging already-empty jobA removes 0");
+        expect(2, reloaded.purgeDeferredVirtualReturnsForJob(jobB), "purging cancelled/finished jobB removes 2 tickets");
+        expect(List.of(), reloaded.claimDeferredVirtualReturnsForJob(jobB), "jobB has 0 tickets after purge");
+        expect(true, reloaded.isEmpty(), "escrow completely empty after jobA claim + jobB purge");
+        expect(true, reloaded.save(new CompoundTag()).isEmpty(), "empty escrow omits DeferredVirtualReturns tag");
+    }
+
+    private static void testDeferredVirtualReturnMirrorTimestampEviction() {
+        // 1. Timestamp round-trip, duplicate-ticket immutability, and legacy default 0.
+        UUID job = UUID.fromString("20202020-3030-4040-5050-606060606060");
+        UUID ticket = UUID.fromString("00000010-0000-0000-0000-000000000010");
+        CompoundTag wrapperTag = makeWrapperKeyTag("gtceu:plate_casting_mold");
+        VirtualSupplyRefundEscrowData timed = new VirtualSupplyRefundEscrowData();
+        expect(true, timed.putDeferredVirtualReturn(ticket, job, wrapperTag, 4L, 123_456_789L),
+                "admit timestamped deferred mirror ticket");
+        expect(true, timed.putDeferredVirtualReturn(ticket, job, wrapperTag, 99L, 999_999_999L),
+                "duplicate ticketId insert with later timestamp stays idempotent");
+        CompoundTag saved = timed.save(new CompoundTag());
+        ListTag savedList = saved.getList("DeferredVirtualReturns", Tag.TAG_COMPOUND);
+        expect(1, savedList.size(), "single mirror ticket persisted");
+        expect(123_456_789L, savedList.getCompound(0).getLong("CreatedAt"),
+                "mirror save persists original CreatedAt timestamp");
+        List<DeferredReturnRecord> reloadedClaim = VirtualSupplyRefundEscrowData.load(saved)
+                .claimDeferredVirtualReturnsForJob(job);
+        expect(1, reloadedClaim.size(), "timestamped ticket claimed after reload");
+        expect(123_456_789L, reloadedClaim.get(0).createdAtMillis(),
+                "original timestamp survives load and duplicate insert does not overwrite it");
+        expect(4L, reloadedClaim.get(0).amount(), "original amount survives duplicate insert");
+
+        savedList.getCompound(0).remove("CreatedAt");
+        List<DeferredReturnRecord> legacyClaim = VirtualSupplyRefundEscrowData.load(saved)
+                .claimDeferredVirtualReturnsForJob(job);
+        expect(1, legacyClaim.size(), "legacy mirror entry without CreatedAt still loads");
+        expect(0L, legacyClaim.get(0).createdAtMillis(), "legacy mirror entry defaults to timestamp 0 (oldest)");
+
+        // 2. Entry-count cap: eviction picks the smallest timestamp, even when it was inserted last.
+        VirtualSupplyRefundEscrowData full = new VirtualSupplyRefundEscrowData();
+        int maxTickets = VirtualSupplyRefundEscrowData.MAX_DEFERRED_VIRTUAL_RETURNS;
+        CompoundTag smallMirrorTag = new CompoundTag();
+        smallMirrorTag.putBoolean("v", true);
+        boolean filled = true;
+        for (int i = 0; i < maxTickets; i++) {
+            filled &= full.putDeferredVirtualReturn(
+                    new UUID(0x4444L, i), new UUID(0x3333L, i), smallMirrorTag, 1L, 10_000L + i);
+        }
+        expect(true, filled, "all MAX_DEFERRED_VIRTUAL_RETURNS timestamped tickets admitted");
+        expect(maxTickets, full.save(new CompoundTag()).getList("DeferredVirtualReturns", Tag.TAG_COMPOUND).size(),
+                "count-cap fill holds all MAX_DEFERRED_VIRTUAL_RETURNS tickets before pressure");
+        UUID lateTicket = new UUID(0x4444L, 9_001L);
+        UUID lateJob = new UUID(0x3333L, 9_001L);
+        expect(true, full.putDeferredVirtualReturn(lateTicket, lateJob, smallMirrorTag, 7L, 5L),
+                "insert at count cap succeeds by evicting the oldest timestamp");
+        expect(true, full.putDeferredVirtualReturn(
+                new UUID(0x4444L, 9_002L), new UUID(0x3333L, 9_002L), smallMirrorTag, 8L, 20_000L),
+                "second insert at count cap succeeds");
+        expect(0, full.claimDeferredVirtualReturnsForJob(new UUID(0x3333L, 0)).size(),
+                "ticket with smallest old timestamp evicted first on count cap");
+        expect(0, full.claimDeferredVirtualReturnsForJob(lateJob).size(),
+                "late-inserted ticket with globally smallest timestamp is evicted next");
+        List<DeferredReturnRecord> newestClaim = full.claimDeferredVirtualReturnsForJob(new UUID(0x3333L, 9_002L));
+        expect(1, newestClaim.size(), "newly admitted ticket survives cap eviction");
+        expect(20_000L, newestClaim.get(0).createdAtMillis(), "newly admitted ticket keeps its explicit timestamp");
+        expect(1, full.claimDeferredVirtualReturnsForJob(new UUID(0x3333L, 1)).size(),
+                "second-oldest ticket survives count-cap eviction of index 0");
+        expect(1, full.claimDeferredVirtualReturnsForJob(new UUID(0x3333L, maxTickets - 1)).size(),
+                "newest original ticket survives count-cap eviction");
+        expect(maxTickets - 3, full.save(new CompoundTag()).getList("DeferredVirtualReturns", Tag.TAG_COMPOUND).size(),
+                "count-cap eviction leaves MAX_DEFERRED_VIRTUAL_RETURNS - 3 tickets after 3 claimed tickets");
+
+        // 3. Byte-cap eviction: evict oldest until the NBT budget fits; oversized entry rejected without mutating.
+        VirtualSupplyRefundEscrowData bytesCapped = new VirtualSupplyRefundEscrowData();
+        StringBuilder blobBuilder = new StringBuilder(100_000);
+        for (int i = 0; i < 100_000; i++) blobBuilder.append('a');
+        CompoundTag bigKeyTag = new CompoundTag();
+        bigKeyTag.putString("payload", blobBuilder.toString());
+        int perEntryBytes = bigKeyTag.sizeInBytes() + 64;
+        int fitting = VirtualSupplyRefundEscrowData.MAX_DEFERRED_VIRTUAL_RETURN_NBT_BYTES / perEntryBytes;
+        expect(true, fitting >= 3, "100 KB mirror entries fit at least 3 into the deferred NBT budget");
+        boolean byteFilled = true;
+        for (int i = 0; i < fitting; i++) {
+            byteFilled &= bytesCapped.putDeferredVirtualReturn(
+                    new UUID(0x5555L, i), new UUID(0x6666L, i), bigKeyTag, 1L, 100L + i);
+        }
+        expect(true, byteFilled, "fill deferred mirror to its NBT byte budget");
+        int entriesAfterFill = bytesCapped.save(new CompoundTag())
+                .getList("DeferredVirtualReturns", Tag.TAG_COMPOUND).size();
+        expect(fitting, entriesAfterFill, "byte-budget fill admits exactly floor(budget / entryBytes) entries");
+        CompoundTag hugeKeyTag = new CompoundTag();
+        StringBuilder hugeBuilder = new StringBuilder(1_100_000);
+        for (int i = 0; i < 1_100_000; i++) hugeBuilder.append('b');
+        hugeKeyTag.putString("payload", hugeBuilder.toString());
+        expect(false, bytesCapped.putDeferredVirtualReturn(
+                new UUID(0x5555L, 9_500L), new UUID(0x6666L, 9_500L), hugeKeyTag, 1L, 1L),
+                "individually oversized mirror entry rejected");
+        expect(entriesAfterFill, bytesCapped.save(new CompoundTag())
+                .getList("DeferredVirtualReturns", Tag.TAG_COMPOUND).size(),
+                "oversized rejection does not evict existing mirror entries");
+        UUID byteNewJob = new UUID(0x6666L, 9_001L);
+        expect(true, bytesCapped.putDeferredVirtualReturn(
+                new UUID(0x5555L, 9_001L), byteNewJob, bigKeyTag, 2L, 999L),
+                "byte-cap insert succeeds by evicting oldest entries until it fits");
+        expect(0, bytesCapped.claimDeferredVirtualReturnsForJob(new UUID(0x6666L, 0)).size(),
+                "byte-cap eviction drops oldest timestamp entry");
+        expect(1, bytesCapped.claimDeferredVirtualReturnsForJob(new UUID(0x6666L, 1)).size(),
+                "byte-cap eviction keeps next-oldest entry");
+        List<DeferredReturnRecord> byteNewClaim = bytesCapped.claimDeferredVirtualReturnsForJob(byteNewJob);
+        expect(1, byteNewClaim.size(), "byte-cap admitted ticket survives");
+        expect(999L, byteNewClaim.get(0).createdAtMillis(), "byte-cap admitted ticket keeps timestamp");
+        expect(1, bytesCapped.claimDeferredVirtualReturnsForJob(new UUID(0x6666L, fitting - 1)).size(),
+                "byte-cap eviction keeps newest original entry");
+    }
+
+    private static void testMultiSupplierCumulativeCapacitySimulation() {
+        // 1. Parity between remainingEntries() / remainingNbtBytes() and Core.canAdmit across combined items + fluids.
+        Core<String, String> core = new Core<>(3, 1_000, 1_800L);
+        expect(3, core.remainingEntries(), "initial remainingEntries == 3");
+        expect(1_800, core.remainingNbtBytes(), "initial remainingNbtBytes == 1800");
+
+        expect(true, core.sealItem("item_a", 900), "seal 900 B item");
+        expect(2, core.remainingEntries(), "remainingEntries drops to 2");
+        expect(900, core.remainingNbtBytes(), "remainingNbtBytes drops to 900");
+        expect(true, core.canAdmit(core.remainingNbtBytes()), "canAdmit accepts exact remainingNbtBytes (900 B)");
+        expect(false, core.canAdmit(core.remainingNbtBytes() + 1), "canAdmit rejects remainingNbtBytes + 1 (901 B)");
+
+        expect(true, core.sealFluid("fluid_b", 600), "seal 600 B fluid into shared capacity ledger");
+        expect(1, core.remainingEntries(), "combined item+fluid remainingEntries drops to 1");
+        expect(300, core.remainingNbtBytes(), "combined item+fluid remainingNbtBytes drops to 300");
+        expect(true, core.canAdmit(300), "canAdmit accepts exact 300 B remainder");
+        expect(false, core.canAdmit(301), "canAdmit rejects 301 B");
+
+        expect(true, core.sealItem("item_c", 300), "seal final 300 B item filling both count and byte caps");
+        expect(0, core.remainingEntries(), "remainingEntries == 0 at capacity");
+        expect(0, core.remainingNbtBytes(), "remainingNbtBytes == 0 at capacity");
+        expect(false, core.canAdmit(0), "canAdmit rejects 0 B when remainingEntries == 0");
+
+        expect(true, core.destroyFluid("fluid_b"), "destroy 600 B fluid restores capacity");
+        expect(1, core.remainingEntries(), "remainingEntries restored to 1");
+        expect(600, core.remainingNbtBytes(), "remainingNbtBytes restored to 600");
+
+        VirtualIngredientRegistry freshReg = new VirtualIngredientRegistry();
+        expect(VirtualIngredientRegistry.MAX_SEALED_ENTRIES, freshReg.remainingEntries(),
+                "fresh registry exposes MAX_SEALED_ENTRIES (16,384)");
+        expect(VirtualIngredientRegistry.MAX_TOTAL_SEALED_NBT_BYTES -
+                VirtualIngredientRegistry.OUTER_DROP_TAG_RESERVE_BYTES,
+                freshReg.remainingNbtBytes(),
+                "fresh registry exposes exact Core NBT byte budget (1,046,528 B)");
+
+        // 2. P2 Sub-case 5A: Leader M1 full (by count or bytes), Peer M2 empty -> M2 seamlessly admits all candidates.
+        List<String> candidates5A = List.of("cat:a_300", "cat:b_400", "cat:c_500");
+        Map<String, Integer> sizes5A = Map.of("cat:a_300", 300, "cat:b_400", 400, "cat:c_500", 500);
+        expect(candidates5A,
+                VirtualIngredientRegistry.selectAdmissibleCandidates(
+                        candidates5A, sizes5A::get, 1_000,
+                        new int[] { 0, 16_384 }, new int[] { 500_000, 1_046_528 }),
+                "full-count leader M1 delegates all bridge candidates to empty peer M2");
+        expect(candidates5A,
+                VirtualIngredientRegistry.selectAdmissibleCandidates(
+                        candidates5A, sizes5A::get, 1_000,
+                        new int[] { 100, 16_384 }, new int[] { 0, 1_046_528 }),
+                "byte-exhausted leader M1 delegates all bridge candidates to empty peer M2");
+
+        // 3. P2 Sub-case 5B: M1 has 900 B left facing two 600 B candidates in deterministic sorted order.
+        List<String> two600Candidates = List.of("cat:alpha_600", "cat:beta_600");
+        int[] singleFreeEntries = new int[] { 10 };
+        int[] singleFreeBytes = new int[] { 900 };
+        List<String> admittedSingle = VirtualIngredientRegistry.selectAdmissibleCandidates(
+                two600Candidates, k -> 600, 1_000, singleFreeEntries, singleFreeBytes);
+        expect(List.of("cat:alpha_600"), admittedSingle,
+                "single supplier with 900 B free admits only the 1st 600 B candidate in deterministic sorted order");
+        expect(true, Arrays.equals(new int[] { 10 }, singleFreeEntries) &&
+                Arrays.equals(new int[] { 900 }, singleFreeBytes),
+                "selectAdmissibleCandidates does not mutate caller capacity arrays");
+
+        // Adding peer M2 with 700 B free allows alpha_600 on M1 and beta_600 on M2, while withholding gamma_600
+        // and skipping duplicate / invalid-byte candidates.
+        List<String> mixedCandidates = List.of(
+                "cat:alpha_600",
+                "cat:alpha_600", // duplicate ignored
+                "cat:oversized_1200", // > maxSingleEntryBytes (1000) skipped
+                "cat:zero_0", // <= 0 skipped
+                "cat:beta_600",
+                "cat:gamma_600");
+        Map<String, Integer> mixedSizes = Map.of(
+                "cat:alpha_600", 600,
+                "cat:oversized_1200", 1_200,
+                "cat:zero_0", 0,
+                "cat:beta_600", 600,
+                "cat:gamma_600", 600);
+        List<String> admittedDual = VirtualIngredientRegistry.selectAdmissibleCandidates(
+                mixedCandidates, mixedSizes::get, 1_000,
+                new int[] { 10, 10 }, new int[] { 900, 700 });
+        expect(List.of("cat:alpha_600", "cat:beta_600"), admittedDual,
+                "cumulative simulation packs alpha_600 into M1 (900->300) and beta_600 into M2 (700->100), withholding gamma_600");
+    }
+
+    private static void testGraphDispatchContextControllerPropagation() {
+        GraphCpuController first = bareGraphCpuController();
+        GraphCpuController second = bareGraphCpuController();
+
+        expect(null, GraphDispatchContext.controller(), "no originating controller outside dispatch");
+        expect(false, GraphDispatchContext.active(), "dispatch context inactive outside dispatch");
+        expect(1L, GraphDispatchContext.operations(), "operations default to 1 outside dispatch");
+
+        GraphCpuController captured = GraphDispatchContext.call(first, Map.of(), 3L, () -> GraphDispatchContext.controller());
+        expect(first, captured, "dispatch call exposes originating GraphCpuController");
+        expect(null, GraphDispatchContext.controller(), "controller cleared after top-level dispatch returns");
+
+        long nestedOperations = GraphDispatchContext.call(first, Map.of(), 4L, () -> GraphDispatchContext.call(Map.of(), 9L, GraphDispatchContext::operations));
+        expect(9L, nestedOperations, "nested legacy overload preserves context and updates operations");
+        expect(null, GraphDispatchContext.controller(), "nested legacy overload leaves no leaked context");
+
+        GraphCpuController restored = GraphDispatchContext.call(first, Map.of(), 2L, () -> {
+            GraphCpuController inner = GraphDispatchContext.call(second, Map.of(), 5L, () -> {
+                expect(second, GraphDispatchContext.controller(), "nested explicit controller overrides batch");
+                expect(true, GraphDispatchContext.active(), "nested dispatch remains active");
+                return GraphDispatchContext.controller();
+            });
+            expect(second, inner, "nested explicit controller call returns inner controller");
+            return GraphDispatchContext.controller();
+        });
+        expect(first, restored, "outer controller restored after nested explicit controller call");
+        expect(null, GraphDispatchContext.controller(), "controller cleared after nested outer call exits");
+
+        try {
+            GraphDispatchContext.call(first, Map.of(), 1L, () -> {
+                throw new IllegalStateException("boom");
+            });
+            expect(false, true, "exception expected from dispatch supplier");
+        } catch (IllegalStateException expected) {
+            expect("boom", expected.getMessage(), "dispatch supplier exception propagates");
+        }
+        expect(null, GraphDispatchContext.controller(), "controller cleared after supplier exception");
+        expect(false, GraphDispatchContext.active(), "dispatch active flag cleared after supplier exception");
+
+        // Guard contract: an uninitialised controller (no runtime/link yet) must fail closed and never throw.
+        expect(false, first.canAcceptVirtualBridgeReturn(null, 1L), "null wrapper rejected by preflight");
+        expect(false, first.canAcceptVirtualBridgeReturn(null, 0L), "non-positive amount rejected by preflight");
+        expect(false, first.acceptOrDeferVirtualBridgeReturn(null, null, 1L),
+                "invalid controller rejects accept/defer without throwing");
+        expect(false, first.forceAcceptOrDeferVirtualBridgeReturn(null, null, 1L),
+                "invalid controller rejects forced post-seal defer fallback without throwing");
+    }
+
+    private static final Unsafe TEST_UNSAFE;
+
+    static {
+        try {
+            Field field = Unsafe.class.getDeclaredField("theUnsafe");
+            field.setAccessible(true);
+            TEST_UNSAFE = (Unsafe) field.get(null);
+        } catch (ReflectiveOperationException e) {
+            throw new ExceptionInInitializerError(e);
+        }
+    }
+
+    /**
+     * Allocates a host-less controller without bootstrapping AE2 registries; only identity/guard fields are touched.
+     */
+    private static GraphCpuController bareGraphCpuController() {
+        try {
+            return (GraphCpuController) TEST_UNSAFE.allocateInstance(GraphCpuController.class);
+        } catch (InstantiationException e) {
+            throw new AssertionError(e);
+        }
+    }
+
+    private static CompoundTag makeWrapperKeyTag(String payloadId) {
+        CompoundTag tag = new CompoundTag();
+        tag.putString("#c", "ae2:i");
+        tag.putString("id", "gtlcore:virtual_ingredient");
+        tag.putString("payload", payloadId);
+        return tag;
     }
 
     private static CompoundTag makeLegacySlot(int slot, String id, int count, CompoundTag itemTag) {

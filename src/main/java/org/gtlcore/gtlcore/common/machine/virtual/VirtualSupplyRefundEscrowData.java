@@ -47,15 +47,21 @@ public final class VirtualSupplyRefundEscrowData extends SavedData {
     public static final long UNOWNED_SECURITY_KEY = -1L;
     public static final int MAX_ESCROW_REFUND_RECORDS = 4_096;
     public static final int MAX_ESCROW_QUARANTINE_RECORDS = 512;
+    public static final int MAX_DEFERRED_VIRTUAL_RETURNS = 4_096;
     public static final int MAX_SINGLE_RECORD_NBT_BYTES = VirtualIngredientRegistry.MAX_TOTAL_SEALED_NBT_BYTES;
+    public static final int MAX_DEFERRED_VIRTUAL_RETURN_NBT_BYTES = VirtualIngredientRegistry.MAX_TOTAL_SEALED_NBT_BYTES;
     public static final long MAX_TOTAL_ESCROW_NBT_BYTES = 16L * 1024L * 1024L;
 
     private static final String TAG_REFUNDS = "Refunds";
     private static final String TAG_QUARANTINE = "Quarantine";
+    private static final String TAG_DEFERRED_VIRTUAL_RETURNS = "DeferredVirtualReturns";
     private static final String TAG_POS = "Pos";
     private static final String TAG_SECURITY_KEY = "SecurityKey";
+    private static final String TAG_TICKET_ID = "TicketId";
+    private static final String TAG_JOB_ID = "JobId";
     private static final String TAG_KEY = "Key";
     private static final String TAG_AMOUNT = "Amount";
+    private static final String TAG_CREATED_AT = "CreatedAt";
     private static final String TAG_LEGACY_SLOT = "LegacySlot";
     private static final String TAG_DATA = "Data";
 
@@ -81,8 +87,13 @@ public final class VirtualSupplyRefundEscrowData extends SavedData {
     public record QuarantineRecord(long posLong, long securityKey, boolean legacySlot, CompoundTag rawTag,
                                    int nbtBytes) {}
 
+    public record DeferredReturnRecord(UUID ticketId, UUID jobId, CompoundTag rawKeyTag, long amount,
+                                       long createdAtMillis) {}
+
     private final Map<RefundKey, RefundBucket> refunds = new LinkedHashMap<>();
     private final List<QuarantineRecord> quarantineRecords = new ArrayList<>();
+    private final Map<UUID, DeferredReturnRecord> deferredVirtualReturns = new LinkedHashMap<>();
+    private long deferredVirtualReturnNbtBytes;
     private long totalNbtBytes;
 
     public static VirtualSupplyRefundEscrowData get(ServerLevel level) {
@@ -160,6 +171,30 @@ public final class VirtualSupplyRefundEscrowData extends SavedData {
                 }
             }
         }
+        if (tag.contains(TAG_DEFERRED_VIRTUAL_RETURNS, Tag.TAG_LIST)) {
+            ListTag dList = tag.getList(TAG_DEFERRED_VIRTUAL_RETURNS, Tag.TAG_COMPOUND);
+            for (int i = 0; i < dList.size(); i++) {
+                try {
+                    CompoundTag entry = dList.getCompound(i);
+                    if (!entry.hasUUID(TAG_TICKET_ID) || !entry.hasUUID(TAG_JOB_ID)) {
+                        continue;
+                    }
+                    UUID ticketId = entry.getUUID(TAG_TICKET_ID);
+                    UUID jobId = entry.getUUID(TAG_JOB_ID);
+                    CompoundTag keyTag = entry.getCompound(TAG_KEY);
+                    long amount = entry.getLong(TAG_AMOUNT);
+                    long createdAtMillis = entry.contains(TAG_CREATED_AT, Tag.TAG_ANY_NUMERIC) ?
+                            entry.getLong(TAG_CREATED_AT) : 0L;
+                    if (!keyTag.isEmpty() && amount > 0L) {
+                        data.putDeferredVirtualReturnInternal(ticketId, jobId, keyTag, amount, false,
+                                createdAtMillis);
+                    }
+                } catch (RuntimeException ex) {
+                    LOGGER.error("Skipped malformed entry {} in {} {}",
+                            i, DATA_NAME, TAG_DEFERRED_VIRTUAL_RETURNS, ex);
+                }
+            }
+        }
         return data;
     }
 
@@ -196,11 +231,27 @@ public final class VirtualSupplyRefundEscrowData extends SavedData {
             }
             tag.put(TAG_QUARANTINE, qList);
         }
+        if (!deferredVirtualReturns.isEmpty()) {
+            ListTag dList = new ListTag();
+            for (DeferredReturnRecord record : deferredVirtualReturns.values()) {
+                if (record.amount() <= 0L) continue;
+                CompoundTag entry = new CompoundTag();
+                entry.putUUID(TAG_TICKET_ID, record.ticketId());
+                entry.putUUID(TAG_JOB_ID, record.jobId());
+                entry.put(TAG_KEY, record.rawKeyTag().copy());
+                entry.putLong(TAG_AMOUNT, record.amount());
+                entry.putLong(TAG_CREATED_AT, record.createdAtMillis());
+                dList.add(entry);
+            }
+            if (!dList.isEmpty()) {
+                tag.put(TAG_DEFERRED_VIRTUAL_RETURNS, dList);
+            }
+        }
         return tag;
     }
 
     public boolean isEmpty() {
-        return refunds.isEmpty() && quarantineRecords.isEmpty();
+        return refunds.isEmpty() && quarantineRecords.isEmpty() && deferredVirtualReturns.isEmpty();
     }
 
     public boolean hasPendingRefunds() {
@@ -436,5 +487,164 @@ public final class VirtualSupplyRefundEscrowData extends SavedData {
             setDirty();
         }
         return claimed;
+    }
+
+    /**
+     * Mirrors a Layer-2 order-bound deferred virtual bridge token return under {@code (ticketId, jobId)} so abrupt
+     * cross-dimension chunk save skew can still reconcile against the originating {@code GraphCpuController}. The
+     * mirror is only a backup hint (the CPU ticket stays authoritative); entries carry a creation timestamp so mirror
+     * cap pressure evicts the oldest mirror entries instead of rejecting fresh backups.
+     */
+    public boolean putDeferredVirtualReturn(UUID ticketId, UUID jobId, AEKey key, long amount) {
+        return putDeferredVirtualReturn(ticketId, jobId, key, amount, System.currentTimeMillis());
+    }
+
+    /** Explicit-timestamp mirror insert used for deterministic ordering and tests. */
+    public boolean putDeferredVirtualReturn(UUID ticketId, UUID jobId, AEKey key, long amount, long createdAtMillis) {
+        if (ticketId == null || jobId == null || key == null || amount <= 0L ||
+                !VirtualIngredientRegistry.isVirtualWrapperKey(key)) {
+            return false;
+        }
+        return putDeferredVirtualReturn(ticketId, jobId, key.toTagGeneric(), amount, createdAtMillis);
+    }
+
+    /** Raw {@link CompoundTag} deferred virtual return mirror insert (idempotent on duplicate {@code ticketId}). */
+    public boolean putDeferredVirtualReturn(UUID ticketId, UUID jobId, CompoundTag rawKeyTag, long amount) {
+        return putDeferredVirtualReturn(ticketId, jobId, rawKeyTag, amount, System.currentTimeMillis());
+    }
+
+    /** Raw explicit-timestamp mirror insert used for deterministic ordering and tests. */
+    public boolean putDeferredVirtualReturn(UUID ticketId, UUID jobId, CompoundTag rawKeyTag, long amount,
+                                            long createdAtMillis) {
+        return putDeferredVirtualReturnInternal(ticketId, jobId, rawKeyTag, amount, true, createdAtMillis);
+    }
+
+    private boolean putDeferredVirtualReturnInternal(UUID ticketId, UUID jobId, CompoundTag rawKeyTag, long amount,
+                                                     boolean markDirty, long createdAtMillis) {
+        if (ticketId == null || jobId == null || rawKeyTag == null || rawKeyTag.isEmpty() || amount <= 0L) {
+            return false;
+        }
+        if (deferredVirtualReturns.containsKey(ticketId)) {
+            return true;
+        }
+        CompoundTag copy = rawKeyTag.copy();
+        int entryBytes = estimateDeferredReturnBytes(copy);
+        if (entryBytes > MAX_DEFERRED_VIRTUAL_RETURN_NBT_BYTES) {
+            LOGGER.warn(
+                    "Deferred virtual return mirror entry too large ({} B > {} B); rejected ticket {} for job {}",
+                    entryBytes, MAX_DEFERRED_VIRTUAL_RETURN_NBT_BYTES, ticketId, jobId);
+            return false;
+        }
+        long nonDeferredNbtBytes = Math.max(0L, totalNbtBytes - deferredVirtualReturnNbtBytes);
+        if (nonDeferredNbtBytes + entryBytes > MAX_TOTAL_ESCROW_NBT_BYTES) {
+            LOGGER.warn(
+                    "Escrow NBT budget exhausted by refunds/quarantine ({} B + {} B > {} B); rejected deferred ticket {} for job {}",
+                    nonDeferredNbtBytes, entryBytes, MAX_TOTAL_ESCROW_NBT_BYTES, ticketId, jobId);
+            return false;
+        }
+        int evicted = 0;
+        while (deferredVirtualReturns.size() >= MAX_DEFERRED_VIRTUAL_RETURNS ||
+                deferredVirtualReturnNbtBytes + entryBytes > MAX_DEFERRED_VIRTUAL_RETURN_NBT_BYTES ||
+                totalNbtBytes + entryBytes > MAX_TOTAL_ESCROW_NBT_BYTES) {
+            UUID oldestTicketId = null;
+            DeferredReturnRecord oldest = null;
+            for (DeferredReturnRecord candidate : deferredVirtualReturns.values()) {
+                if (oldest == null || candidate.createdAtMillis() < oldest.createdAtMillis()) {
+                    oldest = candidate;
+                    oldestTicketId = candidate.ticketId();
+                }
+            }
+            if (oldest == null) {
+                LOGGER.warn(
+                        "Deferred virtual return mirror accounting mismatch ({} tickets, {} B); rejected ticket {} for job {}",
+                        deferredVirtualReturns.size(), deferredVirtualReturnNbtBytes, ticketId, jobId);
+                return false;
+            }
+            int oldBytes = estimateDeferredReturnBytes(oldest.rawKeyTag());
+            deferredVirtualReturns.remove(oldestTicketId);
+            deferredVirtualReturnNbtBytes = Math.max(0L, deferredVirtualReturnNbtBytes - oldBytes);
+            totalNbtBytes = Math.max(0L, totalNbtBytes - oldBytes);
+            evicted++;
+        }
+        if (evicted > 0) {
+            LOGGER.debug(
+                    "Deferred virtual return mirror at capacity ({} tickets, {} B); evicted {} oldest ticket(s) before admitting ticket {} for job {}",
+                    deferredVirtualReturns.size(), deferredVirtualReturnNbtBytes, evicted, ticketId, jobId);
+        }
+        deferredVirtualReturns.put(ticketId, new DeferredReturnRecord(ticketId, jobId, copy, amount,
+                createdAtMillis));
+        deferredVirtualReturnNbtBytes += entryBytes;
+        totalNbtBytes += entryBytes;
+        if (markDirty) {
+            setDirty();
+        }
+        return true;
+    }
+
+    /** Claims and removes all mirrored deferred virtual returns belonging strictly to {@code jobId}. */
+    public List<DeferredReturnRecord> claimDeferredVirtualReturnsForJob(@Nullable UUID jobId) {
+        if (jobId == null || deferredVirtualReturns.isEmpty()) {
+            return List.of();
+        }
+        List<DeferredReturnRecord> claimed = new ArrayList<>();
+        Iterator<DeferredReturnRecord> it = deferredVirtualReturns.values().iterator();
+        while (it.hasNext()) {
+            DeferredReturnRecord rec = it.next();
+            if (jobId.equals(rec.jobId())) {
+                claimed.add(new DeferredReturnRecord(
+                        rec.ticketId(), rec.jobId(), rec.rawKeyTag().copy(), rec.amount(), rec.createdAtMillis()));
+                int entryBytes = estimateDeferredReturnBytes(rec.rawKeyTag());
+                deferredVirtualReturnNbtBytes = Math.max(0L, deferredVirtualReturnNbtBytes - entryBytes);
+                totalNbtBytes = Math.max(0L, totalNbtBytes - entryBytes);
+                it.remove();
+            }
+        }
+        if (!claimed.isEmpty()) {
+            setDirty();
+        }
+        return claimed;
+    }
+
+    /** Removes a single mirrored deferred virtual return ticket once delivered or retired by its owning CPU. */
+    public boolean removeDeferredVirtualReturnTicket(@Nullable UUID ticketId) {
+        if (ticketId == null || deferredVirtualReturns.isEmpty()) {
+            return false;
+        }
+        DeferredReturnRecord removed = deferredVirtualReturns.remove(ticketId);
+        if (removed == null) {
+            return false;
+        }
+        int entryBytes = estimateDeferredReturnBytes(removed.rawKeyTag());
+        deferredVirtualReturnNbtBytes = Math.max(0L, deferredVirtualReturnNbtBytes - entryBytes);
+        totalNbtBytes = Math.max(0L, totalNbtBytes - entryBytes);
+        setDirty();
+        return true;
+    }
+
+    /** Purges all mirrored deferred virtual returns belonging to {@code jobId} on order completion or cancellation. */
+    public int purgeDeferredVirtualReturnsForJob(@Nullable UUID jobId) {
+        if (jobId == null || deferredVirtualReturns.isEmpty()) {
+            return 0;
+        }
+        int removedCount = 0;
+        Iterator<DeferredReturnRecord> it = deferredVirtualReturns.values().iterator();
+        while (it.hasNext()) {
+            DeferredReturnRecord rec = it.next();
+            if (jobId.equals(rec.jobId())) {
+                int entryBytes = estimateDeferredReturnBytes(rec.rawKeyTag());
+                deferredVirtualReturnNbtBytes = Math.max(0L, deferredVirtualReturnNbtBytes - entryBytes);
+                totalNbtBytes = Math.max(0L, totalNbtBytes - entryBytes);
+                it.remove();
+                removedCount++;
+            }
+        }
+        if (removedCount > 0) {
+            setDirty();
+        }
+        return removedCount;
+    }
+
+    private static int estimateDeferredReturnBytes(CompoundTag rawKeyTag) {
+        return rawKeyTag.sizeInBytes() + 64;
     }
 }

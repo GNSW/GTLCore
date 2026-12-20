@@ -10,6 +10,8 @@ import org.gtlcore.gtlcore.common.machine.virtual.VirtualSupplyPatternHelper;
 import org.gtlcore.gtlcore.common.machine.virtual.VirtualSupplyRefundEscrowData;
 import org.gtlcore.gtlcore.config.ConfigHolder;
 import org.gtlcore.gtlcore.integration.ae2.graph.CraftingEngineRouter;
+import org.gtlcore.gtlcore.integration.ae2.graph.GraphCpuController;
+import org.gtlcore.gtlcore.integration.ae2.graph.GraphDispatchContext;
 
 import com.gregtechceu.gtceu.api.capability.recipe.IO;
 import com.gregtechceu.gtceu.api.gui.GuiTextures;
@@ -87,6 +89,7 @@ import org.jetbrains.annotations.Nullable;
 import java.lang.ref.WeakReference;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Comparator;
 import java.util.EnumSet;
 import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
@@ -97,15 +100,17 @@ import java.util.Set;
 import java.util.UUID;
 
 /**
- * Publishes unlimited sealed virtual ingredients to the ME network for every item and fluid sealed inside.
+ * Publishes each sealed virtual ingredient infinitely to the ME network while enforcing bounded per-machine sealed
+ * storage ({@code <= 16,384} unique entries, {@code <= 64 KiB} NBT per entry, {@code <= 1 MiB} total serialized NBT).
  * <p>
  * Supports:
  * <ul>
- * <li>Bounded deduplicated sealed storage (items + fluids), backward-compatible with legacy 288-slot saves;</li>
+ * <li>Bounded deduplicated sealed storage (up to 16,384 items + fluids, {@code <= 64 KiB} each, {@code <= 1 MiB}
+ * total), backward-compatible with legacy 288-slot saves;</li>
  * <li>External {@code IO.IN} Forge {@code IItemHandler} (dedup, 1/item) and {@code IFluidHandler} (seals on 1000
  * mB);</li>
  * <li>On-demand {@code ICraftingProvider} bridge ({@code 1x item} / {@code 1000 mB fluid -> 1x sealed wrapper}),
- * automatically gated to {@code GRAPH} (CGSE) mode and deterministic single-leader per ME grid;</li>
+ * automatically gated to {@code GRAPH} (CGSE) mode with deterministic single-leader cross-peer delegation;</li>
  * <li>Missing virtual-ingredient discovery across encoded AE2 patterns and minimal GUI intake sealing.</li>
  * </ul>
  */
@@ -122,7 +127,6 @@ public class VirtualIngredientSupplyMachine extends MetaMachine
     /** Caps how much the crafting planner will pull from here, so anything short of unlimited caps order size. */
     private static final long PUBLISHED_AMOUNT = Long.MAX_VALUE;
     private static final long FLUID_SEAL_AMOUNT = FluidHelper.getBucket();
-    private static final int MAX_PENDING_RETURNS_BEFORE_BUSY = 64;
     private static final int MAX_PENDING_MAP_KEYS = 1_024;
     private static final int MAX_WORLD_DROP_STACKS = 2_048;
     private static final int ESCROW_FLUSH_BATCH = 32;
@@ -134,7 +138,6 @@ public class VirtualIngredientSupplyMachine extends MetaMachine
 
     private static final String TAG_PARTIAL_FLUID = "partialFluid";
     private static final String TAG_AUTO_BRIDGE = "autoBridgeEnabled";
-    private static final String TAG_PENDING_RETURNS = "pendingReturns";
     private static final String TAG_PENDING_REFUNDS = "pendingRefunds";
     private static final String TAG_KEY = "key";
     private static final String TAG_AMOUNT = "amount";
@@ -151,6 +154,9 @@ public class VirtualIngredientSupplyMachine extends MetaMachine
     private record DeferredItemSpill(AEItemKey key, long amount) {}
 
     private record DeferredFluidSpill(AEFluidKey key, long amount) {}
+
+    private record OrderedBridgeSupplier(VirtualIngredientSupplyMachine machine,
+                                         VirtualIngredientRegistry.NodePos pos) {}
 
     @Persisted
     private final GridNodeHolder nodeHolder;
@@ -188,10 +194,7 @@ public class VirtualIngredientSupplyMachine extends MetaMachine
     private long lastSecurityKeyResolveTick = Long.MIN_VALUE;
     private int ticksSinceScan = 0;
 
-    /**
-     * Bounded deferred next-tick outputs & concurrent-race refunds (world-persisted, capped at 1024 keys / <=64 KiB).
-     */
-    private final Object2LongMap<AEKey> pendingReturns = new Object2LongOpenHashMap<>();
+    /** Bounded deferred concurrent-race & overflow refunds (world-persisted, capped at 1024 keys / <=64 KiB each). */
     private final Object2LongMap<AEKey> pendingRefunds = new Object2LongOpenHashMap<>();
     private long pendingRefundBytes = 0L;
     private final List<DeferredItemSpill> deferredWorldItemSpills = new ArrayList<>();
@@ -253,8 +256,13 @@ public class VirtualIngredientSupplyMachine extends MetaMachine
 
     @Override
     public void onUnload() {
+        IGrid grid = !isRemote() ? getMainNode().getGrid() : null;
         patternCache.clear();
+        clearDynamicBridgePatterns(false);
         missingScanner.clear();
+        if (grid != null) {
+            alertOtherGridSuppliers(grid);
+        }
         super.onUnload();
     }
 
@@ -296,11 +304,8 @@ public class VirtualIngredientSupplyMachine extends MetaMachine
         omittedLegacySlotsFromLiveDrop = List.of();
 
         if (!hadLiveSnapshot && grid != null) {
-            flushPendingQueues(grid);
+            flushPendingRefunds(grid);
         }
-
-        // Drop virtual token returns (grid-local).
-        pendingReturns.clear();
 
         if (level instanceof ServerLevel serverLevel) {
             flushDeferredLoadOverflows(serverLevel);
@@ -917,10 +922,6 @@ public class VirtualIngredientSupplyMachine extends MetaMachine
     // ==================== Sealing, Destruction & GUI Intake ====================
 
     private boolean sealPayloadInternal(AEKey rawPayload) {
-        return sealPayloadInternal(rawPayload, true);
-    }
-
-    private boolean sealPayloadInternal(AEKey rawPayload, boolean notifyNow) {
         if (VirtualIngredientRegistry.isVirtualWrapperKey(rawPayload)) {
             return false;
         }
@@ -935,17 +936,19 @@ public class VirtualIngredientSupplyMachine extends MetaMachine
         if (!fluidIntakeStorage.getFluid().isEmpty()) {
             refundPartialFluidIfSealedOnGrid();
         }
-        scheduleGridNotification(notifyNow);
+        scheduleGridNotification();
         return true;
     }
 
-    private void scheduleGridNotification(boolean alertTickNow) {
+    private void scheduleGridNotification() {
         gridNotifyPending = true;
         patternsDirty = true;
         missingScanner.invalidate();
         markDirty();
-        if (alertTickNow) {
-            alertGridTick();
+        alertGridTick();
+        IGrid grid = getMainNode().getGrid();
+        if (grid != null) {
+            alertOtherGridSuppliers(grid);
         }
     }
 
@@ -1140,10 +1143,13 @@ public class VirtualIngredientSupplyMachine extends MetaMachine
     // ==================== Grid Coordination & Queries ====================
 
     private boolean isSealedOnGrid(@Nullable AEKey payload) {
+        return isSealedOnGrid(getMainNode().getGrid(), payload);
+    }
+
+    private boolean isSealedOnGrid(@Nullable IGrid grid, @Nullable AEKey payload) {
         AEKey canonical = VirtualIngredientRegistry.canonicalPayload(payload);
         if (canonical == null) return false;
         if (registry.contains(canonical)) return true;
-        IGrid grid = getMainNode().getGrid();
         if (grid == null) return false;
         for (VirtualIngredientSupplyMachine machine : grid.getActiveMachines(VirtualIngredientSupplyMachine.class)) {
             if (machine != null && machine != this && machine.registry.contains(canonical)) {
@@ -1151,6 +1157,23 @@ public class VirtualIngredientSupplyMachine extends MetaMachine
             }
         }
         return false;
+    }
+
+    private static List<VirtualIngredientSupplyMachine> collectOrderedBridgeSuppliers(@Nullable IGrid grid) {
+        if (grid == null) return List.of();
+        List<OrderedBridgeSupplier> entries = new ArrayList<>();
+        for (VirtualIngredientSupplyMachine m : grid.getActiveMachines(VirtualIngredientSupplyMachine.class)) {
+            if (m != null && !m.isInValid() && m.isOnline() && m.getMainNode().isOnline() && m.autoBridgeEnabled) {
+                entries.add(new OrderedBridgeSupplier(m, VirtualIngredientRegistry.nodePos(m.getLevel(), m.getPos())));
+            }
+        }
+        if (entries.isEmpty()) return List.of();
+        entries.sort(Comparator.comparing(OrderedBridgeSupplier::pos));
+        List<VirtualIngredientSupplyMachine> ordered = new ArrayList<>(entries.size());
+        for (OrderedBridgeSupplier entry : entries) {
+            ordered.add(entry.machine());
+        }
+        return ordered;
     }
 
     public int getSealedTotalCount() {
@@ -1337,13 +1360,20 @@ public class VirtualIngredientSupplyMachine extends MetaMachine
 
     @Override
     public boolean isBusy() {
-        return !isDynamicBridgeActive() || pendingReturns.size() >= MAX_PENDING_RETURNS_BEFORE_BUSY;
+        return !isDynamicBridgeActive();
     }
 
     @Override
     public boolean pushPattern(IPatternDetails patternDetails, KeyCounter[] inputHolder) {
-        if (isRemote() || !isDynamicBridgeActive() || patternDetails == null || inputHolder == null ||
-                inputHolder.length == 0) {
+        if (isRemote() || patternDetails == null || inputHolder == null || inputHolder.length == 0) {
+            return false;
+        }
+        GraphCpuController controller = GraphDispatchContext.controller();
+        if (controller == null || !isDynamicBridgeActive()) {
+            return false;
+        }
+        IGrid grid = getMainNode().getGrid();
+        if (grid == null || !isOnline() || !getMainNode().isOnline() || !autoBridgeEnabled) {
             return false;
         }
         AEKey payload = activePatternToPayload.get(patternDetails);
@@ -1355,6 +1385,10 @@ public class VirtualIngredientSupplyMachine extends MetaMachine
             payload = primary == null ? null : VirtualIngredientRegistry.unwrapVirtualToken(primary.what());
             if (payload == null) return false;
         }
+        payload = VirtualIngredientRegistry.canonicalPayload(payload);
+        if (payload == null) {
+            return false;
+        }
 
         long required = VirtualSupplyPatternHelper.requiredInputAmount(payload);
         long delivered = countDeliveredInput(inputHolder, payload);
@@ -1363,29 +1397,59 @@ public class VirtualIngredientSupplyMachine extends MetaMachine
         }
 
         AEItemKey wrapperKey = VirtualIngredientRegistry.toSealedWrapperKey(payload);
-        if (wrapperKey == null) {
+        if (wrapperKey == null || !controller.canAcceptVirtualBridgeReturn(wrapperKey, 1L)) {
             return false;
         }
 
-        VirtualIngredientRegistry.PushDecision decision = bridgeCoordinator.resolvePush(isSealedOnGrid(payload));
-        if (decision == VirtualIngredientRegistry.PushDecision.SEALED_AND_RETURN) {
-            if (!sealPayloadInternal(payload)) {
-                if (!isSealedOnGrid(payload)) {
-                    // Registry admission cap hit: reject push so CPU keeps the real input instead of losing it.
-                    return false;
+        ServerLevel serverLevel = getLevel() instanceof ServerLevel sl ? sl : null;
+        VirtualIngredientRegistry.PushDecision decision = bridgeCoordinator.resolvePush(isSealedOnGrid(grid, payload));
+        if (decision == VirtualIngredientRegistry.PushDecision.ALREADY_SEALED_REFUND_AND_RETURN) {
+            if (!controller.acceptOrDeferVirtualBridgeReturn(serverLevel, wrapperKey, 1L)) {
+                return false;
+            }
+            refundDeliveredInput(inputHolder, payload, delivered);
+        } else {
+            boolean sealed = this.registry.canSeal(payload) && this.sealPayloadInternal(payload);
+            boolean duplicateRace = false;
+            if (!sealed) {
+                if (isSealedOnGrid(grid, payload)) {
+                    duplicateRace = true;
+                } else {
+                    for (VirtualIngredientSupplyMachine peer : collectOrderedBridgeSuppliers(grid)) {
+                        if (peer == this) continue;
+                        if (isSealedOnGrid(grid, payload)) {
+                            duplicateRace = true;
+                            break;
+                        }
+                        if (peer.registry.canSeal(payload) && peer.sealPayloadInternal(payload)) {
+                            sealed = true;
+                            break;
+                        }
+                    }
+                    if (!sealed && !duplicateRace && isSealedOnGrid(grid, payload)) {
+                        duplicateRace = true;
+                    }
                 }
+            }
+            if (!sealed && !duplicateRace) {
+                // Every eligible supplier on the grid is at capacity: reject with 0 side effects.
+                patternsDirty = true;
+                missingScanner.invalidate();
+                alertGridTick();
+                return false;
+            }
+            if (!controller.acceptOrDeferVirtualBridgeReturn(serverLevel, wrapperKey, 1L)) {
+                return false;
+            }
+            if (duplicateRace) {
                 refundDeliveredInput(inputHolder, payload, delivered);
             } else if (delivered > required) {
                 refundDeliveredInput(inputHolder, payload, delivered - required);
             }
-        } else {
-            // Concurrent crafting job race: refund the duplicate real input on next tick instead of wasting it.
-            refundDeliveredInput(inputHolder, payload, delivered);
         }
 
-        // Never call storage.insert() or ICraftingProvider.requestUpdate() synchronously inside pushPattern().
-        enqueueBoundedPendingReturn(wrapperKey, 1L);
         patternsDirty = true;
+        missingScanner.invalidate();
         alertGridTick();
         markDirty();
         return true;
@@ -1426,14 +1490,6 @@ public class VirtualIngredientSupplyMachine extends MetaMachine
             }
         }
         return total;
-    }
-
-    private void enqueueBoundedPendingReturn(AEItemKey wrapperKey, long amount) {
-        if (wrapperKey == null || amount <= 0L) return;
-        if (!pendingReturns.containsKey(wrapperKey) && pendingReturns.size() >= MAX_PENDING_MAP_KEYS) {
-            return;
-        }
-        addPending(pendingReturns, wrapperKey, amount);
     }
 
     private AEFluidKey sanitizeFluidRefundKey(AEFluidKey fluidKey) {
@@ -1558,9 +1614,9 @@ public class VirtualIngredientSupplyMachine extends MetaMachine
             reclaimPositionEscrowIfPresent(serverLevel);
         }
 
-        // 1. Auto-refund any partial buffered fluid already sealed elsewhere on the grid, then flush pending queues.
+        // 1. Auto-refund any partial buffered fluid already sealed elsewhere on the grid, then flush pending refunds.
         refundPartialFluidIfSealedOnGrid();
-        flushPendingQueues(grid);
+        flushPendingRefunds(grid);
 
         // 2. Periodic / dirty bridge reconciliation (O(1) topology gate; no ME stock queries)
         // plus dimension escrow recovery into live ME storage.
@@ -1583,70 +1639,44 @@ public class VirtualIngredientSupplyMachine extends MetaMachine
             }
 
             if (isDynamicBridgeActive()) {
-                reconcileDynamicBridgePatterns(missingScanner.refreshIfNeeded(grid));
+                reconcileDynamicBridgePatterns(grid, missingScanner.refreshIfNeeded(grid));
             } else {
                 clearDynamicBridgePatterns(true);
             }
         }
 
-        boolean needsUrgent = gridNotifyPending || !pendingReturns.isEmpty() || !pendingRefunds.isEmpty() ||
-                patternsDirty;
+        boolean needsUrgent = gridNotifyPending || !pendingRefunds.isEmpty() || patternsDirty;
         return needsUrgent ? TickRateModulation.URGENT : TickRateModulation.SLOWER;
     }
 
-    private void flushPendingQueues(IGrid grid) {
-        if (pendingReturns.isEmpty() && pendingRefunds.isEmpty()) return;
+    private void flushPendingRefunds(IGrid grid) {
+        if (pendingRefunds.isEmpty()) return;
 
         MEStorage storage = grid.getStorageService().getInventory();
         boolean changed = false;
 
-        // Only flush virtual wrapper token returns while online (so this supplier is mounted at Integer.MAX_VALUE - 1
-        // and never leaks virtual wrapper items into regular ME storage cells while unmounted).
-        if (getMainNode().isOnline() && !pendingReturns.isEmpty()) {
-            var it = Object2LongMaps.fastIterator(pendingReturns);
-            while (it.hasNext()) {
-                var entry = it.next();
-                long amount = entry.getLongValue();
-                if (amount <= 0L) {
+        var it = Object2LongMaps.fastIterator(pendingRefunds);
+        while (it.hasNext()) {
+            var entry = it.next();
+            long amount = entry.getLongValue();
+            if (amount <= 0L) {
+                pendingRefundBytes = Math.max(0L, pendingRefundBytes - pendingEntryBytes(entry.getKey()));
+                it.remove();
+                continue;
+            }
+            long inserted = storage.insert(entry.getKey(), amount, Actionable.MODULATE, actionSource);
+            if (inserted > 0L) {
+                changed = true;
+                if (inserted >= amount) {
+                    pendingRefundBytes = Math.max(0L, pendingRefundBytes - pendingEntryBytes(entry.getKey()));
                     it.remove();
-                    continue;
-                }
-                long inserted = storage.insert(entry.getKey(), amount, Actionable.MODULATE, actionSource);
-                if (inserted > 0L) {
-                    changed = true;
-                    if (inserted >= amount) {
-                        it.remove();
-                    } else {
-                        entry.setValue(amount - inserted);
-                    }
+                } else {
+                    entry.setValue(amount - inserted);
                 }
             }
         }
-
-        if (!pendingRefunds.isEmpty()) {
-            var it = Object2LongMaps.fastIterator(pendingRefunds);
-            while (it.hasNext()) {
-                var entry = it.next();
-                long amount = entry.getLongValue();
-                if (amount <= 0L) {
-                    pendingRefundBytes = Math.max(0L, pendingRefundBytes - pendingEntryBytes(entry.getKey()));
-                    it.remove();
-                    continue;
-                }
-                long inserted = storage.insert(entry.getKey(), amount, Actionable.MODULATE, actionSource);
-                if (inserted > 0L) {
-                    changed = true;
-                    if (inserted >= amount) {
-                        pendingRefundBytes = Math.max(0L, pendingRefundBytes - pendingEntryBytes(entry.getKey()));
-                        it.remove();
-                    } else {
-                        entry.setValue(amount - inserted);
-                    }
-                }
-            }
-            if (pendingRefunds.isEmpty()) {
-                pendingRefundBytes = 0L;
-            }
+        if (pendingRefunds.isEmpty()) {
+            pendingRefundBytes = 0L;
         }
 
         if (changed) {
@@ -1654,18 +1684,42 @@ public class VirtualIngredientSupplyMachine extends MetaMachine
         }
     }
 
-    private void reconcileDynamicBridgePatterns(Set<AEKey> desiredPayloads) {
+    private void reconcileDynamicBridgePatterns(IGrid grid, Set<AEKey> desiredPayloads) {
         Level level = getLevel();
         if (level == null) return;
-        Set<AEKey> admissiblePayloads = desiredPayloads;
+        Set<AEKey> admissiblePayloads = Set.of();
         if (!desiredPayloads.isEmpty()) {
-            LinkedHashSet<AEKey> filtered = new LinkedHashSet<>(desiredPayloads.size());
-            for (AEKey payload : desiredPayloads) {
-                if (VirtualIngredientRegistry.isWithinEntryNbtCap(payload) && registry.canSeal(payload)) {
-                    filtered.add(payload);
+            List<VirtualIngredientSupplyMachine> receivers = collectOrderedBridgeSuppliers(grid);
+            if (!receivers.isEmpty()) {
+                List<AEKey> candidates = new ArrayList<>(desiredPayloads.size());
+                for (AEKey rawPayload : desiredPayloads) {
+                    AEKey canonical = VirtualIngredientRegistry.canonicalPayload(rawPayload);
+                    if (canonical != null &&
+                            VirtualIngredientRegistry.isWithinEntryNbtCap(canonical) &&
+                            !isSealedOnGrid(grid, canonical)) {
+                        candidates.add(canonical);
+                    }
+                }
+                if (!candidates.isEmpty()) {
+                    candidates.sort(VirtualIngredientRegistry.deterministicPayloadComparator());
+                    int[] freeEntries = new int[receivers.size()];
+                    int[] freeBytes = new int[receivers.size()];
+                    for (int i = 0; i < receivers.size(); i++) {
+                        VirtualIngredientRegistry reg = receivers.get(i).registry;
+                        freeEntries[i] = reg.remainingEntries();
+                        freeBytes[i] = reg.remainingNbtBytes();
+                    }
+                    List<AEKey> selected = VirtualIngredientRegistry.selectAdmissibleCandidates(
+                            candidates,
+                            VirtualIngredientRegistry::estimateEntryNbtBytes,
+                            VirtualIngredientRegistry.MAX_ENTRY_NBT_BYTES,
+                            freeEntries,
+                            freeBytes);
+                    if (!selected.isEmpty()) {
+                        admissiblePayloads = new LinkedHashSet<>(selected);
+                    }
                 }
             }
-            admissiblePayloads = filtered;
         }
         boolean patternsChanged = bridgeCoordinator.reconcilePublishedKeys(admissiblePayloads);
         if (patternsChanged) {
@@ -1792,7 +1846,6 @@ public class VirtualIngredientSupplyMachine extends MetaMachine
         registry.save(tag);
         savePartialFluid(tag);
         if (!forDrop) {
-            saveBoundedKeyAmountMap(tag, TAG_PENDING_RETURNS, pendingReturns, Long.MAX_VALUE);
             saveBoundedKeyAmountMap(tag, TAG_PENDING_REFUNDS, pendingRefunds, MAX_PENDING_REFUND_BYTES);
         }
     }
@@ -1804,7 +1857,6 @@ public class VirtualIngredientSupplyMachine extends MetaMachine
             getMainNode().setExposedOnSides(EnumSet.allOf(Direction.class));
         }
         registry.loadAndMigrate(tag);
-        loadBoundedPendingReturns(tag);
         loadBoundedPendingRefunds(tag);
         enqueueUnmigratedLegacyRefunds();
         // Must run AFTER loadBoundedPendingRefunds so an already-sealed partial fluid appends rather than gets cleared.
@@ -1825,7 +1877,7 @@ public class VirtualIngredientSupplyMachine extends MetaMachine
             if (getLevel() instanceof ServerLevel sl) flushDeferredLoadOverflows(sl);
             IGrid removalGrid = getMainNode().getGrid();
             if (removalGrid != null) {
-                flushPendingQueues(removalGrid);
+                flushPendingRefunds(removalGrid);
             }
             VirtualIngredientRegistry.DropSaveResult dropRes = registry.saveForDrop(tag, payloadBudget);
             if (dropRes.hasOmittedData() && getLevel() instanceof ServerLevel serverLevel) {
@@ -1844,7 +1896,7 @@ public class VirtualIngredientSupplyMachine extends MetaMachine
             // so onMachineRemoved() rescues every omitted partialFluid / quarantine / refund byte without duplicating!
             IGrid grid = getMainNode().getGrid();
             if (grid != null) {
-                flushPendingQueues(grid);
+                flushPendingRefunds(grid);
             }
             Object2LongMap<AEKey> snapshotRefunds = new Object2LongOpenHashMap<>(pendingRefunds);
             clearAllLiveDropTracking();
@@ -2028,22 +2080,6 @@ public class VirtualIngredientSupplyMachine extends MetaMachine
         }
         if (!list.isEmpty()) {
             tag.put(keyName, list);
-        }
-    }
-
-    private void loadBoundedPendingReturns(CompoundTag tag) {
-        pendingReturns.clear();
-        if (!tag.contains(TAG_PENDING_RETURNS, Tag.TAG_LIST)) return;
-        ListTag list = tag.getList(TAG_PENDING_RETURNS, Tag.TAG_COMPOUND);
-        for (int i = 0; i < list.size() && pendingReturns.size() < MAX_PENDING_MAP_KEYS; i++) {
-            CompoundTag entryTag = list.getCompound(i);
-            AEKey key = AEKey.fromTagGeneric(entryTag.getCompound(TAG_KEY));
-            long amount = entryTag.getLong(TAG_AMOUNT);
-            if (key instanceof AEItemKey itemKey && amount > 0L && isOwnWrapper(itemKey) &&
-                    VirtualIngredientRegistry.estimateEntryNbtBytes(itemKey) <=
-                            VirtualIngredientRegistry.MAX_ENTRY_NBT_BYTES * 2) {
-                addPending(pendingReturns, itemKey, amount);
-            }
         }
     }
 

@@ -33,6 +33,7 @@ public final class StorageGraphManager {
     private static final ThreadLocal<Integer> SHADOW_DEPTH = ThreadLocal.withInitial(() -> 0);
     private static final ThreadLocal<IdentityHashMap<MEStorage, StorageGraphSnapshot>> ACCESS_SNAPSHOTS = ThreadLocal
             .withInitial(IdentityHashMap::new);
+    private static final ThreadLocal<Boolean> IN_NATIVE_FALLBACK = new ThreadLocal<>();
     private static final long SHADOW_COMPARE_INTERVAL_NANOS = 1_000_000_000L;
     private static long lastShadowCompareNanos;
     private static long topologyEpoch;
@@ -117,6 +118,19 @@ public final class StorageGraphManager {
         SHADOW_DEPTH.set(SHADOW_DEPTH.get() - 1);
     }
 
+    /** Whether an outer read has handed the request to the native network and nested reads must follow it. */
+    public static boolean isInNativeFallback() {
+        return Boolean.TRUE.equals(IN_NATIVE_FALLBACK.get());
+    }
+
+    public static void enterNativeFallback() {
+        IN_NATIVE_FALLBACK.set(Boolean.TRUE);
+    }
+
+    public static void exitNativeFallback() {
+        IN_NATIVE_FALLBACK.remove();
+    }
+
     public static void onAccess(MEStorage root) {
         if (root == null || mode() != StorageGraphMode.SHADOW) {
             return;
@@ -175,11 +189,11 @@ public final class StorageGraphManager {
             Map<AEKey, Long> slottedAmounts = slotted.get(source.id());
             if (slottedAmounts == null) {
                 for (var entry : gtlcore$viewAmounts(source).reference2LongEntrySet()) {
-                    out.add(entry.getKey(), entry.getLongValue());
+                    addSaturated(out, entry.getKey(), entry.getLongValue());
                 }
             } else {
                 for (var entry : slottedAmounts.entrySet()) {
-                    out.add(entry.getKey(), entry.getValue());
+                    addSaturated(out, entry.getKey(), entry.getValue());
                 }
             }
         }
@@ -279,6 +293,7 @@ public final class StorageGraphManager {
         }
         KeyCounter unique = new KeyCounter();
         KeyCounter opaque = new KeyCounter();
+        boolean tracksPrecise = TerminalDisplayRead.tracks(out);
         for (Source source : snapshot.sources()) {
             if (source.physical() == null) {
                 continue;
@@ -287,40 +302,71 @@ public final class StorageGraphManager {
             PreciseStorageAmount precise = slottedAmounts != null ? null : preciseOf(source);
             if (slottedAmounts == null) {
                 for (var entry : gtlcore$viewAmounts(source, wanted).reference2LongEntrySet()) {
-                    accumulateAmount(source, precise, unique, opaque, out, wanted, entry.getKey(), entry.getLongValue());
+                    accumulateAmount(source, precise, unique, opaque, wanted, entry.getKey(), entry.getLongValue(),
+                            tracksPrecise);
                 }
             } else {
                 for (var entry : slottedAmounts.entrySet()) {
-                    accumulateAmount(source, precise, unique, opaque, out, wanted, entry.getKey(), entry.getValue());
+                    accumulateAmount(source, precise, unique, opaque, wanted, entry.getKey(), entry.getValue(),
+                            tracksPrecise);
                 }
             }
         }
         if (!opaque.isEmpty()) {
-            StorageGraphDiagnostics.logCompatFallback(snapshot.uniqueSourceCount(), snapshot.opaqueSourceCount());
-            out.addAll(opaque);
+            if (compatFallback()) {
+                StorageGraphDiagnostics.logCompatFallback(snapshot.uniqueSourceCount(), snapshot.opaqueSourceCount());
+                return false;
+            }
+            StorageGraphDiagnostics.logCompatStrictIgnored(snapshot.uniqueSourceCount(), snapshot.opaqueSourceCount());
         }
-        out.addAll(unique);
+        if (TerminalDisplayRead.tracks(out)) {
+            if (!unique.isEmpty()) out.addAll(unique);
+        } else {
+            for (var entry : unique) addSaturated(out, entry.getKey(), entry.getLongValue());
+        }
         return true;
     }
 
     private static void accumulateAmount(Source source, PreciseStorageAmount precise, KeyCounter unique,
-                                         KeyCounter opaque, KeyCounter out, java.util.Set<AEKey> wanted,
-                                         AEKey key, long value) {
+                                         KeyCounter opaque, java.util.Set<AEKey> wanted,
+                                         AEKey key, long value, boolean tracksPrecise) {
         if (wanted != null && !wanted.contains(key)) {
             return;
         }
-        if (precise != null && value == Long.MAX_VALUE && TerminalDisplayRead.tracks(out)) {
+        SourceKind kind = source.kind();
+        if (kind == SourceKind.VIRTUAL) {
+            return;
+        }
+        boolean supported = infinite(kind) || kind == SourceKind.FINITE;
+        // OPAQUE only needs to record whether it has a visible entry; its amount is never submitted in strict mode.
+        if (!supported && value <= 0L) {
+            return;
+        }
+        KeyCounter target = supported ? unique : opaque;
+        if (tracksPrecise && precise != null && value == Long.MAX_VALUE) {
             BigInteger exact = precise.getExactStoredAmount(key);
             if (exact.signum() > 0) {
-                TerminalDisplayRead.addExact(out, key, exact);
+                TerminalDisplayRead.addExact(target, key, exact);
                 return;
             }
         }
-        if (infinite(source.kind()) || source.kind() == SourceKind.FINITE) {
-            unique.add(key, value);
-        } else if (source.kind() != SourceKind.VIRTUAL) {
-            opaque.add(key, value);
+        addSaturated(target, key, value);
+    }
+
+    private static void addSaturated(KeyCounter target, AEKey key, long amount) {
+        // Terminal reads already carry arbitrary-precision totals; saturation belongs to ordinary long counters.
+        if (TerminalDisplayRead.tracks(target)) {
+            target.add(key, amount);
+            return;
         }
+        if (amount > 0L) {
+            long current = target.get(key);
+            if (current >= 0L && amount > Long.MAX_VALUE - current) {
+                target.set(key, Long.MAX_VALUE);
+                return;
+            }
+        }
+        target.add(key, amount);
     }
 
     private static PreciseStorageAmount preciseOf(Source source) {

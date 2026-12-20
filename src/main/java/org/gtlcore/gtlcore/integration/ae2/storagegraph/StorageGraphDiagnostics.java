@@ -16,6 +16,7 @@ public final class StorageGraphDiagnostics {
     private static long lastSimulateLogNanos;
     private static long lastInsertLogNanos;
     private static long lastFallbackLogNanos;
+    private static long lastStrictLogNanos;
     private static long lastIncompleteLogNanos;
 
     private StorageGraphDiagnostics() {}
@@ -151,6 +152,19 @@ public final class StorageGraphDiagnostics {
                 uniqueSources, opaqueSources);
     }
 
+    public static void logCompatStrictIgnored(int uniqueSources, int opaqueSources) {
+        if (!isLoggingEnabled()) {
+            return;
+        }
+        long now = System.nanoTime();
+        if (now - lastStrictLogNanos < MIN_INTERVAL_NANOS) {
+            return;
+        }
+        lastStrictLogNanos = now;
+        GTLCore.LOGGER.info("[StorageGraph] compat strict ignored opaque sources uniqueSources={} opaqueSources={}",
+                uniqueSources, opaqueSources);
+    }
+
     public static void logIncomplete(StorageGraphSnapshot snapshot) {
         if (snapshot == null || !isLoggingEnabled()) {
             return;
@@ -174,6 +188,7 @@ public final class StorageGraphDiagnostics {
         lastSimulateLogNanos = 0L;
         lastInsertLogNanos = 0L;
         lastFallbackLogNanos = 0L;
+        lastStrictLogNanos = 0L;
         lastIncompleteLogNanos = 0L;
     }
 

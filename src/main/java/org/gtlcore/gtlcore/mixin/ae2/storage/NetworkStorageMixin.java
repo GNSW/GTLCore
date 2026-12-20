@@ -67,10 +67,19 @@ public abstract class NetworkStorageMixin implements ThroughputStorageView, Manu
     private void gtlcore$wrapAvailableStacks(KeyCounter out, Operation<Void> original) {
         StorageGraphMode mode = StorageGraphManager.mode();
         if (mode == StorageGraphMode.ON) {
+            if (StorageGraphManager.isInNativeFallback()) {
+                original.call(out);
+                return;
+            }
             if (StorageGraphManager.fillUniqueIfExact((MEStorage) (Object) this, out)) {
                 return;
             }
-            original.call(out);
+            StorageGraphManager.enterNativeFallback();
+            try {
+                original.call(out);
+            } finally {
+                StorageGraphManager.exitNativeFallback();
+            }
             return;
         }
         if (mode == StorageGraphMode.OFF) {

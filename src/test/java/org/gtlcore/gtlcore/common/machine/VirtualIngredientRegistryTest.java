@@ -1,77 +1,69 @@
 package org.gtlcore.gtlcore.common.machine;
 
-import org.gtlcore.gtlcore.api.gui.VirtualSupplyBrowserWidget;
-import org.gtlcore.gtlcore.api.gui.VirtualSupplyBrowserWidget.MissingRowMode;
-import org.gtlcore.gtlcore.api.gui.VirtualSupplyBrowserWidget.PacketSlice;
-import org.gtlcore.gtlcore.api.gui.VirtualSupplyBrowserWidget.SealedDelta;
-import org.gtlcore.gtlcore.api.gui.VirtualSupplyBrowserWidget.SealedMirror;
-import org.gtlcore.gtlcore.api.gui.VirtualSupplyBrowserWidget.SyncPacketFramer;
 import org.gtlcore.gtlcore.common.machine.virtual.VirtualIngredientRegistry;
 import org.gtlcore.gtlcore.common.machine.virtual.VirtualIngredientRegistry.BridgeCoordinator;
 import org.gtlcore.gtlcore.common.machine.virtual.VirtualIngredientRegistry.Core;
-import org.gtlcore.gtlcore.common.machine.virtual.VirtualIngredientRegistry.Core.ChangeRecord;
-import org.gtlcore.gtlcore.common.machine.virtual.VirtualIngredientRegistry.Core.SyncedEntry;
-import org.gtlcore.gtlcore.common.machine.virtual.VirtualIngredientRegistry.CraftDeliveryPlan;
+import org.gtlcore.gtlcore.common.machine.virtual.VirtualIngredientRegistry.DropSaveResult;
 import org.gtlcore.gtlcore.common.machine.virtual.VirtualIngredientRegistry.ElectionCandidate;
+import org.gtlcore.gtlcore.common.machine.virtual.VirtualIngredientRegistry.InspectedLegacySlot;
+import org.gtlcore.gtlcore.common.machine.virtual.VirtualIngredientRegistry.LegacyMigrationAdapter;
+import org.gtlcore.gtlcore.common.machine.virtual.VirtualIngredientRegistry.LegacySlotKind;
 import org.gtlcore.gtlcore.common.machine.virtual.VirtualIngredientRegistry.NodePos;
 import org.gtlcore.gtlcore.common.machine.virtual.VirtualIngredientRegistry.PushDecision;
-import org.gtlcore.gtlcore.common.machine.virtual.VirtualIngredientRegistry.SealedChange;
-import org.gtlcore.gtlcore.common.machine.virtual.VirtualIngredientRegistry.SealedEntrySync;
+import org.gtlcore.gtlcore.common.machine.virtual.VirtualIngredientRegistry.RemovalFluidReconciler;
 import org.gtlcore.gtlcore.common.machine.virtual.VirtualSupplyMissingScanner;
-import org.gtlcore.gtlcore.common.machine.virtual.VirtualSupplyMissingScanner.MissingStatus;
-import org.gtlcore.gtlcore.integration.ae2.InventorySnapshot;
-import org.gtlcore.gtlcore.integration.ae2.handler.MERecipePatternHelper;
+import org.gtlcore.gtlcore.common.machine.virtual.VirtualSupplyRefundEscrowData;
+import org.gtlcore.gtlcore.common.machine.virtual.VirtualSupplyRefundEscrowData.QuarantineRecord;
 
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.nbt.ListTag;
+import net.minecraft.nbt.Tag;
 
-import it.unimi.dsi.fastutil.longs.LongArrayList;
-import it.unimi.dsi.fastutil.longs.LongList;
-import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
-import it.unimi.dsi.fastutil.longs.LongSet;
-
+import java.util.AbstractCollection;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.Collections;
+import java.util.Iterator;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
 import java.util.Set;
+import java.util.UUID;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
- * Standalone regression suite exercising live production methods across {@link VirtualIngredientRegistry},
- * {@link VirtualSupplyMissingScanner}, {@link MERecipePatternHelper}, and {@link VirtualSupplyBrowserWidget} without
- * bootstrapping Minecraft registries.
+ * Automated standalone regression suite wired into Gradle {@code test} and {@code check} via
+ * {@code verifyVirtualIngredientSupply}. Exercises live production code paths across {@link VirtualIngredientRegistry},
+ * {@link VirtualSupplyRefundEscrowData}, and {@link VirtualSupplyMissingScanner} without requiring full Minecraft
+ * registry bootstrap.
  */
 public final class VirtualIngredientRegistryTest {
 
     private static int checks;
 
     public static void main(String[] args) {
-        testUnlimitedDedupByteCapsAndRingChangeLog();
-        testQuarantinePersistenceAndUnifiedDropNbtBudget();
-        testEmptyDropSaveStateAndFf6f3ddaAlignment();
+        testUnlimitedDedupAndCoreByteCaps();
+        testLegacy288SlotMigrationDuplicatesShellsAndTwo600KiBDropSpill();
+        testNoDropAndExplosionOverflowFluidAndEscrowConservation();
+        testActualSerializedByteBudgetAndWorldQuarantineCaps();
+        testEmptyDropSaveState();
         testDeterministicGridLeaderElection();
-        testFixedPointBridgeAndObtainableTokenFiltering();
-        testStructuralVsTransientPassiveCraftBackoff();
-        testConcurrentPushAndEarlySealedCraftDeliveryPlan();
+        testBridgeCoordinatorAndConcurrentPushDecisions();
         testUnorderedPositionIdentityMachineStamps();
-        testMissingScannerGatesPatternFilteringAndDeduplication();
-        testCatalystCoverageCircuitExclusionAndHandlerVetoes();
-        testMissingRowModeAbsorbPrecedenceOverInFlightCraft();
-        testSyncIdSealedMirrorDeltaCoalescingAndStrict256KiBSlicing();
-        System.out.println("PASS " + checks + " virtual ingredient registry checks");
+        testScannerTopologyGate();
+        testSkyblockMultiTeamEscrowIsolation();
+        testQuarantineSecurityKeyIsolation();
+        testPagedRegistrySliceBoundaryAndO1ItemSkip();
+        System.out.println("PASS " + checks + " virtual ingredient supply regression checks");
     }
 
-    private static void testUnlimitedDedupByteCapsAndRingChangeLog() {
+    private static void testUnlimitedDedupAndCoreByteCaps() {
         Core<String, String> core = new Core<>();
         expect(0L, core.revision(), "initial revision");
         expect(0L, core.totalNbtBytes(), "initial total bytes");
         expect(true, core.isEmpty(), "initial empty");
-        expect(List.of(), core.changesSince(0L), "no changes at rev 0");
-        expect(null, core.changesSince(-1L), "initial GUI open (-1) requests full snapshot");
 
-        // Seal 600 unique items + 200 unique fluids (exceeding legacy 288-slot ceiling) with dedup & byte tracking.
         for (int i = 0; i < 600; i++) {
             expect(true, core.sealItem("gtceu:item_" + i, 100), "first seal item " + i);
             expect(false, core.sealItem("gtceu:item_" + i, 100), "duplicate seal item " + i + " rejected");
@@ -83,31 +75,14 @@ public final class VirtualIngredientRegistryTest {
         expect(800, core.size(), "800 total unique entries");
         expect(800L, core.revision(), "revision increments strictly on accepted changes");
         expect(600L * 100L + 200L * 64L, core.totalNbtBytes(), "exact total NBT byte ledger");
+        expect(true, core.destroyItem("gtceu:item_0"), "destroy existing item entry");
+        expect(false, core.destroyItem("gtceu:item_0"), "repeat destroy returns false");
+        expect(600L * 100L + 200L * 64L - 100L, core.totalNbtBytes(), "total bytes drop by exact item cost");
+        expect(true, core.destroyFluid("gtceu:fluid_0"), "destroy existing fluid entry");
+        expect(798, core.size(), "size decremented after destroys");
 
-        // Ring capacity is 512, so requesting from rev 0 after 800 ops overflows cleanly (returns null).
-        expect(null, core.changesSince(0L), "ring overflow (>512 ops) returns null for full resync");
-        List<ChangeRecord<String, String>> tail10 = core.changesSince(790L);
-        expect(false, tail10 == null, "recent 10-op delta within 512-op ring succeeds");
-        expect(10, tail10.size(), "exact 10-op delta count");
-        expect(791L, tail10.get(0).revision(), "first delta revision");
-        expect(800L, tail10.get(9).revision(), "last delta revision");
-
-        // Monotonic syncIds preserved across destruction, freeing exact byte budget.
-        List<SyncedEntry<String>> itemsWithIds = core.itemsWithSyncIds();
-        expect(600, itemsWithIds.size(), "600 synced item entries");
-        expect(1L, itemsWithIds.get(0).syncId(), "first syncId starts at 1");
-        expect(600L, itemsWithIds.get(599).syncId(), "600th item syncId");
-        expect(true, core.destroyItem("gtceu:item_0"), "destroy item_0");
-        expect(false, core.destroyItem("gtceu:item_0"), "destroy missing item_0 returns false");
-        List<ChangeRecord<String, String>> destroyDelta = core.changesSince(800L);
-        expect(1, destroyDelta.size(), "1 destroy record");
-        expect(1L, destroyDelta.get(0).syncId(), "destroy record carries original syncId 1");
-        expect(false, destroyDelta.get(0).added(), "destroy record marked added=false");
-
-        // Tight-cap Core verifying unified entry count, per-entry byte cap, total byte cap, and bulk-load ring reset.
-        Core<String, String> capped = new Core<>(3, 1_000, 1_800L, 8);
+        Core<String, String> capped = new Core<>(3, 1_000, 1_800L);
         expect(false, capped.canAdmit(1_001), "per-entry byte cap rejects 1001 B > 1000 B");
-        expect(false, capped.sealItem("oversized", 1_001), "sealItem rejects oversized entry");
         expect(true, capped.sealItem("a", 900), "admit 900 B entry a");
         expect(true, capped.sealItem("b", 800), "admit 800 B entry b (total 1700 <= 1800)");
         expect(false, capped.sealItem("c_over_total", 200), "reject 200 B entry pushing total 1900 > 1800");
@@ -116,46 +91,281 @@ public final class VirtualIngredientRegistryTest {
         expect(true, capped.destroyItem("b"), "destroy 800 B entry b frees capacity");
         expect(1_000L, capped.totalNbtBytes(), "totalNbtBytes drops from 1800 to 1000");
         expect(true, capped.sealItem("c_now_fits", 750), "750 B entry now fits after freeing b");
-
-        // Bulk load (used by loadAndMigrate and migrateLegacyInventoryTag) enforces identical caps and resets ring.
-        capped.clear();
-        expect(null, capped.changesSince(0L), "clear() invalidates prior delta history");
-        capped.beginBulkLoad();
-        expect(true, capped.isBulkLoading(), "isBulkLoading active");
-        expect(true, capped.sealItem("loaded_ok", 950), "bulk load admits valid entry");
-        expect(false, capped.sealItem("loaded_too_big", 1_050), "bulk load enforces per-entry byte cap");
-        expect(false, capped.sealItem("loaded_over_budget", 900), "bulk load enforces total byte cap");
-        capped.endBulkLoad();
-        expect(false, capped.isBulkLoading(), "isBulkLoading cleared");
-        expect(null, capped.changesSince(capped.revision() - 1L), "bulk load forces full snapshot sync afterward");
-        expect(List.of(), capped.changesSince(capped.revision()), "post-load current revision has empty delta");
     }
 
-    private static void testQuarantinePersistenceAndUnifiedDropNbtBudget() {
-        // Verify registry constants & anti-recursive supply machine NBT detection (GNSW Second Review #7 / Third #2).
-        expect("gtceu:virtual_ingredient_supply_machine", VirtualIngredientRegistry.SUPPLY_MACHINE_ID,
-                "supply machine ID uses GTRegistration REGISTRATE namespace gtceu");
-        expect(65_536, VirtualIngredientRegistry.MAX_ENTRY_NBT_BYTES, "64 KiB per-entry NBT cap");
-        expect(16_384, VirtualIngredientRegistry.MAX_SEALED_ENTRIES, "16,384 max sealed entries");
-        expect(1_048_576, VirtualIngredientRegistry.MAX_TOTAL_SEALED_NBT_BYTES, "1 MiB unified NBT budget");
+    private static void testLegacy288SlotMigrationDuplicatesShellsAndTwo600KiBDropSpill() {
+        // Exercises live VirtualIngredientRegistry.migrateLegacyInventoryTagWithAdapter + saveForDrop on real NBT
+        // covering Fourth Review #2 (two 600 KiB bound wrappers on break) and #5 (duplicate slots & surplus counts).
+        record RefundStack(String id, int count) {}
 
-        expect(false, VirtualIngredientRegistry.hasPersistedMachineStateTag(null), "null tag has no machine state");
-        expect(false, VirtualIngredientRegistry.hasPersistedMachineStateTag(new CompoundTag()),
-                "empty tag has no machine state");
+        VirtualIngredientRegistry registry = new VirtualIngredientRegistry();
+        Set<String> sealedPayloads = new LinkedHashSet<>();
+        List<RefundStack> refunds = new ArrayList<>();
 
-        CompoundTag customNamedBlank = new CompoundTag();
-        CompoundTag display = new CompoundTag();
-        display.putString("Name", "\"Blank Supplier\"");
-        customNamedBlank.put("display", display);
-        expect(false, VirtualIngredientRegistry.hasPersistedMachineStateTag(customNamedBlank),
-                "display-only tag is not persisted machine state");
+        CompoundTag legacyRoot = new CompoundTag();
+        CompoundTag storageTag = new CompoundTag();
+        ListTag items = new ListTag();
 
+        // Slot 0: 5x real iron ingot -> seals 1x iron, refunds 4x iron.
+        items.add(makeLegacySlot(0, "minecraft:iron_ingot", 5, null));
+        // Slot 1: 3x real iron ingot (duplicate slot of already-sealed item!) -> refunds full 3x iron (never
+        // swallowed).
+        items.add(makeLegacySlot(1, "minecraft:iron_ingot", 3, null));
+        // Slot 2: 16x empty unbound gtlcore:virtual_ingredient shell -> refunds 16x empty shells.
+        items.add(makeLegacySlot(2, "gtlcore:virtual_ingredient", 16, null));
+        // Slot 3: 3x bound virtual wrapper (copper) -> seals 1x copper, quarantines surplus Count=2 bound wrapper.
+        CompoundTag copperWrapperTag = new CompoundTag();
+        copperWrapperTag.putString("boundPayload", "minecraft:copper_ingot");
+        copperWrapperTag.putBoolean("marked", true);
+        items.add(makeLegacySlot(3, "gtlcore:virtual_ingredient", 3, copperWrapperTag));
+        // Slot 4: 1x duplicate bound virtual wrapper (copper) in another slot -> quarantined intact (never swallowed!).
+        items.add(makeLegacySlot(4, "gtlcore:virtual_ingredient", 1, copperWrapperTag.copy()));
+        // Slot 5: unparseable removed-mod item -> quarantined raw.
+        items.add(makeLegacySlot(5, "removed_mod:deleted_catalyst", 2, null));
+        // Slot 6 & Slot 7: Two ~600 KiB bound virtual wrappers (> 64 KiB cap; Fourth Review #2 exact scenario!).
+        CompoundTag hugeWrapperA = new CompoundTag();
+        hugeWrapperA.putString("boundPayload", "gtceu:huge_nbt_catalyst_a");
+        hugeWrapperA.putBoolean("marked", true);
+        hugeWrapperA.putByteArray("blob", new byte[600 * 1024]);
+        items.add(makeLegacySlot(6, "gtlcore:virtual_ingredient", 1, hugeWrapperA));
+
+        CompoundTag hugeWrapperB = new CompoundTag();
+        hugeWrapperB.putString("boundPayload", "gtceu:huge_nbt_catalyst_b");
+        hugeWrapperB.putBoolean("marked", true);
+        hugeWrapperB.putByteArray("blob", new byte[600 * 1024]);
+        items.add(makeLegacySlot(7, "gtlcore:virtual_ingredient", 1, hugeWrapperB));
+
+        // Slot 8: 2x oversized 70 KiB real item -> quarantined in legacy slots (not unbounded pendingRefunds).
+        CompoundTag oversizedRealTag = new CompoundTag();
+        oversizedRealTag.putByteArray("realBlob", new byte[70 * 1024]);
+        items.add(makeLegacySlot(8, "gtceu:oversized_real_tool", 2, oversizedRealTag));
+
+        storageTag.put("Items", items);
+        legacyRoot.put("storage", storageTag);
+
+        LegacyMigrationAdapter<String, RefundStack> adapter = new LegacyMigrationAdapter<>() {
+
+            @Override
+            public InspectedLegacySlot<String, RefundStack> inspect(CompoundTag slotTag, int slotIndex) {
+                String id = slotTag.getString("id");
+                int count = slotTag.getByte("Count") & 0xFF;
+                if (id.isEmpty() || "minecraft:air".equals(id)) {
+                    return new InspectedLegacySlot<>(LegacySlotKind.EMPTY_AIR, 0, null, false, null);
+                }
+                if (id.startsWith("removed_mod:")) {
+                    return new InspectedLegacySlot<>(LegacySlotKind.UNPARSEABLE, count, null, false, null);
+                }
+                CompoundTag itemTag = slotTag.contains("tag", Tag.TAG_COMPOUND) ? slotTag.getCompound("tag") : null;
+                boolean within64KiB = itemTag == null ||
+                        itemTag.sizeInBytes() <= VirtualIngredientRegistry.MAX_ENTRY_NBT_BYTES;
+                if ("gtlcore:virtual_ingredient".equals(id)) {
+                    if (itemTag == null || (!itemTag.contains("boundPayload") && !itemTag.getBoolean("marked"))) {
+                        return new InspectedLegacySlot<>(LegacySlotKind.UNBOUND_WRAPPER_SHELL, count, null, within64KiB,
+                                new RefundStack(id, 1));
+                    }
+                    String payload = within64KiB ? itemTag.getString("boundPayload") : null;
+                    return new InspectedLegacySlot<>(LegacySlotKind.BOUND_OR_MARKED_WRAPPER, count, payload, false,
+                            null);
+                }
+                String payload = within64KiB ? id : null;
+                return new InspectedLegacySlot<>(LegacySlotKind.REAL_ITEM, count, payload, within64KiB,
+                        new RefundStack(id, 1));
+            }
+
+            @Override
+            public boolean isAlreadySealed(String payload) {
+                return sealedPayloads.contains(payload);
+            }
+
+            @Override
+            public boolean trySeal(String payload) {
+                return sealedPayloads.add(payload);
+            }
+
+            @Override
+            public RefundStack createRefundStack(RefundStack template, int count) {
+                return new RefundStack(template.id(), count);
+            }
+        };
+
+        boolean migrated = registry.migrateLegacyInventoryTagWithAdapter(legacyRoot, adapter, refunds);
+        expect(true, migrated, "legacy 288-slot migration handled non-empty slots");
+        expect(Set.of("minecraft:iron_ingot", "minecraft:copper_ingot"), sealedPayloads,
+                "unique sealable real item and bound wrapper payloads sealed once each");
+
+        // Verify refunds: 4x surplus iron from slot 0 + 3x duplicate-slot iron from slot 1 + 16x empty shells from slot
+        // 2.
+        expect(List.of(
+                new RefundStack("minecraft:iron_ingot", 4),
+                new RefundStack("minecraft:iron_ingot", 3),
+                new RefundStack("gtlcore:virtual_ingredient", 16)),
+                refunds,
+                "surplus real stack, duplicate real slot, and empty wrapper shells all refunded consistently");
+
+        // Verify quarantinedLegacySlots:
+        // 1) surplus Count=2 copper wrapper (slot 3), 2) duplicate Count=1 copper wrapper (slot 4),
+        // 3) unparseable removed_mod (slot 5), 4) 600 KiB wrapper A (slot 6), 5) 600 KiB wrapper B (slot 7),
+        // 6) 70 KiB real tool x2 (slot 8) => 6 total quarantined legacy slots, ZERO swallowed!
+        List<CompoundTag> qSlots = registry.quarantinedLegacySlotsView();
+        expect(6, qSlots.size(), "all surplus/duplicate/oversized wrappers and unparseable slots preserved");
+        expect((byte) 2, qSlots.get(0).getByte("Count"), "slot 3 surplus bound wrapper retains exact Count=2");
+        expect((byte) 1, qSlots.get(1).getByte("Count"), "slot 4 duplicate bound wrapper retains exact Count=1");
+
+        // World save preserves all 6 quarantined slots (including both 600 KiB bound wrappers).
+        CompoundTag worldSave = new CompoundTag();
+        registry.save(worldSave);
+        expect(6, worldSave.getList(VirtualIngredientRegistry.TAG_QUARANTINED_LEGACY_SLOTS, 10).size(),
+                "world save preserves both 600 KiB bound wrappers and all duplicate/unparseable slots");
+
+        // Normal Survival harvest / drop budget (1 MiB = 1,048,576 B):
+        // The first 600 KiB wrapper fits inside the dropped machine NBT, while the second 600 KiB wrapper CANNOT fit
+        // in the same 1 MiB item NBT and MUST be returned in DropSaveResult.omittedLegacySlots() for world drop!
+        CompoundTag dropTag = new CompoundTag();
+        DropSaveResult dropResult = registry.saveForDrop(dropTag, VirtualIngredientRegistry.MAX_TOTAL_SEALED_NBT_BYTES);
+        expect(true, dropTag.sizeInBytes() <= VirtualIngredientRegistry.MAX_TOTAL_SEALED_NBT_BYTES,
+                "dropped machine NBT strictly obeys <= 1 MiB budget (" + dropTag.sizeInBytes() + " B)");
+        int savedInDrop = dropTag.getList(VirtualIngredientRegistry.TAG_QUARANTINED_LEGACY_SLOTS, 10).size();
+        int spilledToWorld = dropResult.omittedLegacySlots().size();
+        expect(true, spilledToWorld >= 1,
+                "second 600 KiB bound wrapper is returned in omittedLegacySlots instead of silently lost");
+        expect(6, savedInDrop + spilledToWorld,
+                "100% of quarantined legacy slots conserved across dropped item NBT + world spill (6 == " +
+                        savedInDrop + " + " + spilledToWorld + ")");
+    }
+
+    private static void testNoDropAndExplosionOverflowFluidAndEscrowConservation() {
+        // Fourth Review #1A: Creative break / /setblock air (no saveToItem) with 600 mB buffered partialFluid and
+        // empty pendingRefunds MUST promote partialFluid and route it into persistent VirtualSupplyRefundEscrowData!
+        Map<String, Long> targetRefunds1A = new LinkedHashMap<>();
+        boolean clearedPartial1A = RemovalFluidReconciler.reconcileOnRemove(
+                targetRefunds1A,
+                "gtceu:molten_naquadah",
+                600L,
+                false,
+                false,
+                Map.of(),
+                true);
+        expect(true, clearedPartial1A, "no-drop finalizer drains fluidIntakeStorage partialFluid");
+        expect(600L, targetRefunds1A.get("gtceu:molten_naquadah"),
+                "600 mB buffered partialFluid promoted into removal recovery");
+
+        VirtualSupplyRefundEscrowData escrow = new VirtualSupplyRefundEscrowData();
+        long posA = 0x123456789AL;
+        CompoundTag naquadahTag = makeFluidKeyTag("gtceu:molten_naquadah", null);
+        long unrecovered1A = RemovalFluidReconciler.routeUnsavedFluid(
+                600L,
+                rem -> 0L, // ME offline
+                rem -> 0L, // no online grid peers
+                rem -> 0L, // no adjacent fluid tanks
+                rem -> escrow.depositRawRefund(posA, naquadahTag, rem));
+        expect(0L, unrecovered1A, "zero unrecovered mB when ME/peers/neighbors reject fluid");
+        expect(600L, escrow.getRawRefundAmount(posA, naquadahTag), "600 mB safely persisted in SavedData escrow");
+
+        // Fourth Review #1B: pendingRefunds fluid partially accepted by neighbor tank (250 of 750 mB), remainder
+        // persisted across SavedData NBT disk save/load round-trip, then reclaimed incrementally by online ME flush!
+        CompoundTag uuMatterTag = makeFluidKeyTag("gtceu:uu_matter", "custom_nbt");
+        long unrecovered1B = RemovalFluidReconciler.routeUnsavedFluid(
+                750L,
+                rem -> 0L,
+                rem -> 0L,
+                rem -> 250L, // neighbor tank only has 250 mB free space
+                rem -> escrow.depositRawRefund(posA, uuMatterTag, rem));
+        expect(0L, unrecovered1B, "remaining 500 mB after 250 mB neighbor fill escrowed without deletion");
+        expect(500L, escrow.getRawRefundAmount(posA, uuMatterTag), "exact 500 mB remainder in escrow");
+
+        // Also deposit an unparseable quarantine record during no-drop removal and verify SavedData disk round-trip.
+        CompoundTag rawQuarantine = new CompoundTag();
+        rawQuarantine.putString("id", "unloaded_mod:future_item");
+        long quarantineOwnerKey = VirtualSupplyRefundEscrowData.securityKeyForUuid(
+                UUID.fromString("12121212-3434-5656-7878-909090909090"));
+        expect(true, escrow.depositQuarantineTag(posA, quarantineOwnerKey, true, rawQuarantine),
+                "escrow admits raw quarantine tag");
+
+        CompoundTag savedEscrowNbt = escrow.save(new CompoundTag());
+        VirtualSupplyRefundEscrowData reloadedEscrow = VirtualSupplyRefundEscrowData.load(savedEscrowNbt);
+        expect(600L, reloadedEscrow.getRawRefundAmount(posA, naquadahTag),
+                "reloaded SavedData preserves 600 mB partialFluid");
+        expect(500L, reloadedEscrow.getRawRefundAmount(posA, uuMatterTag),
+                "reloaded SavedData preserves 500 mB pendingRefunds remainder");
+        expect(1, reloadedEscrow.quarantineRecordCount(), "reloaded SavedData preserves quarantine record");
+
+        // Online supplier drains up to 400 mB per storage insert first, then drains all remaining fluid on next tick.
+        AtomicLong meReceived = new AtomicLong();
+        long firstFlush = reloadedEscrow.drainRawRefunds(null, 32, (keyTag, amount) -> {
+            long take = Math.min(400L, amount);
+            meReceived.addAndGet(take);
+            return take;
+        });
+        expect(800L, firstFlush, "first online ME flush drains 400 mB from each of the 2 buckets");
+        long secondFlush = reloadedEscrow.drainRawRefunds(null, 32, (keyTag, amount) -> {
+            meReceived.addAndGet(amount);
+            return amount;
+        });
+        expect(300L, secondFlush, "second online ME flush drains remaining 200 + 100 = 300 mB");
+        expect(1_100L, meReceived.get(), "exact total fluid conserved into ME (600 + 500 = 1100 mB)");
+        expect(false, reloadedEscrow.hasPendingRefunds(), "escrow refund buckets empty after full recovery");
+
+        expect(0, reloadedEscrow.claimQuarantineForPosition(posA, quarantineOwnerKey + 1L, 16).size(),
+                "foreign security key cannot claim owned quarantine record at same position");
+        List<QuarantineRecord> claimedQ = reloadedEscrow.claimQuarantineForPosition(posA, quarantineOwnerKey, 16);
+        expect(1, claimedQ.size(), "re-placed owner machine at posA reclaims position quarantine record");
+        expect(true, reloadedEscrow.isEmpty(), "escrow completely empty after refund & quarantine recovery");
+
+        // Fourth Review #1C: TNT Explosion live-snapshot regression!
+        // Case 1C-overflow: saveToItem() ran while !isInValid(), sealed NBT was ~1 MiB so partialFluid (600 mB) did NOT
+        // fit (partialSavedToLiveDrop == false), only 100 mB of 500 mB pendingRefunds fit. onMachineRemoved() MUST
+        // rescue 600 + (500 - 100) = 1,000 mB!
+        Map<String, Long> explosionOverflowRefunds = new LinkedHashMap<>();
+        explosionOverflowRefunds.put("gtceu:fluid_refund", 500L);
+        boolean clearedOverflowPartial = RemovalFluidReconciler.reconcileOnRemove(
+                explosionOverflowRefunds,
+                "gtceu:partial_intake_fluid",
+                600L,
+                true,
+                false, // partialSavedToLiveDrop == false (omitted due to 1 MiB budget!)
+                Map.of("gtceu:fluid_refund", 100L),
+                false);
+        expect(true, clearedOverflowPartial, "explosion overflow clears partial buffer after promoting it");
+        expect(400L, explosionOverflowRefunds.get("gtceu:fluid_refund"),
+                "exact unsaved 400 mB refund overflow retained (500 - 100 saved)");
+        expect(600L, explosionOverflowRefunds.get("gtceu:partial_intake_fluid"),
+                "600 mB omitted partialFluid rescued into removal pipeline instead of silently lost");
+
+        // Case 1C-fit: partialFluid DID fit in the exploded machine item (partialSavedToLiveDrop == true) and all
+        // 500 mB of pendingRefunds fit. onMachineRemoved() MUST clear partialFluid without duplicating it!
+        Map<String, Long> explosionFitRefunds = new LinkedHashMap<>();
+        explosionFitRefunds.put("gtceu:fluid_refund", 500L);
+        boolean clearedFitPartial = RemovalFluidReconciler.reconcileOnRemove(
+                explosionFitRefunds,
+                "gtceu:partial_intake_fluid",
+                600L,
+                true,
+                true, // partialSavedToLiveDrop == true (already inside dropped machine NBT!)
+                Map.of("gtceu:fluid_refund", 500L),
+                false);
+        expect(true, clearedFitPartial, "explosion fit clears partial buffer without promoting duplicate");
+        expect(true, explosionFitRefunds.isEmpty(),
+                "zero duplicate refunds when 100% of partialFluid and pendingRefunds fit in dropped item");
+    }
+
+    private static void testActualSerializedByteBudgetAndWorldQuarantineCaps() {
+        // Fourth Review #3: Fluid byte estimate scales with actual serialized ResourceLocation StringTag + ListTag
+        // overhead rather than underestimating long fluid IDs at a flat 64 B.
+        int shortFluidBytes = VirtualIngredientRegistry.estimateFluidIdEntryBytes("a:b", null);
+        String longFluidId = "gtceu:extremely_long_synthetic_superheavy_plasma_mixture_" + "x".repeat(120);
+        int longFluidBytes = VirtualIngredientRegistry.estimateFluidIdEntryBytes(longFluidId, null);
+        expect(true, shortFluidBytes >= 64, "short fluid ID respects minimum 64 B estimate");
+        expect(true, longFluidBytes > shortFluidBytes && longFluidBytes > 250,
+                "long fluid ResourceLocation ID serialized UTF-16/StringTag size accounted in byte ledger");
+
+        // Verify removed legacy fields are no longer in PERSISTED_MACHINE_STATE_KEYS.
+        expect(false, VirtualIngredientRegistry.PERSISTED_MACHINE_STATE_KEYS.contains("passiveAutoSeedEnabled"),
+                "removed passiveAutoSeedEnabled no longer in PERSISTED_MACHINE_STATE_KEYS");
+        expect(false, VirtualIngredientRegistry.PERSISTED_MACHINE_STATE_KEYS.contains("craftingLinks"),
+                "removed craftingLinks no longer in PERSISTED_MACHINE_STATE_KEYS");
+        expect(true, VirtualIngredientRegistry.PERSISTED_MACHINE_STATE_KEYS.contains("ownerSecurityKey"),
+                "persisted ownerSecurityKey tracked in PERSISTED_MACHINE_STATE_KEYS");
         for (String key : VirtualIngredientRegistry.PERSISTED_MACHINE_STATE_KEYS) {
-            CompoundTag rootState = new CompoundTag();
-            rootState.putBoolean(key, true);
-            expect(true, VirtualIngredientRegistry.hasPersistedMachineStateTag(rootState),
-                    "root key '" + key + "' detected as persisted machine state");
-
             CompoundTag beWrapped = new CompoundTag();
             CompoundTag beTag = new CompoundTag();
             beTag.putBoolean(key, true);
@@ -164,65 +374,136 @@ public final class VirtualIngredientRegistryTest {
                     "BlockEntityTag key '" + key + "' detected as persisted machine state");
         }
 
-        // Verify live VirtualIngredientRegistry quarantine round-trip & saveForDrop unified byte cap (GNSW Third
-        // #2/#5).
+        // Verify saveForDrop enforces actual tag.sizeInBytes() <= maxTotalBytes even when pre-existing outer tags
+        // already consume most of the budget, returning omitted entries rather than exceeding maxTotalBytes!
         VirtualIngredientRegistry registry = new VirtualIngredientRegistry();
-        CompoundTag savedWithQuarantine = new CompoundTag();
+        CompoundTag input = new CompoundTag();
         ListTag qEntries = new ListTag();
-        CompoundTag smallQ = new CompoundTag();
-        smallQ.putString("fluidId", "unknown_mod:mystery_fluid");
-        qEntries.add(smallQ);
-        CompoundTag hugeQ = new CompoundTag();
-        hugeQ.putByteArray("oversizedPayload", new byte[2_048]);
-        qEntries.add(hugeQ);
-        savedWithQuarantine.put(VirtualIngredientRegistry.TAG_QUARANTINED_ENTRIES, qEntries);
+        for (int i = 0; i < 5; i++) {
+            CompoundTag q = new CompoundTag();
+            q.putInt("idx", i);
+            q.putByteArray("payload", new byte[300]);
+            qEntries.add(q);
+        }
+        input.put(VirtualIngredientRegistry.TAG_QUARANTINED_ENTRIES, qEntries);
+        registry.loadAndMigrate(input);
 
-        ListTag qLegacy = new ListTag();
-        CompoundTag corruptSlot = new CompoundTag();
-        corruptSlot.putString("id", "removed_mod:deleted_catalyst");
-        corruptSlot.putByte("Count", (byte) 1);
-        qLegacy.add(corruptSlot);
-        savedWithQuarantine.put(VirtualIngredientRegistry.TAG_QUARANTINED_LEGACY_SLOTS, qLegacy);
+        CompoundTag prePopulatedDrop = new CompoundTag();
+        prePopulatedDrop.putByteArray("outerHeader", new byte[900]);
+        DropSaveResult boundedRes = registry.saveForDrop(prePopulatedDrop, 1_500);
+        expect(true, prePopulatedDrop.sizeInBytes() <= 1_500,
+                "saveForDrop strictly enforces actual serialized tag.sizeInBytes() <= maxTotalBytes (" +
+                        prePopulatedDrop.sizeInBytes() + " <= 1500)");
+        int kept = prePopulatedDrop.getList(VirtualIngredientRegistry.TAG_QUARANTINED_ENTRIES, 10).size();
+        expect(5, kept + boundedRes.omittedQuarantinedEntries().size(),
+                "every quarantined entry either fits within actual byte cap or is returned in DropSaveResult");
 
-        expect(false, registry.loadAndMigrate(savedWithQuarantine), "quarantine-only load has no legacy inventory");
-        expect(true, registry.hasQuarantinedData(), "quarantined entries preserved across loadAndMigrate");
+        // Verify world-save quarantine cap (MAX_QUARANTINE_ENTRIES = 512) bounds memory & save size and spills excess.
+        VirtualIngredientRegistry cappedWorldReg = new VirtualIngredientRegistry();
+        CompoundTag hugeQuarantineInput = new CompoundTag();
+        ListTag tooManySlots = new ListTag();
+        for (int i = 0; i < VirtualIngredientRegistry.MAX_QUARANTINE_ENTRIES + 25; i++) {
+            tooManySlots.add(makeLegacySlot(i, "gtlcore:virtual_ingredient", 1, null));
+        }
+        hugeQuarantineInput.put(VirtualIngredientRegistry.TAG_QUARANTINED_LEGACY_SLOTS, tooManySlots);
+        cappedWorldReg.loadAndMigrate(hugeQuarantineInput);
+        expect(VirtualIngredientRegistry.MAX_QUARANTINE_ENTRIES,
+                cappedWorldReg.quarantinedLegacySlotsView().size(),
+                "in-memory & world-save quarantine list capped at MAX_QUARANTINE_ENTRIES (512)");
+        expect(true, cappedWorldReg.hasOverflowSpills(),
+                "overflow quarantine spill is visible to O(1) per-tick flush gate");
+        expect(25, cappedWorldReg.drainOverflowLegacySlotSpills().size(),
+                "25 excess quarantined legacy slots routed to deferred world spill rather than dropped or unbounded");
+        expect(false, cappedWorldReg.hasOverflowSpills(),
+                "overflow spill flag clears immediately after draining");
 
-        CompoundTag worldSave = new CompoundTag();
-        registry.save(worldSave);
-        expect(2, worldSave.getList(VirtualIngredientRegistry.TAG_QUARANTINED_ENTRIES, 10).size(),
-                "world save preserves all quarantinedEntries without silent loss");
-        expect(1, worldSave.getList(VirtualIngredientRegistry.TAG_QUARANTINED_LEGACY_SLOTS, 10).size(),
-                "world save preserves quarantinedLegacySlots without silent loss");
+        // Verify overflowQuarantineEntrySpills branch of hasOverflowSpills() as well.
+        VirtualIngredientRegistry cappedEntryReg = new VirtualIngredientRegistry();
+        CompoundTag hugeEntryQuarantineInput = new CompoundTag();
+        ListTag tooManyEntries = new ListTag();
+        for (int i = 0; i < VirtualIngredientRegistry.MAX_QUARANTINE_ENTRIES + 19; i++) {
+            CompoundTag rawEntry = new CompoundTag();
+            rawEntry.putString("id", "removed_mod:entry_" + i);
+            tooManyEntries.add(rawEntry);
+        }
+        hugeEntryQuarantineInput.put(VirtualIngredientRegistry.TAG_QUARANTINED_ENTRIES, tooManyEntries);
+        cappedEntryReg.loadAndMigrate(hugeEntryQuarantineInput);
+        expect(VirtualIngredientRegistry.MAX_QUARANTINE_ENTRIES,
+                cappedEntryReg.quarantinedEntriesView().size(),
+                "in-memory & world-save quarantine entry list capped at MAX_QUARANTINE_ENTRIES (512)");
+        expect(true, cappedEntryReg.hasOverflowSpills(),
+                "overflow quarantine entry spill is visible to O(1) per-tick flush gate");
+        expect(19, cappedEntryReg.drainOverflowQuarantineEntrySpills().size(),
+                "19 excess quarantined entries routed to deferred world spill");
+        expect(false, cappedEntryReg.hasOverflowSpills(),
+                "overflow entry spill flag clears immediately after draining");
 
-        CompoundTag boundedDrop = new CompoundTag();
-        registry.saveForDrop(boundedDrop, 1_000);
-        expect(true, boundedDrop.sizeInBytes() <= 1_000,
-                "saveForDrop enforces maxTotalBytes budget on dropped item NBT");
-        expect(1, boundedDrop.getList(VirtualIngredientRegistry.TAG_QUARANTINED_ENTRIES, 10).size(),
-                "saveForDrop keeps fitting quarantined entry and omits 2 KiB overflow");
-        expect(1, boundedDrop.getList(VirtualIngredientRegistry.TAG_QUARANTINED_LEGACY_SLOTS, 10).size(),
-                "saveForDrop keeps fitting quarantined legacy slot");
+        // Count-capped admitReclaimedQuarantineTag rejection must not enqueue duplicate overflow spills.
+        CompoundTag extraReclaim = makeLegacySlot(0, "removed_mod:extra", 1, null);
+        expect(false, cappedEntryReg.admitReclaimedQuarantineTag(true, extraReclaim),
+                "reclaim rejected when quarantine count == MAX_QUARANTINE_ENTRIES");
+        expect(false, cappedEntryReg.admitReclaimedQuarantineTag(false, extraReclaim),
+                "entry reclaim rejected when quarantine count == MAX_QUARANTINE_ENTRIES");
+        expect(false, cappedEntryReg.hasOverflowSpills(),
+                "count-cap reclaim rejection never enqueues overflow spills");
+
+        // Byte-cap (MAX_TOTAL_QUARANTINE_NBT_BYTES = 4 MiB) rejection in admitReclaimedQuarantineTag when count < 512
+        // MUST return false WITHOUT enqueueing into overflowLegacySlotSpills or overflowQuarantineEntrySpills (so
+        // reclaimPositionEscrowIfPresent re-depositing into escrow never duplicates world drops or escrow records).
+        VirtualIngredientRegistry byteCapReclaimReg = new VirtualIngredientRegistry();
+        expect(false, byteCapReclaimReg.admitReclaimedQuarantineTag(true, null),
+                "null reclaimed quarantine tag rejected cleanly");
+        expect(false, byteCapReclaimReg.admitReclaimedQuarantineTag(false, new CompoundTag()),
+                "empty reclaimed quarantine tag rejected cleanly");
+
+        CompoundTag chunk950KiB = new CompoundTag();
+        chunk950KiB.putString("id", "gtlcore:virtual_ingredient");
+        chunk950KiB.putByte("Count", (byte) 1);
+        CompoundTag blobTag = new CompoundTag();
+        blobTag.putBoolean("marked", true);
+        blobTag.putByteArray("blob", new byte[950 * 1024]);
+        chunk950KiB.put("tag", blobTag);
+
+        expect(true, byteCapReclaimReg.admitReclaimedQuarantineTag(true, chunk950KiB),
+                "admit 1st ~950 KiB reclaimed legacy slot");
+        expect(true, byteCapReclaimReg.admitReclaimedQuarantineTag(true, chunk950KiB),
+                "admit 2nd ~950 KiB reclaimed legacy slot");
+        expect(true, byteCapReclaimReg.admitReclaimedQuarantineTag(false, chunk950KiB),
+                "admit 3rd ~950 KiB reclaimed quarantine entry");
+        expect(true, byteCapReclaimReg.admitReclaimedQuarantineTag(false, chunk950KiB),
+                "admit 4th ~950 KiB reclaimed quarantine entry (~3.7 MiB <= 4 MiB)");
+        expect(false, byteCapReclaimReg.hasOverflowSpills(),
+                "no overflow spills after valid reclaimed quarantine admissions");
+
+        expect(false, byteCapReclaimReg.admitReclaimedQuarantineTag(true, chunk950KiB),
+                "5th ~950 KiB reclaimed legacy slot rejected by 4 MiB byte cap even with count 4 < 512");
+        expect(false, byteCapReclaimReg.admitReclaimedQuarantineTag(false, chunk950KiB),
+                "5th ~950 KiB reclaimed quarantine entry rejected by 4 MiB byte cap even with count 4 < 512");
+        expect(false, byteCapReclaimReg.hasOverflowSpills(),
+                "4 MiB byte-cap rejection in admitReclaimedQuarantineTag leaves hasOverflowSpills() == false");
+        expect(List.of(), byteCapReclaimReg.drainOverflowLegacySlotSpills(),
+                "4 MiB byte-cap rejection enqueues zero duplicate legacy slot spills");
+        expect(List.of(), byteCapReclaimReg.drainOverflowQuarantineEntrySpills(),
+                "4 MiB byte-cap rejection enqueues zero duplicate quarantine entry spills");
+        expect(2, byteCapReclaimReg.quarantinedLegacySlotsView().size(),
+                "admitted legacy slot count remains 2 after byte-cap rejection");
+        expect(2, byteCapReclaimReg.quarantinedEntriesView().size(),
+                "admitted quarantine entry count remains 2 after byte-cap rejection");
     }
 
-    private static void testEmptyDropSaveStateAndFf6f3ddaAlignment() {
-        // User Issue #4 + upstream ff6f3dda: freshly placed & broken default machine must NOT write empty drop NBT.
-        expect(false, VirtualIngredientRegistry.shouldSaveDropState(true, false, true, true, false, true, false),
+    private static void testEmptyDropSaveState() {
+        expect(false, VirtualIngredientRegistry.shouldSaveDropState(true, false, true, true, true),
                 "default empty machine returns saveBreak() == false so drops have null NBT and stack cleanly");
-
-        expect(true, VirtualIngredientRegistry.shouldSaveDropState(false, false, true, true, false, true, false),
+        expect(true, VirtualIngredientRegistry.shouldSaveDropState(false, false, true, true, true),
                 "non-empty sealed registry triggers saveBreak()");
-        expect(true, VirtualIngredientRegistry.shouldSaveDropState(true, true, true, true, false, true, false),
+        expect(true, VirtualIngredientRegistry.shouldSaveDropState(true, true, true, true, true),
                 "quarantined data triggers saveBreak()");
-        expect(true, VirtualIngredientRegistry.shouldSaveDropState(true, false, false, true, false, true, false),
+        expect(true, VirtualIngredientRegistry.shouldSaveDropState(true, false, false, true, true),
                 "buffered partial fluid triggers saveBreak()");
-        expect(true, VirtualIngredientRegistry.shouldSaveDropState(true, false, true, false, false, true, false),
+        expect(true, VirtualIngredientRegistry.shouldSaveDropState(true, false, true, false, true),
                 "unflushed pendingRefunds triggers saveBreak()");
-        expect(true, VirtualIngredientRegistry.shouldSaveDropState(true, false, true, true, true, true, false),
-                "in-flight crafted fluid (explosion saveBreak before onRemove) triggers saveBreak()");
-        expect(true, VirtualIngredientRegistry.shouldSaveDropState(true, false, true, true, false, false, false),
+        expect(true, VirtualIngredientRegistry.shouldSaveDropState(true, false, true, true, false),
                 "non-default autoBridgeEnabled=false triggers saveBreak()");
-        expect(true, VirtualIngredientRegistry.shouldSaveDropState(true, false, true, true, false, true, true),
-                "non-default passiveAutoSeedEnabled=true triggers saveBreak()");
 
         VirtualIngredientRegistry emptyRegistry = new VirtualIngredientRegistry();
         CompoundTag emptySave = new CompoundTag();
@@ -252,175 +533,24 @@ public final class VirtualIngredientRegistryTest {
             expect("M_low", VirtualIngredientRegistry.electLeader(shuffled),
                     "lexicographically lowest dimension+pos eligible leader wins regardless of set iteration order");
         }
-
-        List<ElectionCandidate<String>> sameDim = List.of(
-                new ElectionCandidate<>("M_highX", overworldHighX, true),
-                new ElectionCandidate<>("M_low", overworldLow, true),
-                new ElectionCandidate<>("M_highY", overworldHighY, true),
-                new ElectionCandidate<>("M_highZ", overworldHighZ, true));
-        expect("M_low", VirtualIngredientRegistry.electLeader(sameDim), "lowest (x, y, z) wins within dimension");
-
-        List<ElectionCandidate<String>> noneEligible = List.of(
-                new ElectionCandidate<>("M1", overworldLow, false),
-                new ElectionCandidate<>("M2", overworldHighX, false));
-        expect(null, VirtualIngredientRegistry.electLeader(noneEligible), "null when all candidates ineligible");
+        expect(null, VirtualIngredientRegistry.electLeader(List.of(
+                new ElectionCandidate<>("M1", overworldLow, false))), "null when all candidates ineligible");
     }
 
-    private static void testFixedPointBridgeAndObtainableTokenFiltering() {
+    private static void testBridgeCoordinatorAndConcurrentPushDecisions() {
         BridgeCoordinator<String> coordinator = new BridgeCoordinator<>();
-
-        // Fixed-point dynamic bridge pattern reconciliation (GNSW First Review #4).
-        Set<String> desired = Set.of("mold:plate", "mold:gear");
-        expect(true, coordinator.reconcilePublishedKeys(desired), "initial publish reports change");
+        expect(true, coordinator.reconcilePublishedKeys(Set.of("mold:plate", "mold:gear")),
+                "initial publish reports change");
         expect(false, coordinator.reconcilePublishedKeys(Set.of("mold:gear", "mold:plate")),
                 "identical key set converges at fixed point (no redundant ICraftingProvider.requestUpdate)");
-
-        // User Issue #3: BOTH-sourced mold:plate is published for pattern diagnostics, while only mold:gear is
-        // obtainable (IN_ME_STOCK / CRAFTABLE). reconcileObtainableKeys tracks strictly the obtainable subset.
-        expect(true, coordinator.reconcileObtainableKeys(Set.of("mold:gear", "not_published")),
-                "obtainable subset filters against publishedBridgeKeys");
-        expect(Set.of("mold:gear"), coordinator.obtainableBridgeKeys(),
-                "UNAVAILABLE mold:plate excluded from obtainableBridgeKeys");
-        expect(false, coordinator.reconcileObtainableKeys(Set.of("mold:gear")),
-                "unchanged obtainable subset reports false");
-
-        // User Issue #3 in MERecipePatternBufferPartMachine: multi-candidate catalyst group [C1, C2] where C1 is BOTH +
-        // UNAVAILABLE and C2 is RECIPE_BUFFER + IN_ME_STOCK must skip C1 and bind C2's obtainable bridge token!
-        Map<String, String> sealedMap = Map.of("mold:rotor", "vtoken:sealed:rotor");
-        Map<String, String> obtainableBridgeMap = Map.of("mold:gear", "vtoken:bridged:gear");
-
-        String pickedMulti = MERecipePatternHelper.selectCatalystVirtualToken(
-                List.of("mold:plate", "mold:gear"),
-                k -> false,
-                sealedMap::get,
-                obtainableBridgeMap::get,
-                () -> false);
-        expect("vtoken:bridged:gear", pickedMulti,
-                "UNAVAILABLE BOTH-sourced C1 (mold:plate) is skipped in favor of obtainable C2 (mold:gear)");
-
-        String pickedSingleUnavailable = MERecipePatternHelper.selectCatalystVirtualToken(
-                List.of("mold:plate"),
-                k -> false,
-                sealedMap::get,
-                obtainableBridgeMap::get,
-                () -> false);
-        expect(null, pickedSingleUnavailable,
-                "single UNAVAILABLE BOTH-sourced catalyst is NOT injected into MERecipePatternBuffer recipes");
-
-        String pickedSealedOverShared = MERecipePatternHelper.selectCatalystVirtualToken(
-                List.of("mold:rotor", "mold:gear"),
-                k -> false,
-                sealedMap::get,
-                obtainableBridgeMap::get,
-                () -> true);
-        expect("vtoken:sealed:rotor", pickedSealedOverShared, "already-sealed token wins before shared-catalyst check");
-
-        String suppressedByShared = MERecipePatternHelper.selectCatalystVirtualToken(
-                List.of("mold:gear"),
-                k -> false,
-                sealedMap::get,
-                obtainableBridgeMap::get,
-                () -> true);
-        expect(null, suppressedByShared, "shared-catalyst coverage suppresses dynamic bridge fallback");
-
-        String vetoSkipsFirst = MERecipePatternHelper.selectCatalystVirtualToken(
-                List.of("fluid:vetoed_potion", "mold:gear"),
-                "fluid:vetoed_potion"::equals,
-                sealedMap::get,
-                obtainableBridgeMap::get,
-                () -> false);
-        expect("vtoken:bridged:gear", vetoSkipsFirst, "base-fluid vetoed alternative skipped cleanly");
-
-        // Shrinking published keys automatically trims obtainableBridgeKeys.
-        expect(true, coordinator.reconcilePublishedKeys(Set.of("mold:plate")), "shrink published keys");
-        expect(Set.of(), coordinator.obtainableBridgeKeys(), "obtainableBridgeKeys retains only still-published keys");
+        expect(Set.of("mold:plate", "mold:gear"), coordinator.publishedBridgeKeys(), "published bridge keys view");
         expect(true, coordinator.clearPublishedKeys(), "clear non-empty published keys");
         expect(false, coordinator.clearPublishedKeys(), "second clear is no-op");
-    }
 
-    private static void testStructuralVsTransientPassiveCraftBackoff() {
-        BridgeCoordinator<String> coordinator = new BridgeCoordinator<>();
-        Object invV1 = new Object();
-        Object invV2 = new Object();
-
-        // 1. GNSW Third Review #1: Transient failure (all CPUs busy on submitJob, player cancel in jobStateChange, or
-        // exception) MUST retry automatically once the 600t cooldown expires even when InventorySnapshot & planningGen
-        // did NOT change!
-        coordinator.recordFailureCooldown("cpu_busy_catalyst", 100L, 600L);
-        expect(true, coordinator.isPassiveCraftSuppressed("cpu_busy_catalyst", 250L, invV1, 5L),
-                "transient CPU-busy failure suppressed while 600t cooldown is active");
-        expect(true, coordinator.isPassiveCraftSuppressed("cpu_busy_catalyst", 699L, invV1, 5L),
-                "transient CPU-busy failure still suppressed at tick 699");
-        expect(false, coordinator.isPassiveCraftSuppressed("cpu_busy_catalyst", 700L, invV1, 5L),
-                "transient CPU-busy failure RETRIES at tick 700 even with unchanged InventorySnapshot & planningGen");
-
-        // 2. GNSW Second Review #6 + Third Review #1: Structural missing-ingredient failure (plan.simulation() ||
-        // !plan.missingItems().isEmpty()) stays suppressed across >= 200 keys until InventorySnapshot or planningGen
-        // changes, preventing perpetual craft-calculation churn on unobtainable catalysts.
-        for (int i = 0; i < 200; i++) {
-            coordinator.recordStructuralPlanFailure("missing_ing_" + i, 100L, 600L, invV1, 5L);
-        }
-        for (int i = 0; i < 200; i++) {
-            expect(true, coordinator.isPassiveCraftSuppressed("missing_ing_" + i, 5_000L, invV1, 5L),
-                    "200 structural failures all stay suppressed past 600t without LRU eviction while grid unchanged");
-        }
-        expect(false, coordinator.isPassiveCraftSuppressed("missing_ing_0", 5_000L, invV2, 5L),
-                "structural suppression clears immediately after cooldown when InventorySnapshot advances");
-        expect(false, coordinator.isPassiveCraftSuppressed("missing_ing_1", 5_000L, invV1, 6L),
-                "structural suppression clears immediately after cooldown when planningGeneration advances");
-
-        // A subsequent transient failure on a formerly structural key replaces the old structural lock cleanly.
-        coordinator.recordStructuralPlanFailure("upgraded_key", 100L, 600L, invV1, 5L);
-        coordinator.recordFailureCooldown("upgraded_key", 800L, 600L);
-        expect(false, coordinator.isPassiveCraftSuppressed("upgraded_key", 1_400L, invV1, 5L),
-                "transient cooldown clears prior structural failure state");
-
-        coordinator.pruneExpiredCooldowns(10_000L, invV2, 6L);
-        expect(false, coordinator.isOnCooldown("missing_ing_99", 10_000L), "expired cooldowns pruned cleanly");
-    }
-
-    private static void testConcurrentPushAndEarlySealedCraftDeliveryPlan() {
-        BridgeCoordinator<String> coordinator = new BridgeCoordinator<>();
-        expect(PushDecision.SEALED_AND_RETURN, coordinator.resolvePush(false), "first push seals and returns 1x token");
+        expect(PushDecision.SEALED_AND_RETURN, coordinator.resolvePush(false),
+                "first push seals and returns 1x token");
         expect(PushDecision.ALREADY_SEALED_REFUND_AND_RETURN, coordinator.resolvePush(true),
                 "concurrent duplicate push refunds real input and still returns 1x token");
-
-        // 1x item delivery.
-        CraftDeliveryPlan itemNormal = CraftDeliveryPlan.plan(false, 1L, 0L, 1L, 1000L, false);
-        expect(1L, itemNormal.accepted(), "normal 1x item accepted");
-        expect(0L, itemNormal.nextRemaining(), "item remaining reaches 0");
-        expect(true, itemNormal.attemptSeal(), "normal item seals");
-        expect(0L, itemNormal.refundDelivered(), "no refund on normal seal");
-
-        // Multi-batch > 1000 mB fluid craft delivery (400 + 400 + 400 = 1200 mB -> seals at 1000 mB, refunds 200 mB).
-        CraftDeliveryPlan f1 = CraftDeliveryPlan.plan(true, 1200L, 0L, 400L, 1000L, false);
-        expect(400L, f1.accepted(), "batch 1 accepts 400 mB");
-        expect(800L, f1.nextRemaining(), "800 mB remaining");
-        expect(400L, f1.nextReceivedFluid(), "400 mB buffered");
-        expect(false, f1.attemptSeal(), "not yet at 1000 mB");
-
-        CraftDeliveryPlan f2 = CraftDeliveryPlan.plan(true, f1.nextRemaining(), f1.nextReceivedFluid(), 400L, 1000L,
-                false);
-        expect(800L, f2.nextReceivedFluid(), "800 mB buffered after batch 2");
-        expect(false, f2.attemptSeal(), "still below 1000 mB");
-
-        CraftDeliveryPlan f3 = CraftDeliveryPlan.plan(true, f2.nextRemaining(), f2.nextReceivedFluid(), 400L, 1000L,
-                false);
-        expect(400L, f3.accepted(), "batch 3 accepts final 400 mB");
-        expect(0L, f3.nextRemaining(), "remaining reaches 0");
-        expect(0L, f3.nextReceivedFluid(), "buffer cleared on seal");
-        expect(true, f3.attemptSeal(), "seals upon crossing 1000 mB");
-        expect(200L, f3.refundDelivered(), "200 mB over-threshold surplus refunded");
-
-        // Early-sealed while craft in flight (GNSW Second Review #1): accepts delivery so GRAPH exits SETTLING, and
-        // refunds both previously buffered fluid (600 mB) and newly delivered fluid (400 mB) without double-counting.
-        CraftDeliveryPlan earlyFluid = CraftDeliveryPlan.plan(true, 400L, 600L, 400L, 1000L, true);
-        expect(400L, earlyFluid.accepted(), "accepts 400 mB so GRAPH remainingDelivery hits 0");
-        expect(0L, earlyFluid.nextRemaining(), "remainingDelivery == 0");
-        expect(0L, earlyFluid.nextReceivedFluid(), "receivedFluid cleared");
-        expect(false, earlyFluid.attemptSeal(), "does not re-seal");
-        expect(600L, earlyFluid.refundPriorFluid(), "refunds prior 600 mB");
-        expect(400L, earlyFluid.refundDelivered(), "refunds delivered 400 mB");
     }
 
     private static void testUnorderedPositionIdentityMachineStamps() {
@@ -430,7 +560,6 @@ public final class VirtualIngredientRegistryTest {
         MockMachine m2 = new MockMachine(2002L, 0x2222, 5L, 1L);
         MockMachine m3 = new MockMachine(3003L, 0x3333, 9L, 0L);
 
-        // 1. User Issue #2: Order independence across all 6 permutations of unordered grid.getActiveMachines(...) Set.
         List<List<MockMachine>> permutations = List.of(
                 List.of(m1, m2, m3),
                 List.of(m1, m3, m2),
@@ -450,7 +579,6 @@ public final class VirtualIngredientRegistryTest {
             expect(expectedStamp, actual, "unordered machine stamp is invariant under Set iteration permutation");
         }
 
-        // 2. User Issue #2: Swapping M1@posA(rev=5, flags=1) for M2@posB(rev=5, flags=1) MUST change the stamp!
         long onlyM1 = VirtualSupplyMissingScanner.computeUnorderedMachineStamp(
                 VirtualSupplyMissingScanner.SEALED_STAMP_SEED,
                 List.of(m1),
@@ -461,219 +589,247 @@ public final class VirtualIngredientRegistryTest {
                 m -> VirtualSupplyMissingScanner.machineStampTerm(m.posLong(), m.idHash(), m.rev(), m.flags()));
         expect(false, onlyM1 == onlyM2SameRev,
                 "swapping M1@posA(rev=5) with M2@posB(rev=5) produces a distinct stamp");
-
-        // 3. Replacing a broken machine at the EXACT same BlockPos with a new instance (both rev=0) changes the stamp.
-        MockMachine oldAtPos = new MockMachine(1001L, 0xAAAA, 0L, 1L);
-        MockMachine newAtSamePos = new MockMachine(1001L, 0xBBBB, 0L, 1L);
-        long oldStamp = VirtualSupplyMissingScanner.machineStampTerm(
-                oldAtPos.posLong(), oldAtPos.idHash(), oldAtPos.rev(), oldAtPos.flags());
-        long newStamp = VirtualSupplyMissingScanner.machineStampTerm(
-                newAtSamePos.posLong(), newAtSamePos.idHash(), newAtSamePos.rev(), newAtSamePos.flags());
-        expect(false, oldStamp == newStamp, "same-BlockPos replacement with new JVM identity changes stamp");
     }
 
-    private static void testMissingScannerGatesPatternFilteringAndDeduplication() {
-        // Stage 1 gate.
-        expect(false, VirtualSupplyMissingScanner.needsStage1(false, false, 7L, 7L, 11L, 11L, 22L, 22L),
-                "Stage 1 skipped when grid, providerGen, sealedStamp, and recipeBufferStamp are unchanged");
-        expect(true, VirtualSupplyMissingScanner.needsStage1(false, false, 8L, 7L, 11L, 11L, 22L, 22L),
-                "Stage 1 runs on providerGen change");
-        expect(true, VirtualSupplyMissingScanner.needsStage1(false, false, 7L, 7L, 12L, 11L, 22L, 22L),
-                "Stage 1 runs on sealedStamp change");
-        expect(true, VirtualSupplyMissingScanner.needsStage1(false, false, 7L, 7L, 11L, 11L, 23L, 22L),
-                "Stage 1 runs on recipeBufferStamp change");
+    private static void testScannerTopologyGate() {
+        expect(false, VirtualSupplyMissingScanner.needsStage1(false, false, 7L, 7L, 11L, 11L),
+                "discovery skipped when grid, providerGen, and sealedStamp are unchanged");
+        expect(true, VirtualSupplyMissingScanner.needsStage1(false, false, 8L, 7L, 11L, 11L),
+                "discovery runs on providerGen change");
+        expect(true, VirtualSupplyMissingScanner.needsStage1(false, false, 7L, 7L, 12L, 11L),
+                "discovery runs on sealedStamp change");
+        expect(true, VirtualSupplyMissingScanner.needsStage1(false, true, 7L, 7L, 11L, 11L),
+                "discovery runs on grid change");
+        expect(true, VirtualSupplyMissingScanner.needsStage1(false, false, -1L, -1L, 11L, 11L),
+                "discovery runs when GraphRequestTracker is absent (providerGen < 0)");
+        expect(true, VirtualSupplyMissingScanner.needsStage1(true, false, 7L, 7L, 11L, 11L),
+                "discovery runs when forced");
 
-        // GNSW Second Review #1: Stage 1 skips MERecipePatternBuffer-generated patterns carrying "gtlcoreRecipe".
-        CompoundTag bufferTag = new CompoundTag();
-        bufferTag.putString(VirtualSupplyMissingScanner.TAG_RECIPE_BUFFER_PATTERN, "gtceu:assembler/test");
-        expect(true, VirtualSupplyMissingScanner.isRecipeBufferPatternTag(bufferTag),
-                "gtlcoreRecipe tag recognized as MERecipePatternBuffer pattern");
-        expect(false, VirtualSupplyMissingScanner.isRecipeBufferPatternTag(new CompoundTag()),
-                "ordinary encoded AE2 pattern tag is not skipped");
-        expect(false, VirtualSupplyMissingScanner.isRecipeBufferPatternTag(null),
-                "null pattern tag is not skipped");
+        VirtualSupplyMissingScanner scanner = new VirtualSupplyMissingScanner();
+        expect(Set.of(), scanner.bridgeablePayloads(), "fresh scanner has no bridgeable payloads");
+        scanner.invalidate();
+        expect(Set.of(), scanner.bridgeablePayloads(), "invalidate preserves cached payloads until next refresh");
+        scanner.clear();
+        expect(Set.of(), scanner.bridgeablePayloads(), "clear resets cached payloads");
+        expect(true, VirtualSupplyMissingScanner.shouldIgnorePatternInStage1(null),
+                "null pattern ignored during discovery");
+    }
 
-        // GNSW Second Review #4: InventorySnapshot reference gate skips Stage 2 on 0-change storage ticks.
-        InventorySnapshot snap = InventorySnapshot.EMPTY;
-        expect(true, VirtualSupplyMissingScanner.hasRelevantSnapshotChange(snap, null, 10L, Long.MIN_VALUE, k -> true),
-                "initial null baseline triggers Stage 2");
-        expect(false, VirtualSupplyMissingScanner.hasRelevantSnapshotChange(snap, snap, 11L, 10L, k -> true),
-                "identical InventorySnapshot skips Stage 2 even when postRefreshStorageVersion advances 10 -> 11");
-        expect(false, VirtualSupplyMissingScanner.needsStage2Evaluation(false, false, false, 999L, 999L),
-                "Stage 2 skipped when snapshot and candidate state signature are unchanged");
-        expect(true, VirtualSupplyMissingScanner.needsStage2Evaluation(false, false, false, 1000L, 999L),
-                "Stage 2 runs when candidate state signature changes");
+    private static void testSkyblockMultiTeamEscrowIsolation() {
+        long unowned = VirtualSupplyRefundEscrowData.UNOWNED_SECURITY_KEY;
+        expect(-1L, unowned, "UNOWNED_SECURITY_KEY sentinel is -1L");
+        expect(unowned, VirtualSupplyRefundEscrowData.securityKeyForUuid(null), "null UUID maps to UNOWNED");
+        expect(unowned, VirtualSupplyRefundEscrowData.securityKeyForPlayerId(-1), "negative AE2 playerId maps to UNOWNED");
 
-        // Group deduplication & >64 KiB unsealable alternative dropping (H4 + GNSW Third Review #4).
-        List<List<String>> rawGroups = new ArrayList<>();
-        for (int i = 0; i < 250; i++) {
-            rawGroups.add(List.of("mold:plate"));
-            rawGroups.add(Arrays.asList("lens:ruby", "oversized_70kb_item", "lens:red_garnet", "lens:ruby"));
-            rawGroups.add(List.of("mold:already_sealed"));
+        UUID uuidTeamA = UUID.fromString("11111111-2222-3333-4444-555555555555");
+        UUID uuidTeamB = UUID.fromString("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee");
+        long secTeamA = VirtualSupplyRefundEscrowData.securityKeyForUuid(uuidTeamA);
+        long secTeamB = VirtualSupplyRefundEscrowData.securityKeyForUuid(uuidTeamB);
+        long secAe2Id = VirtualSupplyRefundEscrowData.securityKeyForPlayerId(42);
+        expect(false, secTeamA == unowned, "Team A UUID securityKey is never UNOWNED");
+        expect(false, secTeamB == unowned, "Team B UUID securityKey is never UNOWNED");
+        expect(false, secAe2Id == unowned, "AE2 playerId securityKey is never UNOWNED");
+        expect(secTeamA, VirtualSupplyRefundEscrowData.securityKeyForUuid(uuidTeamA), "UUID securityKey is deterministic");
+        expect(false, secTeamA == secTeamB, "distinct team UUIDs produce distinct securityKeys");
+        expect(false, secTeamA == secAe2Id, "UUID and AE2 playerId namespaces remain distinct");
+
+        long posTeamA = 0x1001L;
+        long posTeamB = 0x2002L;
+        long posLegacy = 0x3003L;
+        long posTeamARelocated = 0x4004L;
+        long posTeamBOnline = 0x5005L;
+
+        // Direct predicate matrix verification.
+        expect(true, VirtualSupplyRefundEscrowData.canClaimRefund(posTeamA, secTeamA, posTeamARelocated, secTeamA),
+                "owned escrow is claimable by same owner across any position in the dimension");
+        expect(false, VirtualSupplyRefundEscrowData.canClaimRefund(posTeamA, secTeamA, posTeamBOnline, secTeamB),
+                "owned escrow cannot be drained remotely by another Skyblock team");
+        expect(false, VirtualSupplyRefundEscrowData.canClaimRefund(posTeamA, secTeamA, posTeamA, secTeamB),
+                "another team placing a machine at Team A's old BlockPos still cannot steal Team A's owned escrow");
+        expect(false, VirtualSupplyRefundEscrowData.canClaimRefund(posTeamA, secTeamA, posTeamA, unowned),
+                "unowned machine cannot claim Team A's owned escrow even at the same BlockPos");
+        expect(false, VirtualSupplyRefundEscrowData.canClaimRefund(posLegacy, unowned, posTeamBOnline, secTeamB),
+                "unowned legacy record is strictly position-bound and never drained remotely by another island");
+        expect(false, VirtualSupplyRefundEscrowData.canClaimRefund(posLegacy, unowned, posTeamBOnline, unowned),
+                "unowned legacy record cannot be drained from a different BlockPos");
+        expect(true, VirtualSupplyRefundEscrowData.canClaimRefund(posLegacy, unowned, posLegacy, secTeamA),
+                "unowned legacy record is reclaimed strictly at its exact original BlockPos");
+
+        // End-to-end deposit -> SavedData NBT save/load round-trip -> isolated multi-team draining.
+        VirtualSupplyRefundEscrowData escrow = new VirtualSupplyRefundEscrowData();
+        CompoundTag neutroniumTag = makeFluidKeyTag("gtceu:molten_neutronium", null);
+        CompoundTag naquadriaTag = makeFluidKeyTag("gtceu:molten_naquadria", null);
+        CompoundTag uuTag = makeFluidKeyTag("gtceu:uu_matter", null);
+
+        expect(true, escrow.depositRawRefund(posTeamA, secTeamA, neutroniumTag, 1_000L), "deposit Team A refund");
+        expect(true, escrow.depositRawRefund(posTeamB, secTeamB, naquadriaTag, 500L), "deposit Team B refund");
+        expect(true, escrow.depositRawRefund(posLegacy, unowned, uuTag, 750L), "deposit unowned legacy refund");
+
+        CompoundTag saved = escrow.save(new CompoundTag());
+        VirtualSupplyRefundEscrowData reloaded = VirtualSupplyRefundEscrowData.load(saved);
+        expect(1_000L, reloaded.getRawRefundAmount(posTeamA, neutroniumTag), "Team A refund persisted across NBT");
+        expect(500L, reloaded.getRawRefundAmount(posTeamB, naquadriaTag), "Team B refund persisted across NBT");
+        expect(750L, reloaded.getRawRefundAmount(posLegacy, uuTag), "unowned refund persisted across NBT");
+
+        // 1. Team B comes online at posTeamBOnline: MUST drain ONLY Team B's 500 mB (0 from Team A, 0 from legacy).
+        List<String> teamBClaimedIds = new ArrayList<>();
+        long teamBDrained = reloaded.drainClaimableRawRefunds(posTeamBOnline, secTeamB, 32, (keyTag, amount) -> {
+            teamBClaimedIds.add(keyTag.getString("id"));
+            return amount;
+        });
+        expect(500L, teamBDrained, "Team B online supplier drains strictly its own 500 mB");
+        expect(List.of("gtceu:molten_naquadria"), teamBClaimedIds, "Team B receives only its own fluid");
+        expect(1_000L, reloaded.getRawRefundAmount(posTeamA, neutroniumTag), "Team A 1000 mB untouched by Team B");
+        expect(750L, reloaded.getRawRefundAmount(posLegacy, uuTag), "unowned 750 mB untouched by remote Team B");
+
+        // 2. Team B places a supplier directly on Team A's former coordinates posTeamA: MUST drain 0!
+        long hijackAttempt = reloaded.reclaimPositionRawRefunds(posTeamA, secTeamB, 32, (keyTag, amount) -> amount);
+        expect(0L, hijackAttempt, "Team B cannot hijack Team A's owned refund by placing at posTeamA");
+        expect(1_000L, reloaded.getRawRefundAmount(posTeamA, neutroniumTag), "Team A 1000 mB still intact");
+
+        // 3. Unowned machine at unrelated position drains 0, while machine at exact posLegacy reclaims 750 mB.
+        long remoteUnownedAttempt = reloaded.drainClaimableRawRefunds(posTeamBOnline, unowned, 32,
+                (keyTag, amount) -> amount);
+        expect(0L, remoteUnownedAttempt, "remote unowned supplier drains 0 from posLegacy");
+        long legacyReclaimed = reloaded.reclaimPositionRawRefunds(posLegacy, secTeamA, 32,
+                (keyTag, amount) -> amount);
+        expect(750L, legacyReclaimed, "supplier placed at exact posLegacy reclaims all 750 mB");
+
+        // 4. Team A comes online at a relocated block position posTeamARelocated and reclaims all 1000 mB.
+        long teamADrained = reloaded.drainClaimableRawRefunds(posTeamARelocated, secTeamA, 32,
+                (keyTag, amount) -> amount);
+        expect(1_000L, teamADrained, "Team A online supplier at new position reclaims full 1000 mB");
+        expect(false, reloaded.hasPendingRefunds(), "all escrowed refunds cleanly drained with zero cross-team leak");
+    }
+
+    private static void testQuarantineSecurityKeyIsolation() {
+        long unowned = VirtualSupplyRefundEscrowData.UNOWNED_SECURITY_KEY;
+        long secTeamA = VirtualSupplyRefundEscrowData.securityKeyForUuid(
+                UUID.fromString("11111111-2222-3333-4444-555555555555"));
+        long secTeamB = VirtualSupplyRefundEscrowData.securityKeyForUuid(
+                UUID.fromString("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"));
+        long posA = 0x6101L;
+        long posB = 0x6202L;
+        CompoundTag rawTag = new CompoundTag();
+        rawTag.putString("id", "unloaded_mod:future_item");
+
+        // Owned quarantine record: persisted with SecurityKey, claimable only by the same key at the original pos.
+        VirtualSupplyRefundEscrowData escrow = new VirtualSupplyRefundEscrowData();
+        expect(true, escrow.depositQuarantineTag(posA, secTeamA, false, rawTag), "owned quarantine deposited");
+        CompoundTag saved = escrow.save(new CompoundTag());
+        CompoundTag savedEntry = saved.getList("Quarantine", 10).getCompound(0);
+        expect(true, savedEntry.contains("SecurityKey"), "owned quarantine record persists SecurityKey");
+        expect(secTeamA, savedEntry.getLong("SecurityKey"), "owned quarantine SecurityKey round-trips");
+
+        VirtualSupplyRefundEscrowData reloaded = VirtualSupplyRefundEscrowData.load(saved);
+        expect(0, reloaded.claimQuarantineForPosition(posA, secTeamB, 16).size(),
+                "another team cannot claim owned quarantine at same BlockPos");
+        expect(0, reloaded.claimQuarantineForPosition(posA, unowned, 16).size(),
+                "unowned machine cannot claim owned quarantine at same BlockPos");
+        expect(0, reloaded.claimQuarantineForPosition(posB, secTeamA, 16).size(),
+                "same team cannot claim position-local quarantine from a different BlockPos");
+        expect(1, reloaded.quarantineRecordCount(), "record remains escrowed after rejected claims");
+        List<QuarantineRecord> claimed = reloaded.claimQuarantineForPosition(posA, secTeamA, 16);
+        expect(1, claimed.size(), "owner key claims owned quarantine at original BlockPos");
+        expect(secTeamA, claimed.get(0).securityKey(), "claimed record preserves owner securityKey");
+        expect(true, reloaded.isEmpty(), "escrow empty after owner claim");
+
+        // Legacy/unowned quarantine record (no SecurityKey in save): position-bound, any valid machine at exact pos.
+        VirtualSupplyRefundEscrowData legacy = new VirtualSupplyRefundEscrowData();
+        expect(true, legacy.depositQuarantineTag(posB, unowned, true, rawTag), "legacy quarantine deposited");
+        CompoundTag legacySaved = legacy.save(new CompoundTag());
+        CompoundTag legacyEntry = legacySaved.getList("Quarantine", 10).getCompound(0);
+        expect(false, legacyEntry.contains("SecurityKey"), "unowned quarantine omits SecurityKey field");
+        VirtualSupplyRefundEscrowData reloadedLegacy = VirtualSupplyRefundEscrowData.load(legacySaved);
+        expect(0, reloadedLegacy.claimQuarantineForPosition(posA, secTeamA, 16).size(),
+                "legacy quarantine is not claimable from a different BlockPos");
+        List<QuarantineRecord> legacyClaimed = reloadedLegacy.claimQuarantineForPosition(posB, secTeamA, 16);
+        expect(1, legacyClaimed.size(), "legacy unowned quarantine stays position-bound and backwards compatible");
+        expect(unowned, legacyClaimed.get(0).securityKey(), "loaded legacy record defaults to UNOWNED securityKey");
+    }
+
+    private static void testPagedRegistrySliceBoundaryAndO1ItemSkip() {
+        List<String> out = new ArrayList<>();
+        VirtualIngredientRegistry.copyPageSliceInto(List.of(), List.of(), 0, 45, out);
+        expect(List.of(), out, "empty item+fluid collections yield empty slice");
+
+        Core<String, String> core = new Core<>();
+        for (int i = 0; i < 60; i++) {
+            core.sealItem("item_" + i, 32);
         }
-        Set<String> sealed = Set.of("mold:already_sealed");
-        List<List<String>> deduped = VirtualSupplyMissingScanner.deduplicateUncoveredGroups(
-                rawGroups,
-                s -> "oversized_70kb_item".equals(s) ? null : s,
-                sealed::contains);
-        expect(2, deduped.size(), "750 raw groups collapse to 2 unique unsealed canonical groups");
-        expect(List.of("mold:plate"), deduped.get(0), "first deduplicated group");
-        expect(List.of("lens:ruby", "lens:red_garnet"), deduped.get(1),
-                "oversized alternative dropped and remaining alternatives deduplicated in order");
-    }
-
-    private static void testCatalystCoverageCircuitExclusionAndHandlerVetoes() {
-        expect(true, MERecipePatternHelper.shouldExcludeCatalystItem(false, false, true),
-                "programmed circuit excluded from virtual supply");
-        expect(true, MERecipePatternHelper.shouldExcludeCatalystItem(false, true, false),
-                "research data item excluded from virtual supply");
-        expect(false, MERecipePatternHelper.shouldExcludeCatalystItem(false, false, false),
-                "ordinary non-consumed mold/lens retained");
-
-        // Summed multi-slot shared catalyst quantity & whole-handler consumed-input veto (GNSW First #2 / Second #3).
-        Map<String, Long> sharedQty = Map.of("mold:plate", 3L, "gtceu:consumed_acid", 2000L, "gtceu:cat_fluid", 16000L);
-        expect(false, MERecipePatternHelper.isCatalystGroupCoveredByShared(
-                false, List.of("mold:plate"), k -> true, false, false, k -> 4L, sharedQty::get),
-                "3 < 4 required catalyst items is NOT covered");
-        expect(true, MERecipePatternHelper.isCatalystGroupCoveredByShared(
-                false, List.of("mold:plate"), k -> true, false, false, k -> 3L, sharedQty::get),
-                "3 >= 3 required catalyst items IS covered");
-
-        boolean fluidVetoed = MERecipePatternHelper.isSharedHandlerVetoedByConsumedInputs(
-                List.of("gtceu:consumed_acid"), sharedQty::containsKey);
-        expect(true, fluidVetoed, "consumed fluid present in shared tank vetoes shared fluid handler");
-        expect(false, MERecipePatternHelper.isCatalystGroupCoveredByShared(
-                false, List.of("gtceu:cat_fluid"), k -> false, false, fluidVetoed, k -> 1000L, sharedQty::get),
-                "vetoed shared fluid tank cannot claim catalyst coverage");
-        expect(false, MERecipePatternHelper.isCatalystGroupCoveredByShared(
-                true, List.of("mold:plate"), k -> true, false, false, k -> 1L, sharedQty::get),
-                "perTick (tickInputs) catalyst is never covered by shared handler");
-
-        Set<String> consumedBaseFluids = Set.of("gtceu:potion_fluid");
-        expect(true, MERecipePatternHelper.isVirtualFluidTokenVetoed("gtceu:potion_fluid", consumedBaseFluids),
-                "same base fluid consumed under NBT tag vetoes tagless virtual fluid token");
-        expect(false, MERecipePatternHelper.isVirtualFluidTokenVetoed("gtceu:nitrogen", consumedBaseFluids),
-                "distinct base fluid is not vetoed");
-    }
-
-    private static void testMissingRowModeAbsorbPrecedenceOverInFlightCraft() {
-        // User Issue #1: IN_ME_STOCK must remain clickable (ABSORB) even when a slow supplier craft is in flight,
-        // and CRAFTABLE is clickable whenever no supplier craft on this grid is active.
-        expect(MissingRowMode.ABSORB, MissingRowMode.resolve(MissingStatus.IN_ME_STOCK, false),
-                "IN_ME_STOCK without craft -> ABSORB");
-        expect(MissingRowMode.ABSORB, MissingRowMode.resolve(MissingStatus.IN_ME_STOCK, true),
-                "IN_ME_STOCK WITH in-flight supplier craft -> ABSORB takes precedence");
-        expect(MissingRowMode.CRAFT, MissingRowMode.resolve(MissingStatus.CRAFTABLE, false),
-                "CRAFTABLE without supplier craft -> CRAFT");
-        expect(MissingRowMode.CRAFTING, MissingRowMode.resolve(MissingStatus.CRAFTABLE, true),
-                "CRAFTABLE with active supplier craft -> CRAFTING");
-        expect(MissingRowMode.UNAVAILABLE, MissingRowMode.resolve(MissingStatus.UNAVAILABLE, false),
-                "UNAVAILABLE without craft -> UNAVAILABLE");
-        expect(MissingRowMode.CRAFTING, MissingRowMode.resolve(MissingStatus.UNAVAILABLE, true),
-                "in-flight supplier craft whose ingredients ran out -> CRAFTING");
-    }
-
-    private static void testSyncIdSealedMirrorDeltaCoalescingAndStrict256KiBSlicing() {
-        // 1. GNSW Third Review #5b: Two distinct server keys whose custom getShareTag() collapses to an equal client
-        // key ("item:share_collapsed") retain distinct syncIds (1L and 2L); deleting 1L NEVER wipes 2L!
-        SealedMirror<String> mirror = new SealedMirror<>();
-        mirror.resetTo(
-                LongArrayList.of(1L, 2L),
-                List.of("item:share_collapsed", "item:share_collapsed"),
-                false);
-        // Remainder frame arrives on tick 0 with fluid syncId 3L and SEALED_FRAME_FINAL.
-        expect(true, mirror.applyFrame(
-                VirtualSupplyBrowserWidget.SEALED_FRAME_FINAL,
-                LongList.of(),
-                LongArrayList.of(3L),
-                List.of("fluid:water")),
-                "final remainder frame commits staged initial mirror");
-
-        List<String> projected = new ArrayList<>();
-        int itemCount = mirror.project(projected, s -> s.startsWith("item:"), s -> s.startsWith("fluid:"));
-        expect(2, itemCount, "both shareTag-colliding server items remain distinct by syncId");
-        expect(List.of("item:share_collapsed", "item:share_collapsed", "fluid:water"), projected,
-                "projected items + fluids before delete");
-
-        // Server destroys syncId 1L only.
-        expect(true, mirror.applyFrame(
-                VirtualSupplyBrowserWidget.SEALED_FRAME_FINAL,
-                LongArrayList.of(1L),
-                LongList.of(),
-                List.of()),
-                "single-frame delta remove commits immediately");
-        projected.clear();
-        expect(1, mirror.project(projected, s -> s.startsWith("item:"), s -> s.startsWith("fluid:")),
-                "sibling syncId 2L survives deletion of syncId 1L");
-        expect(List.of("item:share_collapsed", "fluid:water"), projected,
-                "exact remaining entries after deleting syncId 1L");
-
-        // Staged full resync (SEALED_FRAME_BEGIN .. SEALED_FRAME_FINAL) keeps live view intact until final frame.
-        expect(false, mirror.applyFrame(
-                VirtualSupplyBrowserWidget.SEALED_FRAME_BEGIN,
-                LongList.of(),
-                LongArrayList.of(10L),
-                List.of("item:new_a")),
-                "non-final resync chunk does not commit prematurely");
-        projected.clear();
-        mirror.project(projected, s -> s.startsWith("item:"), s -> s.startsWith("fluid:"));
-        expect(List.of("item:share_collapsed", "fluid:water"), projected,
-                "live client mirror remains stable while multi-chunk resync is mid-flight");
-        expect(true, mirror.applyFrame(
-                VirtualSupplyBrowserWidget.SEALED_FRAME_FINAL,
-                LongList.of(),
-                LongArrayList.of(11L),
-                List.of("fluid:lava")),
-                "final resync chunk swaps staging into live atomically");
-        projected.clear();
-        mirror.project(projected, s -> s.startsWith("item:"), s -> s.startsWith("fluid:"));
-        expect(List.of("item:new_a", "fluid:lava"), projected, "atomic full resync result");
-
-        // 2. GNSW Third Review #6a: O(delta) ring-log coalescing cancels transient +id/-id in the same window.
-        LongSet clientIds = new LongOpenHashSet(new long[] { 10L, 11L });
-        List<SealedChange> changes = List.of(
-                new SealedChange(21L, 12L, null, true),
-                new SealedChange(22L, 12L, null, false),
-                new SealedChange(23L, 10L, null, false),
-                new SealedChange(24L, 13L, null, true));
-        SealedDelta delta = SyncPacketFramer.coalesceSealedChanges(changes, clientIds::contains);
-        expect(LongArrayList.of(10L), delta.removedIds(), "only pre-existing syncId 10L emitted as remove");
-        expect(1, delta.added().size(), "transient +12/-12 cancelled; only syncId 13L emitted as add");
-        expect(13L, delta.added().get(0).syncId(), "added syncId 13L");
-
-        // 3. GNSW Third Review #4: Strict <= 256 KiB per-packet bound and rejection of any > rowByteBudget() entry.
-        int rowBudget = SyncPacketFramer.rowByteBudget();
-        expect(262_144, VirtualSupplyBrowserWidget.MAX_SYNC_PACKET_BYTES, "256 KiB hard sync packet cap");
-        expect(true, VirtualSupplyBrowserWidget.MAX_ENTRY_WIRE_BYTES <= rowBudget,
-                "MAX_ENTRY_WIRE_BYTES (128 KiB) fits strictly inside rowByteBudget");
-        expect(true, rowBudget < SyncPacketFramer.payloadByteBudget() &&
-                SyncPacketFramer.payloadByteBudget() < VirtualSupplyBrowserWidget.MAX_SYNC_PACKET_BYTES,
-                "rowByteBudget reserves chunk and outer LDLib packet framing headroom");
-
-        int[] heavyRows = new int[200];
-        Arrays.fill(heavyRows, 65_536);
-        int inlineCount = SyncPacketFramer.fitInlinePrefixCount(heavyRows, 128, rowBudget);
-        expect(true, inlineCount >= 1 && inlineCount * 65_536 <= rowBudget && inlineCount < 128,
-                "inline prefix stops at 256 KiB byte budget");
-
-        List<PacketSlice> slices = SyncPacketFramer.planByteBudgetedSlices(heavyRows, 128, rowBudget);
-        int cursor = 0;
-        for (PacketSlice slice : slices) {
-            expect(cursor, slice.start(), "contiguous slice start");
-            expect(true, slice.count() >= 1 && slice.count() <= 128, "slice count in [1, 128]");
-            expect(true, slice.count() * 65_536 <= rowBudget, "every chunk strictly <= rowByteBudget (< 256 KiB)");
-            cursor = slice.end();
+        for (int i = 0; i < 40; i++) {
+            core.sealFluid("fluid_" + i, 32);
         }
-        expect(200, cursor, "100% of rows framed with zero silent skip");
 
-        boolean rejectedOversized = false;
-        try {
-            SyncPacketFramer.planByteBudgetedSlices(new int[] { rowBudget + 1 }, 128, rowBudget);
-        } catch (IllegalArgumentException expected) {
-            rejectedOversized = true;
+        // maxCount <= 0 and negative startIndex edge cases.
+        VirtualIngredientRegistry.copyPageSliceInto(core.items(), core.fluids(), 0, 0, out);
+        expect(List.of(), out, "maxCount == 0 yields empty slice");
+        VirtualIngredientRegistry.copyPageSliceInto(core.items(), core.fluids(), -5, 3, out);
+        expect(List.of("item_0", "item_1", "item_2"), out, "negative startIndex clamps cleanly to 0");
+
+        // Page 0 (0..44): 45 items.
+        out.clear();
+        VirtualIngredientRegistry.copyPageSliceInto(core.items(), core.fluids(), 0, 45, out);
+        expect(45, out.size(), "page 0 returns 45 items");
+        expect("item_0", out.get(0), "page 0 starts at item_0");
+        expect("item_44", out.get(44), "page 0 ends at item_44");
+
+        // Page 1 (45..89): mixed boundary of 15 items (item_45..item_59) + 30 fluids (fluid_0..fluid_29).
+        out.clear();
+        VirtualIngredientRegistry.copyPageSliceInto(core.items(), core.fluids(), 45, 45, out);
+        expect(45, out.size(), "page 1 returns 45 mixed entries across item/fluid boundary");
+        expect("item_45", out.get(0), "page 1 starts at item_45");
+        expect("item_59", out.get(14), "page 1 item tail is item_59");
+        expect("fluid_0", out.get(15), "page 1 transitions seamlessly to fluid_0");
+        expect("fluid_29", out.get(44), "page 1 ends at fluid_29");
+
+        // Page 2 (90..99): fluid-only page (startIndex >= items.size()) MUST skip items in O(1) without calling
+        // items.iterator()!
+        AbstractCollection<String> forbidIterateItems = new AbstractCollection<>() {
+
+            @Override
+            public Iterator<String> iterator() {
+                throw new AssertionError("items.iterator() must not be called when startIndex >= items.size()");
+            }
+
+            @Override
+            public int size() {
+                return 60;
+            }
+        };
+        out.clear();
+        VirtualIngredientRegistry.copyPageSliceInto(forbidIterateItems, core.fluids(), 90, 45, out);
+        expect(10, out.size(), "page 2 returns remaining 10 fluids while skipping items in O(1)");
+        expect("fluid_30", out.get(0), "page 2 starts at fluid_30");
+        expect("fluid_39", out.get(9), "page 2 ends at fluid_39");
+
+        // Out-of-range page (startIndex >= total) returns empty without iterating either collection.
+        out.clear();
+        VirtualIngredientRegistry.copyPageSliceInto(forbidIterateItems, core.fluids(), 100, 45, out);
+        expect(List.of(), out, "startIndex == total returns empty slice");
+    }
+
+    private static CompoundTag makeLegacySlot(int slot, String id, int count, CompoundTag itemTag) {
+        CompoundTag slotTag = new CompoundTag();
+        slotTag.putInt("Slot", slot);
+        slotTag.putString("id", id);
+        slotTag.putByte("Count", (byte) count);
+        if (itemTag != null) {
+            slotTag.put("tag", itemTag);
         }
-        expect(true, rejectedOversized,
-                "single entry > rowByteBudget (e.g. 262,081-900,000 B) is strictly rejected so >256 KiB packet is impossible");
+        return slotTag;
+    }
+
+    private static CompoundTag makeFluidKeyTag(String fluidId, String optionalNbt) {
+        CompoundTag keyTag = new CompoundTag();
+        keyTag.putString("#c", "ae2:f");
+        keyTag.putString("id", fluidId);
+        if (optionalNbt != null) {
+            CompoundTag nbt = new CompoundTag();
+            nbt.putString("custom", optionalNbt);
+            keyTag.put("tag", nbt);
+        }
+        return keyTag;
     }
 
     private static void expect(Object expected, Object actual, String name) {

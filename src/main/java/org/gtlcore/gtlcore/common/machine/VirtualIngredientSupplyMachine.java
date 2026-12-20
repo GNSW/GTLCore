@@ -1,19 +1,19 @@
 package org.gtlcore.gtlcore.common.machine;
 
 import org.gtlcore.gtlcore.GTLCore;
-import org.gtlcore.gtlcore.api.gui.VirtualSupplyBrowserWidget;
+import org.gtlcore.gtlcore.api.gui.SealedVirtualIngredientListWidget;
 import org.gtlcore.gtlcore.common.data.GTLItems;
 import org.gtlcore.gtlcore.common.item.VirtualIngredientBehavior;
 import org.gtlcore.gtlcore.common.machine.virtual.VirtualIngredientRegistry;
 import org.gtlcore.gtlcore.common.machine.virtual.VirtualSupplyMissingScanner;
 import org.gtlcore.gtlcore.common.machine.virtual.VirtualSupplyPatternHelper;
+import org.gtlcore.gtlcore.common.machine.virtual.VirtualSupplyRefundEscrowData;
 import org.gtlcore.gtlcore.config.ConfigHolder;
-import org.gtlcore.gtlcore.integration.ae2.InventorySnapshot;
-import org.gtlcore.gtlcore.integration.ae2.InventorySnapshotVersion;
 import org.gtlcore.gtlcore.integration.ae2.graph.CraftingEngineRouter;
-import org.gtlcore.gtlcore.integration.ae2.graph.GraphRequestTracker;
 
 import com.gregtechceu.gtceu.api.capability.recipe.IO;
+import com.gregtechceu.gtceu.api.gui.GuiTextures;
+import com.gregtechceu.gtceu.api.gui.UITemplate;
 import com.gregtechceu.gtceu.api.machine.IMachineBlockEntity;
 import com.gregtechceu.gtceu.api.machine.MetaMachine;
 import com.gregtechceu.gtceu.api.machine.feature.IDropSaveMachine;
@@ -25,6 +25,12 @@ import com.gregtechceu.gtceu.integration.ae2.machine.feature.IGridConnectedMachi
 import com.gregtechceu.gtceu.integration.ae2.machine.trait.GridNodeHolder;
 
 import com.lowdragmc.lowdraglib.gui.modular.ModularUI;
+import com.lowdragmc.lowdraglib.gui.texture.GuiTextureGroup;
+import com.lowdragmc.lowdraglib.gui.texture.TextTexture;
+import com.lowdragmc.lowdraglib.gui.widget.LabelWidget;
+import com.lowdragmc.lowdraglib.gui.widget.SlotWidget;
+import com.lowdragmc.lowdraglib.gui.widget.SwitchWidget;
+import com.lowdragmc.lowdraglib.gui.widget.WidgetGroup;
 import com.lowdragmc.lowdraglib.misc.FluidStorage;
 import com.lowdragmc.lowdraglib.misc.ItemStackTransfer;
 import com.lowdragmc.lowdraglib.side.fluid.FluidHelper;
@@ -42,6 +48,7 @@ import net.minecraft.network.chat.Component;
 import net.minecraft.server.TickTask;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.Containers;
+import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.Level;
@@ -53,20 +60,12 @@ import net.minecraftforge.fluids.capability.IFluidHandler;
 import net.minecraftforge.fluids.capability.IFluidHandlerItem;
 
 import appeng.api.config.Actionable;
-import appeng.api.config.FuzzyMode;
 import appeng.api.crafting.IPatternDetails;
 import appeng.api.networking.IGrid;
 import appeng.api.networking.IGridNode;
 import appeng.api.networking.IGridNodeListener;
 import appeng.api.networking.IManagedGridNode;
-import appeng.api.networking.crafting.CalculationStrategy;
-import appeng.api.networking.crafting.ICraftingLink;
-import appeng.api.networking.crafting.ICraftingPlan;
 import appeng.api.networking.crafting.ICraftingProvider;
-import appeng.api.networking.crafting.ICraftingRequester;
-import appeng.api.networking.crafting.ICraftingService;
-import appeng.api.networking.crafting.ICraftingSimulationRequester;
-import appeng.api.networking.crafting.ICraftingSubmitResult;
 import appeng.api.networking.security.IActionSource;
 import appeng.api.networking.storage.IStorageService;
 import appeng.api.networking.ticking.IGridTickable;
@@ -79,8 +78,6 @@ import appeng.api.stacks.KeyCounter;
 import appeng.api.storage.IStorageMounts;
 import appeng.api.storage.IStorageProvider;
 import appeng.api.storage.MEStorage;
-import appeng.api.storage.StorageHelper;
-import com.google.common.collect.ImmutableSet;
 import it.unimi.dsi.fastutil.objects.Object2LongMap;
 import it.unimi.dsi.fastutil.objects.Object2LongMaps;
 import it.unimi.dsi.fastutil.objects.Object2LongOpenHashMap;
@@ -89,37 +86,32 @@ import org.jetbrains.annotations.Nullable;
 
 import java.lang.ref.WeakReference;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.EnumSet;
 import java.util.IdentityHashMap;
-import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
-import java.util.concurrent.ExecutionException;
-import java.util.concurrent.Future;
-import java.util.function.Consumer;
 
 /**
  * Publishes unlimited sealed virtual ingredients to the ME network for every item and fluid sealed inside.
  * <p>
  * Supports:
  * <ul>
- * <li>Unlimited deduplicated sealed storage (items + fluids), backward-compatible with legacy 288-slot saves;</li>
+ * <li>Bounded deduplicated sealed storage (items + fluids), backward-compatible with legacy 288-slot saves;</li>
  * <li>External {@code IO.IN} Forge {@code IItemHandler} (dedup, 1/item) and {@code IFluidHandler} (seals on 1000
  * mB);</li>
  * <li>On-demand {@code ICraftingProvider} bridge ({@code 1x item} / {@code 1000 mB fluid -> 1x sealed wrapper}),
  * automatically gated to {@code GRAPH} (CGSE) mode and deterministic single-leader per ME grid;</li>
- * <li>Missing-catalyst discovery across encoded patterns and {@code MERecipePatternBufferPartMachine}, one-click ME
- * stock absorption, one-click {@code 1x} {@code ICraftingRequester} crafting, and optional passive auto-seeding.</li>
+ * <li>Missing virtual-ingredient discovery across encoded AE2 patterns and minimal GUI intake sealing.</li>
  * </ul>
  */
 public class VirtualIngredientSupplyMachine extends MetaMachine
                                             implements IUIMachine, IDropSaveMachine, IMachineLife, MEStorage,
-                                            IGridConnectedMachine, IStorageProvider, ICraftingProvider,
-                                            ICraftingRequester, IGridTickable {
+                                            IGridConnectedMachine, IStorageProvider, ICraftingProvider, IGridTickable {
 
     protected static final ManagedFieldHolder MANAGED_FIELD_HOLDER = new ManagedFieldHolder(
             VirtualIngredientSupplyMachine.class, MetaMachine.MANAGED_FIELD_HOLDER);
@@ -131,48 +123,34 @@ public class VirtualIngredientSupplyMachine extends MetaMachine
     private static final long PUBLISHED_AMOUNT = Long.MAX_VALUE;
     private static final long FLUID_SEAL_AMOUNT = FluidHelper.getBucket();
     private static final int MAX_PENDING_RETURNS_BEFORE_BUSY = 64;
-    private static final int MAX_PASSIVE_ABSORBS_PER_CYCLE = 16;
-    private static final int MAX_WORLD_DROP_STACKS = 2048;
-    private static final long PASSIVE_CRAFT_RETRY_COOLDOWN_TICKS = 600L;
+    private static final int MAX_PENDING_MAP_KEYS = 1_024;
+    private static final int MAX_WORLD_DROP_STACKS = 2_048;
+    private static final int ESCROW_FLUSH_BATCH = 32;
+    /** Retry cadence for resolving an unowned grid's fallback security key without scanning every tick. */
+    private static final int SECURITY_KEY_RESOLVE_RETRY_TICKS = 20;
+    private static final int DROP_OUTER_FLAG_RESERVE_BYTES = 64;
+    /** Total serialized byte budget for {@code pendingRefunds} keys kept in memory and world saves. */
+    private static final long MAX_PENDING_REFUND_BYTES = 256L * 1024L;
 
     private static final String TAG_PARTIAL_FLUID = "partialFluid";
     private static final String TAG_AUTO_BRIDGE = "autoBridgeEnabled";
-    private static final String TAG_PASSIVE_SEED = "passiveAutoSeedEnabled";
     private static final String TAG_PENDING_RETURNS = "pendingReturns";
     private static final String TAG_PENDING_REFUNDS = "pendingRefunds";
-    private static final String TAG_CRAFTING_LINKS = "craftingLinks";
     private static final String TAG_KEY = "key";
     private static final String TAG_AMOUNT = "amount";
-    private static final String TAG_LINK = "link";
-    private static final String TAG_RECEIVED_FLUID = "receivedFluid";
 
-    public enum SealResult {
+    private enum SealResult {
         SEALED,
         ALREADY_SEALED,
         INSUFFICIENT_FLUID,
         INVALID
     }
 
-    public record GuiSealOutcome(SealResult result, ItemStack remainder, @Nullable AEKey sealedKey) {}
+    private record GuiSealOutcome(SealResult result, ItemStack remainder, @Nullable AEKey sealedKey) {}
 
-    private static final class ActiveCraft {
+    private record DeferredItemSpill(AEItemKey key, long amount) {}
 
-        final ICraftingLink link;
-        final AEKey payload;
-        long remainingAmount;
-        long receivedFluid;
-
-        ActiveCraft(ICraftingLink link, AEKey payload, long remainingAmount, long receivedFluid) {
-            this.link = link;
-            this.payload = payload;
-            this.remainingAmount = remainingAmount;
-            this.receivedFluid = receivedFluid;
-        }
-    }
-
-    private record PendingPlan(Future<ICraftingPlan> future,
-                               @Nullable WeakReference<Object> submittedInventoryRef,
-                               long submittedPlanningGen) {}
+    private record DeferredFluidSpill(AEFluidKey key, long amount) {}
 
     @Persisted
     private final GridNodeHolder nodeHolder;
@@ -182,18 +160,13 @@ public class VirtualIngredientSupplyMachine extends MetaMachine
     private boolean autoBridgeEnabled = true;
 
     @Persisted
-    @DescSynced
-    private boolean passiveAutoSeedEnabled = false;
+    private long ownerSecurityKey = VirtualSupplyRefundEscrowData.UNOWNED_SECURITY_KEY;
 
     @DescSynced
     private boolean isOnline;
 
-    /** External IO.IN 1-slot dedup item seal intake (seals immediately on MODULATE and stays empty). */
-    private final NotifiableItemStackHandler itemSealIntake;
-
     /** External IO.IN 1000 mB fluid intake buffer (seals immediately upon reaching 1000 mB). */
     private final FluidStorage fluidIntakeStorage;
-    private final NotifiableFluidTank fluidSealIntake;
 
     private final VirtualIngredientRegistry registry = new VirtualIngredientRegistry();
     private final VirtualIngredientRegistry.BridgeCoordinator<AEKey> bridgeCoordinator = new VirtualIngredientRegistry.BridgeCoordinator<>();
@@ -207,127 +180,153 @@ public class VirtualIngredientSupplyMachine extends MetaMachine
     /** Dynamic ICraftingProvider bridge state (elected leader on GRAPH only). */
     private final Map<AEKey, IPatternDetails> patternCache = new LinkedHashMap<>();
     private final Map<IPatternDetails, AEKey> activePatternToPayload = new IdentityHashMap<>();
-    private final Map<AEKey, AEItemKey> bridgedTokenByPayload = new LinkedHashMap<>();
-    private final Map<AEKey, AEItemKey> obtainableBridgedTokenByPayload = new LinkedHashMap<>();
     private List<IPatternDetails> publishedPatterns = List.of();
     private boolean patternsDirty = false;
     private boolean gridNotifyPending = false;
+    private boolean positionEscrowClaimed = false;
+    private boolean securityKeyDirty = true;
+    private long lastSecurityKeyResolveTick = Long.MIN_VALUE;
     private int ticksSinceScan = 0;
 
-    /** Deferred next-tick outputs & concurrent-race refunds (world-persisted, omitted from item drops). */
+    /**
+     * Bounded deferred next-tick outputs & concurrent-race refunds (world-persisted, capped at 1024 keys / <=64 KiB).
+     */
     private final Object2LongMap<AEKey> pendingReturns = new Object2LongOpenHashMap<>();
     private final Object2LongMap<AEKey> pendingRefunds = new Object2LongOpenHashMap<>();
+    private long pendingRefundBytes = 0L;
+    private final List<DeferredItemSpill> deferredWorldItemSpills = new ArrayList<>();
+    private final List<DeferredFluidSpill> deferredFluidEscrowSpills = new ArrayList<>();
 
-    /** ICraftingRequester state for one-click & optional passive 1x auto-craft jobs. */
-    private final Map<UUID, ActiveCraft> activeCrafts = new LinkedHashMap<>();
-    private final Map<AEKey, PendingPlan> pendingPlans = new LinkedHashMap<>();
+    /** Live-drop snapshot tracking when Explosion / destroyBlock(pos, true) runs saveToItem() before onRemove(). */
     private final Object2LongMap<AEKey> refundsSavedToLiveDrop = new Object2LongOpenHashMap<>();
-    private boolean lastMountedOnline = false;
+    private List<CompoundTag> omittedQuarantineEntriesFromLiveDrop = List.of();
+    private List<CompoundTag> omittedLegacySlotsFromLiveDrop = List.of();
+    private boolean hasLiveDropSnapshot = false;
+    private boolean partialFluidSavedToLiveDrop = false;
     private long liveDropSnapshotTick = Long.MIN_VALUE;
-    private boolean refundsSavedToDropItem = false;
+    private boolean dropSavedAfterRemove = false;
+    private boolean lastMountedOnline = false;
+
     private final IActionSource actionSource = IActionSource.ofMachine(this);
-    private final ICraftingSimulationRequester simulationRequester = new ICraftingSimulationRequester() {
-
-        @Override
-        public IActionSource getActionSource() {
-            return actionSource;
-        }
-
-        @Override
-        public IGridNode getGridNode() {
-            return getMainNode().getNode();
-        }
-    };
 
     public VirtualIngredientSupplyMachine(IMachineBlockEntity holder) {
         super(holder);
-        this.itemSealIntake = new NotifiableItemStackHandler(this, 1, IO.NONE, IO.IN,
-                ignored -> new ExternalItemSealTransfer());
+        // MachineTrait self-registers into MetaMachine.traits inside super(this).
+        new NotifiableItemStackHandler(this, 1, IO.NONE, IO.IN, ignored -> new ExternalItemSealTransfer());
         this.fluidIntakeStorage = new ExternalFluidSealStorage();
-        this.fluidSealIntake = new NotifiableFluidTank(this, List.of(this.fluidIntakeStorage), IO.NONE, IO.IN);
+        new NotifiableFluidTank(this, List.of(this.fluidIntakeStorage), IO.NONE, IO.IN);
 
         this.nodeHolder = new GridNodeHolder(this);
         getMainNode().addService(IStorageProvider.class, this);
         getMainNode().addService(ICraftingProvider.class, this);
-        getMainNode().addService(ICraftingRequester.class, this);
         getMainNode().addService(IGridTickable.class, this);
+    }
+
+    @Override
+    public void onMachinePlaced(@Nullable LivingEntity player, ItemStack stack) {
+        IMachineLife.super.onMachinePlaced(player, stack);
+        if (player instanceof Player owningPlayer) {
+            getMainNode().setOwningPlayer(owningPlayer);
+            ownerSecurityKey = VirtualSupplyRefundEscrowData.securityKeyForUuid(owningPlayer.getUUID());
+            securityKeyDirty = false;
+            lastSecurityKeyResolveTick = Long.MIN_VALUE;
+            positionEscrowClaimed = false;
+            if (!isRemote() && getLevel() instanceof ServerLevel serverLevel) {
+                reclaimPositionEscrowIfPresent(serverLevel);
+            }
+        }
     }
 
     @Override
     public void onLoad() {
         super.onLoad();
+        positionEscrowClaimed = false;
+        securityKeyDirty = true;
+        lastSecurityKeyResolveTick = Long.MIN_VALUE;
         rebuildPublishedKeys(false);
         patternsDirty = true;
+        if (!isRemote() && getLevel() instanceof ServerLevel serverLevel) {
+            flushDeferredLoadOverflows(serverLevel);
+            reclaimPositionEscrowIfPresent(serverLevel);
+        }
     }
 
     @Override
     public void onUnload() {
-        cancelPendingPlanFutures();
         patternCache.clear();
         missingScanner.clear();
         super.onUnload();
     }
 
-    private void cancelInFlightCraftsToPendingRefunds() {
-        cancelPendingPlanFutures();
-        for (ActiveCraft craft : List.copyOf(activeCrafts.values())) {
-            if (craft.receivedFluid > 0L) {
-                addPending(pendingRefunds, craft.payload, craft.receivedFluid);
-                craft.receivedFluid = 0L;
-            }
-            if (!craft.link.isDone() && !craft.link.isCanceled()) {
-                craft.link.cancel();
-            }
-        }
-        activeCrafts.clear();
-    }
-
-    /**
-     * Cancels in-flight craft plans/links, moves any partial crafted fluid into {@code pendingRefunds}, and attempts to
-     * flush pending queues to the ME network. Un-insertable {@code pendingRefunds} are retained so {@link #saveToItem}
-     * can transfer them safely regardless of break callback order.
-     */
-    private void preparePendingRefundsForRemoval() {
-        cancelInFlightCraftsToPendingRefunds();
-        IGrid grid = getMainNode().getGrid();
-        if (grid != null) {
-            flushPendingQueues(grid);
-        }
-    }
-
     @Override
     public void onMachineRemoved() {
         IGrid grid = getMainNode().getGrid();
+        long securityKey = refreshAndGetSecurityKey(grid);
+        List<VirtualIngredientSupplyMachine> gridPeers = collectOnlineGridPeers(grid);
         Level level = getLevel();
         BlockPos removalPos = getPos().immutable();
         gridNotifyPending = false;
-        boolean hadLiveDropSnapshot = !refundsSavedToLiveDrop.isEmpty() && currentTick() == liveDropSnapshotTick;
-        if (hadLiveDropSnapshot) {
-            // Explosion / Level.destroyBlock(pos, true) ran saveToItem() while !isInValid() right before onRemove:
-            // cancel active crafts and subtract the exact refund amounts already written into the dropped item so
-            // neither ME storage nor world spill can duplicate them, while still spilling any >1 MiB overflow.
-            cancelInFlightCraftsToPendingRefunds();
-            subtractSavedAmounts(pendingRefunds, refundsSavedToLiveDrop);
-            refundsSavedToLiveDrop.clear();
-        } else {
-            refundsSavedToLiveDrop.clear();
-            preparePendingRefundsForRemoval();
+
+        boolean hadLiveSnapshot = hasLiveDropSnapshot && currentTick() == liveDropSnapshotTick;
+        clearLiveDropTrackingFlagsOnly();
+
+        Map<AEKey, Long> reconciled = toJavaMap(pendingRefunds);
+        FluidStack partial = fluidIntakeStorage.getFluid();
+        AEFluidKey partialKey = toPreservedFluidKey(partial);
+        long partialAmt = partial.isEmpty() ? 0L : partial.getAmount();
+
+        boolean clearPartialBuffer = VirtualIngredientRegistry.RemovalFluidReconciler.reconcileOnRemove(
+                reconciled,
+                partialKey,
+                partialAmt,
+                hadLiveSnapshot,
+                partialFluidSavedToLiveDrop,
+                toJavaMap(refundsSavedToLiveDrop),
+                false);
+        if (clearPartialBuffer) {
+            fluidIntakeStorage.setFluid(FluidStack.empty());
         }
-        // Push any un-flushed fluid refunds into adjacent fluid tanks before block removal completes.
-        if (!pendingRefunds.isEmpty() && level instanceof ServerLevel serverLevel) {
-            pushRemainingFluidRefundsToNeighbors(serverLevel, removalPos);
+        replacePendingRefundsFromMap(reconciled);
+        refundsSavedToLiveDrop.clear();
+        partialFluidSavedToLiveDrop = false;
+
+        List<CompoundTag> omittedEntries = omittedQuarantineEntriesFromLiveDrop;
+        List<CompoundTag> omittedSlots = omittedLegacySlotsFromLiveDrop;
+        omittedQuarantineEntriesFromLiveDrop = List.of();
+        omittedLegacySlotsFromLiveDrop = List.of();
+
+        if (!hadLiveSnapshot && grid != null) {
+            flushPendingQueues(grid);
         }
-        // Drop virtual token returns (grid-local). If real pendingRefunds still remain, schedule a same-tick TickTask:
-        // Survival harvest calls saveToItem() immediately after onRemove() (setting refundsSavedToDropItem = true),
-        // whereas no-drop removals (Creative break, wrong tool, /setblock air, destroyBlock(false)) never call
-        // saveToItem() and spill remaining AEItemKey refunds into the world so zero real items are lost.
+
+        // Drop virtual token returns (grid-local).
         pendingReturns.clear();
-        if (!pendingRefunds.isEmpty() && level instanceof ServerLevel serverLevel) {
-            refundsSavedToDropItem = false;
-            int tick = serverLevel.getServer().getTickCount();
-            serverLevel.getServer().tell(new TickTask(tick,
-                    () -> spillUnsavedItemRefundsAfterRemoval(serverLevel, removalPos)));
+
+        if (level instanceof ServerLevel serverLevel) {
+            flushDeferredLoadOverflows(serverLevel);
+            if (hadLiveSnapshot) {
+                // Explosion / destroyBlock(pos, true) already executed saveToItem() right before onRemove:
+                // spill/escrow any >1 MiB omitted quarantine entries, omitted partialFluid, and overflow refunds now.
+                dropSavedAfterRemove = true;
+                recoverQuarantineLists(serverLevel, removalPos, securityKey, omittedEntries, omittedSlots);
+                recoverAllRemainingPendingRefunds(serverLevel, removalPos, securityKey, grid, gridPeers);
+            } else if (!pendingRefunds.isEmpty() || !fluidIntakeStorage.getFluid().isEmpty() ||
+                    registry.hasQuarantinedData() || !deferredWorldItemSpills.isEmpty() ||
+                    !deferredFluidEscrowSpills.isEmpty()) {
+                        // Survival harvest calls saveToItem() immediately after onRemove (setting dropSavedAfterRemove
+                        // = true).
+                        // No-drop removals (Creative break, wrong tool, /setblock air, destroyBlock(false)) never call
+                        // saveToItem(), so this same-tick TickTask recovers partialFluid, quarantine slots, and
+                        // pendingRefunds.
+                        dropSavedAfterRemove = false;
+                        WeakReference<IGrid> gridRef = new WeakReference<>(grid);
+                        List<WeakReference<VirtualIngredientSupplyMachine>> peerRefs = toWeakPeerRefs(gridPeers);
+                        int tick = serverLevel.getServer().getTickCount();
+                        serverLevel.getServer().tell(new TickTask(tick,
+                                () -> finalizeNoDropRemovalRecovery(serverLevel, removalPos, securityKey, gridRef, peerRefs)));
+                    }
         }
+
         patternCache.clear();
         clearDynamicBridgePatterns(false);
         missingScanner.clear();
@@ -338,46 +337,175 @@ public class VirtualIngredientSupplyMachine extends MetaMachine
         IMachineLife.super.onMachineRemoved();
     }
 
-    private static void subtractSavedAmounts(Object2LongMap<AEKey> target, Object2LongMap<AEKey> saved) {
-        for (var entry : Object2LongMaps.fastIterable(saved)) {
-            long savedAmount = entry.getLongValue();
-            if (savedAmount <= 0L) continue;
-            AEKey key = entry.getKey();
-            long current = target.getLong(key);
-            if (current <= savedAmount) {
-                target.removeLong(key);
-            } else {
-                target.put(key, current - savedAmount);
-            }
-        }
+    private void clearLiveDropTrackingFlagsOnly() {
+        hasLiveDropSnapshot = false;
+        liveDropSnapshotTick = Long.MIN_VALUE;
     }
 
-    private void pushRemainingFluidRefundsToNeighbors(ServerLevel level, BlockPos origin) {
+    private void clearAllLiveDropTracking() {
+        clearLiveDropTrackingFlagsOnly();
+        partialFluidSavedToLiveDrop = false;
+        refundsSavedToLiveDrop.clear();
+        omittedQuarantineEntriesFromLiveDrop = List.of();
+        omittedLegacySlotsFromLiveDrop = List.of();
+    }
+
+    private void finalizeNoDropRemovalRecovery(ServerLevel level, BlockPos pos, long securityKey,
+                                               WeakReference<IGrid> gridRef,
+                                               List<WeakReference<VirtualIngredientSupplyMachine>> peerRefs) {
+        if (dropSavedAfterRemove) {
+            return;
+        }
+        flushDeferredLoadOverflows(level);
+        FluidStack partial = fluidIntakeStorage.getFluid();
+        AEFluidKey partialKey = toPreservedFluidKey(partial);
+        long partialAmt = partial.isEmpty() ? 0L : partial.getAmount();
+        Map<AEKey, Long> reconciled = toJavaMap(pendingRefunds);
+        if (VirtualIngredientRegistry.RemovalFluidReconciler.reconcileOnRemove(
+                reconciled, partialKey, partialAmt, false, false, Map.of(), true)) {
+            fluidIntakeStorage.setFluid(FluidStack.empty());
+        }
+        replacePendingRefundsFromMap(reconciled);
+
+        List<CompoundTag> qEntries = registry.drainAllQuarantinedEntries();
+        List<CompoundTag> qSlots = registry.drainAllQuarantinedLegacySlots();
+        recoverQuarantineLists(level, pos, securityKey, qEntries, qSlots);
+        recoverAllRemainingPendingRefunds(level, pos, securityKey, gridRef.get(), resolveWeakPeers(peerRefs));
+    }
+
+    private void recoverAllRemainingPendingRefunds(ServerLevel level, BlockPos pos, long securityKey,
+                                                   @Nullable IGrid grid,
+                                                   Collection<VirtualIngredientSupplyMachine> gridPeers) {
+        if (pendingRefunds.isEmpty()) {
+            return;
+        }
+        int stacksDropped = 0;
         var it = Object2LongMaps.fastIterator(pendingRefunds);
         while (it.hasNext()) {
             var entry = it.next();
-            if (!(entry.getKey() instanceof AEFluidKey fluidKey)) continue;
-            long remaining = entry.getLongValue();
-            if (remaining <= 0L) {
+            long amount = entry.getLongValue();
+            if (amount <= 0L) {
                 it.remove();
                 continue;
             }
-            long left = pushSingleFluidToNeighbors(level, origin, fluidKey, remaining);
-            if (left <= 0L) {
+            if (entry.getKey() instanceof AEItemKey itemKey) {
+                stacksDropped = dropOrEscrowItemKey(level, pos, securityKey, itemKey, amount, stacksDropped);
                 it.remove();
-            } else if (left != remaining) {
-                entry.setValue(left);
+            } else if (entry.getKey() instanceof AEFluidKey fluidKey) {
+                recoverUnsavedFluid(level, pos, securityKey, grid, gridPeers, fluidKey, amount);
+                it.remove();
+            } else {
+                it.remove();
             }
+        }
+        pendingRefunds.clear();
+        pendingRefundBytes = 0L;
+    }
+
+    private void recoverQuarantineLists(ServerLevel level, BlockPos pos, long securityKey,
+                                        List<CompoundTag> omittedEntries,
+                                        List<CompoundTag> omittedLegacySlots) {
+        if (omittedEntries.isEmpty() && omittedLegacySlots.isEmpty()) {
+            return;
+        }
+        int stacksDropped = 0;
+        double x = pos.getX() + 0.5;
+        double y = pos.getY() + 0.5;
+        double z = pos.getZ() + 0.5;
+        VirtualSupplyRefundEscrowData escrow = null;
+
+        for (CompoundTag slotTag : omittedLegacySlots) {
+            if (slotTag == null || slotTag.isEmpty()) continue;
+            ItemStack parsed = ItemStack.of(slotTag);
+            if (!parsed.isEmpty() && stacksDropped < MAX_WORLD_DROP_STACKS) {
+                Containers.dropItemStack(level, x, y, z, parsed);
+                stacksDropped++;
+            } else {
+                if (escrow == null) escrow = VirtualSupplyRefundEscrowData.get(level);
+                escrow.depositQuarantineTag(pos.asLong(), securityKey, true, slotTag);
+            }
+        }
+        for (CompoundTag rawEntry : omittedEntries) {
+            if (rawEntry == null || rawEntry.isEmpty()) continue;
+            if (escrow == null) escrow = VirtualSupplyRefundEscrowData.get(level);
+            escrow.depositQuarantineTag(pos.asLong(), securityKey, false, rawEntry);
         }
     }
 
-    private static long pushSingleFluidToNeighbors(ServerLevel level, BlockPos origin, AEFluidKey fluidKey,
-                                                   long amount) {
+    private long recoverUnsavedFluid(ServerLevel level, BlockPos origin, long securityKey,
+                                     @Nullable IGrid grid,
+                                     Collection<VirtualIngredientSupplyMachine> gridPeers,
+                                     AEFluidKey fluidKey, long amount) {
+        if (amount <= 0L || fluidKey == null || fluidKey.getFluid() == Fluids.EMPTY) {
+            return 0L;
+        }
+        return VirtualIngredientRegistry.RemovalFluidReconciler.routeUnsavedFluid(
+                amount,
+                rem -> insertFluidIntoLiveGrid(grid, fluidKey, rem),
+                rem -> pushFluidToPeerSuppliers(gridPeers, fluidKey, rem),
+                rem -> rem - pushSingleFluidToNeighbors(level, origin, fluidKey, rem),
+                rem -> {
+                    boolean ok = VirtualSupplyRefundEscrowData.get(level)
+                            .depositRefund(origin, securityKey, fluidKey, rem);
+                    if (ok) {
+                        GTLCore.LOGGER.info(
+                                "Escrowed {} mB of un-flushed fluid '{}' at {} into world SavedData for recovery",
+                                rem, fluidKey.getId(), origin);
+                    }
+                    return ok;
+                });
+    }
+
+    private long insertFluidIntoLiveGrid(@Nullable IGrid grid, AEFluidKey fluidKey, long amount) {
+        if (grid == null || amount <= 0L) return 0L;
+        if (grid.getActiveMachines(VirtualIngredientSupplyMachine.class).isEmpty() &&
+                grid.getStorageService() == null) {
+            return 0L;
+        }
+        try {
+            MEStorage storage = grid.getStorageService().getInventory();
+            return storage == null ? 0L : storage.insert(fluidKey, amount, Actionable.MODULATE, actionSource);
+        } catch (RuntimeException ignored) {
+            return 0L;
+        }
+    }
+
+    private long pushFluidToPeerSuppliers(Collection<VirtualIngredientSupplyMachine> peers,
+                                          AEFluidKey fluidKey, long amount) {
+        if (peers == null || peers.isEmpty() || amount <= 0L) return 0L;
+        long remaining = amount;
+        for (VirtualIngredientSupplyMachine peer : peers) {
+            if (remaining <= 0L) break;
+            if (peer == null || peer == this || peer.isInValid() || !peer.isOnline()) continue;
+            long accepted = peer.acceptTransferredFluidRefund(fluidKey, remaining);
+            remaining -= accepted;
+        }
+        return amount - remaining;
+    }
+
+    private long acceptTransferredFluidRefund(AEFluidKey fluidKey, long amount) {
+        if (isRemote() || isInValid() || fluidKey == null || fluidKey.getFluid() == Fluids.EMPTY || amount <= 0L) {
+            return 0L;
+        }
+        AEFluidKey safeKey = sanitizeFluidRefundKey(fluidKey);
+        if (!admitPendingRefundBudget(safeKey)) {
+            return 0L;
+        }
+        addPending(pendingRefunds, safeKey, amount);
+        markDirty();
+        alertGridTick();
+        return amount;
+    }
+
+    private long pushSingleFluidToNeighbors(ServerLevel level, BlockPos origin, AEFluidKey fluidKey, long amount) {
         long remaining = amount;
         for (Direction dir : Direction.values()) {
             if (remaining <= 0L) break;
             BlockPos neighborPos = origin.relative(dir);
-            if (MetaMachine.getMachine(level, neighborPos) instanceof VirtualIngredientSupplyMachine) {
+            if (MetaMachine.getMachine(level, neighborPos) instanceof VirtualIngredientSupplyMachine neighborSupplier) {
+                if (neighborSupplier != this && !neighborSupplier.isInValid()) {
+                    remaining -= neighborSupplier.acceptTransferredFluidRefund(fluidKey, remaining);
+                }
                 continue;
             }
             BlockEntity neighborBe = level.getBlockEntity(neighborPos);
@@ -395,36 +523,9 @@ public class VirtualIngredientSupplyMachine extends MetaMachine
         return remaining;
     }
 
-    private void spillUnsavedItemRefundsAfterRemoval(ServerLevel level, BlockPos pos) {
-        if (refundsSavedToDropItem || pendingRefunds.isEmpty()) {
-            return;
-        }
-        int stacksDropped = 0;
-        var it = Object2LongMaps.fastIterator(pendingRefunds);
-        while (it.hasNext()) {
-            var entry = it.next();
-            long amount = entry.getLongValue();
-            if (amount <= 0L) {
-                it.remove();
-                continue;
-            }
-            if (entry.getKey() instanceof AEItemKey itemKey) {
-                stacksDropped = dropItemKeyToWorld(level, pos, itemKey, amount, stacksDropped);
-                it.remove();
-            } else if (entry.getKey() instanceof AEFluidKey fluidKey) {
-                long left = pushSingleFluidToNeighbors(level, pos, fluidKey, amount);
-                if (left > 0L) {
-                    GTLCore.LOGGER.warn("Unrecoverable {} mB of fluid '{}' during no-drop virtual supplier removal at {}",
-                            left, fluidKey.getId(), pos);
-                }
-                it.remove();
-            }
-        }
-        pendingRefunds.clear();
-    }
-
-    private static int dropItemKeyToWorld(ServerLevel level, BlockPos pos, AEItemKey itemKey, long amount,
-                                          int alreadyDroppedStacks) {
+    private static int dropOrEscrowItemKey(ServerLevel level, BlockPos pos, long securityKey,
+                                           AEItemKey itemKey, long amount,
+                                           int alreadyDroppedStacks) {
         if (amount <= 0L) return alreadyDroppedStacks;
         int maxStack = Math.max(1, itemKey.getMaxStackSize());
         long remaining = amount;
@@ -434,8 +535,15 @@ public class VirtualIngredientSupplyMachine extends MetaMachine
         double z = pos.getZ() + 0.5;
         while (remaining > 0L) {
             if (dropped >= MAX_WORLD_DROP_STACKS) {
-                GTLCore.LOGGER.warn("Capped world refund drops at {} stacks; omitted {}x '{}' at {}",
-                        MAX_WORLD_DROP_STACKS, remaining, itemKey.getId(), pos);
+                boolean escrowed = VirtualIngredientRegistry.isWithinEntryNbtCap(itemKey) &&
+                        VirtualSupplyRefundEscrowData.get(level).depositRefund(pos, securityKey, itemKey, remaining);
+                if (escrowed) {
+                    GTLCore.LOGGER.info("Escrowed remaining {}x '{}' beyond {} world drop stacks at {}",
+                            remaining, itemKey.getId(), MAX_WORLD_DROP_STACKS, pos);
+                } else {
+                    GTLCore.LOGGER.warn("Capped world refund drops at {} stacks; omitted {}x '{}' at {}",
+                            MAX_WORLD_DROP_STACKS, remaining, itemKey.getId(), pos);
+                }
                 break;
             }
             int count = (int) Math.min(remaining, maxStack);
@@ -446,6 +554,205 @@ public class VirtualIngredientSupplyMachine extends MetaMachine
         return dropped;
     }
 
+    private List<VirtualIngredientSupplyMachine> collectOnlineGridPeers(@Nullable IGrid grid) {
+        if (grid == null) return List.of();
+        List<VirtualIngredientSupplyMachine> peers = new ArrayList<>();
+        for (VirtualIngredientSupplyMachine m : grid.getActiveMachines(VirtualIngredientSupplyMachine.class)) {
+            if (m != null && m != this && !m.isInValid() && m.isOnline()) {
+                peers.add(m);
+            }
+        }
+        return peers;
+    }
+
+    private static List<WeakReference<VirtualIngredientSupplyMachine>> toWeakPeerRefs(
+                                                                                      List<VirtualIngredientSupplyMachine> peers) {
+        if (peers.isEmpty()) return List.of();
+        List<WeakReference<VirtualIngredientSupplyMachine>> refs = new ArrayList<>(peers.size());
+        for (VirtualIngredientSupplyMachine peer : peers) {
+            refs.add(new WeakReference<>(peer));
+        }
+        return refs;
+    }
+
+    private static List<VirtualIngredientSupplyMachine> resolveWeakPeers(
+                                                                         List<WeakReference<VirtualIngredientSupplyMachine>> refs) {
+        if (refs.isEmpty()) return List.of();
+        List<VirtualIngredientSupplyMachine> out = new ArrayList<>(refs.size());
+        for (WeakReference<VirtualIngredientSupplyMachine> ref : refs) {
+            VirtualIngredientSupplyMachine peer = ref.get();
+            if (peer != null && !peer.isInValid()) {
+                out.add(peer);
+            }
+        }
+        return out;
+    }
+
+    private static Map<AEKey, Long> toJavaMap(Object2LongMap<AEKey> source) {
+        if (source.isEmpty()) return new LinkedHashMap<>();
+        Map<AEKey, Long> map = new LinkedHashMap<>(source.size());
+        for (var e : Object2LongMaps.fastIterable(source)) {
+            if (e.getLongValue() > 0L) {
+                map.put(e.getKey(), e.getLongValue());
+            }
+        }
+        return map;
+    }
+
+    private void replacePendingRefundsFromMap(Map<AEKey, Long> source) {
+        pendingRefunds.clear();
+        pendingRefundBytes = 0L;
+        for (Map.Entry<AEKey, Long> e : source.entrySet()) {
+            if (e.getKey() != null && e.getValue() != null && e.getValue() > 0L) {
+                enqueueSafeRefund(e.getKey(), e.getValue());
+            }
+        }
+    }
+
+    private void flushDeferredLoadOverflows(ServerLevel serverLevel) {
+        if (deferredWorldItemSpills.isEmpty() && deferredFluidEscrowSpills.isEmpty() &&
+                !registry.hasOverflowSpills()) {
+            return;
+        }
+        BlockPos pos = getPos();
+        IGrid grid = getMainNode().getGrid();
+        long securityKey = refreshAndGetSecurityKey(grid);
+        if (!deferredWorldItemSpills.isEmpty()) {
+            int dropped = 0;
+            for (DeferredItemSpill spill : deferredWorldItemSpills) {
+                dropped = dropOrEscrowItemKey(serverLevel, pos, securityKey, spill.key(), spill.amount(), dropped);
+            }
+            deferredWorldItemSpills.clear();
+        }
+        if (!deferredFluidEscrowSpills.isEmpty()) {
+            List<VirtualIngredientSupplyMachine> peers = collectOnlineGridPeers(grid);
+            for (DeferredFluidSpill spill : deferredFluidEscrowSpills) {
+                recoverUnsavedFluid(serverLevel, pos, securityKey, grid, peers, spill.key(), spill.amount());
+            }
+            deferredFluidEscrowSpills.clear();
+        }
+        List<CompoundTag> overflowSlots = registry.drainOverflowLegacySlotSpills();
+        List<CompoundTag> overflowEntries = registry.drainOverflowQuarantineEntrySpills();
+        if (!overflowSlots.isEmpty() || !overflowEntries.isEmpty()) {
+            recoverQuarantineLists(serverLevel, pos, securityKey, overflowEntries, overflowSlots);
+        }
+    }
+
+    private void reclaimPositionEscrowIfPresent(ServerLevel serverLevel) {
+        if (positionEscrowClaimed) return;
+        positionEscrowClaimed = true;
+        VirtualSupplyRefundEscrowData escrow = VirtualSupplyRefundEscrowData.get(serverLevel);
+        if (escrow.isEmpty()) return;
+        long posLong = getPos().asLong();
+        long securityKey = refreshAndGetSecurityKey(getMainNode().getGrid());
+        boolean changed = false;
+
+        long claimedRefunds = escrow.reclaimPositionRawRefunds(posLong, securityKey, MAX_PENDING_MAP_KEYS,
+                (keyTag, amount) -> {
+                    AEKey key = AEKey.fromTagGeneric(keyTag);
+                    if (key == null || VirtualIngredientRegistry.isVirtualWrapperKey(key)) {
+                        return 0L;
+                    }
+                    if (!pendingRefunds.containsKey(key) && pendingRefunds.size() >= MAX_PENDING_MAP_KEYS) {
+                        return 0L;
+                    }
+                    enqueueSafeRefund(key, amount);
+                    return amount;
+                });
+        if (claimedRefunds > 0L) {
+            changed = true;
+        }
+
+        int freeQ = Math.max(0, VirtualIngredientRegistry.MAX_QUARANTINE_ENTRIES -
+                (registry.quarantinedEntriesView().size() + registry.quarantinedLegacySlotsView().size()));
+        if (freeQ > 0) {
+            List<VirtualSupplyRefundEscrowData.QuarantineRecord> claimedQ = escrow.claimQuarantineForPosition(
+                    posLong, securityKey, freeQ);
+            for (VirtualSupplyRefundEscrowData.QuarantineRecord rec : claimedQ) {
+                if (!registry.admitReclaimedQuarantineTag(rec.legacySlot(), rec.rawTag())) {
+                    escrow.depositQuarantineTag(posLong, rec.securityKey(), rec.legacySlot(), rec.rawTag());
+                } else {
+                    changed = true;
+                }
+            }
+        }
+        if (changed) {
+            markDirty();
+            alertGridTick();
+        }
+    }
+
+    private long resolveGridSecurityKey(@Nullable IGrid grid) {
+        IGridNode selfNode = getMainNode().getNode();
+        if (selfNode != null) {
+            UUID selfUuid = selfNode.getOwningPlayerProfileId();
+            if (selfUuid != null) {
+                return VirtualSupplyRefundEscrowData.securityKeyForUuid(selfUuid);
+            }
+            int selfId = selfNode.getOwningPlayerId();
+            if (selfId >= 0) {
+                return VirtualSupplyRefundEscrowData.securityKeyForPlayerId(selfId);
+            }
+        }
+        if (grid != null) {
+            UUID minUuid = null;
+            int minPlayerId = Integer.MAX_VALUE;
+            for (IGridNode node : grid.getNodes()) {
+                if (node == null) continue;
+                UUID nodeUuid = node.getOwningPlayerProfileId();
+                if (nodeUuid != null && (minUuid == null || nodeUuid.compareTo(minUuid) < 0)) {
+                    minUuid = nodeUuid;
+                }
+                int nodeId = node.getOwningPlayerId();
+                if (nodeId >= 0 && nodeId < minPlayerId) {
+                    minPlayerId = nodeId;
+                }
+            }
+            if (minUuid != null) {
+                return VirtualSupplyRefundEscrowData.securityKeyForUuid(minUuid);
+            }
+            if (minPlayerId != Integer.MAX_VALUE) {
+                return VirtualSupplyRefundEscrowData.securityKeyForPlayerId(minPlayerId);
+            }
+        }
+        return ownerSecurityKey;
+    }
+
+    /**
+     * Returns the cached security key, resolving from the self node / grid only when ownership is unknown, the grid
+     * state changed, or a periodic retry window elapses. Keeps per-tick callers O(1) instead of scanning every grid
+     * node on each tick.
+     */
+    private long refreshAndGetSecurityKey(@Nullable IGrid grid) {
+        if (!securityKeyDirty && ownerSecurityKey != VirtualSupplyRefundEscrowData.UNOWNED_SECURITY_KEY) {
+            return ownerSecurityKey;
+        }
+        long now = currentServerTick();
+        if (!securityKeyDirty && lastSecurityKeyResolveTick != Long.MIN_VALUE &&
+                now >= lastSecurityKeyResolveTick &&
+                now - lastSecurityKeyResolveTick < SECURITY_KEY_RESOLVE_RETRY_TICKS) {
+            return ownerSecurityKey;
+        }
+        lastSecurityKeyResolveTick = now;
+        long resolved = resolveGridSecurityKey(grid);
+        securityKeyDirty = false;
+        if (resolved != VirtualSupplyRefundEscrowData.UNOWNED_SECURITY_KEY &&
+                resolved != ownerSecurityKey) {
+            ownerSecurityKey = resolved;
+            positionEscrowClaimed = false;
+            markDirty();
+        }
+        return ownerSecurityKey;
+    }
+
+    private long currentServerTick() {
+        Level level = getLevel();
+        if (level instanceof ServerLevel serverLevel) {
+            return serverLevel.getServer().getTickCount();
+        }
+        return level == null ? 0L : level.getGameTime();
+    }
+
     @Override
     public void onMainNodeStateChanged(IGridNodeListener.@NotNull State reason) {
         IGridConnectedMachine.super.onMainNodeStateChanged(reason);
@@ -454,8 +761,10 @@ public class VirtualIngredientSupplyMachine extends MetaMachine
         syncStorageMountState();
         patternsDirty = true;
         missingScanner.invalidate();
+        securityKeyDirty = true;
         IGrid grid = getMainNode().getGrid();
         if (grid != null) {
+            refreshAndGetSecurityKey(grid);
             refundPartialFluidIfSealedOnGrid();
         }
         if (nowOnline) {
@@ -547,7 +856,7 @@ public class VirtualIngredientSupplyMachine extends MetaMachine
                     long bufferedAmount = current.getAmount();
                     setFluid(FluidStack.empty());
                     if (!sealPayloadInternal(canonicalFluid) && preservedKey != null && bufferedAmount > 0L) {
-                        addPending(pendingRefunds, preservedKey, bufferedAmount);
+                        enqueueSafeRefund(preservedKey, bufferedAmount);
                         alertGridTick();
                         markDirty();
                     }
@@ -599,7 +908,7 @@ public class VirtualIngredientSupplyMachine extends MetaMachine
         AEFluidKey refundKey = toPreservedFluidKey(partial);
         fluidIntakeStorage.setFluid(FluidStack.empty());
         if (partialAmount > 0L && refundKey != null) {
-            addPending(pendingRefunds, refundKey, partialAmount);
+            enqueueSafeRefund(refundKey, partialAmount);
         }
         markDirty();
         alertGridTick();
@@ -622,7 +931,6 @@ public class VirtualIngredientSupplyMachine extends MetaMachine
         if (!registry.seal(canonical)) {
             return false;
         }
-        bridgeCoordinator.clearCooldown(canonical);
         publishSealedKey(canonical, false);
         if (!fluidIntakeStorage.getFluid().isEmpty()) {
             refundPartialFluidIfSealedOnGrid();
@@ -650,28 +958,12 @@ public class VirtualIngredientSupplyMachine extends MetaMachine
         alertAllGridSuppliers();
     }
 
-    private void finishBatchSeal() {
-        scheduleGridNotification(true);
-    }
-
-    /** Destroys a sealed entry from this machine without refunding any item or fluid. */
-    public boolean destroySealed(@Nullable AEKey payload) {
-        if (isRemote() || payload == null) return false;
-        AEKey removed = registry.destroyMatching(payload);
-        if (removed == null) {
-            return false;
-        }
-        unpublishSealedKey(removed, false);
-        scheduleGridNotification(true);
-        return true;
-    }
-
     /**
-     * Pure read-only check matching {@link #trySealFromGuiStack(ItemStack)} with zero side effects (uses
-     * {@code FluidAction.SIMULATE} for fluid containers). Used by {@code IntakeSlotWidget.canMergeSlot} so
-     * Shift+Clicking a stack of items stops immediately after sealing 1 item instead of looping across the remainder.
+     * Pure read-only admission check matching {@link #trySealFromGuiStack(ItemStack)} without mutating the registry or
+     * draining fluid containers, used by {@code SlotWidget.canMergeSlot} and {@code intake.isItemValid} so Shift-click
+     * transfers at most 1 sealable item and rejects already-sealed or invalid stacks immediately.
      */
-    public boolean canSealFromGuiStack(@Nullable ItemStack input) {
+    private boolean canSealFromGuiStack(ItemStack input) {
         if (input == null || input.isEmpty() || VirtualIngredientRegistry.isPersistedSupplyMachineStack(input)) {
             return false;
         }
@@ -692,21 +984,19 @@ public class VirtualIngredientSupplyMachine extends MetaMachine
                 int bucketMb = (int) FLUID_SEAL_AMOUNT;
                 net.minecraftforge.fluids.FluidStack toDrain = new net.minecraftforge.fluids.FluidStack(
                         contained.getFluid(), bucketMb, contained.getTag());
-                net.minecraftforge.fluids.FluidStack simDrained = handler.drain(toDrain,
-                        IFluidHandler.FluidAction.SIMULATE);
-                return simDrained.getAmount() >= bucketMb;
+                return handler.drain(toDrain, IFluidHandler.FluidAction.SIMULATE).getAmount() >= bucketMb;
             }
         }
         AEItemKey itemKey = AEItemKey.of(single);
-        return VirtualIngredientRegistry.isWithinEntryNbtCap(itemKey) && !isSealedOnGrid(itemKey) &&
-                registry.canSeal(itemKey);
+        return VirtualIngredientRegistry.isWithinEntryNbtCap(itemKey) &&
+                !isSealedOnGrid(itemKey) && registry.canSeal(itemKey);
     }
 
     /**
      * Attempts to seal a raw item, bound {@code gtlcore:virtual_ingredient}, or filled fluid container (draining
      * {@code 1000 mB} and returning the emptied container) dropped into the GUI intake slot.
      */
-    public GuiSealOutcome trySealFromGuiStack(ItemStack input) {
+    private GuiSealOutcome trySealFromGuiStack(ItemStack input) {
         if (input == null || input.isEmpty()) {
             return new GuiSealOutcome(SealResult.INVALID, ItemStack.EMPTY, null);
         }
@@ -725,10 +1015,6 @@ public class VirtualIngredientSupplyMachine extends MetaMachine
             }
             if (!registry.canSeal(payload)) {
                 return new GuiSealOutcome(SealResult.INVALID, input, null);
-            }
-            if (isRemote()) {
-                return new GuiSealOutcome(SealResult.SEALED,
-                        input.getCount() <= 1 ? ItemStack.EMPTY : input.copyWithCount(input.getCount() - 1), payload);
             }
             if (sealPayloadInternal(payload)) {
                 ItemStack remainder = input.getCount() <= 1 ? ItemStack.EMPTY :
@@ -762,9 +1048,6 @@ public class VirtualIngredientSupplyMachine extends MetaMachine
                 if (simDrained.getAmount() < bucketMb) {
                     return new GuiSealOutcome(SealResult.INSUFFICIENT_FLUID, input, fluidKey);
                 }
-                if (isRemote()) {
-                    return new GuiSealOutcome(SealResult.SEALED, ItemStack.EMPTY, fluidKey);
-                }
                 net.minecraftforge.fluids.FluidStack drained = handler.drain(toDrain,
                         IFluidHandler.FluidAction.EXECUTE);
                 if (drained.getAmount() < bucketMb) {
@@ -790,10 +1073,6 @@ public class VirtualIngredientSupplyMachine extends MetaMachine
         }
         if (!registry.canSeal(itemKey)) {
             return new GuiSealOutcome(SealResult.INVALID, input, null);
-        }
-        if (isRemote()) {
-            return new GuiSealOutcome(SealResult.SEALED,
-                    input.getCount() <= 1 ? ItemStack.EMPTY : input.copyWithCount(input.getCount() - 1), itemKey);
         }
         if (sealPayloadInternal(itemKey)) {
             ItemStack remainder = input.getCount() <= 1 ? ItemStack.EMPTY :
@@ -822,12 +1101,20 @@ public class VirtualIngredientSupplyMachine extends MetaMachine
      * inventory and slot 0 is ALWAYS kept {@link ItemStack#EMPTY} so LDLib {@code SlotWidget.getMaxStackSize} can
      * never restore a previously rejected item into {@code setStackInSlot}.
      */
-    public ItemStackTransfer createGuiIntakeTransfer(Player player, @Nullable Consumer<GuiSealOutcome> outcomeCallback) {
+    private ItemStackTransfer createGuiIntakeTransfer(Player player) {
         return new ItemStackTransfer(1) {
 
             @Override
             public int getSlotLimit(int slot) {
                 return 1;
+            }
+
+            @Override
+            public boolean isItemValid(int slot, @NotNull ItemStack stack) {
+                if (slot != 0 || stack.isEmpty() || VirtualIngredientRegistry.isPersistedSupplyMachineStack(stack)) {
+                    return false;
+                }
+                return isRemote() || canSealFromGuiStack(stack);
             }
 
             @Override
@@ -846,265 +1133,13 @@ public class VirtualIngredientSupplyMachine extends MetaMachine
                     player.getInventory().placeItemBackInInventory(extras);
                 }
                 super.setStackInSlot(0, ItemStack.EMPTY);
-                if (outcomeCallback != null) {
-                    outcomeCallback.accept(outcome);
-                }
             }
         };
     }
 
-    // ==================== ME Stock Absorption & 1x Auto-Crafting Actions ====================
+    // ==================== Grid Coordination & Queries ====================
 
-    /** Absorbs 1x item or 1000 mB fluid directly from live ME storage and seals it into this machine. */
-    public boolean absorbSingle(@Nullable AEKey rawPayload) {
-        return absorbSingleInternal(rawPayload, true);
-    }
-
-    private boolean absorbSingleInternal(@Nullable AEKey rawPayload, boolean notifyNow) {
-        if (isRemote() || rawPayload == null || VirtualIngredientRegistry.isVirtualWrapperKey(rawPayload)) {
-            return false;
-        }
-        AEKey canonical = VirtualIngredientRegistry.canonicalPayload(rawPayload);
-        if (canonical == null) return false;
-
-        IGrid grid = getMainNode().getGrid();
-        if (grid == null || !isOnline()) return false;
-
-        MEStorage storage = grid.getStorageService().getInventory();
-        AEKey target = resolveExtractablePayload(grid, storage, canonical);
-        if (target == null || !registry.canSeal(target)) {
-            return false;
-        }
-        long required = VirtualSupplyPatternHelper.requiredInputAmount(target);
-        long extracted = storage.extract(target, required, Actionable.MODULATE, actionSource);
-        if (extracted < required) {
-            rollbackExtractedPayload(storage, target, extracted);
-            return false;
-        }
-        if (!sealPayloadInternal(target, notifyNow)) {
-            rollbackExtractedPayload(storage, target, extracted);
-            return false;
-        }
-        return true;
-    }
-
-    private void rollbackExtractedPayload(MEStorage storage, AEKey payload, long extracted) {
-        if (extracted <= 0L) return;
-        long reinserted = storage.insert(payload, extracted, Actionable.MODULATE, actionSource);
-        if (reinserted < extracted) {
-            addPending(pendingRefunds, payload, extracted - reinserted);
-            alertGridTick();
-            markDirty();
-        }
-    }
-
-    @Nullable
-    private AEKey resolveExtractablePayload(IGrid grid, MEStorage storage, AEKey canonical) {
-        long required = VirtualSupplyPatternHelper.requiredInputAmount(canonical);
-        if (VirtualIngredientRegistry.isWithinEntryNbtCap(canonical) && !isSealedOnGrid(canonical) &&
-                storage.extract(canonical, required, Actionable.SIMULATE, actionSource) >= required) {
-            return canonical;
-        }
-        if (canonical instanceof AEFluidKey fluidKey) {
-            if (!VirtualIngredientRegistry.isWithinEntryNbtCap(fluidKey) || isSealedOnGrid(fluidKey)) {
-                return null;
-            }
-            KeyCounter cached = grid.getStorageService().getCachedInventory();
-            for (var entry : cached.findFuzzy(fluidKey, FuzzyMode.IGNORE_ALL)) {
-                if (entry.getLongValue() < required || !(entry.getKey() instanceof AEFluidKey candidateFluid)) {
-                    continue;
-                }
-                if (candidateFluid.getFluid() == fluidKey.getFluid() &&
-                        storage.extract(candidateFluid, required, Actionable.SIMULATE, actionSource) >= required) {
-                    return candidateFluid;
-                }
-            }
-            return null;
-        }
-        if (!(canonical instanceof AEItemKey queryItem)) {
-            return null;
-        }
-        KeyCounter cached = grid.getStorageService().getCachedInventory();
-        var fuzzyMatches = cached.findFuzzy(queryItem, FuzzyMode.IGNORE_ALL);
-        if (fuzzyMatches.isEmpty()) {
-            return null;
-        }
-        AEItemKey normalizedQuery = null;
-        for (var entry : fuzzyMatches) {
-            if (entry.getLongValue() < required || !(entry.getKey() instanceof AEItemKey candidate)) continue;
-            if (VirtualIngredientRegistry.isVirtualWrapperKey(candidate) ||
-                    !VirtualIngredientRegistry.isWithinEntryNbtCap(candidate) ||
-                    isSealedOnGrid(candidate)) {
-                continue;
-            }
-            if (normalizedQuery == null) {
-                normalizedQuery = VirtualIngredientRegistry.packetNormalizedItemKey(queryItem);
-            }
-            if (VirtualIngredientRegistry.packetNormalizedItemKey(candidate).equals(normalizedQuery) &&
-                    storage.extract(candidate, required, Actionable.SIMULATE, actionSource) >= required) {
-                return candidate;
-            }
-        }
-        return null;
-    }
-
-    /** Absorbs all currently {@code IN_ME_STOCK} missing virtual catalysts into this machine. */
-    public int absorbAllStock() {
-        if (isRemote()) return 0;
-        List<VirtualSupplyMissingScanner.MissingEntry> entries = getMissingEntries(true);
-        int count = 0;
-        for (VirtualSupplyMissingScanner.MissingEntry entry : entries) {
-            if (entry.status() == VirtualSupplyMissingScanner.MissingStatus.IN_ME_STOCK) {
-                if (absorbSingleInternal(entry.key(), false)) {
-                    count++;
-                }
-            }
-        }
-        if (count > 0) {
-            finishBatchSeal();
-        }
-        return count;
-    }
-
-    /**
-     * Submits a {@code 1x} (or {@code 1000 mB}) AE2 {@code ICraftingRequester} job for the underlying real material.
-     * Never requests {@code gtlcore:virtual_ingredient} itself.
-     */
-    public boolean requestCraftSingle(@Nullable AEKey rawPayload) {
-        return requestCraftSingleInternal(rawPayload, false);
-    }
-
-    private boolean requestCraftSingleInternal(@Nullable AEKey rawPayload, boolean respectCooldown) {
-        if (isRemote() || rawPayload == null) return false;
-        AEKey payload = VirtualIngredientRegistry.canonicalPayload(rawPayload);
-        if (payload == null) return false;
-
-        IGrid grid = getMainNode().getGrid();
-        Level level = getLevel();
-        if (grid == null || level == null || !isOnline()) return false;
-
-        // If ME storage already holds extractable stock (including packet-normalized capability variants), absorb
-        // directly rather than wasting a crafting job.
-        MEStorage storage = grid.getStorageService().getInventory();
-        AEKey extractable = resolveExtractablePayload(grid, storage, payload);
-        if (extractable != null && registry.canSeal(extractable) && absorbSingleInternal(extractable, true)) {
-            return true;
-        }
-
-        ICraftingService craftingService = grid.getCraftingService();
-        if (!craftingService.isCraftable(payload) && payload instanceof AEItemKey queryItem) {
-            AEItemKey normalizedQuery = VirtualIngredientRegistry.packetNormalizedItemKey(queryItem);
-            AEKey fuzzy = craftingService.getFuzzyCraftable(queryItem,
-                    candidate -> candidate instanceof AEItemKey candItem &&
-                            !VirtualIngredientRegistry.isVirtualWrapperKey(candItem) &&
-                            VirtualIngredientRegistry.isWithinEntryNbtCap(candItem) &&
-                            !isSealedOnGrid(candItem) &&
-                            VirtualIngredientRegistry.packetNormalizedItemKey(candItem).equals(normalizedQuery));
-            if (fuzzy != null) {
-                payload = fuzzy;
-            }
-        }
-
-        if (!VirtualIngredientRegistry.isWithinEntryNbtCap(payload) || isSealedOnGrid(payload) ||
-                !registry.canSeal(payload)) {
-            return false;
-        }
-        if (payload instanceof AEItemKey itemKey && GTLItems.VIRTUAL_INGREDIENT.isIn(itemKey.getReadOnlyStack())) {
-            return false;
-        }
-
-        InventorySnapshot invToken = currentInventorySnapshotToken(grid);
-        long planningGen = currentPlanningGeneration(grid);
-        if (respectCooldown &&
-                bridgeCoordinator.isPassiveCraftSuppressed(payload, currentTick(), invToken, planningGen)) {
-            return false;
-        }
-        if (isCraftingOnGrid(payload)) return false;
-
-        if (!craftingService.isCraftable(payload)) {
-            return false;
-        }
-
-        int maxConcurrent = getMaxConcurrentCrafts();
-        if (getGridActiveCraftCount(grid) >= maxConcurrent) {
-            return false;
-        }
-
-        long required = VirtualSupplyPatternHelper.requiredInputAmount(payload);
-        Future<ICraftingPlan> future = craftingService.beginCraftingCalculation(
-                level, simulationRequester, payload, required, CalculationStrategy.REPORT_MISSING_ITEMS);
-        if (future == null) {
-            return false;
-        }
-        pendingPlans.put(payload,
-                new PendingPlan(future, invToken == null ? null : new WeakReference<>(invToken), planningGen));
-        bridgeCoordinator.clearCooldown(payload);
-        invalidateGridMissingScanners(grid);
-        alertGridTick();
-        return true;
-    }
-
-    /**
-     * Absorbs any {@code IN_ME_STOCK} entries first, then schedules up to {@code virtualIngredientMaxConcurrentCrafts}
-     * {@code 1x} craft jobs for {@code CRAFTABLE} missing entries (plus any read-only stock entries that are
-     * craftable).
-     */
-    public int requestCraftAllCraftable() {
-        if (isRemote()) return 0;
-        IGrid grid = getMainNode().getGrid();
-        if (grid == null || !isOnline()) return 0;
-        List<VirtualSupplyMissingScanner.MissingEntry> entries = getMissingEntries(true);
-        int absorbed = 0;
-        List<AEKey> readOnlyCraftFallbacks = null;
-        ICraftingService craftingService = grid.getCraftingService();
-        for (VirtualSupplyMissingScanner.MissingEntry entry : entries) {
-            if (entry.status() == VirtualSupplyMissingScanner.MissingStatus.IN_ME_STOCK) {
-                if (absorbSingleInternal(entry.key(), false)) {
-                    absorbed++;
-                } else {
-                    boolean canFallback = !entry.crafting() && !isSealedOnGrid(entry.key()) &&
-                            registry.canSeal(entry.key()) && craftingService.isCraftable(entry.key());
-                    if (canFallback) {
-                        if (readOnlyCraftFallbacks == null) {
-                            readOnlyCraftFallbacks = new ArrayList<>();
-                        }
-                        readOnlyCraftFallbacks.add(entry.key());
-                    }
-                }
-            }
-        }
-        if (absorbed > 0) {
-            finishBatchSeal();
-        }
-        int started = absorbed;
-        int maxConcurrent = getMaxConcurrentCrafts();
-        if (readOnlyCraftFallbacks != null) {
-            for (AEKey fallbackKey : readOnlyCraftFallbacks) {
-                if (getGridActiveCraftCount(grid) >= maxConcurrent) break;
-                if (requestCraftSingleInternal(fallbackKey, false)) {
-                    started++;
-                }
-            }
-        }
-        for (VirtualSupplyMissingScanner.MissingEntry entry : entries) {
-            if (getGridActiveCraftCount(grid) >= maxConcurrent) break;
-            if (entry.status() == VirtualSupplyMissingScanner.MissingStatus.CRAFTABLE && !entry.crafting()) {
-                if (requestCraftSingleInternal(entry.key(), false)) {
-                    started++;
-                }
-            }
-        }
-        return started;
-    }
-
-    // ==================== Grid Coordination & Queries (Public API for GUI & Pattern Buffer) ====================
-
-    public boolean containsSealed(@Nullable AEKey payload) {
-        AEKey canonical = VirtualIngredientRegistry.canonicalPayload(payload);
-        return canonical != null && registry.contains(canonical);
-    }
-
-    public boolean isSealedOnGrid(@Nullable AEKey payload) {
+    private boolean isSealedOnGrid(@Nullable AEKey payload) {
         AEKey canonical = VirtualIngredientRegistry.canonicalPayload(payload);
         if (canonical == null) return false;
         if (registry.contains(canonical)) return true;
@@ -1118,25 +1153,8 @@ public class VirtualIngredientSupplyMachine extends MetaMachine
         return false;
     }
 
-    public List<AEItemKey> getSealedItems() {
-        return List.copyOf(registry.sealedItems());
-    }
-
-    public List<AEFluidKey> getSealedFluids() {
-        return List.copyOf(registry.sealedFluids());
-    }
-
-    public List<AEKey> getAllSealed() {
-        return registry.allSealed();
-    }
-
-    public List<VirtualIngredientRegistry.SealedEntrySync> getAllSealedWithSyncIds() {
-        return registry.allSealedWithSyncIds();
-    }
-
-    @Nullable
-    public List<VirtualIngredientRegistry.SealedChange> getSealedChangesSince(long fromRevision) {
-        return registry.changesSince(fromRevision);
+    public int getSealedTotalCount() {
+        return registry.size();
     }
 
     public int getSealedItemCount() {
@@ -1147,84 +1165,23 @@ public class VirtualIngredientSupplyMachine extends MetaMachine
         return registry.fluidCount();
     }
 
-    public int getSealedTotalCount() {
-        return registry.size();
+    public void copySealedPageInto(int startIndex, int maxCount, Collection<AEKey> out) {
+        registry.copySealedPageInto(startIndex, maxCount, out);
+    }
+
+    public void copySealedPayloadsInto(Collection<AEKey> out) {
+        registry.copyAllSealedInto(out);
     }
 
     public long getSealedRevision() {
         return registry.revision();
     }
 
-    public FluidStack getPartialFluid() {
-        FluidStack fluid = fluidIntakeStorage.getFluid();
-        return fluid.isEmpty() ? FluidStack.empty() : fluid.copy();
-    }
-
-    public List<VirtualSupplyMissingScanner.MissingEntry> getMissingEntries(boolean forceRefresh) {
-        flushPendingGridNotification();
-        IGrid grid = getMainNode().getGrid();
-        if (grid == null || !isOnline()) {
-            return List.of();
-        }
-        VirtualSupplyMissingScanner.ScanSnapshot scan = missingScanner.refreshIfNeeded(
-                grid, this::isSealedOnGrid, this::isCraftingOnGrid, computeGridCraftsSignature(grid), forceRefresh);
-        if (!bridgedTokenByPayload.isEmpty()) {
-            syncObtainableBridgedTokensFromScan(scan);
-        }
-        return scan.entries();
-    }
-
-    public long getMissingScanStamp() {
-        return missingScanner.current().stamp();
-    }
-
-    public boolean isCraftingActive(@Nullable AEKey payload) {
-        AEKey canonical = VirtualIngredientRegistry.canonicalPayload(payload);
-        if (canonical == null) return false;
-        if (pendingPlans.containsKey(canonical)) return true;
-        for (ActiveCraft craft : activeCrafts.values()) {
-            if (craft.payload.equals(canonical)) return true;
-        }
-        return false;
-    }
-
-    public boolean isCraftingOnGrid(@Nullable AEKey payload) {
-        AEKey canonical = VirtualIngredientRegistry.canonicalPayload(payload);
-        if (canonical == null) return false;
-        if (isCraftingActive(canonical)) return true;
-        IGrid grid = getMainNode().getGrid();
-        if (grid == null) return false;
-        for (VirtualIngredientSupplyMachine machine : grid.getActiveMachines(VirtualIngredientSupplyMachine.class)) {
-            if (machine != null && machine != this && machine.isCraftingActive(canonical)) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    public int getActiveCraftCount() {
-        return activeCrafts.size() + pendingPlans.size();
-    }
-
-    public int getGridActiveCraftCount(@Nullable IGrid grid) {
-        if (grid == null) {
-            return getActiveCraftCount();
-        }
-        int total = 0;
-        boolean seenSelf = false;
-        for (VirtualIngredientSupplyMachine machine : grid.getActiveMachines(VirtualIngredientSupplyMachine.class)) {
-            if (machine == null) continue;
-            if (machine == this) seenSelf = true;
-            total += machine.getActiveCraftCount();
-        }
-        return seenSelf ? total : total + getActiveCraftCount();
-    }
-
     public boolean isAutoBridgeEnabled() {
         return autoBridgeEnabled;
     }
 
-    public void setAutoBridgeEnabled(boolean enabled) {
+    private void setAutoBridgeEnabled(boolean enabled) {
         if (this.autoBridgeEnabled == enabled) return;
         this.autoBridgeEnabled = enabled;
         patternsDirty = true;
@@ -1235,35 +1192,15 @@ public class VirtualIngredientSupplyMachine extends MetaMachine
         }
     }
 
-    public boolean isPassiveAutoSeedEnabled() {
-        return passiveAutoSeedEnabled;
-    }
-
-    public void setPassiveAutoSeedEnabled(boolean enabled) {
-        if (this.passiveAutoSeedEnabled == enabled) return;
-        this.passiveAutoSeedEnabled = enabled;
-        if (enabled) {
-            bridgeCoordinator.clearAllCooldowns();
-        }
-        if (!isRemote()) {
-            alertAllGridSuppliers();
-            markDirty();
-        }
-    }
-
-    public boolean isGraphEngineActive() {
+    private boolean isGraphEngineActive() {
         return CraftingEngineRouter.useGraph();
     }
 
-    public boolean isServerAutoBridgeConfigEnabled() {
+    private boolean isServerAutoBridgeConfigEnabled() {
         return ConfigHolder.INSTANCE == null || ConfigHolder.INSTANCE.ae.enableVirtualIngredientAutoBridge;
     }
 
-    public boolean isElectedLeader() {
-        return isElectedBridgeLeader();
-    }
-
-    public boolean isElectedBridgeLeader() {
+    private boolean isElectedBridgeLeader() {
         IGrid grid = getMainNode().getGrid();
         if (grid == null || !isOnline()) return false;
         List<VirtualIngredientRegistry.ElectionCandidate<VirtualIngredientSupplyMachine>> candidates = new ArrayList<>();
@@ -1276,46 +1213,9 @@ public class VirtualIngredientSupplyMachine extends MetaMachine
         return VirtualIngredientRegistry.electLeader(candidates) == this;
     }
 
-    public boolean isElectedPassiveLeader() {
-        IGrid grid = getMainNode().getGrid();
-        if (grid == null || !isOnline() || !passiveAutoSeedEnabled) return false;
-        List<VirtualIngredientRegistry.ElectionCandidate<VirtualIngredientSupplyMachine>> candidates = new ArrayList<>();
-        for (VirtualIngredientSupplyMachine m : grid.getActiveMachines(VirtualIngredientSupplyMachine.class)) {
-            if (m == null) continue;
-            boolean eligible = m.isOnline() && m.passiveAutoSeedEnabled;
-            candidates.add(new VirtualIngredientRegistry.ElectionCandidate<>(
-                    m, VirtualIngredientRegistry.nodePos(m.getLevel(), m.getPos()), eligible));
-        }
-        return VirtualIngredientRegistry.electLeader(candidates) == this;
-    }
-
-    public boolean isDynamicBridgeActive() {
+    private boolean isDynamicBridgeActive() {
         return isServerAutoBridgeConfigEnabled() && isGraphEngineActive() &&
                 autoBridgeEnabled && isOnline() && isElectedBridgeLeader();
-    }
-
-    /**
-     * Used by {@code MERecipePatternBufferPartMachine} on {@code GRAPH}: returns the sealed canonical token ONLY if
-     * this supplier is actively publishing a dynamic {@code ICraftingProvider} pattern for {@code material}.
-     */
-    @Nullable
-    public AEItemKey getBridgedVirtualToken(@Nullable AEKey material) {
-        if (!isDynamicBridgeActive() || material == null) return null;
-        AEKey canonical = VirtualIngredientRegistry.canonicalPayload(material);
-        return canonical == null ? null : bridgedTokenByPayload.get(canonical);
-    }
-
-    /**
-     * Used by {@code MERecipePatternBufferPartMachine}: returns the bridged virtual token ONLY when this supplier is
-     * actively bridging {@code material} AND its latest classified {@code MissingStatus} is obtainable
-     * ({@code != MissingStatus.UNAVAILABLE}), preventing {@code UNAVAILABLE} {@code BOTH}-sourced keys from blocking
-     * obtainable catalyst alternatives.
-     */
-    @Nullable
-    public AEItemKey getObtainableBridgedVirtualToken(@Nullable AEKey material) {
-        if (!isDynamicBridgeActive() || material == null) return null;
-        AEKey canonical = VirtualIngredientRegistry.canonicalPayload(material);
-        return canonical == null ? null : obtainableBridgedTokenByPayload.get(canonical);
     }
 
     // ==================== Published MEStorage Incremental & Bulk Maintenance ====================
@@ -1324,17 +1224,6 @@ public class VirtualIngredientSupplyMachine extends MetaMachine
         AEItemKey wrapper = VirtualIngredientRegistry.toSealedWrapperKey(canonical);
         if (wrapper != null) {
             published.put(wrapper, PUBLISHED_AMOUNT);
-            dirty = true;
-            if (cachedStacks != null) cachedStacks.clear();
-            if (invalidateMeCache) {
-                invalidateGridStorageCache();
-            }
-        }
-    }
-
-    private void unpublishSealedKey(AEKey canonical, boolean invalidateMeCache) {
-        AEItemKey wrapper = VirtualIngredientRegistry.toSealedWrapperKey(canonical);
-        if (wrapper != null && published.removeLong(wrapper) != 0L) {
             dirty = true;
             if (cachedStacks != null) cachedStacks.clear();
             if (invalidateMeCache) {
@@ -1495,7 +1384,7 @@ public class VirtualIngredientSupplyMachine extends MetaMachine
         }
 
         // Never call storage.insert() or ICraftingProvider.requestUpdate() synchronously inside pushPattern().
-        addPending(pendingReturns, wrapperKey, 1L);
+        enqueueBoundedPendingReturn(wrapperKey, 1L);
         patternsDirty = true;
         alertGridTick();
         markDirty();
@@ -1514,13 +1403,13 @@ public class VirtualIngredientSupplyMachine extends MetaMachine
                 AEKey canonical = VirtualIngredientRegistry.canonicalPayload(entry.getKey());
                 if (expectedPayload.equals(canonical)) {
                     long take = Math.min(remaining, value);
-                    addPending(pendingRefunds, entry.getKey(), take);
+                    enqueueSafeRefund(entry.getKey(), take);
                     remaining -= take;
                 }
             }
         }
         if (remaining > 0L) {
-            addPending(pendingRefunds, expectedPayload, remaining);
+            enqueueSafeRefund(expectedPayload, remaining);
         }
     }
 
@@ -1539,6 +1428,95 @@ public class VirtualIngredientSupplyMachine extends MetaMachine
         return total;
     }
 
+    private void enqueueBoundedPendingReturn(AEItemKey wrapperKey, long amount) {
+        if (wrapperKey == null || amount <= 0L) return;
+        if (!pendingReturns.containsKey(wrapperKey) && pendingReturns.size() >= MAX_PENDING_MAP_KEYS) {
+            return;
+        }
+        addPending(pendingReturns, wrapperKey, amount);
+    }
+
+    private AEFluidKey sanitizeFluidRefundKey(AEFluidKey fluidKey) {
+        CompoundTag fluidTag = fluidKey.getTag();
+        if (fluidTag != null && fluidTag.sizeInBytes() > VirtualIngredientRegistry.MAX_ENTRY_NBT_BYTES) {
+            GTLCore.LOGGER.warn("Stripped oversized fluid refund NBT ({} B) for '{}' to keep pendingRefunds bounded",
+                    fluidTag.sizeInBytes(), fluidKey.getId());
+            return AEFluidKey.of(fluidKey.getFluid());
+        }
+        return fluidKey;
+    }
+
+    /**
+     * Admits real item/fluid refunds into {@code pendingRefunds} while enforcing {@link #MAX_PENDING_MAP_KEYS} and
+     * {@link VirtualIngredientRegistry#MAX_ENTRY_NBT_BYTES} so external/loaded keys never grow unbounded in memory or
+     * world saves. Any oversized or over-cap key is spilled/escrowed immediately (or deferred until {@code onLoad}).
+     */
+    private void enqueueSafeRefund(@Nullable AEKey rawKey, long amount) {
+        if (rawKey == null || amount <= 0L) return;
+        if (rawKey instanceof AEItemKey itemKey) {
+            if (isOwnWrapper(itemKey)) {
+                return;
+            }
+            boolean validBoundedItem = isUnboundWrapperShellKey(itemKey) ?
+                    VirtualIngredientRegistry.estimateEntryNbtBytes(itemKey) <=
+                            VirtualIngredientRegistry.MAX_ENTRY_NBT_BYTES :
+                    VirtualIngredientRegistry.isWithinEntryNbtCap(itemKey);
+            if (validBoundedItem && admitPendingRefundBudget(itemKey)) {
+                addPending(pendingRefunds, itemKey, amount);
+                return;
+            }
+            if (getLevel() instanceof ServerLevel serverLevel) {
+                long securityKey = refreshAndGetSecurityKey(getMainNode().getGrid());
+                dropOrEscrowItemKey(serverLevel, getPos(), securityKey, itemKey, amount, 0);
+            } else if (deferredWorldItemSpills.size() < MAX_PENDING_MAP_KEYS) {
+                deferredWorldItemSpills.add(new DeferredItemSpill(itemKey, amount));
+            }
+            return;
+        }
+        if (rawKey instanceof AEFluidKey fluidKey) {
+            if (fluidKey.getFluid() == Fluids.EMPTY) return;
+            AEFluidKey safeFluid = sanitizeFluidRefundKey(fluidKey);
+            if (admitPendingRefundBudget(safeFluid)) {
+                addPending(pendingRefunds, safeFluid, amount);
+                return;
+            }
+            if (getLevel() instanceof ServerLevel serverLevel) {
+                IGrid grid = getMainNode().getGrid();
+                long securityKey = refreshAndGetSecurityKey(grid);
+                recoverUnsavedFluid(serverLevel, getPos(), securityKey, grid, collectOnlineGridPeers(grid),
+                        safeFluid, amount);
+            } else if (deferredFluidEscrowSpills.size() < MAX_PENDING_MAP_KEYS) {
+                deferredFluidEscrowSpills.add(new DeferredFluidSpill(safeFluid, amount));
+            }
+        }
+    }
+
+    private static boolean isUnboundWrapperShellKey(AEItemKey itemKey) {
+        ItemStack stack = itemKey.getReadOnlyStack();
+        return GTLItems.VIRTUAL_INGREDIENT.isIn(stack) && !VirtualIngredientBehavior.isBound(stack) &&
+                !VirtualIngredientBehavior.isMarked(stack);
+    }
+
+    private static int pendingEntryBytes(@Nullable AEKey key) {
+        return key == null ? 0 : VirtualIngredientRegistry.estimateEntryNbtBytes(key) + 16;
+    }
+
+    /**
+     * Ensures adding a new {@code pendingRefunds} key stays inside the map-key count and total serialized-byte budget.
+     * Existing keys only increase their amount and consume no extra key bytes.
+     */
+    private boolean admitPendingRefundBudget(@Nullable AEKey key) {
+        if (key == null) return false;
+        if (pendingRefunds.containsKey(key)) return true;
+        int bytes = pendingEntryBytes(key);
+        if (pendingRefunds.size() >= MAX_PENDING_MAP_KEYS ||
+                pendingRefundBytes + bytes > MAX_PENDING_REFUND_BYTES) {
+            return false;
+        }
+        pendingRefundBytes += bytes;
+        return true;
+    }
+
     private static void addPending(Object2LongMap<AEKey> map, AEKey key, long amount) {
         if (amount <= 0L || key == null) return;
         long existing = map.getLong(key);
@@ -1546,94 +1524,7 @@ public class VirtualIngredientSupplyMachine extends MetaMachine
         map.put(key, sum);
     }
 
-    // ==================== AE2 ICraftingRequester (1x Manual & Passive Auto-Craft) ====================
-
-    @Override
-    public ImmutableSet<ICraftingLink> getRequestedJobs() {
-        if (activeCrafts.isEmpty()) return ImmutableSet.of();
-        ImmutableSet.Builder<ICraftingLink> builder = ImmutableSet.builder();
-        for (ActiveCraft craft : activeCrafts.values()) {
-            builder.add(craft.link);
-        }
-        return builder.build();
-    }
-
-    @Override
-    public long insertCraftedItems(ICraftingLink link, AEKey what, long amount, Actionable mode) {
-        if (isRemote() || link == null || what == null || amount <= 0L) return 0L;
-        ActiveCraft craft = activeCrafts.get(link.getCraftingID());
-        if (craft == null || craft.remainingAmount <= 0L) return 0L;
-
-        AEKey canonical = VirtualIngredientRegistry.canonicalPayload(what);
-        if (!craft.payload.equals(canonical)) return 0L;
-
-        boolean isFluid = craft.payload instanceof AEFluidKey;
-        if (!isFluid && !(craft.payload instanceof AEItemKey)) return 0L;
-
-        VirtualIngredientRegistry.CraftDeliveryPlan plan = VirtualIngredientRegistry.CraftDeliveryPlan.plan(
-                isFluid, craft.remainingAmount, craft.receivedFluid, amount, FLUID_SEAL_AMOUNT,
-                isSealedOnGrid(craft.payload));
-        if (plan.accepted() <= 0L) return 0L;
-        if (mode == Actionable.SIMULATE) {
-            return plan.accepted();
-        }
-
-        craft.remainingAmount = plan.nextRemaining();
-        craft.receivedFluid = plan.nextReceivedFluid();
-        boolean needsRefundAlert = false;
-
-        if (plan.refundPriorFluid() > 0L) {
-            addPending(pendingRefunds, craft.payload, plan.refundPriorFluid());
-            needsRefundAlert = true;
-        }
-
-        if (plan.attemptSeal()) {
-            if (!sealPayloadInternal(craft.payload)) {
-                long toRefund = isFluid ? (FLUID_SEAL_AMOUNT + plan.refundDelivered()) : plan.accepted();
-                addPending(pendingRefunds, what, toRefund);
-                needsRefundAlert = true;
-            } else if (plan.refundDelivered() > 0L) {
-                addPending(pendingRefunds, what, plan.refundDelivered());
-                needsRefundAlert = true;
-            }
-        } else if (plan.refundDelivered() > 0L) {
-            // Early-sealed while craft was in-flight: still accept so GRAPH settles cleanly, then refund next tick.
-            addPending(pendingRefunds, what, plan.refundDelivered());
-            needsRefundAlert = true;
-        }
-
-        if (needsRefundAlert) {
-            alertGridTick();
-        }
-        markDirty();
-        return plan.accepted();
-    }
-
-    @Override
-    public void jobStateChange(ICraftingLink link) {
-        if (link == null) return;
-        if (!link.isDone() && !link.isCanceled()) return;
-
-        ActiveCraft removed = activeCrafts.remove(link.getCraftingID());
-        if (removed != null) {
-            if (removed.receivedFluid > 0L) {
-                addPending(pendingRefunds, removed.payload, removed.receivedFluid);
-                removed.receivedFluid = 0L;
-                alertGridTick();
-            }
-            IGrid grid = getMainNode().getGrid();
-            if (!isSealedOnGrid(removed.payload)) {
-                // Transient cancel/termination of an already-submitted craft: set timed cooldown only (never lock on
-                // InventorySnapshot) so passive auto-seed retries once the 600t cooldown expires.
-                bridgeCoordinator.recordFailureCooldown(removed.payload, currentTick(),
-                        PASSIVE_CRAFT_RETRY_COOLDOWN_TICKS);
-            }
-            invalidateGridMissingScanners(grid);
-            markDirty();
-        }
-    }
-
-    // ==================== AE2 IGridTickable (Deferred Flushes, Dynamic Patterns & Passive Seed) ====================
+    // ==================== AE2 IGridTickable (Deferred Flushes & Dynamic Bridge) ====================
 
     @Override
     public TickingRequest getTickingRequest(IGridNode node) {
@@ -1644,8 +1535,12 @@ public class VirtualIngredientSupplyMachine extends MetaMachine
     public TickRateModulation tickingRequest(IGridNode node, int ticksSinceLastCall) {
         if (isRemote()) return TickRateModulation.SLEEP;
 
-        if (!refundsSavedToLiveDrop.isEmpty() && currentTick() != liveDropSnapshotTick) {
-            refundsSavedToLiveDrop.clear();
+        if (hasLiveDropSnapshot && currentTick() != liveDropSnapshotTick) {
+            clearAllLiveDropTracking();
+        }
+        if (getLevel() instanceof ServerLevel serverLevel) {
+            flushDeferredLoadOverflows(serverLevel);
+            reclaimPositionEscrowIfPresent(serverLevel);
         }
         flushPendingGridNotification();
 
@@ -1659,52 +1554,43 @@ public class VirtualIngredientSupplyMachine extends MetaMachine
             clearDynamicBridgePatterns(false);
             return TickRateModulation.SLOWER;
         }
+        if (!positionEscrowClaimed && getLevel() instanceof ServerLevel serverLevel) {
+            reclaimPositionEscrowIfPresent(serverLevel);
+        }
 
         // 1. Auto-refund any partial buffered fluid already sealed elsewhere on the grid, then flush pending queues.
         refundPartialFluidIfSealedOnGrid();
         flushPendingQueues(grid);
 
-        // 2. Poll finished ICraftingPlan futures and submit 1x jobs.
-        pollPendingPlans(grid);
-
-        // 3. Periodic / dirty scan, dynamic ICraftingProvider reconciliation, and optional passive seeding.
+        // 2. Periodic / dirty bridge reconciliation (O(1) topology gate; no ME stock queries)
+        // plus dimension escrow recovery into live ME storage.
         ticksSinceScan += Math.max(1, ticksSinceLastCall);
         int scanInterval = getScanIntervalTicks();
         if (patternsDirty || ticksSinceScan >= scanInterval) {
             ticksSinceScan = 0;
             patternsDirty = false;
 
-            boolean bridgeActive = isDynamicBridgeActive();
-            boolean passiveActive = passiveAutoSeedEnabled && isElectedPassiveLeader();
-            if (passiveActive) {
-                bridgeCoordinator.pruneExpiredCooldowns(currentTick(),
-                        currentInventorySnapshotToken(grid), currentPlanningGeneration(grid));
-            } else {
-                bridgeCoordinator.pruneExpiredCooldowns(currentTick());
+            if (getLevel() instanceof ServerLevel serverLevel) {
+                long securityKey = refreshAndGetSecurityKey(grid);
+                if (!positionEscrowClaimed) {
+                    reclaimPositionEscrowIfPresent(serverLevel);
+                }
+                VirtualSupplyRefundEscrowData escrow = VirtualSupplyRefundEscrowData.get(serverLevel);
+                if (escrow.hasPendingRefunds()) {
+                    escrow.flushToOnlineStorage(grid.getStorageService().getInventory(), actionSource,
+                            getPos().asLong(), securityKey, ESCROW_FLUSH_BATCH);
+                }
             }
 
-            if (bridgeActive || passiveActive) {
-                VirtualSupplyMissingScanner.ScanSnapshot scan = missingScanner.refreshIfNeeded(
-                        grid, this::isSealedOnGrid, this::isCraftingOnGrid, computeGridCraftsSignature(grid),
-                        true, false);
-
-                if (bridgeActive) {
-                    reconcileDynamicBridgePatterns(scan);
-                } else {
-                    clearDynamicBridgePatterns(true);
-                }
-
-                if (passiveActive) {
-                    tickPassiveAutoSeed(grid, scan);
-                    flushPendingGridNotification();
-                }
+            if (isDynamicBridgeActive()) {
+                reconcileDynamicBridgePatterns(missingScanner.refreshIfNeeded(grid));
             } else {
                 clearDynamicBridgePatterns(true);
             }
         }
 
         boolean needsUrgent = gridNotifyPending || !pendingReturns.isEmpty() || !pendingRefunds.isEmpty() ||
-                !pendingPlans.isEmpty() || patternsDirty;
+                patternsDirty;
         return needsUrgent ? TickRateModulation.URGENT : TickRateModulation.SLOWER;
     }
 
@@ -1743,6 +1629,7 @@ public class VirtualIngredientSupplyMachine extends MetaMachine
                 var entry = it.next();
                 long amount = entry.getLongValue();
                 if (amount <= 0L) {
+                    pendingRefundBytes = Math.max(0L, pendingRefundBytes - pendingEntryBytes(entry.getKey()));
                     it.remove();
                     continue;
                 }
@@ -1750,11 +1637,15 @@ public class VirtualIngredientSupplyMachine extends MetaMachine
                 if (inserted > 0L) {
                     changed = true;
                     if (inserted >= amount) {
+                        pendingRefundBytes = Math.max(0L, pendingRefundBytes - pendingEntryBytes(entry.getKey()));
                         it.remove();
                     } else {
                         entry.setValue(amount - inserted);
                     }
                 }
+            }
+            if (pendingRefunds.isEmpty()) {
+                pendingRefundBytes = 0L;
             }
         }
 
@@ -1763,64 +1654,9 @@ public class VirtualIngredientSupplyMachine extends MetaMachine
         }
     }
 
-    private void pollPendingPlans(IGrid grid) {
-        if (pendingPlans.isEmpty()) return;
-        ICraftingService craftingService = grid.getCraftingService();
-        Iterator<Map.Entry<AEKey, PendingPlan>> it = pendingPlans.entrySet().iterator();
-        while (it.hasNext()) {
-            Map.Entry<AEKey, PendingPlan> entry = it.next();
-            PendingPlan pending = entry.getValue();
-            Future<ICraftingPlan> future = pending.future();
-            if (!future.isDone()) continue;
-            AEKey payload = entry.getKey();
-            Object submittedInv = pending.submittedInventoryRef() == null ? null :
-                    pending.submittedInventoryRef().get();
-            long submittedPlanGen = pending.submittedPlanningGen();
-            it.remove();
-            try {
-                ICraftingPlan plan = future.get();
-                if (isSealedOnGrid(payload)) {
-                    invalidateGridMissingScanners(grid);
-                    continue;
-                }
-                if (plan == null) {
-                    bridgeCoordinator.recordFailureCooldown(payload, currentTick(),
-                            PASSIVE_CRAFT_RETRY_COOLDOWN_TICKS);
-                    invalidateGridMissingScanners(grid);
-                    continue;
-                }
-                if (plan.simulation() || !plan.missingItems().isEmpty()) {
-                    // Structural missing-ingredient failure: suppress until InventorySnapshot or planningGen changes.
-                    bridgeCoordinator.recordStructuralPlanFailure(payload, currentTick(),
-                            PASSIVE_CRAFT_RETRY_COOLDOWN_TICKS, submittedInv, submittedPlanGen);
-                    invalidateGridMissingScanners(grid);
-                    continue;
-                }
-                ICraftingSubmitResult result = craftingService.submitJob(plan, this, null, false, actionSource);
-                if (result.successful() && result.link() != null) {
-                    long required = VirtualSupplyPatternHelper.requiredInputAmount(payload);
-                    activeCrafts.put(result.link().getCraftingID(),
-                            new ActiveCraft(result.link(), payload, required, 0L));
-                    markDirty();
-                } else {
-                    // Transient submission failure (e.g. all CPUs busy): timed cooldown only so retry fires once free.
-                    bridgeCoordinator.recordFailureCooldown(payload, currentTick(),
-                            PASSIVE_CRAFT_RETRY_COOLDOWN_TICKS);
-                }
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                bridgeCoordinator.recordFailureCooldown(payload, currentTick(), PASSIVE_CRAFT_RETRY_COOLDOWN_TICKS);
-            } catch (ExecutionException | RuntimeException e) {
-                bridgeCoordinator.recordFailureCooldown(payload, currentTick(), PASSIVE_CRAFT_RETRY_COOLDOWN_TICKS);
-            }
-            invalidateGridMissingScanners(grid);
-        }
-    }
-
-    private void reconcileDynamicBridgePatterns(VirtualSupplyMissingScanner.ScanSnapshot scan) {
+    private void reconcileDynamicBridgePatterns(Set<AEKey> desiredPayloads) {
         Level level = getLevel();
         if (level == null) return;
-        Set<AEKey> desiredPayloads = scan.bridgeablePayloads();
         Set<AEKey> admissiblePayloads = desiredPayloads;
         if (!desiredPayloads.isEmpty()) {
             LinkedHashSet<AEKey> filtered = new LinkedHashSet<>(desiredPayloads.size());
@@ -1834,108 +1670,32 @@ public class VirtualIngredientSupplyMachine extends MetaMachine
         boolean patternsChanged = bridgeCoordinator.reconcilePublishedKeys(admissiblePayloads);
         if (patternsChanged) {
             activePatternToPayload.clear();
-            bridgedTokenByPayload.clear();
             Set<AEKey> canonicalPublished = bridgeCoordinator.publishedBridgeKeys();
             List<IPatternDetails> nextPatterns = new ArrayList<>(canonicalPublished.size());
             for (AEKey payload : canonicalPublished) {
                 IPatternDetails pattern = VirtualSupplyPatternHelper.getOrCreatePattern(payload, level, patternCache);
-                AEItemKey token = VirtualIngredientRegistry.toSealedWrapperKey(payload);
-                if (pattern != null && token != null) {
+                if (pattern != null && VirtualIngredientRegistry.toSealedWrapperKey(payload) != null) {
                     nextPatterns.add(pattern);
                     activePatternToPayload.put(pattern, payload);
-                    bridgedTokenByPayload.put(payload, token);
                 }
             }
             publishedPatterns = List.copyOf(nextPatterns);
             if (patternCache.size() > Math.max(512, canonicalPublished.size() * 2)) {
                 patternCache.keySet().retainAll(canonicalPublished);
             }
-        }
-        syncObtainableBridgedTokensFromScan(scan);
-        if (patternsChanged) {
             ICraftingProvider.requestUpdate(getMainNode());
-        }
-    }
-
-    private void syncObtainableBridgedTokensFromScan(VirtualSupplyMissingScanner.ScanSnapshot scan) {
-        Set<AEKey> desiredObtainable = new LinkedHashSet<>();
-        for (VirtualSupplyMissingScanner.MissingEntry entry : scan.entries()) {
-            if (entry.status() != VirtualSupplyMissingScanner.MissingStatus.UNAVAILABLE &&
-                    bridgedTokenByPayload.containsKey(entry.key())) {
-                desiredObtainable.add(entry.key());
-            }
-        }
-        bridgeCoordinator.reconcileObtainableKeys(desiredObtainable);
-        obtainableBridgedTokenByPayload.clear();
-        for (AEKey key : bridgeCoordinator.obtainableBridgeKeys()) {
-            AEItemKey token = bridgedTokenByPayload.get(key);
-            if (token != null) {
-                obtainableBridgedTokenByPayload.put(key, token);
-            }
         }
     }
 
     private void clearDynamicBridgePatterns(boolean notifyGrid) {
-        if (!bridgeCoordinator.clearPublishedKeys() && publishedPatterns.isEmpty() &&
-                obtainableBridgedTokenByPayload.isEmpty()) {
+        if (!bridgeCoordinator.clearPublishedKeys() && publishedPatterns.isEmpty()) {
             return;
         }
         activePatternToPayload.clear();
-        bridgedTokenByPayload.clear();
-        obtainableBridgedTokenByPayload.clear();
         publishedPatterns = List.of();
         if (notifyGrid && getMainNode().isReady()) {
             ICraftingProvider.requestUpdate(getMainNode());
         }
-    }
-
-    private void tickPassiveAutoSeed(IGrid grid, VirtualSupplyMissingScanner.ScanSnapshot scan) {
-        int absorbed = 0;
-        List<AEKey> readOnlyCraftFallbacks = null;
-        ICraftingService craftingService = grid.getCraftingService();
-        for (VirtualSupplyMissingScanner.MissingEntry entry : scan.entries()) {
-            if (entry.status() != VirtualSupplyMissingScanner.MissingStatus.IN_ME_STOCK) {
-                continue;
-            }
-            if (absorbed >= MAX_PASSIVE_ABSORBS_PER_CYCLE) {
-                break;
-            }
-            if (absorbSingleInternal(entry.key(), false)) {
-                absorbed++;
-            } else {
-                boolean canFallback = !entry.crafting() && !isSealedOnGrid(entry.key()) &&
-                        registry.canSeal(entry.key()) && craftingService.isCraftable(entry.key());
-                if (canFallback) {
-                    if (readOnlyCraftFallbacks == null) {
-                        readOnlyCraftFallbacks = new ArrayList<>();
-                    }
-                    readOnlyCraftFallbacks.add(entry.key());
-                }
-            }
-        }
-        if (absorbed > 0) {
-            finishBatchSeal();
-        }
-        int maxConcurrent = getMaxConcurrentCrafts();
-        if (readOnlyCraftFallbacks != null) {
-            for (AEKey fallbackKey : readOnlyCraftFallbacks) {
-                if (getGridActiveCraftCount(grid) >= maxConcurrent) return;
-                requestCraftSingleInternal(fallbackKey, true);
-            }
-        }
-        for (VirtualSupplyMissingScanner.MissingEntry entry : scan.entries()) {
-            if (getGridActiveCraftCount(grid) >= maxConcurrent) break;
-            if (entry.status() == VirtualSupplyMissingScanner.MissingStatus.CRAFTABLE && !entry.crafting()) {
-                requestCraftSingleInternal(entry.key(), true);
-            }
-        }
-    }
-
-    private void cancelPendingPlanFutures() {
-        for (PendingPlan pending : pendingPlans.values()) {
-            pending.future().cancel(true);
-        }
-        pendingPlans.clear();
     }
 
     private void alertGridTick() {
@@ -1974,30 +1734,6 @@ public class VirtualIngredientSupplyMachine extends MetaMachine
         }
     }
 
-    private void invalidateGridMissingScanners(@Nullable IGrid grid) {
-        missingScanner.invalidate();
-        if (grid == null) return;
-        for (VirtualIngredientSupplyMachine m : grid.getActiveMachines(VirtualIngredientSupplyMachine.class)) {
-            if (m != null && m != this) {
-                m.missingScanner.invalidate();
-            }
-        }
-    }
-
-    @Nullable
-    private static InventorySnapshot currentInventorySnapshotToken(IGrid grid) {
-        IStorageService storageService = grid.getStorageService();
-        storageService.getCachedInventory();
-        return storageService instanceof InventorySnapshotVersion version ?
-                version.gtlcore$inventorySnapshot() : null;
-    }
-
-    private static long currentPlanningGeneration(IGrid grid) {
-        ICraftingService craftingService = grid.getCraftingService();
-        return craftingService instanceof GraphRequestTracker tracker ?
-                tracker.gtlcore$graphPlanningGeneration() : -1L;
-    }
-
     private long currentTick() {
         Level level = getLevel();
         return level == null ? 0L : level.getGameTime();
@@ -2006,50 +1742,6 @@ public class VirtualIngredientSupplyMachine extends MetaMachine
     private int getScanIntervalTicks() {
         return ConfigHolder.INSTANCE == null ? 20 :
                 Math.max(5, ConfigHolder.INSTANCE.ae.virtualIngredientScanIntervalTicks);
-    }
-
-    private int getMaxConcurrentCrafts() {
-        return ConfigHolder.INSTANCE == null ? 4 :
-                Math.max(1, ConfigHolder.INSTANCE.ae.virtualIngredientMaxConcurrentCrafts);
-    }
-
-    private int computeLocalCraftsSignature() {
-        int h = activeCrafts.size() * 31 + pendingPlans.size();
-        for (UUID id : activeCrafts.keySet()) {
-            h = 31 * h + id.hashCode();
-        }
-        for (AEKey key : pendingPlans.keySet()) {
-            h = 31 * h + key.hashCode();
-        }
-        return h;
-    }
-
-    private int computeGridCraftsSignature(@Nullable IGrid grid) {
-        if (grid == null) {
-            return computeLocalCraftsSignature();
-        }
-        int sum = 0;
-        int xor = 0;
-        int activeMachinesWithCrafts = 0;
-        boolean seenSelf = false;
-        for (VirtualIngredientSupplyMachine m : grid.getActiveMachines(VirtualIngredientSupplyMachine.class)) {
-            if (m == null) continue;
-            if (m == this) seenSelf = true;
-            if (m.getActiveCraftCount() == 0) continue;
-            int mh = Long.hashCode(m.getPos().asLong()) * 31 + m.computeLocalCraftsSignature();
-            mh ^= (mh >>> 16);
-            sum += mh;
-            xor ^= mh;
-            activeMachinesWithCrafts++;
-        }
-        if (!seenSelf && getActiveCraftCount() > 0) {
-            int mh = Long.hashCode(getPos().asLong()) * 31 + computeLocalCraftsSignature();
-            mh ^= (mh >>> 16);
-            sum += mh;
-            xor ^= mh;
-            activeMachinesWithCrafts++;
-        }
-        return (sum * 31 + xor) * 31 + activeMachinesWithCrafts;
     }
 
     // ==================== Grid ====================
@@ -2078,18 +1770,7 @@ public class VirtualIngredientSupplyMachine extends MetaMachine
                 registry.hasQuarantinedData(),
                 fluidIntakeStorage.getFluid().isEmpty(),
                 pendingRefunds.isEmpty(),
-                hasInFlightCraftFluid(),
-                autoBridgeEnabled,
-                passiveAutoSeedEnabled);
-    }
-
-    private boolean hasInFlightCraftFluid() {
-        for (ActiveCraft craft : activeCrafts.values()) {
-            if (craft.receivedFluid > 0L) {
-                return true;
-            }
-        }
-        return false;
+                autoBridgeEnabled);
     }
 
     @Override
@@ -2111,9 +1792,8 @@ public class VirtualIngredientSupplyMachine extends MetaMachine
         registry.save(tag);
         savePartialFluid(tag);
         if (!forDrop) {
-            saveKeyAmountMap(tag, TAG_PENDING_RETURNS, pendingReturns);
-            saveKeyAmountMap(tag, TAG_PENDING_REFUNDS, pendingRefunds);
-            saveCraftingLinks(tag);
+            saveBoundedKeyAmountMap(tag, TAG_PENDING_RETURNS, pendingReturns, Long.MAX_VALUE);
+            saveBoundedKeyAmountMap(tag, TAG_PENDING_REFUNDS, pendingRefunds, MAX_PENDING_REFUND_BYTES);
         }
     }
 
@@ -2124,13 +1804,11 @@ public class VirtualIngredientSupplyMachine extends MetaMachine
             getMainNode().setExposedOnSides(EnumSet.allOf(Direction.class));
         }
         registry.loadAndMigrate(tag);
-        loadKeyAmountMap(tag, TAG_PENDING_RETURNS, pendingReturns);
-        loadKeyAmountMap(tag, TAG_PENDING_REFUNDS, pendingRefunds);
+        loadBoundedPendingReturns(tag);
+        loadBoundedPendingRefunds(tag);
         enqueueUnmigratedLegacyRefunds();
-        // Must run AFTER loadKeyAmountMap(pendingRefunds) so an already-sealed partial fluid appends rather than gets
-        // cleared.
+        // Must run AFTER loadBoundedPendingRefunds so an already-sealed partial fluid appends rather than gets cleared.
         loadPartialFluid(tag);
-        loadCraftingLinks(tag);
         rebuildPublishedKeys(false);
         patternsDirty = true;
     }
@@ -2138,66 +1816,68 @@ public class VirtualIngredientSupplyMachine extends MetaMachine
     @Override
     public void saveToItem(CompoundTag tag) {
         int maxDropBytes = VirtualIngredientRegistry.MAX_TOTAL_SEALED_NBT_BYTES;
+        int payloadBudget = maxDropBytes - DROP_OUTER_FLAG_RESERVE_BYTES;
         if (isInValid()) {
-            // Real block harvest after onMachineRemoved(): flush what ME can take now, persist refunds within the
-            // unified 1 MiB drop budget, spill any over-budget AEItemKey entries directly into the world, and clear.
-            refundsSavedToLiveDrop.clear();
-            refundsSavedToDropItem = true;
-            preparePendingRefundsForRemoval();
-            registry.saveForDrop(tag, maxDropBytes);
-            savePartialFluidForDrop(tag, maxDropBytes, true);
-            savePendingRefundsForDrop(tag, pendingRefunds, maxDropBytes, true, null);
+            // Real block harvest after onMachineRemoved(): flush what ME can take now, persist within the unified
+            // 1 MiB drop budget, spill/escrow any over-budget quarantine slots, partialFluid, or refunds, and clear.
+            clearAllLiveDropTracking();
+            dropSavedAfterRemove = true;
+            if (getLevel() instanceof ServerLevel sl) flushDeferredLoadOverflows(sl);
+            IGrid removalGrid = getMainNode().getGrid();
+            if (removalGrid != null) {
+                flushPendingQueues(removalGrid);
+            }
+            VirtualIngredientRegistry.DropSaveResult dropRes = registry.saveForDrop(tag, payloadBudget);
+            if (dropRes.hasOmittedData() && getLevel() instanceof ServerLevel serverLevel) {
+                long securityKey = refreshAndGetSecurityKey(getMainNode().getGrid());
+                recoverQuarantineLists(serverLevel, getPos(), securityKey,
+                        dropRes.omittedQuarantinedEntries(), dropRes.omittedLegacySlots());
+            }
+            savePartialFluidForDrop(tag, payloadBudget, true);
+            fluidIntakeStorage.setFluid(FluidStack.empty());
+            savePendingRefundsForDrop(tag, pendingRefunds, payloadBudget, true, null);
             pendingRefunds.clear();
+            pendingRefundBytes = 0L;
         } else {
-            // Machine is still live (!isRemoved(), e.g. read-only getDrops() inspection OR Explosion / destroyBlock
-            // calling getDrops() right before onRemove()): flush ready pendingRefunds non-destructively without
-            // cancelling live activeCrafts, and snapshot fitting pendingRefunds + in-flight craft fluid.
+            // Machine is still live (!isRemoved(), e.g. Explosion / destroyBlock(pos, true) calling getDrops() right
+            // before onRemove()): flush ready pendingRefunds non-destructively and record exact saved vs omitted state
+            // so onMachineRemoved() rescues every omitted partialFluid / quarantine / refund byte without duplicating!
             IGrid grid = getMainNode().getGrid();
             if (grid != null) {
                 flushPendingQueues(grid);
             }
             Object2LongMap<AEKey> snapshotRefunds = new Object2LongOpenHashMap<>(pendingRefunds);
-            for (ActiveCraft craft : activeCrafts.values()) {
-                if (craft.receivedFluid > 0L) {
-                    addPending(snapshotRefunds, craft.payload, craft.receivedFluid);
-                }
-            }
-            refundsSavedToLiveDrop.clear();
+            clearAllLiveDropTracking();
+            hasLiveDropSnapshot = true;
             liveDropSnapshotTick = currentTick();
-            registry.saveForDrop(tag, maxDropBytes);
-            savePartialFluidForDrop(tag, maxDropBytes, false);
-            savePendingRefundsForDrop(tag, snapshotRefunds, maxDropBytes, false, refundsSavedToLiveDrop);
+            VirtualIngredientRegistry.DropSaveResult dropRes = registry.saveForDrop(tag, payloadBudget);
+            omittedQuarantineEntriesFromLiveDrop = dropRes.omittedQuarantinedEntries();
+            omittedLegacySlotsFromLiveDrop = dropRes.omittedLegacySlots();
+            partialFluidSavedToLiveDrop = savePartialFluidForDrop(tag, payloadBudget, false);
+            savePendingRefundsForDrop(tag, snapshotRefunds, payloadBudget, false, refundsSavedToLiveDrop);
         }
         if (!autoBridgeEnabled) {
             tag.putBoolean(TAG_AUTO_BRIDGE, false);
-        }
-        if (passiveAutoSeedEnabled) {
-            tag.putBoolean(TAG_PASSIVE_SEED, true);
         }
     }
 
     @Override
     public void loadFromItem(CompoundTag tag) {
-        refundsSavedToDropItem = false;
-        refundsSavedToLiveDrop.clear();
+        dropSavedAfterRemove = false;
+        clearAllLiveDropTracking();
         registry.loadAndMigrate(tag);
-        loadKeyAmountMap(tag, TAG_PENDING_REFUNDS, pendingRefunds);
+        loadBoundedPendingRefunds(tag);
         enqueueUnmigratedLegacyRefunds();
-        // Must run AFTER loadKeyAmountMap(pendingRefunds) so any already-sealed partial fluid refund is preserved.
+        // Must run AFTER loadBoundedPendingRefunds so any already-sealed partial fluid refund is preserved.
         loadPartialFluid(tag);
         if (tag.contains(TAG_AUTO_BRIDGE, Tag.TAG_BYTE)) {
             autoBridgeEnabled = tag.getBoolean(TAG_AUTO_BRIDGE);
         } else {
             autoBridgeEnabled = true;
         }
-        if (tag.contains(TAG_PASSIVE_SEED, Tag.TAG_BYTE)) {
-            passiveAutoSeedEnabled = tag.getBoolean(TAG_PASSIVE_SEED);
-        } else {
-            passiveAutoSeedEnabled = false;
-        }
         rebuildPublishedKeys(false);
         patternsDirty = true;
-        if (!pendingRefunds.isEmpty()) {
+        if (!pendingRefunds.isEmpty() || !deferredWorldItemSpills.isEmpty() || !deferredFluidEscrowSpills.isEmpty()) {
             alertGridTick();
         }
     }
@@ -2207,7 +1887,7 @@ public class VirtualIngredientSupplyMachine extends MetaMachine
             if (refundStack == null || refundStack.isEmpty()) continue;
             AEItemKey key = AEItemKey.of(refundStack);
             if (key != null) {
-                addPending(pendingRefunds, key, refundStack.getCount());
+                enqueueSafeRefund(key, refundStack.getCount());
             }
         }
     }
@@ -2219,33 +1899,48 @@ public class VirtualIngredientSupplyMachine extends MetaMachine
         }
     }
 
-    private void savePartialFluidForDrop(CompoundTag tag, int maxTotalBytes, boolean spillOnOverflow) {
+    /**
+     * Writes {@code TAG_PARTIAL_FLUID} into {@code tag} only if the resulting {@code tag.sizeInBytes()} stays within
+     * {@code maxTotalBytes}.
+     *
+     * @return {@code true} if {@code partialFluid} was empty or successfully written to {@code tag}; {@code false} if
+     *         omitted due to drop-budget overflow
+     */
+    private boolean savePartialFluidForDrop(CompoundTag tag, int maxTotalBytes, boolean recoverOnOverflow) {
         FluidStack partial = fluidIntakeStorage.getFluid();
-        if (partial.isEmpty()) return;
+        if (partial.isEmpty()) return true;
         CompoundTag fluidNbt = partial.saveToTag(new CompoundTag());
         if (tag.sizeInBytes() + fluidNbt.sizeInBytes() + 64 <= maxTotalBytes) {
             tag.put(TAG_PARTIAL_FLUID, fluidNbt);
-            return;
+            if (tag.sizeInBytes() <= maxTotalBytes) {
+                return true;
+            }
+            tag.remove(TAG_PARTIAL_FLUID);
         }
-        if (spillOnOverflow && getLevel() instanceof ServerLevel serverLevel) {
+        if (recoverOnOverflow && getLevel() instanceof ServerLevel serverLevel) {
             AEFluidKey fluidKey = toPreservedFluidKey(partial);
-            long left = fluidKey == null ? partial.getAmount() :
-                    pushSingleFluidToNeighbors(serverLevel, getPos(), fluidKey, partial.getAmount());
-            if (left > 0L) {
-                GTLCore.LOGGER.warn("Omitted oversized partialFluid ({} B, {} mB left) from dropped supplier item NBT",
-                        fluidNbt.sizeInBytes(), left);
+            if (fluidKey != null && partial.getAmount() > 0L) {
+                IGrid grid = getMainNode().getGrid();
+                long securityKey = refreshAndGetSecurityKey(grid);
+                recoverUnsavedFluid(serverLevel, getPos(), securityKey, grid, collectOnlineGridPeers(grid),
+                        fluidKey, partial.getAmount());
             }
         }
+        return false;
     }
 
     private void savePendingRefundsForDrop(CompoundTag tag, Object2LongMap<AEKey> map, int maxTotalBytes,
-                                           boolean spillExcessToWorld,
+                                           boolean recoverExcessNow,
                                            @Nullable Object2LongMap<AEKey> recordedSaved) {
         if (map.isEmpty()) return;
-        int runningBytes = tag.sizeInBytes() + 64;
         int stacksDropped = 0;
         ListTag list = new ListTag();
+        boolean putInTag = false;
         Level level = getLevel();
+        IGrid grid = getMainNode().getGrid();
+        long securityKey = refreshAndGetSecurityKey(grid);
+        List<VirtualIngredientSupplyMachine> peers = recoverExcessNow ? collectOnlineGridPeers(grid) : List.of();
+
         for (var entry : Object2LongMaps.fastIterable(map)) {
             long amount = entry.getLongValue();
             if (amount <= 0L) continue;
@@ -2253,27 +1948,34 @@ public class VirtualIngredientSupplyMachine extends MetaMachine
             CompoundTag itemTag = new CompoundTag();
             itemTag.put(TAG_KEY, key.toTagGeneric());
             itemTag.putLong(TAG_AMOUNT, amount);
-            int entryBytes = itemTag.sizeInBytes() + 16;
-            if (runningBytes + entryBytes <= maxTotalBytes) {
+            int candidateCost = itemTag.sizeInBytes() + (putInTag ? 16 : 96);
+            boolean saved = false;
+            if (tag.sizeInBytes() + candidateCost <= maxTotalBytes) {
                 list.add(itemTag);
-                runningBytes += entryBytes;
-                if (recordedSaved != null) {
-                    recordedSaved.put(key, amount);
+                if (!putInTag) {
+                    tag.put(TAG_PENDING_REFUNDS, list);
+                    putInTag = true;
                 }
-            } else if (spillExcessToWorld && level instanceof ServerLevel serverLevel) {
-                if (key instanceof AEItemKey itemKey) {
-                    stacksDropped = dropItemKeyToWorld(serverLevel, getPos(), itemKey, amount, stacksDropped);
-                } else if (key instanceof AEFluidKey fluidKey) {
-                    long left = pushSingleFluidToNeighbors(serverLevel, getPos(), fluidKey, amount);
-                    if (left > 0L) {
-                        GTLCore.LOGGER.warn("Omitted over-budget fluid refund '{}' ({} mB) from dropped supplier NBT",
-                                fluidKey.getId(), left);
+                if (tag.sizeInBytes() <= maxTotalBytes) {
+                    saved = true;
+                    if (recordedSaved != null) {
+                        recordedSaved.put(key, amount);
+                    }
+                } else {
+                    list.remove(list.size() - 1);
+                    if (list.isEmpty()) {
+                        tag.remove(TAG_PENDING_REFUNDS);
+                        putInTag = false;
                     }
                 }
             }
-        }
-        if (!list.isEmpty()) {
-            tag.put(TAG_PENDING_REFUNDS, list);
+            if (!saved && recoverExcessNow && level instanceof ServerLevel serverLevel) {
+                if (key instanceof AEItemKey itemKey) {
+                    stacksDropped = dropOrEscrowItemKey(serverLevel, getPos(), securityKey, itemKey, amount, stacksDropped);
+                } else if (key instanceof AEFluidKey fluidKey) {
+                    recoverUnsavedFluid(serverLevel, getPos(), securityKey, grid, peers, fluidKey, amount);
+                }
+            }
         }
     }
 
@@ -2286,12 +1988,14 @@ public class VirtualIngredientSupplyMachine extends MetaMachine
                 CompoundTag preservedTag = rawTag == null || rawTag.isEmpty() ? null : rawTag;
                 if (preservedTag != null &&
                         preservedTag.sizeInBytes() > VirtualIngredientRegistry.MAX_ENTRY_NBT_BYTES) {
-                    GTLCore.LOGGER.warn("Stripped oversized partialFluid NBT ({} B) on virtual supplier load",
-                            preservedTag.sizeInBytes());
-                    preservedTag = null;
+                    // Explicit bounded degradation: route oversized-tag legacy partialFluid directly to refund recovery
+                    // rather than keeping >64 KiB fluid NBT inside fluidIntakeStorage.
+                    enqueueSafeRefund(AEFluidKey.of(loaded.getFluid(), preservedTag), loaded.getAmount());
+                    fluidIntakeStorage.setFluid(FluidStack.empty());
+                    return;
                 }
                 if (registry.contains(canonicalFluid)) {
-                    addPending(pendingRefunds, AEFluidKey.of(loaded.getFluid(), preservedTag), loaded.getAmount());
+                    enqueueSafeRefund(AEFluidKey.of(loaded.getFluid(), preservedTag), loaded.getAmount());
                     fluidIntakeStorage.setFluid(FluidStack.empty());
                     return;
                 }
@@ -2303,68 +2007,58 @@ public class VirtualIngredientSupplyMachine extends MetaMachine
         fluidIntakeStorage.setFluid(FluidStack.empty());
     }
 
-    private static void saveKeyAmountMap(CompoundTag tag, String keyName, Object2LongMap<AEKey> map) {
+    private static void saveBoundedKeyAmountMap(CompoundTag tag, String keyName, Object2LongMap<AEKey> map,
+                                                long maxBytes) {
         if (map.isEmpty()) return;
         ListTag list = new ListTag();
+        int written = 0;
+        long usedBytes = 0L;
         for (var entry : Object2LongMaps.fastIterable(map)) {
+            if (written >= MAX_PENDING_MAP_KEYS) break;
             if (entry.getLongValue() <= 0L) continue;
+            CompoundTag keyTag = entry.getKey().toTagGeneric();
+            int entryBytes = keyTag.sizeInBytes() + 32;
+            if (maxBytes != Long.MAX_VALUE && usedBytes + entryBytes > maxBytes) break;
+            usedBytes += entryBytes;
             CompoundTag itemTag = new CompoundTag();
-            itemTag.put(TAG_KEY, entry.getKey().toTagGeneric());
+            itemTag.put(TAG_KEY, keyTag);
             itemTag.putLong(TAG_AMOUNT, entry.getLongValue());
             list.add(itemTag);
+            written++;
         }
         if (!list.isEmpty()) {
             tag.put(keyName, list);
         }
     }
 
-    private static void loadKeyAmountMap(CompoundTag tag, String keyName, Object2LongMap<AEKey> map) {
-        map.clear();
-        if (!tag.contains(keyName, Tag.TAG_LIST)) return;
-        ListTag list = tag.getList(keyName, Tag.TAG_COMPOUND);
+    private void loadBoundedPendingReturns(CompoundTag tag) {
+        pendingReturns.clear();
+        if (!tag.contains(TAG_PENDING_RETURNS, Tag.TAG_LIST)) return;
+        ListTag list = tag.getList(TAG_PENDING_RETURNS, Tag.TAG_COMPOUND);
+        for (int i = 0; i < list.size() && pendingReturns.size() < MAX_PENDING_MAP_KEYS; i++) {
+            CompoundTag entryTag = list.getCompound(i);
+            AEKey key = AEKey.fromTagGeneric(entryTag.getCompound(TAG_KEY));
+            long amount = entryTag.getLong(TAG_AMOUNT);
+            if (key instanceof AEItemKey itemKey && amount > 0L && isOwnWrapper(itemKey) &&
+                    VirtualIngredientRegistry.estimateEntryNbtBytes(itemKey) <=
+                            VirtualIngredientRegistry.MAX_ENTRY_NBT_BYTES * 2) {
+                addPending(pendingReturns, itemKey, amount);
+            }
+        }
+    }
+
+    private void loadBoundedPendingRefunds(CompoundTag tag) {
+        pendingRefunds.clear();
+        pendingRefundBytes = 0L;
+        if (!tag.contains(TAG_PENDING_REFUNDS, Tag.TAG_LIST)) return;
+        ListTag list = tag.getList(TAG_PENDING_REFUNDS, Tag.TAG_COMPOUND);
         for (int i = 0; i < list.size(); i++) {
             CompoundTag entryTag = list.getCompound(i);
             AEKey key = AEKey.fromTagGeneric(entryTag.getCompound(TAG_KEY));
             long amount = entryTag.getLong(TAG_AMOUNT);
             if (key != null && amount > 0L) {
-                addPending(map, key, amount);
+                enqueueSafeRefund(key, amount);
             }
-        }
-    }
-
-    private void saveCraftingLinks(CompoundTag tag) {
-        if (activeCrafts.isEmpty()) return;
-        ListTag list = new ListTag();
-        for (ActiveCraft craft : activeCrafts.values()) {
-            if (craft.link.isDone() || craft.link.isCanceled()) continue;
-            CompoundTag entryTag = new CompoundTag();
-            CompoundTag linkTag = new CompoundTag();
-            craft.link.writeToNBT(linkTag);
-            entryTag.put(TAG_LINK, linkTag);
-            entryTag.put(TAG_KEY, craft.payload.toTagGeneric());
-            entryTag.putLong(TAG_AMOUNT, craft.remainingAmount);
-            entryTag.putLong(TAG_RECEIVED_FLUID, craft.receivedFluid);
-            list.add(entryTag);
-        }
-        if (!list.isEmpty()) {
-            tag.put(TAG_CRAFTING_LINKS, list);
-        }
-    }
-
-    private void loadCraftingLinks(CompoundTag tag) {
-        activeCrafts.clear();
-        if (!tag.contains(TAG_CRAFTING_LINKS, Tag.TAG_LIST)) return;
-        ListTag list = tag.getList(TAG_CRAFTING_LINKS, Tag.TAG_COMPOUND);
-        for (int i = 0; i < list.size(); i++) {
-            CompoundTag entryTag = list.getCompound(i);
-            AEKey payload = VirtualIngredientRegistry.canonicalPayload(
-                    AEKey.fromTagGeneric(entryTag.getCompound(TAG_KEY)));
-            if (payload == null) continue;
-            ICraftingLink link = StorageHelper.loadCraftingLink(entryTag.getCompound(TAG_LINK), this);
-            if (link == null || link.isDone() || link.isCanceled()) continue;
-            long remaining = entryTag.getLong(TAG_AMOUNT);
-            long receivedFluid = entryTag.getLong(TAG_RECEIVED_FLUID);
-            activeCrafts.put(link.getCraftingID(), new ActiveCraft(link, payload, remaining, receivedFluid));
         }
     }
 
@@ -2378,6 +2072,35 @@ public class VirtualIngredientSupplyMachine extends MetaMachine
 
     @Override
     public ModularUI createUI(Player entityPlayer) {
-        return VirtualSupplyBrowserWidget.createUI(this, entityPlayer);
+        ModularUI ui = new ModularUI(196, 260, this, entityPlayer).background(GuiTextures.BACKGROUND);
+        ItemStackTransfer intake = createGuiIntakeTransfer(entityPlayer);
+        WidgetGroup group = new WidgetGroup(0, 0, 196, 58);
+        group.addWidget(new LabelWidget(8, 6,
+                () -> Component.translatable("gui.gtlcore.virtual_supply.title").getString()));
+        group.addWidget(new SlotWidget(intake, 0, 8, 22, false, true) {
+
+            @Override
+            public boolean canMergeSlot(ItemStack stack) {
+                return !isRemote() && super.canMergeSlot(stack) && canSealFromGuiStack(stack);
+            }
+        }.setBackground(GuiTextures.SLOT)
+                .setHoverTooltips(Component.translatable("gui.gtlcore.virtual_supply.intake.tooltip")));
+        group.addWidget(new LabelWidget(30, 20,
+                () -> Component.translatable("gui.gtlcore.virtual_supply.intake.title").getString()));
+        group.addWidget(new LabelWidget(30, 36,
+                () -> Component.translatable("gui.gtlcore.virtual_supply.bridge.title").getString()));
+        group.addWidget(new SwitchWidget(150, 32, 36, 14, (cd, pressed) -> {
+            if (!cd.isRemote) {
+                setAutoBridgeEnabled(pressed);
+            }
+        }).setSupplier(this::isAutoBridgeEnabled)
+                .setPressed(isAutoBridgeEnabled())
+                .setTexture(new GuiTextureGroup(GuiTextures.BUTTON, new TextTexture("OFF")),
+                        new GuiTextureGroup(GuiTextures.BUTTON, new TextTexture("ON")))
+                .setHoverTooltips(Component.translatable("gui.gtlcore.virtual_supply.bridge.tooltip")));
+        ui.widget(group);
+        ui.widget(new SealedVirtualIngredientListWidget(this));
+        ui.widget(UITemplate.bindPlayerInventory(entityPlayer.getInventory(), GuiTextures.SLOT, 10, 176, true));
+        return ui;
     }
 }

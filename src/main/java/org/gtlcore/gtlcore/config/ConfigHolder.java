@@ -448,11 +448,6 @@ public class ConfigHolder {
         @Configurable.Range(min = 5, max = 200)
         @Configurable.Comment("config.gtlcore.option.virtualIngredientScanIntervalTicks.comment")
         public int virtualIngredientScanIntervalTicks = 20;
-
-        @Configurable
-        @Configurable.Range(min = 1, max = 16)
-        @Configurable.Comment("config.gtlcore.option.virtualIngredientMaxConcurrentCrafts.comment")
-        public int virtualIngredientMaxConcurrentCrafts = 4;
     }
 
     public static class PerformanceOptions {

@@ -14,6 +14,8 @@ import net.minecraft.network.chat.MutableComponent;
 import net.minecraft.network.chat.contents.TranslatableContents;
 import net.minecraft.world.item.ItemStack;
 
+import com.hepdd.gtmthings.data.WirelessMachines;
+
 import java.lang.reflect.Field;
 import java.util.List;
 import java.util.Set;
@@ -84,7 +86,21 @@ public class TooltipsModify {
             components.add(4, Component.translatable("gtceu.machine.research_station.tooltip.3"));
         }));
 
+        gtlcore$addBoundHighlightTooltips();
         gtlcore$applyEnergyTooltips();
+    }
+
+    private static void gtlcore$addBoundHighlightTooltips() {
+        gtlcore$appendBoundHighlightTooltip(WirelessMachines.WIRELESS_COMPUTATION_HATCH_TRANSMITTER, WirelessMachines.WIRELESS_COMPUTATION_HATCH_RECEIVER);
+        gtlcore$appendBoundHighlightTooltip(WirelessMachines.WIRELESS_COMPUTATION_HATCH_RECEIVER, WirelessMachines.WIRELESS_COMPUTATION_HATCH_TRANSMITTER);
+    }
+
+    private static void gtlcore$appendBoundHighlightTooltip(MachineDefinition definition, MachineDefinition partner) {
+        BiConsumer<ItemStack, List<Component>> builder = definition.getTooltipBuilder();
+        BiConsumer<ItemStack, List<Component>> appender = (itemStack, components) -> components.add(
+                Component.translatable("tooltip.gtlcore.wireless_data_hatch.highlight_bound",
+                        Component.translatable(partner.getDescriptionId())));
+        definition.setTooltipBuilder(builder == null ? appender : builder.andThen(appender));
     }
 
     private static void gtlcore$applyEnergyTooltips() {

@@ -532,6 +532,7 @@
   "message.gtlcore.wireless_binding_tool.not_bound": "This hatch has no wireless ME network binding to remove",
   "tooltip.gtlcore.wireless_binding_tool.disconnect": "In the main hand, Shift + left-click an ME hatch or port to unlink it; the tool keeps its saved network",
   "tooltip.gtlcore.wireless_binding_tool.clear": "In the main hand, left-click air to clear the saved network; existing hatch connections remain",
+  "tooltip.gtlcore.wireless_data_hatch.highlight_bound": "Left-click in the world with a Data Stick to highlight the bound %s",
   "message.gtlcore.wireless_binding_tool.no_access": "You do not have permission to access this wireless ME network",
   "message.gtlcore.wireless_binding_tool.existing_connection": "This port already has a wired or shared ME connection; disconnect it first",
   "key.categories.gtlcore": "GTLCore",

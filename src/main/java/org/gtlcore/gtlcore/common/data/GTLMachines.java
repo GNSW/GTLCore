@@ -485,7 +485,9 @@ public class GTLMachines {
             .abilities(PartAbility.OPTICAL_DATA_TRANSMISSION)
             .overlayTieredHullRenderer("optical_data_hatch")
             .tooltips(Component.translatable("gtceu.machine.wireless_data_transmitter_hatch.tooltip.1"),
-                    Component.translatable("gtceu.machine.wireless_data_transmitter_hatch.tooltip.2"))
+                    Component.translatable("gtceu.machine.wireless_data_transmitter_hatch.tooltip.2"),
+                    Component.translatable("tooltip.gtlcore.wireless_data_hatch.highlight_bound",
+                            Component.translatable("block.gtceu.wireless_data_receiver_hatch")))
             .tier(LuV)
             .tooltipBuilder(GTL_ADD)
             .register();
@@ -497,7 +499,9 @@ public class GTLMachines {
             .abilities(PartAbility.OPTICAL_DATA_RECEPTION)
             .overlayTieredHullRenderer("optical_data_hatch")
             .tooltips(Component.translatable("gtceu.machine.wireless_data_receiver_hatch.tooltip.1"),
-                    Component.translatable("gtceu.machine.wireless_data_receiver_hatch.tooltip.2"))
+                    Component.translatable("gtceu.machine.wireless_data_receiver_hatch.tooltip.2"),
+                    Component.translatable("tooltip.gtlcore.wireless_data_hatch.highlight_bound",
+                            Component.translatable("block.gtceu.wireless_data_transmitter_hatch")))
             .tier(LuV)
             .tooltipBuilder(GTL_ADD)
             .register();

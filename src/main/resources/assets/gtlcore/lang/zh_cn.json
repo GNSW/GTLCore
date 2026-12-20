@@ -532,6 +532,7 @@
   "message.gtlcore.wireless_binding_tool.not_bound": "此仓室没有可解除的无线ME网络绑定",
   "tooltip.gtlcore.wireless_binding_tool.disconnect": "主手持有时 Shift + 左键ME仓室或端口：解除其无线网络绑定，保留工具保存的网络",
   "tooltip.gtlcore.wireless_binding_tool.clear": "主手持有时左键空气：清除工具保存的网络信息，不断开已绑定的仓室",
+  "tooltip.gtlcore.wireless_data_hatch.highlight_bound": "使用闪存左键在世界中高亮其绑定的%s",
   "message.gtlcore.wireless_binding_tool.no_access": "你没有访问此无线ME网络的权限",
   "message.gtlcore.wireless_binding_tool.existing_connection": "此端口已有有线或共享ME连接，请先断开该连接",
   "key.categories.gtlcore": "GTLCore",

@@ -4,9 +4,7 @@
 package org.cgse.core;
 
 import java.util.ArrayDeque;
-import java.util.HashMap;
 import java.util.HashSet;
-import java.util.Map;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.Executor;
 import java.util.concurrent.RejectedExecutionException;
@@ -28,7 +26,42 @@ final class JitShadowPlanner {
             this(routes, channels, uniformLines, new int[]{0}, null);
         }
     }
-    private record Sample(long latency, long waves) {}
+
+    /**
+     * Record only touched pages on the owner thread. A pass reads every
+     * route exactly once, so its workers can consume the detached pages
+     * in place. A positive wave count distinguishes an update from a hole.
+     */
+    private static final class Changes {
+        private static final int SHIFT = 6;
+        private static final int PAGE = 1 << SHIFT;
+        private final long[][] pages;
+        private final int size;
+
+        Changes(int size) {
+            this.size = size;
+            pages = new long[((size - 1) >>> SHIFT) + 1][];
+        }
+
+        void set(int index, long latency, long waves) {
+            int page = index >>> SHIFT;
+            long[] data = pages[page];
+            if (data == null) pages[page] = data = new long[2 * Math.min(PAGE, size - page * PAGE)];
+            int slot = 2 * (index & (PAGE - 1));
+            data[slot] = latency;
+            data[slot + 1] = waves;
+        }
+
+        void apply(State state, int index) {
+            long[] data = pages[index >>> SHIFT];
+            int slot = 2 * (index & (PAGE - 1));
+            if (data != null && data[slot + 1] != 0) {
+                state.latency[index] = data[slot];
+                state.waves[index] = data[slot + 1];
+                data[slot + 1] = 0;
+            }
+        }
+    }
 
     static long plus(long a, long b) {
         return a > Long.MAX_VALUE - b ? Long.MAX_VALUE : a + b;
@@ -46,7 +79,7 @@ final class JitShadowPlanner {
         final java.lang.ref.Cleaner.Cleanable cleanup;
         final AtomicInteger running = new AtomicInteger();
         volatile boolean cancelled;
-        Sample[] samples;
+        long[] latency, waves;
         long[] first, last, output, stamp;
         long epoch;
 
@@ -63,8 +96,9 @@ final class JitShadowPlanner {
         synchronized void initialize() {
             int n = network.routes.length;
             if (output == null) output = new long[n];
-            if (samples != null) return;
-            samples = new Sample[n];
+            if (latency != null) return;
+            latency = new long[n];
+            waves = new long[n];
             first = new long[network.channels];
             last = new long[network.channels];
             stamp = new long[network.channels];
@@ -75,7 +109,7 @@ final class JitShadowPlanner {
      * before submission and can steal unclaimed components as it finishes. */
     private static final class Pass {
         final State state;
-        final Map<Integer, Sample> changes;
+        final Changes changes;
         final AtomicInteger cursor = new AtomicInteger();
         // Keep submitted work alive until its weak worker callback returns.
         // The owner harvests only completions, not every in-flight region.
@@ -84,7 +118,7 @@ final class JitShadowPlanner {
         final ArrayDeque<Work> resume = new ArrayDeque<>();
         final long epoch;
 
-        Pass(State state, Map<Integer, Sample> changes) {
+        Pass(State state, Changes changes) {
             this.state = state;
             this.changes = changes;
             this.epoch = ++state.epoch;
@@ -126,11 +160,10 @@ final class JitShadowPlanner {
                         last = Math.max(last, state.last[channel]);
                         if ((++work & 255) == 0 && (state.cancelled || System.nanoTime() >= deadline)) return;
                     }
-                    var sample = pass.changes.get(index);
-                    if (sample == null) sample = state.samples[index];
-                    else state.samples[index] = sample;
-                    long delay = sample == null ? 1 : sample.latency;
-                    long waves = sample == null ? route.runs : sample.waves;
+                    pass.changes.apply(state, index);
+                    long waves = state.waves[index];
+                    long delay = waves == 0 ? 1 : state.latency[index];
+                    if (waves == 0) waves = route.runs;
                     last = Math.max(plus(first, times(delay, waves)), plus(last, delay));
                     first = plus(first, delay);
                     // A join needs the next item from every arm. Prioritizing all
@@ -204,7 +237,7 @@ final class JitShadowPlanner {
     private final Network network;
     private State state;
     private Pass pending;
-    private Map<Integer, Sample> changes = new HashMap<>();
+    private Changes changes, spare;
     private long[] priority;
     private long retryAt, seen, interval = 1, longest, firstSubmit;
     private long generation, commonTicks, commonGrant, waitingBytes;
@@ -216,7 +249,7 @@ final class JitShadowPlanner {
         this.network = network;
     }
 
-    boolean idle() { return pending == null && (changes.isEmpty() || seen < interval); }
+    boolean idle() { return pending == null && (changes == null || seen < interval); }
 
     long residentBytes() { return state == null ? 0 : bytes; }
 
@@ -237,7 +270,7 @@ final class JitShadowPlanner {
     }
 
     boolean observe(int ordinal, long ticks, long waves, long previousLatency, long previousBand) {
-        if (!enabled || ordinal < 0 || waves < 1) return false;
+        if (!enabled || ordinal < 0 || ordinal >= network.routes.length || ticks < 1 || waves < 1) return false;
         if (state == null) {
             // Reserve both detached and incoming batches before collecting
             // observations. A denied reservation leaves local ranking live.
@@ -266,8 +299,13 @@ final class JitShadowPlanner {
             longest = ticks;
             seen = interval;
         } else if (seen < interval) seen++;
-        if (ticks != previousLatency || Long.highestOneBit(waves) != previousBand || priority == null && pending == null)
-            changes.put(ordinal, new Sample(ticks, waves));
+        if (ticks != previousLatency || Long.highestOneBit(waves) != previousBand || priority == null && pending == null) {
+            if (changes == null) {
+                changes = spare != null ? spare : new Changes(network.routes.length);
+                spare = null;
+            }
+            changes.set(ordinal, ticks, waves);
+        }
         return true;
     }
 
@@ -290,7 +328,7 @@ final class JitShadowPlanner {
         state = null;
         priority = null;
         pending = null;
-        if (!changes.isEmpty()) changes = new HashMap<>();
+        changes = spare = null;
         retryAt = waitingBytes = 0;
         seen = longest = commonTicks = commonGrant = 0;
         interval = 1;
@@ -326,6 +364,9 @@ final class JitShadowPlanner {
                 state.output = previous;
                 installed++;
                 if (installed == 1) firstResult = start - firstSubmit;
+                // The return queue publishes the workers' writes. Recycle only
+                // after every claimed component has returned and finished.
+                spare = pending.changes;
                 pending = null;
                 installNanos += System.nanoTime() - start;
             }
@@ -333,7 +374,7 @@ final class JitShadowPlanner {
         if (!submit || tick < retryAt || idle()) return false;
         if (pending == null) {
             pending = new Pass(state, changes);
-            changes = new HashMap<>();
+            changes = null;
             interval = Math.min(interval * 2, network.routes.length);
             seen = 0;
         }

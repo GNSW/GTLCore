@@ -14,7 +14,7 @@ final class RegionCounts<K> implements AutoCloseable {
     private final Map<K, Long> stock;
     private Map<K, Long> seedCredits = Map.of();
     private final Set<K> external;
-    private final boolean preserve;
+    private final boolean preserve, raisedTarget;
     private final PlanningBudget budget;
     private long allowance;
     private long work, stepStarted;
@@ -22,16 +22,21 @@ final class RegionCounts<K> implements AutoCloseable {
     private final Map<K, Long> reserve = new LinkedHashMap<>();
     private RecipeCountModel<K> model;
     private CountBounds bounds;
+    private ReturnedStockBounds<K> returns;
+    private Map<K, BigInteger> topUp = Map.of();
     private CountLcg alternatives;
     private CountSchedule<K> schedule;
     private CountProgram<K> countedProgram;
     private CountRecurrence<K> recurrence;
     private SummaryComputation<K> computation;
     private RegionSelection.Choice<K> result;
-    private boolean complete;
+    private boolean complete, demandBlocked;
     private int refinements;
     private BigInteger[] counts;
     private PlanStep body;
+
+    Map<K, BigInteger> topUp() { return topUp; }
+    boolean demandBlocked() { return demandBlocked; }
 
     RegionCounts<K> seedCredits(Map<K, Long> credits) {
         if (model != null) throw new IllegalStateException("Region counts already started");
@@ -53,6 +58,7 @@ final class RegionCounts<K> implements AutoCloseable {
         this.goals = new LinkedHashMap<>(this.demand);
         if (force && recipes.stream().anyMatch(recipe -> recipe.outputs().containsKey(target)))
             this.goals.merge(target, PlanningInventory.exactAmount(stock, target).add(BigInteger.valueOf(amount)), BigInteger::max);
+        raisedTarget = !Objects.equals(goals.get(target), this.demand.get(target));
         // The force-craft stock offset is a production floor, not another
         // delivery obligation. Seed refinement adds to the real demand only;
         // adding it to stock + amount repeatedly manufactures excess stock.
@@ -89,11 +95,37 @@ final class RegionCounts<K> implements AutoCloseable {
         }
         if (bounds != null) {
             if (!bounds.step()) return false;
-            if (bounds.blocked()) return finish("selected_counts_blocked");
+            if (bounds.blocked()) {
+                demandBlocked = refinements == 0 && !raisedTarget;
+                return finish("selected_counts_blocked");
+            }
+            if (budget.nextEnabled() && refinements == 0) {
+                if (returns == null) returns = new ReturnedStockBounds<>(model);
+                if (!returns.step()) return false;
+            }
             counts = bounds.lowerBounds();
             BigInteger[] upper = bounds.upperBounds();
+            if (returns != null) {
+                topUp = returns.shortfalls(counts, upper);
+                returns.close();
+                returns = null;
+            }
             bounds.close();
             bounds = null;
+            if (!topUp.isEmpty()) {
+                // A local cut is never a proof for the rest of the catalog.
+                // Restore this count vector with the missing circulation in
+                // hand. The enclosing graph computes the actual prefix bill.
+                Map<K, BigInteger> trial = new LinkedHashMap<>();
+                for (K key : model.keys) {
+                    budget.check();
+                    trial.put(key, PlanningInventory.exactAmount(stock, key).add(topUp.getOrDefault(key, BigInteger.ZERO)));
+                }
+                model.close();
+                model = RecipeCountModel.region(recipes, goals, PlanningInventory.exactSnapshot(trial), external, budget);
+                if (model == null) return finish("return_model_limit");
+                budget.note("region_returns", "trial_keys=" + topUp.size());
+            }
             // Multiple producers or a propagation cutoff can leave a lower
             // bound that is not a solution. It is never an infeasibility proof.
             for (var row : model.constraints) {
@@ -207,6 +239,7 @@ final class RegionCounts<K> implements AutoCloseable {
         computation = null;
         if (recurrence != null) recurrence.close();
         if (bounds != null) bounds.close();
+        if (returns != null) returns.close();
         if (alternatives != null) alternatives.close();
         if (schedule != null) schedule.close();
         if (countedProgram != null) countedProgram.close();

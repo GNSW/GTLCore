@@ -14,7 +14,7 @@ import java.util.*;
 final class MissingMaterialExpansion<K> implements AutoCloseable {
     private static final int OPERATIONS_PER_STEP = 64;
     private static final long MIX_WORK_LIMIT = 8192;
-    private enum Phase { START, REQUIREMENTS, RECIPES, RANK, QUEUE, SELECT, SOURCE, PAIR, FUNDING, SUPPORT, COMPARE, APPLY, STEPS, DEFICITS, PUBLISH, VERIFY, PRUNE, DONE }
+    private enum Phase { START, REQUIREMENTS, RECIPES, RANK, QUEUE, SELECT, DIRECT, SOURCE, PAIR, FUNDING, SUPPORT, COMPARE, APPLY, STEPS, DEFICITS, PUBLISH, VERIFY, PRUNE, DONE }
     private final GraphPlan<K> original;
     private final GraphCompiler<K> compiler;
     private final Map<K, Long> stock;
@@ -49,7 +49,8 @@ final class MissingMaterialExpansion<K> implements AutoCloseable {
     private Iterator<RefillProducerOrder<K>.Source> sources;
     private K expanding;
     private GraphRecipe<K> source;
-    private BigInteger plateauRuns, fundedRuns;
+    private BigInteger plateauRuns, fundedRuns, directRuns;
+    private Iterator<Map.Entry<K, Long>> directPorts;
     private Proposal selected, proposal;
     private boolean outputSupport, comparingSelected, strict, mayMix, mixing;
     private boolean partialOpportunity, mixtureOpportunity, comparingMixture;
@@ -65,6 +66,29 @@ final class MissingMaterialExpansion<K> implements AutoCloseable {
     private RefillPairCounts.Choice<K> jointChoice;
     private RefillCover<K> pair;
     private K refillInput;
+    private RefillSourceSearch<K> sourceTrial;
+    private boolean productiveReturn;
+
+    void requireImprovement(RefillSourceSearch<K> trial) { sourceTrial = trial; }
+
+    private void bind(GraphRecipe<K> recipe) {
+        productiveReturn |= recipe.productiveReturn();
+        recipes.put(recipe.id(), recipe);
+    }
+
+    // Further prepends cannot lower the initial requirement of a material
+    // with no producer. Decline just this private trial; no negative result
+    // about the order or any other recipe domain follows.
+    private boolean exceedsBill(K key, BigInteger need) {
+        if (sourceTrial == null || need.signum() <= 0 || !compiler.producers(key).isEmpty()) return false;
+        return excessive(key, missing(key, need));
+    }
+
+    private boolean excessive(K key, BigInteger gap) {
+        if (gap.compareTo(sourceTrial.result().missingExact().getOrDefault(key, BigInteger.ZERO)) <= 0) return false;
+        phase = Phase.DONE;
+        return true;
+    }
     private boolean simpleSourcesOnly;
     private boolean preferredTargetPlateau, preferCompleteTarget;
     private boolean protectProductionCredit;
@@ -76,6 +100,10 @@ final class MissingMaterialExpansion<K> implements AutoCloseable {
     private boolean deferDiagnostics;
     private RefillProducerOrder<K> deferredOrder;
     private RefillPlanningSearch<K> boundarySearch;
+    private boolean balanceTried;
+    private boolean annotateOnly;
+    private BalanceTrial<K> balance;
+    private RefillPublication<K> balanced;
     private boolean boundarySearchDone, boundarySearchEnabled = true;
     private boolean cycleSearchEnabled, cycleSearchTried;
     private long improvementStart, improvementWork;
@@ -119,7 +147,7 @@ final class MissingMaterialExpansion<K> implements AutoCloseable {
         return !(plan.steps() instanceof PlanStep.Batch) || sourceChoices && compiler.producers(plan.target()).size() > 1 ||
                 hasProducibleMissing(compiler, plan);
     }
-    /** Only after needed() declined: a nonempty bill then has no indexed producer. */
+    /** Use only when the bill is known to have no indexed producer. */
     static <K> GraphPlan<K> terminalResult(GraphPlan<K> plan) {
         return plan.feasible() || plan.missingExact().isEmpty() ? plan :
                 plan.withMissingSources(GraphPlan.MissingSource.TERMINAL_UNDER_CURRENT_COVERAGE, Map.of());
@@ -132,6 +160,15 @@ final class MissingMaterialExpansion<K> implements AutoCloseable {
     MissingMaterialExpansion<K> refillInput(K key) { refillInput = key; return this; }
     /** Leave path extraction and the alternative archive to the final selection. */
     MissingMaterialExpansion<K> deferDiagnostics() { deferDiagnostics = true; return this; }
+
+    MissingMaterialExpansion<K> annotateVerified() {
+        annotateOnly = true;
+        sourceSearchEnabled = boundarySearchEnabled = cycleSearchEnabled = false;
+        result = original;
+        order = new RefillProducerOrder<>(compiler, original.missingExact().keySet(), external, excluded, budget);
+        phase = Phase.RANK;
+        return this;
+    }
     RefillBoundaryDiagnostics.Pending<K> takeDiagnostics() {
         if (deferredOrder == null) return null;
         var pending = new RefillBoundaryDiagnostics.Pending<>(compiler, deferredOrder, budget);
@@ -148,7 +185,7 @@ final class MissingMaterialExpansion<K> implements AutoCloseable {
         boundarySearchEnabled = false;
         return this;
     }
-    /** Only the same completed fallback witness may lend its immutable suffix.
+    /** Only the same completed witness may lend its immutable suffix.
      * Prefix construction copies its bindings and refuses conflicting IDs.
      * Retained vectors have an optional reservation, owned by this expansion. */
     MissingMaterialExpansion<K> reuseSuffix(GraphPlan<K> verified, SequenceSummary<K> summary) {
@@ -231,6 +268,7 @@ final class MissingMaterialExpansion<K> implements AutoCloseable {
         return false;
     }
     boolean step() {
+        if (balance != null || balanced != null) return improveBill();
         if (boundarySearch != null && !boundarySearchDone) {
             if (!boundarySearch.step()) return false;
             result = boundarySearch.result(); boundarySearchDone = true;
@@ -272,6 +310,7 @@ final class MissingMaterialExpansion<K> implements AutoCloseable {
         // Do not put a complete child slice after this pass's own operations.
         if (phase == Phase.RANK) {
             if (!order.step()) return false;
+            if (annotateOnly) return explainBoundary();
             queueRequirements(); return false;
         }
         if (phase == Phase.PAIR) {
@@ -295,6 +334,7 @@ final class MissingMaterialExpansion<K> implements AutoCloseable {
             if (!verification.step()) return false;
             if (!verifyStartup()) return false;
             if (startupRepairPending || startupRepair != null) {
+                if (sourceTrial != null) sourceTrial.variablePolicy();
                 repairStartup();
                 return false;
             }
@@ -419,8 +459,7 @@ final class MissingMaterialExpansion<K> implements AutoCloseable {
         candidate = new GraphPlan<>(candidate.target(), candidate.amount(), true, candidate.steps(), candidate.recipes(),
                 initial, seeds, missing, missing.isEmpty() ? GraphPlan.Result.FEASIBLE_NOT_PROVEN_OPTIMAL : GraphPlan.Result.MISSING_SEED,
                 budget.nodes(), candidate.planningNanos()).withMissingSourcesFrom(candidate);
-        var funded = new GraphPlan<>(candidate.target(), candidate.amount(), true, candidate.steps(), candidate.recipes(),
-                initial, seeds, Map.of(), GraphPlan.Result.FEASIBLE_NOT_PROVEN_OPTIMAL, budget.nodes(), candidate.planningNanos());
+        var funded = candidate.fundedForVerification();
         verification.close();
         // Only the final seed obligation changed; prefix and production
         // geometry already have an exact fold. Gross output counts are not
@@ -526,7 +565,7 @@ final class MissingMaterialExpansion<K> implements AutoCloseable {
                 else { entries = null; bindings = original.recipes().entrySet().iterator(); phase = Phase.RECIPES; }
             }
             case RECIPES -> {
-                if (bindings.hasNext()) { var entry = bindings.next(); recipes.put(entry.getKey(), entry.getValue()); }
+                if (bindings.hasNext()) { var entry = bindings.next(); bind(entry.getValue()); }
                 else {
                     bindings = null;
                     if (order == null) {
@@ -566,6 +605,8 @@ final class MissingMaterialExpansion<K> implements AutoCloseable {
                     if (deficit(expanding, required.getOrDefault(expanding, BigInteger.ZERO), targetDelta).signum() == 0) break;
                     var node = order.get(expanding);
                     if (node == null || node.sources.isEmpty()) break;
+                    if (sourceTrial != null) sourceTrial.readChoice(expanding);
+                    if (simpleSourcesOnly && budget.nextEnabled() && direct(node)) break;
                     sources = node.sources.iterator(); mayMix = false; mixing = false; partialOpportunity = false; pairTried = false; phase = Phase.SOURCE;
                     if (node.sources.size() == 2) {
                         var a = node.sources.get(0).recipe; var b = node.sources.get(1).recipe;
@@ -585,10 +626,16 @@ final class MissingMaterialExpansion<K> implements AutoCloseable {
                                     external.contains(key) || forceCraft && key.equals(original.target()) ? BigInteger.ZERO :
                                             available(key).subtract(required.getOrDefault(key, BigInteger.ZERO)).max(BigInteger.ZERO), budget);
                         } else pair = RefillBatchMixture.create(node, recipes, gap, budget);
-                        if (pair != null) phase = Phase.PAIR;
+                        if (pair != null) {
+                            // A smaller remaining share can change the mixed
+                            // batch policy even with identical preferences.
+                            if (sourceTrial != null) sourceTrial.variablePolicy();
+                            phase = Phase.PAIR;
+                        }
                     }
                 }
             }
+            case DIRECT -> { return applyDirect(); }
             case SOURCE -> {
                 // Evaluate both counts before the funded-source early exit.
                 // A plateau must not skip its old count's useful coproducts.
@@ -657,6 +704,7 @@ final class MissingMaterialExpansion<K> implements AutoCloseable {
                 // retained suffix. No other proposal runs during partial apply.
                 if (entries.hasNext()) {
                     var entry = entries.next();
+                    if (exceedsBill(entry.getKey(), entry.getValue())) return true;
                     if (entry.getValue().signum() == 0) required.remove(entry.getKey());
                     else required.put(entry.getKey(), entry.getValue());
                     enqueue(entry.getKey());
@@ -672,12 +720,12 @@ final class MissingMaterialExpansion<K> implements AutoCloseable {
                         // Preserve the two-recipe slice for wider groups.
                         for (int i = 0; i < 2 && selected.bindingAt < sources.size(); i++) {
                             var binding = sources.get(selected.bindingAt++);
-                            recipes.put(binding.id(), binding);
+                            bind(binding);
                         }
                         if (selected.bindingAt < sources.size()) break;
                         prefix.add(selected.pair.word());
                     } else {
-                        recipes.put(selected.recipe.id(), selected.recipe);
+                        bind(selected.recipe);
                         prefix.add(PlanStep.batch(selected.recipe.id(), selected.runs));
                     }
                     selected.close(); selected = null; entries = null; phase = Phase.SELECT;
@@ -699,6 +747,11 @@ final class MissingMaterialExpansion<K> implements AutoCloseable {
                     var entry = entries.next(); BigInteger value = missing(entry.getKey(), entry.getValue());
                     if (value.signum() > 0) {
                         K key = entry.getKey();
+                        // Prefix decisions are complete. Startup checks can
+                        // only add inventory unless a bound, productive
+                        // self-loop can be reopened by repairStartup().
+                        if (sourceTrial != null && (!original.preserveSeeds() || !productiveReturn) &&
+                                excessive(key, value)) return true;
                         deficits.put(key, value);
                         if (terminalSeedReplacement && (original.seeds().containsKey(key) || requestedSeeds.containsKey(key) ||
                                 compiler.hasVerificationProducer(key))) terminalSeedReplacement = false;
@@ -777,6 +830,19 @@ final class MissingMaterialExpansion<K> implements AutoCloseable {
             return false;
         }
         if (jointSearch != null && jointSearch.completedOrder() != null) diagnosticOrder = jointSearch.completedOrder();
+        // Only reopen integer quantities when the preceding source scan
+        // actually found competing sources. A simple terminal deficit or a
+        // long single-source chain gains nothing from another full tableau.
+        if (jointSearch != null && !balanceTried && budget.nextEnabled() && compiler.mode() == GraphMode.FULL &&
+                forceCraft && cycleSearchEnabled && sourceSearchEnabled && boundarySearchEnabled &&
+                excluded.isEmpty() && budget.proofJournal() == null && budget.remainingWork() >= 4096) {
+            balanceTried = true;
+            var available = purchaseStock();
+            balance = new BalanceTrial<>(compiler, result.target(), result.amount(), available, external,
+                    result.preserveSeeds(), true, budget, System.nanoTime());
+            balance.improve(result, requestedSeeds);
+            return false;
+        }
         if (boundarySearchEnabled && sourceSearchEnabled && boundarySearch == null && budget.remainingWork() >= 4096 && hasProducibleMissing(compiler, result)) {
             boundarySearch = new RefillPlanningSearch<>(compiler, result, diagnosticOrder == null ? order : diagnosticOrder,
                     stock, external, excluded, forceCraft, ignoreTargetStock, budget).retainTrades(cycleSearchEnabled)
@@ -834,6 +900,54 @@ final class MissingMaterialExpansion<K> implements AutoCloseable {
         budget.note("missing_mix", (accept ? "accepted" : "retained_original") + "; work=" + (budget.nodes() - improvementStart));
         return complete();
     }
+    /** A single producer outside a recursive component has no competing mixture
+     * and all inputs are strictly lower. With disjoint ordinary ports, prepend
+     * it directly. Every prefix and every port remains separately charged. */
+    private boolean direct(RefillProducerOrder<K>.Node node) {
+        if (node.sources.size() != 1 || node.cycle || node.rank <= 0 || preferredSources.containsKey(expanding))
+            return false;
+        var recipe = node.sources.get(0).recipe;
+        if (recipe.hasInputReturns() || recipe.batchSensitiveInputs() || recipe.inputs().containsKey(original.target())) return false;
+        var existing = recipes.get(recipe.id());
+        if (existing != null && !existing.equals(recipe)) return false;
+        directRuns = CheckedAmounts.ceilDiv(deficit(expanding, required.getOrDefault(expanding, BigInteger.ZERO), targetDelta),
+                BigInteger.valueOf(recipe.outputs().get(expanding)));
+        reserve(160L + 128L * ((long) recipe.inputs().size() + recipe.outputs().size()));
+        Long credit = recipe.outputs().get(original.target());
+        if (credit != null) targetDelta = targetDelta.add(BigInteger.valueOf(credit).multiply(directRuns));
+        source = recipe;
+        outputSupport = false;
+        directPorts = recipe.inputs().entrySet().iterator();
+        phase = Phase.DIRECT;
+        return true;
+    }
+
+    private boolean applyDirect() {
+        if (!directPorts.hasNext() && !outputSupport) {
+            outputSupport = true;
+            directPorts = source.outputs().entrySet().iterator();
+        }
+        if (!directPorts.hasNext()) {
+            prefix.add(PlanStep.batch(source.id(), directRuns));
+            bind(source);
+            directRuns = null; directPorts = null;
+            source = null; phase = Phase.SELECT;
+            return false;
+        }
+        var port = directPorts.next();
+        K key = port.getKey();
+        var value = BigInteger.valueOf(port.getValue()).multiply(directRuns);
+        var old = required.getOrDefault(key, BigInteger.ZERO);
+        var need = outputSupport ? old.subtract(value) : old.add(value);
+        if (!outputSupport && exceedsBill(key, need)) return true;
+        if (need.signum() <= 0) required.remove(key);
+        else {
+            required.put(key, need);
+            enqueue(key);
+        }
+        return false;
+    }
+
     private void beginProposal(BigInteger runs) {
         BigInteger nextDelta = targetDelta.add(gain(source, original.target()).multiply(runs));
         if (losesProtectedProduction(nextDelta)) return;
@@ -1050,6 +1164,30 @@ final class MissingMaterialExpansion<K> implements AutoCloseable {
         long charge = memory; memory = 0; return charge;
     }
     boolean diagnosing() { return diagnostics != null; }
+    private Map<K, Long> purchaseStock() {
+        return ignoreTargetStock && stock.containsKey(result.target())
+                ? PlanningInventory.withAmount(stock, result.target(), BigInteger.ZERO) : stock;
+    }
+
+    private boolean improveBill() {
+        if (balance != null) {
+            if (!balance.step()) return false;
+            var replacement = balance.result();
+            balance.close();
+            balance = null;
+            if (replacement == null) return explainBoundary();
+            reserve(512L + 160L * (replacement.initialExact().size() + (long) replacement.recipes().size()));
+            balanced = new RefillPublication<>(result, replacement, budget)
+                    .recheck(new RefillWitnessCheck<>(compiler, purchaseStock(), external, requestedSeeds, excluded, true, budget));
+            return false;
+        }
+        if (!balanced.step()) return false;
+        result = balanced.result();
+        balanced.close();
+        balanced = null;
+        return explainBoundary();
+    }
+
     private void reserve(long bytes) { budget.reserve(bytes); memory += bytes; }
     private void releaseOriginalSummary() {
         originalSummary = null;
@@ -1064,6 +1202,8 @@ final class MissingMaterialExpansion<K> implements AutoCloseable {
         releaseOriginalSummary();
         if (diagnostics != null) { diagnostics.close(); diagnostics = null; }
         if (boundarySearch != null) { boundarySearch.close(); boundarySearch = null; }
+        if (balanced != null) { balanced.close(); balanced = null; }
+        if (balance != null) { balance.close(); balance = null; }
         if (pair != null) { pair.close(); pair = null; }
         if (jointSearch != null) { jointSearch.close(); jointSearch = null; }
         if (reallocation != null) { reallocation.close(); reallocation = null; }
@@ -1074,6 +1214,8 @@ final class MissingMaterialExpansion<K> implements AutoCloseable {
         if (proposal != null) { proposal.close(); proposal = null; }
         if (selected != null) { selected.close(); selected = null; }
         keys = null; entries = null; bindings = null; sources = null; source = null; startupKeys = null;
+        directPorts = null;
+        sourceTrial = null;
         if (order != null && !borrowedOrder) order.close();
         if (verification != null) verification.close();
         budget.release(memory); memory = 0;

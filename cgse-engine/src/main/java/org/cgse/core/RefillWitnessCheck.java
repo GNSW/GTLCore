@@ -20,6 +20,9 @@ final class RefillWitnessCheck<K> {
     private GraphRecipe<K> recipe;
     private PlanVerification<K> replay;
     private ForceCraftProof<K> proof;
+    private GraphPlan<K> assembled;
+    private SequenceSummary<K> fold;
+    private long foldBytes;
     private int deficits;
     private boolean accepted;
 
@@ -32,6 +35,20 @@ final class RefillWitnessCheck<K> {
         this.excluded = excluded;
         this.force = force;
         this.budget = budget;
+    }
+
+    // This owner has already folded the immutable physical program. Reuse
+    // just that arithmetic, not the inventory, source, seed or goal checks.
+    void fromAssembly(AllocationSearch.Candidate<K> source) {
+        if (source == null || source.plan == null || source.plan != source.proposed ||
+                source.witness != source.plan.steps() || source.summary == null) return;
+        var summary = source.summary;
+        long bytes = 128L + 128L * (summary.required().size() + summary.delta().size() + summary.peak().size());
+        if (fold == null && budget.tryReserve(bytes)) {
+            assembled = source.plan;
+            fold = summary;
+            foldBytes = bytes;
+        }
     }
 
     boolean step(GraphPlan<K> plan) {
@@ -67,7 +84,11 @@ final class RefillWitnessCheck<K> {
             } else {
                 var funded = GraphPlan.ownedRefill(plan, plan.steps(), plan.recipes(), plan.initialExact(), Map.of(),
                         GraphPlan.Result.FEASIBLE_NOT_PROVEN_OPTIMAL, plan.searchNodes());
-                replay = new PlanVerification<>(funded, budget);
+                if (assembled != plan) replay = new PlanVerification<>(funded, budget);
+                else if (!force || external.contains(plan.target()) ||
+                        fold.delta(plan.target()).compareTo(BigInteger.valueOf(plan.amount())) >= 0)
+                    replay = PlanVerification.refillFolded(funded, budget, plan.steps(), fold);
+                else replay = PlanVerification.folded(funded, budget, plan.steps(), fold);
             }
         }
         if (replay == null) return false;
@@ -91,6 +112,24 @@ final class RefillWitnessCheck<K> {
 
     boolean accepted() { return accepted; }
 
+    record Fold<K>(PlanStep word, Map<String, GraphRecipe<K>> bindings, SequenceSummary<K> summary, long bytes) {
+        PlanVerification<K> verify(GraphPlan<K> funded, PlanningBudget budget) {
+            if (word != funded.steps() || bindings != funded.recipes()) return new PlanVerification<>(funded, budget);
+            if (summary.delta(funded.target()).compareTo(BigInteger.valueOf(funded.amount())) >= 0)
+                return PlanVerification.refillFolded(funded, budget, word, summary);
+            return PlanVerification.folded(funded, budget, word, summary);
+        }
+    }
+
+    /** Transfer the arithmetic and its existing charge together. A different
+     * binding of the same step ids never qualifies for reuse. */
+    Fold<K> takeFold() {
+        if (!accepted || fold == null || foldBytes == 0 || replay.checkedFold(assembled) != fold) return null;
+        var retained = new Fold<>(assembled.steps(), assembled.recipes(), fold, foldBytes);
+        foldBytes = 0;
+        return retained;
+    }
+
     RefillDirectCover<K> directCover(GraphPlan<K> retained) {
         if (!budget.nextEnabled() || retained.feasible() || retained.missingExact().size() != 1 ||
                 external.contains(retained.target())) return null;
@@ -104,6 +143,10 @@ final class RefillWitnessCheck<K> {
     void reset() {
         if (proof != null) proof.close();
         if (replay != null) replay.close();
+        budget.release(foldBytes);
+        foldBytes = 0;
+        fold = null;
+        assembled = null;
         proof = null;
         replay = null;
         seeds = null;

@@ -242,7 +242,7 @@ public final class CapturedCatalog<K> {
         private int flattenVariant;
         private List<GraphRecipe<K>> concrete = new ArrayList<>();
         private List<GraphRecipe<K>> allocationRecipes = new ArrayList<>();
-        private boolean allocationView;
+        private boolean allocationView, coProducts, feedChoices;
         private CatalogIndex<K> indexing;
         private GraphPlanningWork<K> solving;
         private boolean inventoryProof;
@@ -675,7 +675,7 @@ public final class CapturedCatalog<K> {
          * the immutable domains into a disposable physical verification trial.
          */
         private final class Symbolic implements AutoCloseable {
-            private enum Stage { TERMINAL, FLOW, RESTORE, CHECK_DOMAIN, VERIFY, STARTUP, FORWARD, SUPPORT, DELIVER }
+            private enum Stage { TERMINAL, DEMAND, BALANCE, FLOW, RESTORE, CHECK_DOMAIN, VERIFY, STARTUP, FORWARD, SUPPORT, DELIVER }
             private Stage stage;
             private GraphPlan<K> verified;
             private GraphPlan.Result verdict;
@@ -687,6 +687,8 @@ public final class CapturedCatalog<K> {
             private CapturedFlowAllocation<K> counts;
             private CapturedFlowWitness<K> witness;
             private CapturedStartupPath<K> startup;
+            private CapturedDemandClosure<K> demand;
+            private BalancedFlow<K> balance;
             private List<CapturedFlowAllocation.Variant> selected = List.of();
             private Map<K, BigInteger> loans = Map.of();
             private int at;
@@ -697,7 +699,7 @@ public final class CapturedCatalog<K> {
             private boolean haveFingerprint;
             private final boolean previews = conditionalPreviews || !previewConfigured && captureComplete;
             private boolean stockRejected, stockUnresolved, forwardTried, supplying;
-            private boolean coldFlow, startupTried, advancing;
+            private boolean coldFlow, startupTried, advancing, relaxFirst;
             // A verified preview owns its exact bindings until a fully
             // checked, stock-funded plan can replace it.
             private GraphPlan<K> savedPreview;
@@ -723,7 +725,30 @@ public final class CapturedCatalog<K> {
             private void startFlow() {
                 if (terminal != null) terminal.close();
                 terminal = null;
-                counts = allocationModel().symbolic(graphMode, false);
+                if (previews && canProbeStartup() && captureComplete && forceCraft && !external.contains(target) &&
+                        requiredSeeds.isEmpty() && discovered.size() <= Long.SIZE / 2) {
+                    demand = new CapturedDemandClosure<>(entries, sourceOrder, producers, stock, external, target, amount, budget);
+                    stage = Stage.DEMAND;
+                    return;
+                }
+                startCounts();
+            }
+
+            private void startCounts() {
+                if (demand != null) {
+                    demand.close();
+                    demand = null;
+                }
+                if (balance != null) {
+                    balance.close();
+                    balance = null;
+                } else if ((coProducts || feedChoices) && canProbeStartup() && forceCraft &&
+                        captureComplete && requiredSeeds.isEmpty()) {
+                    balance = new BalancedFlow<>(null, entries, producers, target, amount, stock, external, previews, budget);
+                    stage = Stage.BALANCE;
+                    return;
+                }
+                if (counts == null) counts = allocationModel().symbolic(graphMode, false);
                 stage = Stage.FLOW;
             }
 
@@ -754,7 +779,7 @@ public final class CapturedCatalog<K> {
 
             private void openCredit() {
                 advancing = false;
-                counts = allocationModel().symbolicSupply(graphMode);
+                counts = allocationModel().symbolicSupply(graphMode, relaxFirst);
                 stage = Stage.FLOW;
             }
 
@@ -765,6 +790,7 @@ public final class CapturedCatalog<K> {
 
             private void endFlow() {
                 if (!supplying) {
+                    relaxFirst = counts.relaxFirst();
                     stockUnresolved = counts.stockUnresolved();
                     coldFlow = counts.unreachable();
                 }
@@ -806,6 +832,19 @@ public final class CapturedCatalog<K> {
                         var values = counts.results();
                         if (values.isEmpty()) endFlow();
                         else restore(values, counts.refill());
+                    }
+                    case BALANCE -> {
+                        if (!balance.step()) return;
+                        if (balance.paused()) {
+                            counts = allocationModel().symbolic(graphMode, false);
+                            balance.resume(counts);
+                        } else if (balance.success()) restore(balance.variants(), balance.gaps());
+                        else startCounts();
+                    }
+                    case DEMAND -> {
+                        if (!demand.step()) return;
+                        if (demand.path().isEmpty()) startCounts();
+                        else restore(demand.path(), demand.loans());
                     }
                     case RESTORE -> {
                         if (at < selected.size()) {
@@ -879,7 +918,7 @@ public final class CapturedCatalog<K> {
                 selected = variants;
                 loans = bill;
                 trial = new CapturedBindingTrial<>(budget);
-                if (counts != null && counts.hasPhysicalOrder()) trial.retainOrder();
+                if (demand != null || counts != null && counts.hasPhysicalOrder()) trial.retainOrder();
                 trials++;
                 at = 0;
                 stage = Stage.RESTORE;
@@ -888,6 +927,7 @@ public final class CapturedCatalog<K> {
             private GraphRecipe<K> add(DomainState state, BigInteger ordinal, BigInteger n) {
                 var recipe = trial.add(state.index, entries.get(state.index), state.domain, ordinal, n,
                         state.singleton() ? state.recipes.get(0) : null);
+                if (balance != null && recipe != null) balance.resolved(state.index, recipe.id());
                 if (recipe != null && !state.singleton()) resolutions++;
                 peakBindings = Math.max(peakBindings, trial.size());
                 peakBytes = Math.max(peakBytes, trial.bytes());
@@ -898,8 +938,9 @@ public final class CapturedCatalog<K> {
                 var funded = trial.funded(stock, loans, target, requiredSeeds.keySet());
                 peakBytes = Math.max(peakBytes, trial.bytes());
                 witness = new CapturedFlowWitness<>(trial.recipes(), trial.counts(), target, amount, funded, external,
-                        requiredSeeds, preserve, forceCraft, budget, graphMode, trial.order());
-                if (!loans.isEmpty()) witness.fundedPreview();
+                        requiredSeeds, preserve, forceCraft, budget, graphMode, trial.order(), !loans.isEmpty(),
+                        counts != null && counts.relaxFirst());
+                if (balance != null) witness.lotQuotas(balance.quotas());
                 stage = Stage.VERIFY;
             }
 
@@ -917,7 +958,15 @@ public final class CapturedCatalog<K> {
                 loans = Map.of();
                 budget.note("candidate_rejected", "mode=" + graphMode + "; cause=" + cause +
                         "; bindings=" + rejected + "; negative_transfer=false");
-                if (terminal != null) startFlow();
+                if (balance != null && stage == Stage.VERIFY && graphMode == GraphMode.FULL && balance.rescale())
+                    stage = Stage.BALANCE;
+                else if (demand != null || balance != null) {
+                    boolean rejectedBalance = balance != null && stage == Stage.VERIFY;
+                    startCounts();
+                    // The projected supplier mix failed replay. Let the
+                    // unfixed rows choose the next mix before branching.
+                    if (rejectedBalance) counts.preferRelaxation();
+                } else if (terminal != null) startFlow();
                 else if (counts != null) {
                     if (!supplying) stockRejected = true;
                     if (!advancing && counts.retry(orderRejected)) {
@@ -1167,6 +1216,8 @@ public final class CapturedCatalog<K> {
             @Override public void close() {
                 if (terminal != null) terminal.close();
                 if (witness != null) witness.close();
+                if (demand != null) demand.close();
+                if (balance != null) balance.close();
                 if (startup != null) startup.close();
                 if (counts != null) counts.close();
                 if (trial != null) trial.close();
@@ -1580,6 +1631,7 @@ public final class CapturedCatalog<K> {
             budget.compilationCharge(32 - Integer.numberOfLeadingZeros(active.size() + 1));
             var state = new DomainState(index);
             active.put(index, state); sourceOrder.add(index);
+            coProducts |= entries.get(index).recipe().outputs().size() > 1;
             return state;
         }
 
@@ -1653,6 +1705,8 @@ public final class CapturedCatalog<K> {
                 through = BigInteger.valueOf(CapturedRecipe.MAX_VARIANTS).min(domain.size());
             }
 
+            private boolean possibleFeed;
+
             // Fixed sources keep their direct binding. A multi-choice source
             // only exposes edges, including upstreams hidden by the first key.
             boolean discoverEdges() {
@@ -1665,10 +1719,22 @@ public final class CapturedCatalog<K> {
                 }
                 if (slot == source.inputs().size()) return true;
                 var row = source.inputs().get(slot).candidates();
-                if (option == row.size()) { slot++; option = 0; return false; }
+                if (option == row.size()) {
+                    feedChoices |= possibleFeed;
+                    slot++;
+                    option = 0;
+                    return false;
+                }
+                if (option == 0) possibleFeed = !feedChoices && !coProducts && row.size() > 1;
                 var key = row.get(option++).stack().what();
                 candidateEdges++;
-                if (producers.containsKey(key)) discover(key);
+                var sources = producers.get(key);
+                if (sources != null) discover(key);
+                // Cheap admission hint while visiting each edge. Projection
+                // itself checks every producer and every overlapping demand.
+                if (possibleFeed && (sources == null || sources.isEmpty() || external.contains(key) ||
+                        !CapturedFeedProjection.unary(entries.get(sources.get(0)).recipe()) ||
+                        PlanningInventory.exactAmount(stock, key).signum() != 0)) possibleFeed = false;
                 return false;
             }
         }

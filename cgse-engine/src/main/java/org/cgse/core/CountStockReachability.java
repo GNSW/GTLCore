@@ -1,0 +1,187 @@
+// Copyright (c) 2026 autumn
+// SPDX-License-Identifier: MPL-2.0
+package org.cgse.core;
+
+import java.math.BigInteger;
+import java.util.*;
+
+import static java.math.BigInteger.*;
+
+/**
+ * Optimistic forward closure on net material changes. Every positive
+ * opening, terminal purchase and unpriced configuration is a source.
+ * Ignore quantities and do not deplete sources. The first use of an
+ * unreached column would need a token in an initially empty place that
+ * none of its predecessors could ever increase. Such columns can be
+ * fixed to zero before even constructing the integer dictionary.
+ *
+ * The rows belong to this trial only. Synthetic slot places split one
+ * firing into selection(s) followed by a recipe, never the reverse.
+ */
+final class CountStockReachability<K> implements AutoCloseable {
+    private enum Phase { BUILD, START, FIRE, FILTER, DONE }
+
+    private static final class Column<K> {
+        final List<BalancedFlow.Material<K>> outputs = new ArrayList<>();
+        int missing;
+    }
+
+    private final PlanningBudget budget;
+    private final List<BalancedFlow.Material<K>> rows;
+    private final Map<K, Long> stock;
+    private final Deque<Column<K>> ready = new ArrayDeque<>();
+    private final Column<K>[] columns;
+    private final BitSet reached;
+    private Phase phase;
+    private Iterator<Map.Entry<Integer, BigInteger>> arc;
+    private Column<K> current;
+    private int item, position;
+    private long memory, incidences, widestPool, pairs;
+    private BigInteger targetLot = ONE, prepaid = ZERO;
+    private boolean split, join, indexed;
+
+    @SuppressWarnings("unchecked")
+    CountStockReachability(List<BalancedFlow.Material<K>> rows, int size,
+                           Map<K, Long> stock, PlanningBudget budget) {
+        this.budget = budget;
+        this.rows = rows;
+        this.stock = stock;
+        if (reserve(512L + 160L * size + 16L * rows.size())) {
+            columns = (Column<K>[]) new Column<?>[size];
+            reached = new BitSet(rows.size());
+            phase = Phase.BUILD;
+        } else {
+            columns = null;
+            reached = null;
+        }
+    }
+
+    private boolean reserve(long bytes) {
+        if (!budget.tryReserve(bytes)) {
+            phase = Phase.DONE;
+            return false;
+        }
+        memory += bytes;
+        return true;
+    }
+
+    boolean step() {
+        for (int i = 0; i < 64 && phase != Phase.DONE; i++) {
+            budget.operation(PlanningBudget.Operation.SCAN, 0);
+            switch (phase) {
+                case BUILD -> build();
+                case START -> {
+                    if (item == columns.length) { phase = Phase.FIRE; item = 0; }
+                    else {
+                        var c = columns[item++];
+                        if (c != null && c.missing == 0) ready.addLast(c);
+                    }
+                }
+                case FIRE -> fire();
+                case FILTER -> filter();
+                default -> throw new IllegalStateException();
+            }
+        }
+        return phase == Phase.DONE;
+    }
+
+    private void build() {
+        if (item == rows.size()) { item = 0; phase = Phase.START; return; }
+        var m = rows.get(item);
+        if (arc == null) {
+            if (m.key != null && (m.raw || m.perPush || m.available(stock).signum() > 0)) {
+                item++;
+                return;
+            }
+            arc = m.terms.entrySet().iterator();
+        }
+        if (!arc.hasNext()) { arc = null; item++; return; }
+        var t = arc.next();
+        int j = t.getKey();
+        var c = columns[j];
+        if (c == null) columns[j] = c = new Column<>();
+        if (t.getValue().signum() < 0) c.missing++;
+        else if (t.getValue().signum() > 0 && reserve(32)) c.outputs.add(m);
+    }
+
+    private void fire() {
+        if (arc != null) {
+            if (!arc.hasNext()) { arc = null; return; }
+            var a = arc.next();
+            if (a.getValue().signum() >= 0) return;
+            var c = columns[a.getKey()];
+            if (--c.missing == 0) ready.addLast(c);
+        } else if (current != null && position < current.outputs.size()) {
+            var m = current.outputs.get(position++);
+            if (!reached.get(m.index)) {
+                reached.set(m.index);
+                arc = m.terms.entrySet().iterator();
+            }
+        } else {
+            current = ready.pollFirst();
+            position = 0;
+            if (current == null) phase = Phase.FILTER;
+        }
+    }
+
+    private void filter() {
+        if (item == rows.size()) { indexed = true; phase = Phase.DONE; return; }
+        var m = rows.get(item);
+        if (arc == null) arc = m.terms.entrySet().iterator();
+        if (!arc.hasNext()) {
+            arc = null;
+            item++;
+            incidences += m.terms.size();
+            if (m.pool()) {
+                long size = m.terms.size();
+                widestPool = Math.max(widestPool, size);
+                pairs += Math.min(Long.MAX_VALUE - pairs, size * (size - 1));
+            }
+            split |= m.source >= 0 && m.drain == -2;
+            join |= m.drain >= 0 && m.source == -2;
+            return;
+        }
+        var t = arc.next();
+        int j = t.getKey();
+        var c = columns[j];
+        if (c != null && c.missing > 0) arc.remove();
+        else if (item == 0) targetLot = targetLot.max(t.getValue());
+        else if (!m.raw && !m.perPush && m.key != null) {
+            // No column was needed if every incident material was already
+            // supplied. Its positive receipts can be prepaid for many turns.
+            if (c == null && m.fundedRow && t.getValue().signum() > 0) {
+                prepaid = prepaid.max(m.available(stock).divide(t.getValue()));
+            }
+            // Index the surviving arcs here, rather than traversing the
+            // entire matrix a second time to find private conversions.
+            if (t.getValue().signum() > 0) m.source = m.source == -1 ? j : -2;
+            if (t.getValue().signum() < 0) {
+                m.drain = m.drain == -1 ? j : -2;
+                if (m.paysRefund) {
+                    var h = m.refund(j);
+                    m.leastRefund = m.leastRefund == null ? h : m.leastRefund.min(h);
+                    m.mostRefund = m.mostRefund.max(h);
+                }
+            }
+        }
+    }
+
+    // Eliminating a common resource couples pairs of its incident
+    // columns. Several smaller pools can cost as much as one dense row.
+    // For long orders, restoring a short conversion period may also
+    // avoid solving for all the pooled lot multiples at once. Prefer
+    // the full inequalities when inventory already covers that horizon
+    // on a stocked branch: a periodic proposal may miss its credit.
+    boolean denseExchange(BigInteger amount) {
+        if (!indexed || !split || !join || widestPool == 0) return false;
+        if (widestPool * (widestPool - 1) >= incidences) return true;
+        var turns = amount.subtract(ONE).divide(targetLot).add(ONE);
+        return prepaid.compareTo(turns) < 0 &&
+                (pairs >= incidences || turns.compareTo(valueOf(columns.length)) >= 0);
+    }
+
+    @Override public void close() {
+        budget.release(memory);
+        memory = 0;
+    }
+}

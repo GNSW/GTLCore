@@ -341,7 +341,12 @@ public final class RequestPlanningWork<K> implements PlanningScheduler.Work<Grap
             }
             tryEstimate = false;
         }
-        return low > high;
+        if (low <= high) return false;
+        // A probe proves that its quantity can be made. Exhausting the
+        // binary search interval does not certify a globally maximal order
+        // across alternatives, integer batches and startup requirements.
+        markReduced(account);
+        return true;
     }
 
     private PlanningScheduler.Work<GraphPlan<K>> calculation(long count) {

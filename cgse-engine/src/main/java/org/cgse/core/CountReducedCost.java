@@ -94,11 +94,11 @@ final class CountReducedCost implements AutoCloseable {
             multipliers.add(scale);
             bound = bound.add(scale.multiply(cutoff));
             BigInteger minimum = BigInteger.ZERO;
-            for (int j = 0; j < lower.length; j++) minimum = minimum.add(reduced[j].multiply(lower[j]));
+            for (int j = 0; j < lower.length; j++) minimum = CountBounds.addProduct(minimum, reduced[j], lower[j]);
             for (int j = 0; j < lower.length; j++) {
                 budget.check();
                 if (reduced[j].signum() == 0) continue;
-                BigInteger endpoint = floor(bound.subtract(minimum).add(reduced[j].multiply(lower[j])), reduced[j]);
+                BigInteger endpoint = floor(CountBounds.residual(bound, minimum, reduced[j], lower[j]), reduced[j]);
                 if (upper[j] != null && endpoint.compareTo(upper[j]) >= 0) continue;
                 var axioms = new ArrayList<>(scope);
                 var weights = new ArrayList<>(multipliers);

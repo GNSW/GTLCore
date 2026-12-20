@@ -10,6 +10,33 @@ public final class CheckedAmounts {
 
     private CheckedAmounts() {}
 
+    /** Signed operands, nonnegative result, also for MIN_VALUE. */
+    static BigInteger gcd(BigInteger x, BigInteger y) {
+        if (x.equals(BigInteger.ONE) || y.equals(BigInteger.ONE)) return BigInteger.ONE;
+        if (x.equals(y) || y.signum() == 0) return x.abs();
+        if (x.signum() == 0) return y.abs();
+        if (x.bitLength() > 63 && y.bitLength() > 63) return x.gcd(y);
+        if (x.bitLength() > 63) x = x.remainder(y);
+        else if (y.bitLength() > 63) y = y.remainder(x);
+        long a = x.longValue(), b = y.longValue();
+        while (b != 0) {
+            long r = a % b;
+            a = b;
+            b = r;
+        }
+        return a == Long.MIN_VALUE ? BigInteger.ONE.shiftLeft(63) : BigInteger.valueOf(Math.abs(a));
+    }
+
+    /** Exact division by a positive known factor. */
+    static BigInteger quotient(BigInteger value, BigInteger divisor) {
+        if (divisor.equals(BigInteger.ONE)) return value;
+        if (value.equals(divisor)) return BigInteger.ONE;
+        // A non-unit GCD is always positive. Even MIN_VALUE divides safely.
+        if (value.bitLength() <= 63 && divisor.bitLength() <= 63)
+            return BigInteger.valueOf(value.longValue() / divisor.longValue());
+        return value.divide(divisor);
+    }
+
     public static long nonNegative(long value) {
         if (value < 0) throw new IllegalArgumentException("Negative material amount: " + value);
         return value;

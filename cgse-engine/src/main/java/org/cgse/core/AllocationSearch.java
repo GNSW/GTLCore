@@ -510,6 +510,7 @@ final class AllocationSearch<K> {
         Map<K, Long> productionSeeds;
         final Set<K> external;
         final boolean preserve, force, preview;
+        private Set<K> purchases;
         final GraphMode mode;
         final PlanningBudget budget;
 
@@ -539,6 +540,24 @@ final class AllocationSearch<K> {
         Set<String> startupExcluded = Set.of();
         Map<K, Long> startupLoans = Map.of();
         long startupBytes;
+        private CountReverseSchedule.Fold<K> reverseFold;
+        private long reverseBytes;
+
+        Candidate<K> fromReverse(CountReverseSchedule.Fold<K> fold) {
+            if (stage != 0 || reverseFold != null) throw new IllegalStateException("Assembly already started");
+            // Flow pruning and program optimization may change the word.
+            if (fold != null && witness == fold.word() && budget.tryReserve(fold.bytes())) {
+                reverseFold = fold;
+                reverseBytes = fold.bytes();
+            }
+            return this;
+        }
+
+        private void releaseFold() {
+            budget.release(reverseBytes);
+            reverseBytes = 0;
+            reverseFold = null;
+        }
 
         @Override
         public void close() {
@@ -550,6 +569,7 @@ final class AllocationSearch<K> {
             if (startupGuard != null) startupGuard.close();
             startupGuard = null;
             budget.release(startupBytes); startupBytes = 0;
+            releaseFold();
         }
 
         Candidate(PlanStep witness, Map<String, GraphRecipe<K>> relevant, K target, long amount, Map<K, Long> stock,
@@ -589,6 +609,25 @@ final class AllocationSearch<K> {
             }
         }
 
+        /**
+         * A terminal-boundary search treats the allowed purchases as
+         * available. Assembly still charges those keys against the actual
+         * inventory and uses the original production and seed contract.
+         */
+        Candidate<K> countContract(GraphCompiler<K> compiler, Set<String> excluded,
+                                   Map<K, Long> originalSeeds, Set<K> terminals) {
+            startupCatalog(mode == GraphMode.FULL ? compiler.verificationCatalog() : compiler.catalog(), excluded);
+            productionContract(originalSeeds);
+            purchases = preview ? terminals : null;
+            return this;
+        }
+
+        long witnessBytes() {
+            if (plan == null) throw new IllegalStateException("No completed witness");
+            return 1024L + 192L * collected.size() + (plan.knownPatternTimes() == null ? 160L : 416L) * plan.recipes().size() +
+                    320L * (plan.initialExact().size() + plan.missingExact().size() + plan.seeds().size());
+        }
+
         Candidate<K> startupCatalog(Collection<GraphRecipe<K>> available, Set<String> excluded) {
             if (stage != 0) throw new IllegalStateException("Candidate assembly already started");
             startupRecipes = available; startupExcluded = excluded;
@@ -622,10 +661,14 @@ final class AllocationSearch<K> {
                     }
                     String id = ((PlanStep.Batch) step).recipe();
                     GraphRecipe<K> recipe = relevant.get(id);
-                    if (used.putIfAbsent(id, recipe) == null)
+                    if (used.putIfAbsent(id, recipe) == null) {
+                        if (reverseFold != null && reverseFold.bindings().get(id) != recipe) releaseFold();
                         for (K key : recipe.executionOutputs().keySet()) producers.computeIfAbsent(key, ignored -> new ArrayList<>()).add(recipe);
+                    }
                 } else {
-                    summary = sharedSummaries == null ? null : sharedSummaries.get(witness);
+                    if (reverseFold != null && reverseFold.bindings().size() != used.size()) releaseFold();
+                    if (reverseFold != null) summary = reverseFold.summary();
+                    else if (sharedSummaries != null) summary = sharedSummaries.get(witness);
                     if (summary == null) computation = new SummaryComputation<>(witness, used, budget);
                     stage = 1;
                 }
@@ -701,7 +744,7 @@ final class AllocationSearch<K> {
                     if (key.equals(target)) goal = goal.add(BigInteger.valueOf(amount));
                     BigInteger required = summary.required(key).max(goal.subtract(summary.delta(key)));
                     if (!external.contains(key) && required.compareTo(PlanningInventory.exactAmount(stock, key)) > 0) {
-                        if (!preview) return true;
+                        if (!preview || purchases != null && !purchases.contains(key)) return true;
                         missing.put(key, required.subtract(PlanningInventory.exactAmount(stock, key)));
                     }
                     if (required.signum() > 0) initial.put(key, required);
@@ -709,6 +752,7 @@ final class AllocationSearch<K> {
                     proposed = new GraphPlan<>(target, amount, preserve, witness, used, initial, seeds, missing,
                             missing.isEmpty() ? GraphPlan.Result.FEASIBLE_NOT_PROVEN_OPTIMAL : GraphPlan.Result.MISSING_INPUT,
                             budget.nodes(), System.nanoTime() - started);
+                    if (reverseFold != null) proposed.retainCounts(reverseFold.counts());
                     if (force && !external.contains(target) && summary.delta(target).compareTo(BigInteger.valueOf(amount)) < 0) {
                         verifying = new PlanVerification<>(proposed, budget, this);
                         stage = 5;

@@ -134,12 +134,22 @@ public final class GraphPlanningWork<K> implements PlanningScheduler.Work<GraphP
     private Set<K> preferredAlternatives = Set.of();
     private long alternativeMemory;
     private GraphPlan<K> candidate, best, verified, result;
+    private SeriesBatchAllocation<K> series;
+    private BalanceTrial<K> balance;
+    private CountSupplySearch<K> supplySearch;
+    private long balanceStart, supplyBytes;
+    private RefillWitnessCheck.Fold<K> supplyFold;
+    private boolean supplyTried, balancePending;
+    private TerminalPriceProof<K> prices;
+    private GraphPlan<K> terminalMinimum;
+    private GraphPlan<K> returnMinimum;
+    private RefillFrontier.Comparison<K> seriesComparison;
     private RefillPreviewSelection<K> previewSelection;
     private int phase;
     private int sourceAttempts, allocationAfterSources = 8;
     private CountDemandSearch<K> countDemand;
     private CountCyclicStockSearch<K> cyclicStockCounts;
-    private boolean countDemandTried, cyclicStockPending;
+    private boolean countDemandTried, cyclicStockPending, cyclicStockTried;
     private long allocationTurnStarted, allocationTurnAllowance;
     private CatalystPolicy catalystPolicy = CatalystPolicy.STOCK;
     private PlanReuseVerification<K> reuseVerification;
@@ -255,21 +265,23 @@ public final class GraphPlanningWork<K> implements PlanningScheduler.Work<GraphP
     public boolean advance(PlanningScheduler.Slice slice) {
         // step() owns its search/compilation charge, including synchronous
         // callers. Scheduling the same operation must not charge it twice.
-        while (slice.nextUncharged()) {
-            if (step(slice)) return true;
-            if (waitingFor() != null) return false;
+        if (!slice.nextUncharged()) return false;
+        // Keep one worker-local scope per slice. Attribute each step's
+        // bookkeeping to its original coordinator (or enclosing solver).
+        var origin = nesting == 0 ? PlanningCostTrace.Origin.COORDINATOR : null;
+        try (var costs = budget.trace(origin, PlanningCostTrace.Stage.OTHER)) {
+            while (true) {
+                if (step(slice, costs)) return true;
+                if (waitingFor() != null || !slice.nextUncharged()) return false;
+                if (costs != null) costs.select(origin, PlanningCostTrace.Stage.OTHER);
+            }
         }
-        return false;
     }
 
     /** Synchronous callers drive the exact same retained state machine. */
     public boolean step() {
-        return step(null);
-    }
-
-    private boolean step(PlanningScheduler.Slice slice) {
         try (var costs = budget.trace(nesting == 0 ? PlanningCostTrace.Origin.COORDINATOR : null, PlanningCostTrace.Stage.OTHER)) {
-            return step(slice, costs);
+            return step(null, costs);
         }
     }
 
@@ -303,525 +315,10 @@ public final class GraphPlanningWork<K> implements PlanningScheduler.Work<GraphP
                 initialSourcesChecked = true;
                 if (coupledTargetSources()) scoutSources();
             }
-            updatePackingCompletion();
-            // A cheap ordinary alternative gets a bounded turn, not ownership
-            // of the remaining order budget. Keep its partial compile/solve
-            // alive while stock views run, then resume the same state.
-            if (!optionalQuantityTurn() && stockViewDelayed && frontierWork() - stockDelayStarted >= stockDelayAllowance &&
-                    phase != 4 && phase != 8 && phase != 10 && phase != 17 && phase != 20 && phase != 22 &&
-                    !(phase == 3 && candidate.feasible())) {
-                int resume = phase;
-                if (startStockView()) {
-                    stockResumePhase = resume;
-                    budget.note("stock_view", "ordinary_source_headstart_limit; work=" + (frontierWork() - stockDelayStarted));
-                }
-            }
-            if (!optionalQuantityTurn() && stockView != null && stockView.paused()) {
-                // Optional retained proposals cannot crowd out the full model.
-                // Evict before the next primary step, never retry a partially
-                // mutated search after a memory-limit exception.
-                if (budget.availableBytes() < stockSpareMemory) {
-                    stockView.close();
-                    stockView = null;
-                    budget.note("stock_view", "evicted_parked_frontier; memory_pressure");
-                } else if (!Boolean.TRUE.equals(quantityBlocked) && !Boolean.TRUE.equals(stockBlocked) &&
-                        // Recursive seed repair retains its continuation too.
-                        // It must not own the rest of an order while a stock
-                        // view waits. Finish an ordinary region candidate before
-                        // switching so source choices retain their fair turn.
-                        (phase == 0 || phase == 3 && !candidate.feasible() ||
-                                phase == 5 || phase == 6 || phase == 9 || phase == 12) &&
-                        // A restricted neighborhood must yield to admission of
-                        // the complete source/count frontier at least once.
-                        // With no queued sources the immediate-resume shortcut
-                        // otherwise preempts this handoff on every single step.
-                        !(phase == 0 && pending.isEmpty() && !countAttempted) &&
-                        // At the final handoff both retained frontiers remain
-                        // eligible. Run the older one rather than letting this
-                        // earlier hook continually preempt integer search.
-                        !(parkedCounts != null && (phase == 9 || phase == 0 && pending.isEmpty()) &&
-                                stockPausedAt >= countPausedAt) &&
-                        // A fixed wait larger than the remaining budget would
-                        // permanently strand this continuation near the limit.
-                        (frontierWork() - stockPausedAt >= stockResumeWait() || phase == 0 && pending.isEmpty() || phase == 9)) {
-                            stockResumePhase = phase;
-                            stockView.resume(Math.max(1, Math.min(2_097_152, budget.remainingWork() / 4)));
-                            phase = 19;
-                        }
-            }
-            // Retained integer views can finish without the expensive rational
-            // precheck. Interleave the two continuations instead of requiring
-            // the relaxation to finish before another integer-search slice.
-            // Queued source alternatives need the same turn as allocation:
-            // repeatedly resuming counts after a few proof-pruned choices can
-            // fill memory before a cheap, still-pending source gets examined.
-            // Stock-view repair is a retained frontier too. A long repair turn
-            // must not prevent a complete-model continuation from receiving its
-            // already-earned turn; it resumes the same view after handing back.
-            if (!optionalQuantityTurn() && parkedCounts != null && (phase == 0 || phase == 5 || phase == 6 || phase == 9 ||
-                    phase == 19 && stockCountCredit() >= 32_768 ||
-                    phase == 12 && quantities != null && quantities.heavyAnalysisActive() &&
-                            (parkedCounts.hasScaledProgress() || parkedCounts.hasRetainedViews())) &&
-                    (frontierWork() - countPausedAt >= Math.min(
-                            phase == 12 ? 131_072 : phase == 6 || phase == 19 || !pending.isEmpty() ? 1_048_576 : 32_768,
-                            Math.max(4096, budget.remainingWork() / 8)) || phase == 0 && pending.isEmpty() || phase == 9)) {
-                countResumePhase = phase;
-                countSearch = parkedCounts;
-                parkedCounts = null;
-                if (phase == 19) {
-                    // Extra visits earn at most a quarter of the active view's
-                    // work. A broad count frontier can keep excluding dead
-                    // multisets without an executable candidate; more service
-                    // here displaces source/view progress and changes subsequent
-                    // branch handoffs. Full-model proofs keep their bounded turn.
-                    stockCountTurn = true;
-                    stockCountStarted = budget.searchWork();
-                    countSearch.considerExecutionScout();
-                    countSearch.resumeBounded(stockCountCredit());
-                } else countSearch.resume();
-                phase = 14;
-            }
-            // Deferred analysis also counts work spent in stock views. Excluding
-            // that phase let a small complete-model proof wait behind millions of
-            // restricted repair steps. An active count turn, however, must finish
-            // or yield before deferred quantity analysis can resume.
-            if (quantityDeferred && phase != 4 && phase != 8 && phase != 10 && phase != 14 && phase != 18 && phase != 20 &&
-                    !(phase == 3 && candidate.feasible()) &&
-                    (phase == 9 || frontierWork() - quickSearchStarted >= quickSearchAllowance)) {
-                if (!countAttempted && quantities.scoutCountsBeforeHeavyAnalysis() &&
-                        (catalystPolicy.maxExtraCopies() == 0 || candidate.seeds().isEmpty())) {
-                    // Feasibility scouts also help medium and unbounded count
-                    // domains. Magnitude is not an admission criterion. Retain
-                    // both frontiers when the bounded scout hands back control.
-                    // Extra-catalyst trials first keep their acceleration goal;
-                    // an early minimal witness would prematurely finish the
-                    // outer policy's search for affordable parallel seeds.
-                    quantityDeferred = false;
-                    quantityResumePhase = phase;
-                    countBeforeQuantity = true;
-                    budget.note("quantity", "scout_exact_counts_before_relaxation");
-                    startCountSearch();
-                    countSearch.scout(524_288);
-                } else resumeQuantityAnalysis(phase);
-            }
+            scheduleFrontiers();
             if (costs != null) costs.select(nesting == 0 ? costOrigin() : null,
                     phase == 0 || phase == 1 ? PlanningCostTrace.Stage.PREPARE : PlanningCostTrace.Stage.SEARCH);
-            switch (phase) {
-                case 0 -> {
-                    if (stockViewDelayed && pending.isEmpty()) {
-                        if (startStockView()) {
-                            stockResumePhase = 0;
-                            return false;
-                        }
-                    }
-                    if (bootstrapTooLarge && !countAttempted) {
-                        budget.note("source_dispatch", "bootstrap_range_limit; trying_exact_counts");
-                        startCountSearch();
-                        return false;
-                    }
-                    if (forceCraft && !external.contains(target) &&
-                            compiler.producers(target).stream().noneMatch(r -> !excluded.contains(r.id()))) {
-                        // An AE crafting request asks for newly produced units,
-                        // even when the target is already stored. With no source
-                        // this is a missing-target preview, not a failed search.
-                        // Keep the whole requested amount missing; otherwise a
-                        // requester could keep "crafting" its existing stock.
-                        Map<K, BigInteger> initial = new LinkedHashMap<>(), missing = new LinkedHashMap<>();
-                        requiredSeeds.forEach((key, count) -> {
-                            initial.put(key, BigInteger.valueOf(count));
-                            long deficit = Math.max(0, count - stock.getOrDefault(key, 0L));
-                            if (deficit != 0 && !external.contains(key)) missing.put(key, BigInteger.valueOf(deficit));
-                        });
-                        initial.merge(target, BigInteger.valueOf(amount), BigInteger::add);
-                        missing.merge(target, BigInteger.valueOf(amount), BigInteger::add);
-                        budget.note("target", "no_pattern; returning missing preview; requested=" + amount);
-                        best = new GraphPlan<>(target, amount, preserve, new PlanStep.Sequence(List.of()), Map.of(),
-                                initial, requiredSeeds, missing, GraphPlan.Result.MISSING_INPUT, budget.nodes(), System.nanoTime() - started);
-                        verifyMissing();
-                        return false;
-                    }
-                    // Give alternate compiled source graphs a small head start.
-                    // One bad source must not send a large DAG straight into
-                    // per-batch allocation search. Mixed sources still get their
-                    // own attempt before enumerating the remaining combinations.
-                    if (allocating != null && (pending.isEmpty() || sourceAttempts >= allocationAfterSources)) {
-                        beginAllocationTurn();
-                        return false;
-                    }
-                    if (!allocationAttempted && best != null &&
-                            (pending.isEmpty() || sourceAttempts >= allocationAfterSources) && !provenMissing(best)) {
-                        allocationAttempted = true;
-                        allocating = newAllocation().proofs(proofs);
-                        beginAllocationTurn();
-                        return false;
-                    }
-                    if (pending.isEmpty()) {
-                        if (best == null || best.missing().isEmpty()) {
-                            budget.failureDetail(compiler.producers(target).stream().noneMatch(r -> !excluded.contains(r.id())) && forceCraft ?
-                                    "NO_TARGET_PATTERN: " + target : "NO_EXECUTABLE_WITNESS: source_choices=" + seen.size());
-                            result = failure(GraphPlan.Result.UNKNOWN);
-                            return true;
-                        }
-                        if (stockBlocked == null) missingAnalysis = new MissingStockAnalysis<>(compiler, target, stock, external,
-                                requiredSeeds.keySet(), excluded, forceCraft, budget);
-                        phase = 9;
-                        return false;
-                    }
-                    choices = pending.removeFirst();
-                    queued.remove(choices);
-                    if (!seen.add(choices)) return false;
-                    // Source explanations were checked with all unmentioned
-                    // choices free. Reusing one does not require rebuilding the
-                    // same rejected dependency graph first.
-                    sourceCore = proofs == null || best == null ? null : proofs.sourceConflict(choices, true);
-                    if (sourceCore != null) {
-                        prepareAlternatives();
-                        budget.note("source_backjump", "before_compile; relevant_decisions=" + sourceCore.size());
-                        phase = 5;
-                        return false;
-                    }
-                    budget.release(graphMemory);
-                    graphMemory = 0;
-                    if (sourceAttempts == 0) firstGraphStarted = frontierWork();
-                    graph = compiler.cached(target, requiredSeeds.keySet(), choices, excluded);
-                    if (graph == null) compiling = compiler.begin(target, requiredSeeds.keySet(), choices, excluded, budget);
-                    phase = 1;
-                }
-                case 1 -> {
-                    if (compiling != null) {
-                        // The outer coordinator admitted this operation. A
-                        // second slice gate can starve compilation at quantum 1.
-                        if (!compiling.step(slice)) return false;
-                        graph = compiling.result();
-                        compiling.close();
-                        compiler.publish(target, requiredSeeds.keySet(), choices, excluded, graph);
-                        compiling = null;
-                    }
-                    long bytes = graph.estimatedBytes();
-                    budget.reserve(bytes);
-                    graphMemory = bytes;
-                    sourceCore = proofs == null ? null : proofs.sourceConflict(assignment());
-                    if (sourceCore != null && best != null) {
-                        prepareAlternatives();
-                        phase = 5;
-                        return false;
-                    }
-                    // Proven conflicts skipped above are not source attempts.
-                    sourceAttempts++;
-                    triedTargetSeedConsumption = false;
-                    solving = new GraphSolve<>(graph, target, amount, stock, external, requiredSeeds, preserve, forceCraft, budget, started, catalystPolicy, stock, graphMode)
-                            .startupCatalog(compiler.mode() == GraphMode.FULL ? compiler.verificationCatalog() : compiler.catalog(), excluded)
-                            .program(compiler.demandProgram(graph, budget));
-                    budget.note("compile", "choice=" + seen.size() + "; recipes=" + graph.recipes().size() + "; regions=" + graph.regions().size() +
-                            "; cyclic=" + graph.regions().stream().filter(GraphCompiler.Region::cyclic).count());
-                    phase = 2;
-                }
-                case 2 -> {
-                    if (!solving.step()) return false;
-                    candidate = solving.result();
-                    unresolvedRegion = solving.unresolvedRegion();
-                    candidateOrigin = PlanningBudget.CandidateOrigin.SOURCE_GRAPH;
-                    if (sourceAttempts == 1) firstGraphWork = frontierWork() - firstGraphStarted;
-                    budget.note("region_solve", candidate.result() + "; missing_keys=" + candidate.missingExact().size());
-                    solving.close();
-                    solving = null;
-                    if (!candidate.feasible() && !stockViewTried && !stock.isEmpty() && !cheapCountView()) {
-                        if (startStockView()) return false;
-                    }
-                    if (seen.size() >= 2 && !candidate.feasible() && graph.selected().keySet().stream().anyMatch(key -> compiler.producers(key).size() > 1)) {
-                        ensureProofs();
-                        if (proofs != null && proofs.model != null) {
-                            explaining = new SourceExplanation<>(proofs, compiler, target, requiredSeeds.keySet(), excluded, graph, choices, budget);
-                            phase = 16;
-                            return false;
-                        }
-                    }
-                    afterSolve();
-                }
-                case 3 -> {
-                    if (bootstrap != null) {
-                        if (!bootstrap.step(slice)) return false;
-                        candidate = bootstrap.result;
-                        candidateOrigin = PlanningBudget.CandidateOrigin.BOOTSTRAP;
-                        bootstrap.close();
-                        bootstrap = null;
-                    }
-                    if (candidate.feasible()) {
-                        beginVerification(candidateOrigin);
-                        phase = 4;
-                    } else {
-                        if (best == null || (!candidate.missing().isEmpty() &&
-                                (best.missing().isEmpty() || candidate.missing().size() < best.missing().size())))
-                            best = candidate;
-                        if (retryWithTargetSeed()) return false;
-                        prepareAlternatives();
-                        phase = 5;
-                    }
-                }
-                case 4 -> {
-                    if (!verifying.step()) return false;
-                    if (forceCraft && !external.contains(target)) {
-                        if (productionProof == null) productionProof = new ForceCraftProof<>(candidate, verifying, requiredSeeds, budget);
-                        if (!productionProof.step()) return false;
-                        boolean productive = productionProof.proved();
-                        CandidateFeedback feedback = productionProof.feedback();
-                        var outcome = productionProof.outcome();
-                        productionProof.close();
-                        productionProof = null;
-                        if (outcome == ForceCraftProof.Outcome.MEMORY_LIMIT && validatingStockProposal && stockView != null) {
-                            retireStockFrontier();
-                            return false;
-                        }
-                        if (!productive) {
-                            budget.note("force_craft", "candidate_rejected; reason=" + outcome);
-                            finishObservation(feedback == CandidateFeedback.REJECTED ? PlanningBudget.CandidateOutcome.REJECTED :
-                                    PlanningBudget.CandidateOutcome.INCONCLUSIVE);
-                            verifying.close();
-                            verifying = null;
-                            if (validatingStockProposal) {
-                                if (stockView != null) stockView.feedback(feedback);
-                                candidate = stockInterruptedCandidate;
-                                candidateOrigin = stockInterruptedOrigin;
-                                stockInterruptedCandidate = null;
-                                stockInterruptedOrigin = null;
-                                validatingStockProposal = false;
-                                if (stockView != null) phase = 19;
-                                else if (stockResumePhase >= 0) {
-                                    phase = stockResumePhase;
-                                    stockResumePhase = -1;
-                                } else afterSolve();
-                                return false;
-                            }
-                            if (retryWithTargetSeed()) return false;
-                            // Reject this witness, not the remaining allocation
-                            // and count searches. Keep an unresolved placeholder
-                            // without closing their retained frontiers.
-                            if (best == null) best = new GraphPlan<>(target, amount, preserve, new PlanStep.Sequence(List.of()),
-                                    Map.of(), Map.of(), Map.of(), Map.of(), GraphPlan.Result.UNKNOWN, budget.nodes(), System.nanoTime() - started);
-                            prepareAlternatives();
-                            phase = 5;
-                            return false;
-                        }
-                    }
-                    finishObservation(PlanningBudget.CandidateOutcome.ACCEPTED);
-                    if (verifying.summary().delta(target).compareTo(BigInteger.valueOf(amount)) >= 0)
-                        candidate.markNetProductionVerified();
-                    verified = productionVerified = candidate;
-                    if (validatingStockProposal) {
-                        if (stockView != null) stockView.feedback(CandidateFeedback.ACCEPTED);
-                        stockView = null;
-                        stockInterruptedCandidate = null;
-                        stockInterruptedOrigin = null;
-                        validatingStockProposal = false;
-                    }
-                    if (startSharedCounts(candidate, 4)) return false;
-                    if (optimizeSeeds(candidate)) return false;
-                    result = candidate;
-                    discardQuantityAnalysis();
-                    budget.phase(PlanningBudget.Phase.COMPLETE);
-                    phase = 8;
-                }
-                case 5 -> {
-                    if (repairs != null) {
-                        if (repairs.hasNext()) queueChoice(repairs.next());
-                        else {
-                            repairs = null;
-                            scoutSources();
-                            phase = 0;
-                        }
-                        return false;
-                    }
-                    if (!alternatives.hasNext()) {
-                        clearAlternativeOrder();
-                        scoutSources();
-                        phase = 0;
-                        return false;
-                    }
-                    K key = alternatives.next();
-                    int next = choices.getOrDefault(key, 0) + 1;
-                    long count = compiler.producers(key).stream().filter(recipe -> !excluded.contains(recipe.id())).count();
-                    if (next < count) {
-                        queueChoice(GraphSourceChoices.changed(choices, key, next), preferredAlternatives.contains(key));
-                    }
-                }
-                case 6 -> {
-                    // Allocation/count search retains its frontier, but must
-                    // also return to untried source combinations. Otherwise an
-                    // unlucky first batch can consume the entire order budget
-                    // while a cheap executable source graph is still queued.
-                    if (!pending.isEmpty() && allocating.searchWork() - allocationTurnStarted >= allocationTurnAllowance) {
-                        budget.note("allocation_handoff", "pending_sources=" + pending.size() + "; seen=" + seen.size());
-                        phase = 0;
-                        return false;
-                    }
-                    if (!allocating.step()) {
-                        // Compile and reuse nested programs before solving global
-                        // counts. A count witness may need enormous buffers where
-                        // the existing hierarchical program only needs one seed.
-                        if (!countAttempted && allocating.readyForCountSearch()) startCountSearch();
-                        return false;
-                    }
-                    GraphPlan<K> allocated = allocating.result();
-                    allocating = null;
-                    if (allocated != null) {
-                        budget.note("allocation", "witness_found");
-                        beginVerifiedProposal(allocated, PlanningBudget.CandidateOrigin.ALLOCATION);
-                        phase = 4;
-                    } else {
-                        budget.note("allocation", "no_witness; continuing alternatives");
-                        if (!countAttempted) startCountSearch();
-                        else phase = 0;
-                    }
-                }
-                case 9 -> {
-                    if (stockBlocked == null) {
-                        if (!missingAnalysis.step()) return false;
-                        stockBlocked = missingAnalysis.blocked();
-                        missingAnalysis.close();
-                        missingAnalysis = null;
-                    }
-                    if (!stockBlocked && !provenMissing(best)) {
-                        budget.failureDetail("UNPROVEN_MISSING: witness_needs=" + best.missingExact().size() + "; alternatives may still be feasible");
-                        result = failure(GraphPlan.Result.UNKNOWN);
-                        return true;
-                    }
-                    // Prove the proposed missing-material preview really reaches
-                    // the goal when funded. It remains non-executable until its
-                    // exact deficits are supplied and a new request is planned.
-                    verifyMissing();
-                }
-                case 10 -> {
-                    if (!verifying.step()) return false;
-                    if (verifying.summary().delta(target).compareTo(BigInteger.valueOf(amount)) >= 0) {
-                        best.markNetProductionVerified(); verified = productionVerified = best;
-                        if (startSharedCounts(best, 10)) return false;
-                    }
-                    if (optimizeSeeds(best)) return false;
-                    if (expandMissing(best)) return false;
-                    result = missingPreview ? MissingMaterialExpansion.terminalResult(best) : best;
-                    discardQuantityAnalysis();
-                    phase = 8;
-                }
-                case 11 -> {
-                    if (!missingAnalysis.step()) return false;
-                    stockBlocked = missingAnalysis.blocked();
-                    missingAnalysis.close();
-                    missingAnalysis = null;
-                    afterSolve();
-                }
-                case 12 -> {
-                    if (!countAttempted && quantities.hasBinaryChoices()) {
-                        // Bounded integer choices can be solved directly before
-                        // paying for a relaxation that admits fractional choices.
-                        countBeforeQuantity = true;
-                        budget.note("quantity", "binary_choices; try_integer_preprocessing");
-                        startCountSearch();
-                        return false;
-                    }
-                    if (quantityResumePhase < 0 && quantities.readyForHeavyAnalysis()) {
-                        quantityDeferred = true;
-                        quickSearchStarted = frontierWork();
-                        quickSearchAllowance = quantities.quickSearchAllowance();
-                        budget.note("quantity", "bounds_inconclusive; deferred_exact_analysis");
-                        afterSolve();
-                        return false;
-                    }
-                    boolean done;
-                    boolean optional = quantities.sparsePotential();
-                    long before = optional ? budget.threadSearchWork() : 0;
-                    try { done = quantities.step(); }
-                    finally { if (optional) suspendFrontierClocks(budget.threadSearchWork() - before); }
-                    if (!done) return false;
-                    quantityBlocked = quantities.blocked();
-                    budget.note("quantity", "proven_blocked=" + quantityBlocked);
-                    quantities = null;
-                    if (quantityBlocked) {
-                        beginMissingPreview();
-                    } else if (quantityResumePhase >= 0) {
-                        phase = quantityResumePhase;
-                        quantityResumePhase = -1;
-                    } else afterSolve();
-                }
-                case 14 -> {
-                    if (!countSearch.step(slice)) return false;
-                    if (countSearch.paused() && budget.nodes() < packingCompletionUntil &&
-                            countSearch.activePackingCompletion() == packingCompletionOwner) {
-                        countSearch.resumeBounded(packingCompletionUntil - budget.nodes());
-                        return false;
-                    }
-                    if (stockCountTurn) {
-                        stockCountWork += budget.searchWork() - stockCountStarted;
-                        stockCountTurn = false;
-                    }
-                    GraphPlan<K> counted = countSearch.result();
-                    boolean proved = countSearch.infeasible();
-                    budget.note("integer_counts", "witness=" + (counted != null) + "; proven_infeasible=" + proved);
-                    if (countSearch.paused()) {
-                        parkedCounts = countSearch;
-                        countPausedAt = frontierWork();
-                    }
-                    countSearch = null;
-                    if (counted != null) {
-                        if (allocating != null) allocating.discard();
-                        allocating = null;
-                        beginVerifiedProposal(counted, PlanningBudget.CandidateOrigin.INTEGER_COUNTS);
-                        phase = 4;
-                    } else if (proved) {
-                        // This proof concerns every allowed source and the
-                        // captured inventory. UI preview availability cannot
-                        // send an already closed order back into source search.
-                        quantityBlocked = true;
-                        if (best != null && !best.missing().isEmpty()) candidate = best;
-                        beginMissingPreview();
-                    } else {
-                        if (countResumePhase >= 0) {
-                            phase = countResumePhase;
-                            countResumePhase = -1;
-                        } else if (countBeforeQuantity) {
-                            countBeforeQuantity = false;
-                            phase = 12;
-                        } else phase = allocating == null ? 0 : 6;
-                        if (!allocationAttempted) scoutAllocation();
-                    }
-                }
-                case 15 -> startCountSearch();
-                case 16 -> {
-                    if (!explaining.step()) return false;
-                    sourceCore = explaining.result();
-                    explaining.close();
-                    explaining = null;
-                    afterSolve();
-                }
-                case 17 -> { if (!stepSeedOptimization()) return false; }
-                case 18 -> {
-                    if (frontierWork() - allocationScoutStarted < allocationScoutAllowance) {
-                        if (!allocating.step()) return false;
-                        var allocated = allocating.result();
-                        allocating = null;
-                        if (allocated != null) {
-                            budget.note("allocation_scout", "witness; work=" + (frontierWork() - allocationScoutStarted));
-                            beginVerifiedProposal(allocated, PlanningBudget.CandidateOrigin.ALLOCATION);
-                            phase = 4;
-                            return false;
-                        }
-                    }
-                    budget.note("allocation_scout", "handoff; work=" + (frontierWork() - allocationScoutStarted) + "; frontier_retained=" + (allocating != null));
-                    phase = allocationResumePhase == 6 && allocating == null ? 0 : allocationResumePhase;
-                }
-                case 19 -> { if (!stepStockView()) return false; }
-                case 20 -> { if (!stepOutputView()) return false; }
-                case 21 -> { if (!stepMissingExpansion()) return false; }
-                case 22 -> selectMissingPreview();
-                case 23 -> stepCountDemand();
-                case 24 -> stepCyclicStockCounts();
-                case 26 -> stepSharedCounts();
-                case 27 -> stepPositiveRefill();
-                case 28 -> stepFlowReplay();
-                default -> {
-                    return true;
-                }
-            }
-            if (result != null) return finishResult();
+            return stepPhase(slice);
         } catch (PlanningBudget.Exhausted limit) {
             if (limit.limit() == PlanningBudget.Limit.MEMORY_LIMIT && validatingStockProposal && stockView != null) {
                 // Retaining optional search state must not crowd out the final
@@ -850,6 +347,641 @@ public final class GraphPlanningWork<K> implements PlanningScheduler.Work<GraphP
             if (validationOwner != null) validationOwner.validationWork(validationView, budget.threadSearchWork() - validationSearch);
         }
         return result != null;
+    }
+
+    private void scheduleFrontiers() {
+        updatePackingCompletion();
+        // A cheap ordinary alternative gets a bounded turn, not ownership
+        // of the remaining order budget. Keep its partial compile/solve
+        // alive while stock views run, then resume the same state.
+        if (stockViewDelayed && !optionalQuantityTurn() && frontierWork() - stockDelayStarted >= stockDelayAllowance &&
+                phase != 4 && phase != 8 && phase != 10 && phase != 17 && phase != 20 && phase != 22 &&
+                !(phase == 3 && candidate.feasible())) {
+            int resume = phase;
+            if (startStockView()) {
+                stockResumePhase = resume;
+                budget.note("stock_view", "ordinary_source_headstart_limit; work=" + (frontierWork() - stockDelayStarted));
+            }
+        }
+        if (stockView != null && !optionalQuantityTurn() && stockView.paused()) {
+            // Optional retained proposals cannot crowd out the full model.
+            // Evict before the next primary step, never retry a partially
+            // mutated search after a memory-limit exception.
+            if (budget.availableBytes() < stockSpareMemory) {
+                stockView.close();
+                stockView = null;
+                budget.note("stock_view", "evicted_parked_frontier; memory_pressure");
+            } else if (!Boolean.TRUE.equals(quantityBlocked) && !Boolean.TRUE.equals(stockBlocked) &&
+                    // Recursive seed repair retains its continuation too.
+                    // It must not own the rest of an order while a stock
+                    // view waits. Finish an ordinary region candidate before
+                    // switching so source choices retain their fair turn.
+                    (phase == 0 || phase == 3 && !candidate.feasible() ||
+                            phase == 5 || phase == 6 || phase == 9 || phase == 12) &&
+                    // A restricted neighborhood must yield to admission of
+                    // the complete source/count frontier at least once.
+                    // With no queued sources the immediate-resume shortcut
+                    // otherwise preempts this handoff on every single step.
+                    !(phase == 0 && pending.isEmpty() && !countAttempted) &&
+                    // At the final handoff both retained frontiers remain
+                    // eligible. Run the older one rather than letting this
+                    // earlier hook continually preempt integer search.
+                    !(parkedCounts != null && (phase == 9 || phase == 0 && pending.isEmpty()) &&
+                            stockPausedAt >= countPausedAt) &&
+                    // A fixed wait larger than the remaining budget would
+                    // permanently strand this continuation near the limit.
+                    (frontierWork() - stockPausedAt >= stockResumeWait() || phase == 0 && pending.isEmpty() || phase == 9)) {
+                        stockResumePhase = phase;
+                        stockView.resume(Math.max(1, Math.min(2_097_152, budget.remainingWork() / 4)));
+                        phase = 19;
+                    }
+        }
+        // Retained integer views can finish without the expensive rational
+        // precheck. Interleave the two continuations instead of requiring
+        // the relaxation to finish before another integer-search slice.
+        // Queued source alternatives need the same turn as allocation:
+        // repeatedly resuming counts after a few proof-pruned choices can
+        // fill memory before a cheap, still-pending source gets examined.
+        // Stock-view repair is a retained frontier too. A long repair turn
+        // must not prevent a complete-model continuation from receiving its
+        // already-earned turn; it resumes the same view after handing back.
+        if (parkedCounts != null && !optionalQuantityTurn() && (phase == 0 || phase == 5 || phase == 6 || phase == 9 ||
+                // A recursive bootstrap on a provisional shortage can outlast
+                // the order. Resume a live count candidate on the same clock.
+                phase == 3 && budget.nextEnabled() && !candidate.feasible() && parkedCounts.hasCandidateProgress() ||
+                phase == 19 && stockCountCredit() >= 32_768 ||
+                phase == 12 && quantities != null && quantities.heavyAnalysisActive() &&
+                        (parkedCounts.hasScaledProgress() || parkedCounts.hasRetainedViews())) &&
+                (frontierWork() - countPausedAt >= Math.min(
+                        phase == 12 ? 131_072 : phase == 6 || phase == 19 || !pending.isEmpty() ? 1_048_576 : 32_768,
+                        Math.max(4096, budget.remainingWork() / 8)) || phase == 0 && pending.isEmpty() || phase == 9)) {
+            countResumePhase = phase;
+            countSearch = parkedCounts;
+            parkedCounts = null;
+            if (phase == 19) {
+                // Extra visits earn at most a quarter of the active view's
+                // work. A broad count frontier can keep excluding dead
+                // multisets without an executable candidate; more service
+                // here displaces source/view progress and changes subsequent
+                // branch handoffs. Full-model proofs keep their bounded turn.
+                stockCountTurn = true;
+                stockCountStarted = budget.searchWork();
+                countSearch.considerExecutionScout();
+                countSearch.resumeBounded(stockCountCredit());
+            } else countSearch.resume();
+            phase = 14;
+        }
+        // Deferred analysis also counts work spent in stock views. Excluding
+        // that phase let a small complete-model proof wait behind millions of
+        // restricted repair steps. An active count turn, however, must finish
+        // or yield before deferred quantity analysis can resume.
+        if (quantityDeferred && phase != 4 && phase != 8 && phase != 10 && phase != 14 && phase != 18 && phase != 20 &&
+                !(phase == 3 && candidate.feasible()) &&
+                (phase == 9 || frontierWork() - quickSearchStarted >= quickSearchAllowance)) {
+            if (!countAttempted && quantities.scoutCountsBeforeHeavyAnalysis() &&
+                    (catalystPolicy.maxExtraCopies() == 0 || candidate.seeds().isEmpty())) {
+                // Feasibility scouts also help medium and unbounded count
+                // domains. Magnitude is not an admission criterion. Retain
+                // both frontiers when the bounded scout hands back control.
+                // Extra-catalyst trials first keep their acceleration goal;
+                // an early minimal witness would prematurely finish the
+                // outer policy's search for affordable parallel seeds.
+                quantityDeferred = false;
+                quantityResumePhase = phase;
+                countBeforeQuantity = true;
+                budget.note("quantity", "scout_exact_counts_before_relaxation");
+                startCountSearch();
+                countSearch.scout(524_288);
+            } else resumeQuantityAnalysis(phase);
+        }
+    }
+
+    private boolean selectSourceBranch() {
+        if (stockViewDelayed && pending.isEmpty()) {
+            if (startStockView()) {
+                stockResumePhase = 0;
+                return false;
+            }
+        }
+        if (bootstrapTooLarge && !countAttempted) {
+            budget.note("source_dispatch", "bootstrap_range_limit; trying_exact_counts");
+            startCountSearch();
+            return false;
+        }
+        if (forceCraft && !external.contains(target) &&
+                compiler.producers(target).stream().noneMatch(r -> !excluded.contains(r.id()))) {
+            // An AE crafting request asks for newly produced units,
+            // even when the target is already stored. With no source
+            // this is a missing-target preview, not a failed search.
+            // Keep the whole requested amount missing; otherwise a
+            // requester could keep "crafting" its existing stock.
+            Map<K, BigInteger> initial = new LinkedHashMap<>(), missing = new LinkedHashMap<>();
+            requiredSeeds.forEach((key, count) -> {
+                initial.put(key, BigInteger.valueOf(count));
+                long deficit = Math.max(0, count - stock.getOrDefault(key, 0L));
+                if (deficit != 0 && !external.contains(key)) missing.put(key, BigInteger.valueOf(deficit));
+            });
+            initial.merge(target, BigInteger.valueOf(amount), BigInteger::add);
+            missing.merge(target, BigInteger.valueOf(amount), BigInteger::add);
+            budget.note("target", "no_pattern; returning missing preview; requested=" + amount);
+            best = new GraphPlan<>(target, amount, preserve, new PlanStep.Sequence(List.of()), Map.of(),
+                    initial, requiredSeeds, missing, GraphPlan.Result.MISSING_INPUT, budget.nodes(), System.nanoTime() - started);
+            verifyMissing();
+            return false;
+        }
+        // Give alternate compiled source graphs a small head start.
+        // One bad source must not send a large DAG straight into
+        // per-batch allocation search. Mixed sources still get their
+        // own attempt before enumerating the remaining combinations.
+        if (allocating != null && (pending.isEmpty() || sourceAttempts >= allocationAfterSources)) {
+            beginAllocationTurn();
+            return false;
+        }
+        if (!allocationAttempted && best != null &&
+                (pending.isEmpty() || sourceAttempts >= allocationAfterSources) && !provenMissing(best)) {
+            allocationAttempted = true;
+            allocating = newAllocation().proofs(proofs);
+            beginAllocationTurn();
+            return false;
+        }
+        if (pending.isEmpty()) {
+            if (best == null || best.missing().isEmpty()) {
+                budget.failureDetail(compiler.producers(target).stream().noneMatch(r -> !excluded.contains(r.id())) && forceCraft ?
+                        "NO_TARGET_PATTERN: " + target : "NO_EXECUTABLE_WITNESS: source_choices=" + seen.size());
+                result = failure(GraphPlan.Result.UNKNOWN);
+                return true;
+            }
+            if (stockBlocked == null) missingAnalysis = new MissingStockAnalysis<>(compiler, target, stock, external,
+                    requiredSeeds.keySet(), excluded, forceCraft, budget);
+            phase = 9;
+            return false;
+        }
+        choices = pending.removeFirst();
+        queued.remove(choices);
+        if (!seen.add(choices)) return false;
+        // Source explanations were checked with all unmentioned
+        // choices free. Reusing one does not require rebuilding the
+        // same rejected dependency graph first.
+        sourceCore = proofs == null || best == null ? null : proofs.sourceConflict(choices, true);
+        if (sourceCore != null) {
+            prepareAlternatives();
+            budget.note("source_backjump", "before_compile; relevant_decisions=" + sourceCore.size());
+            phase = 5;
+            return false;
+        }
+        budget.release(graphMemory);
+        graphMemory = 0;
+        if (sourceAttempts == 0) firstGraphStarted = frontierWork();
+        graph = compiler.cached(target, requiredSeeds.keySet(), choices, excluded);
+        if (graph == null) compiling = compiler.begin(target, requiredSeeds.keySet(), choices, excluded, budget);
+        phase = 1;
+        return result != null && finishResult();
+    }
+
+    private boolean compileSourceBranch(PlanningScheduler.Slice slice) {
+        if (compiling != null) {
+            // The outer coordinator admitted this operation. A
+            // second slice gate can starve compilation at quantum 1.
+            if (!compiling.step(slice)) return false;
+            graph = compiling.result();
+            compiling.close();
+            compiler.publish(target, requiredSeeds.keySet(), choices, excluded, graph);
+            compiling = null;
+        }
+        long bytes = graph.estimatedBytes();
+        budget.reserve(bytes);
+        graphMemory = bytes;
+        sourceCore = proofs == null ? null : proofs.sourceConflict(assignment());
+        if (sourceCore != null && best != null) {
+            prepareAlternatives();
+            phase = 5;
+            return false;
+        }
+        // Proven conflicts skipped above are not source attempts.
+        sourceAttempts++;
+        triedTargetSeedConsumption = false;
+        budget.note("compile", "choice=" + seen.size() + "; recipes=" + graph.recipes().size() + "; regions=" + graph.regions().size() +
+                "; cyclic=" + graph.regions().stream().filter(GraphCompiler.Region::cyclic).count());
+        // A feedback component with competing sources can spend
+        // most of its first pass trying to repair one bad mix.
+        // Project all suppliers before committing to that mix.
+        if (budget.nextEnabled() && graphMode == GraphMode.FULL && sourceAttempts == 1 &&
+                nesting == 0 && excluded.isEmpty() && budget.proofJournal() == null &&
+                graph.regions().stream().anyMatch(GraphCompiler.Region::cyclic)) {
+            if (graph.recipes().values().stream().anyMatch(this::returnCandidate)) {
+                series = new SeriesBatchAllocation<>(compiler, target, amount, stock, requiredSeeds,
+                        external, forceCraft, preserve, budget, started);
+                phase = 33;
+                return false;
+            }
+            if (startCoupledCounts()) return false;
+        }
+        solveRegions();
+        return result != null && finishResult();
+    }
+
+    private boolean solveSourceBranch() {
+        if (!solving.step()) return false;
+        candidate = solving.result();
+        unresolvedRegion = solving.unresolvedRegion();
+        candidateOrigin = PlanningBudget.CandidateOrigin.SOURCE_GRAPH;
+        if (sourceAttempts == 1) firstGraphWork = frontierWork() - firstGraphStarted;
+        budget.note("region_solve", candidate.result() + "; missing_keys=" + candidate.missingExact().size());
+        solving.close();
+        solving = null;
+        if (budget.nextEnabled() && graphMode == GraphMode.FULL && nesting == 0 && sourceAttempts == 1 &&
+                excluded.isEmpty() && !candidate.missingExact().isEmpty() &&
+                graph.regions().stream().anyMatch(GraphCompiler.Region::cyclic) &&
+                candidate.missingExact().keySet().stream().allMatch(k -> {
+                    var sources = compiler.producers(k);
+                    return sources.isEmpty() || RecipeCountModel.change(sources.get(0), k) <= 0;
+                }))
+            prices = new TerminalPriceProof<>(compiler, candidate, stock, requiredSeeds, external, budget);
+        phase = 30;
+        return result != null && finishResult();
+    }
+
+    private boolean priceSourceBranch() {
+        if (prices != null) {
+            if (!prices.step()) return false;
+            boolean minimum = prices.minimum();
+            boolean returned = prices.returned();
+            prices.close();
+            prices = null;
+            if (minimum) {
+                budget.note("quantity", "terminal price bounds match bill");
+                if (returned) returnMinimum = candidate;
+                else terminalMinimum = candidate;
+                quantityBlocked = true;
+                beginMissingPreview();
+                return false;
+            }
+        }
+        if (budget.nextEnabled() && nesting == 0 && sourceAttempts == 1 && excluded.isEmpty() &&
+                !candidate.feasible() && graph.regions().stream().noneMatch(GraphCompiler.Region::cyclic) &&
+                graph.selected().keySet().stream().anyMatch(key -> compiler.producers(key).size() > 1)) {
+            series = new SeriesBatchAllocation<>(compiler, target, amount, stock, requiredSeeds, external,
+                    forceCraft, preserve, budget, started);
+            phase = 29;
+            return false;
+        }
+        if (!candidate.feasible() && !stockViewTried && !stock.isEmpty() && !cheapCountView()) {
+            if (startStockView()) return false;
+        }
+        if (seen.size() >= 2 && !candidate.feasible() && graph.selected().keySet().stream().anyMatch(key -> compiler.producers(key).size() > 1)) {
+            ensureProofs();
+            if (proofs != null && proofs.model != null) {
+                explaining = new SourceExplanation<>(proofs, compiler, target, requiredSeeds.keySet(), excluded, graph, choices, budget);
+                phase = 16;
+                return false;
+            }
+        }
+        afterSolve();
+        return result != null && finishResult();
+    }
+
+    private boolean stepBootstrapCandidate(PlanningScheduler.Slice slice) {
+        if (bootstrap != null) {
+            if (!bootstrap.step(slice)) return false;
+            candidate = bootstrap.result;
+            candidateOrigin = PlanningBudget.CandidateOrigin.BOOTSTRAP;
+            bootstrap.close();
+            bootstrap = null;
+        }
+        if (candidate.feasible()) {
+            beginVerification(candidateOrigin);
+            phase = 4;
+        } else {
+            if (best == null || (!candidate.missing().isEmpty() &&
+                    (best.missing().isEmpty() || candidate.missing().size() < best.missing().size())))
+                best = candidate;
+            if (retryWithTargetSeed()) return false;
+            prepareAlternatives();
+            phase = 5;
+        }
+        return result != null && finishResult();
+    }
+
+    private boolean verifyCandidate() {
+        if (!verifying.step()) return false;
+        if (forceCraft && !external.contains(target)) {
+            if (productionProof == null) productionProof = new ForceCraftProof<>(candidate, verifying, requiredSeeds, budget);
+            if (!productionProof.step()) return false;
+            boolean productive = productionProof.proved();
+            CandidateFeedback feedback = productionProof.feedback();
+            var outcome = productionProof.outcome();
+            productionProof.close();
+            productionProof = null;
+            if (outcome == ForceCraftProof.Outcome.MEMORY_LIMIT && validatingStockProposal && stockView != null) {
+                retireStockFrontier();
+                return false;
+            }
+            if (!productive) {
+                budget.note("force_craft", "candidate_rejected; reason=" + outcome);
+                finishObservation(feedback == CandidateFeedback.REJECTED ? PlanningBudget.CandidateOutcome.REJECTED :
+                        PlanningBudget.CandidateOutcome.INCONCLUSIVE);
+                verifying.close();
+                verifying = null;
+                if (validatingStockProposal) {
+                    if (stockView != null) stockView.feedback(feedback);
+                    candidate = stockInterruptedCandidate;
+                    candidateOrigin = stockInterruptedOrigin;
+                    stockInterruptedCandidate = null;
+                    stockInterruptedOrigin = null;
+                    validatingStockProposal = false;
+                    if (stockView != null) phase = 19;
+                    else if (stockResumePhase >= 0) {
+                        phase = stockResumePhase;
+                        stockResumePhase = -1;
+                    } else afterSolve();
+                    return false;
+                }
+                if (retryWithTargetSeed()) return false;
+                // Reject this witness, not the remaining allocation
+                // and count searches. Keep an unresolved placeholder
+                // without closing their retained frontiers.
+                if (best == null) best = new GraphPlan<>(target, amount, preserve, new PlanStep.Sequence(List.of()),
+                        Map.of(), Map.of(), Map.of(), Map.of(), GraphPlan.Result.UNKNOWN, budget.nodes(), System.nanoTime() - started);
+                prepareAlternatives();
+                phase = 5;
+                return false;
+            }
+        }
+        finishObservation(PlanningBudget.CandidateOutcome.ACCEPTED);
+        if (verifying.summary().delta(target).compareTo(BigInteger.valueOf(amount)) >= 0)
+            candidate.markNetProductionVerified();
+        verified = productionVerified = candidate;
+        if (validatingStockProposal) {
+            if (stockView != null) stockView.feedback(CandidateFeedback.ACCEPTED);
+            stockView = null;
+            stockInterruptedCandidate = null;
+            stockInterruptedOrigin = null;
+            validatingStockProposal = false;
+        }
+        if (startSharedCounts(candidate, 4)) return false;
+        if (optimizeSeeds(candidate)) return false;
+        result = candidate;
+        discardQuantityAnalysis();
+        budget.phase(PlanningBudget.Phase.COMPLETE);
+        phase = 8;
+        return result != null && finishResult();
+    }
+
+    private boolean stepSourceAlternatives() {
+        if (repairs != null) {
+            if (repairs.hasNext()) queueChoice(repairs.next());
+            else {
+                repairs = null;
+                scoutSources();
+                phase = 0;
+            }
+            return false;
+        }
+        if (!alternatives.hasNext()) {
+            clearAlternativeOrder();
+            scoutSources();
+            phase = 0;
+            return false;
+        }
+        K key = alternatives.next();
+        int next = choices.getOrDefault(key, 0) + 1;
+        long count = compiler.producers(key).stream().filter(recipe -> !excluded.contains(recipe.id())).count();
+        if (next < count) {
+            queueChoice(GraphSourceChoices.changed(choices, key, next), preferredAlternatives.contains(key));
+        }
+        return result != null && finishResult();
+    }
+
+    private boolean stepAllocationTurn() {
+        // Allocation/count search retains its frontier, but must
+        // also return to untried source combinations. Otherwise an
+        // unlucky first batch can consume the entire order budget
+        // while a cheap executable source graph is still queued.
+        if (!pending.isEmpty() && allocating.searchWork() - allocationTurnStarted >= allocationTurnAllowance) {
+            budget.note("allocation_handoff", "pending_sources=" + pending.size() + "; seen=" + seen.size());
+            phase = 0;
+            return false;
+        }
+        if (!allocating.step()) {
+            // Compile and reuse nested programs before solving global
+            // counts. A count witness may need enormous buffers where
+            // the existing hierarchical program only needs one seed.
+            if (!countAttempted && allocating.readyForCountSearch()) startCountSearch();
+            return false;
+        }
+        GraphPlan<K> allocated = allocating.result();
+        allocating = null;
+        if (allocated != null) {
+            budget.note("allocation", "witness_found");
+            beginVerifiedProposal(allocated, PlanningBudget.CandidateOrigin.ALLOCATION);
+            phase = 4;
+        } else {
+            budget.note("allocation", "no_witness; continuing alternatives");
+            if (!countAttempted) startCountSearch();
+            else phase = 0;
+        }
+        return result != null && finishResult();
+    }
+
+    private boolean assessShortage() {
+        if (stockBlocked == null) {
+            if (!missingAnalysis.step()) return false;
+            stockBlocked = missingAnalysis.blocked();
+            missingAnalysis.close();
+            missingAnalysis = null;
+        }
+        if (!stockBlocked && !provenMissing(best)) {
+            budget.failureDetail("UNPROVEN_MISSING: witness_needs=" + best.missingExact().size() + "; alternatives may still be feasible");
+            result = failure(GraphPlan.Result.UNKNOWN);
+            return true;
+        }
+        // Prove the proposed missing-material preview really reaches
+        // the goal when funded. It remains non-executable until its
+        // exact deficits are supplied and a new request is planned.
+        verifyMissing();
+        return result != null && finishResult();
+    }
+
+    private boolean verifyShortage() {
+        if (!verifying.step()) return false;
+        if (verifying.summary().delta(target).compareTo(BigInteger.valueOf(amount)) >= 0) {
+            best.markNetProductionVerified(); verified = productionVerified = best;
+            // A validated componentwise minimum over terminal keys
+            // cannot be improved by another producer or reordering.
+            if (best == terminalMinimum) {
+                result = MissingMaterialExpansion.terminalResult(best);
+                discardQuantityAnalysis();
+                phase = 8;
+                return finishResult();
+            }
+            if (best == returnMinimum) {
+                // This bill is tight in returned units. Its physical
+                // suppliers and cycle boundaries are still real.
+                if (verifying != null) { verifying.close(); verifying = null; }
+                missingExpansion = new MissingMaterialExpansion<>(compiler, best, stock, external,
+                        excluded, forceCraft, false, budget).annotateVerified();
+                phase = 21;
+                return false;
+            }
+            if (startSharedCounts(best, 10)) return false;
+        }
+        if (optimizeSeeds(best)) return false;
+        if (expandMissing(best)) return false;
+        result = missingPreview ? MissingMaterialExpansion.terminalResult(best) : best;
+        discardQuantityAnalysis();
+        phase = 8;
+        return result != null && finishResult();
+    }
+
+    private boolean assessMissingInputs() {
+        if (!missingAnalysis.step()) return false;
+        stockBlocked = missingAnalysis.blocked();
+        missingAnalysis.close();
+        missingAnalysis = null;
+        afterSolve();
+        return result != null && finishResult();
+    }
+
+    private boolean stepQuantityBounds() {
+        if (!countAttempted && quantities.hasBinaryChoices()) {
+            // Bounded integer choices can be solved directly before
+            // paying for a relaxation that admits fractional choices.
+            countBeforeQuantity = true;
+            budget.note("quantity", "binary_choices; try_integer_preprocessing");
+            startCountSearch();
+            return false;
+        }
+        if (quantityResumePhase < 0 && quantities.readyForHeavyAnalysis()) {
+            quantityDeferred = true;
+            quickSearchStarted = frontierWork();
+            quickSearchAllowance = quantities.quickSearchAllowance();
+            budget.note("quantity", "bounds_inconclusive; deferred_exact_analysis");
+            afterSolve();
+            return false;
+        }
+        boolean done;
+        boolean optional = quantities.sparsePotential();
+        long before = optional ? budget.threadSearchWork() : 0;
+        try { done = quantities.step(); }
+        finally { if (optional) suspendFrontierClocks(budget.threadSearchWork() - before); }
+        if (!done) return false;
+        quantityBlocked = quantities.blocked();
+        budget.note("quantity", "proven_blocked=" + quantityBlocked);
+        quantities = null;
+        if (quantityBlocked) {
+            beginMissingPreview();
+        } else if (quantityResumePhase >= 0) {
+            phase = quantityResumePhase;
+            quantityResumePhase = -1;
+        } else afterSolve();
+        return result != null && finishResult();
+    }
+
+    private boolean stepCountTurn(PlanningScheduler.Slice slice) {
+        if (!countSearch.step(slice)) return false;
+        if (countSearch.paused() && budget.nodes() < packingCompletionUntil &&
+                countSearch.activePackingCompletion() == packingCompletionOwner) {
+            countSearch.resumeBounded(packingCompletionUntil - budget.nodes());
+            return false;
+        }
+        if (stockCountTurn) {
+            stockCountWork += budget.searchWork() - stockCountStarted;
+            stockCountTurn = false;
+        }
+        GraphPlan<K> counted = countSearch.result();
+        boolean proved = countSearch.infeasible();
+        budget.note("integer_counts", "witness=" + (counted != null) + "; proven_infeasible=" + proved);
+        if (countSearch.paused()) {
+            parkedCounts = countSearch;
+            countPausedAt = frontierWork();
+        }
+        countSearch = null;
+        if (counted != null) {
+            if (allocating != null) allocating.discard();
+            allocating = null;
+            beginVerifiedProposal(counted, PlanningBudget.CandidateOrigin.INTEGER_COUNTS);
+            phase = 4;
+        } else if (proved) {
+            // This proof concerns every allowed source and the
+            // captured inventory. UI preview availability cannot
+            // send an already closed order back into source search.
+            quantityBlocked = true;
+            if (best != null && !best.missing().isEmpty()) candidate = best;
+            beginMissingPreview();
+        } else {
+            if (countResumePhase >= 0) {
+                phase = countResumePhase;
+                countResumePhase = -1;
+            } else if (countBeforeQuantity) {
+                countBeforeQuantity = false;
+                phase = 12;
+            } else phase = allocating == null ? 0 : 6;
+            if (!allocationAttempted) scoutAllocation();
+        }
+        return result != null && finishResult();
+    }
+
+    private boolean stepConflict() {
+        if (!explaining.step()) return false;
+        sourceCore = explaining.result();
+        explaining.close();
+        explaining = null;
+        afterSolve();
+        return result != null && finishResult();
+    }
+
+    private boolean stepAllocationScout() {
+        if (frontierWork() - allocationScoutStarted < allocationScoutAllowance) {
+            if (!allocating.step()) return false;
+            var allocated = allocating.result();
+            allocating = null;
+            if (allocated != null) {
+                budget.note("allocation_scout", "witness; work=" + (frontierWork() - allocationScoutStarted));
+                beginVerifiedProposal(allocated, PlanningBudget.CandidateOrigin.ALLOCATION);
+                phase = 4;
+                return false;
+            }
+        }
+        budget.note("allocation_scout", "handoff; work=" + (frontierWork() - allocationScoutStarted) + "; frontier_retained=" + (allocating != null));
+        phase = allocationResumePhase == 6 && allocating == null ? 0 : allocationResumePhase;
+        return result != null && finishResult();
+    }
+
+    private boolean stepPhase(PlanningScheduler.Slice slice) {
+        switch (phase) {
+            case 0 -> { return selectSourceBranch(); }
+            case 1 -> { return compileSourceBranch(slice); }
+            case 2 -> { return solveSourceBranch(); }
+            case 30 -> { return priceSourceBranch(); }
+            case 3 -> { return stepBootstrapCandidate(slice); }
+            case 4 -> { return verifyCandidate(); }
+            case 5 -> { return stepSourceAlternatives(); }
+            case 6 -> { return stepAllocationTurn(); }
+            case 9 -> { return assessShortage(); }
+            case 10 -> { return verifyShortage(); }
+            case 11 -> { return assessMissingInputs(); }
+            case 12 -> { return stepQuantityBounds(); }
+            case 14 -> { return stepCountTurn(slice); }
+            case 15 -> startCountSearch();
+            case 16 -> { return stepConflict(); }
+            case 17 -> { if (!stepSeedOptimization()) return false; }
+            case 18 -> { return stepAllocationScout(); }
+            case 19 -> { if (!stepStockView()) return false; }
+            case 20 -> { if (!stepOutputView()) return false; }
+            case 21 -> { if (!stepMissingExpansion()) return false; }
+            case 22 -> selectMissingPreview();
+            case 23 -> stepCountDemand();
+            case 24 -> stepCyclicStockCounts();
+            case 26 -> stepSharedCounts();
+            case 27 -> stepPositiveRefill();
+            case 28 -> stepFlowReplay();
+            case 29, 33 -> stepSeries();
+            case 31, 32 -> stepBalance();
+            default -> {
+                return true;
+            }
+        }
+        return result != null && finishResult();
     }
 
     private boolean stepReuseVerification() {
@@ -899,6 +1031,226 @@ public final class GraphPlanningWork<K> implements PlanningScheduler.Work<GraphP
             if (limit.limit() != PlanningBudget.Limit.MEMORY_LIMIT) throw limit;
             discardFlowReplay();
         }
+    }
+
+    private void solveRegions() {
+        solving = new GraphSolve<>(graph, target, amount, stock, external, requiredSeeds, preserve, forceCraft, budget, started, catalystPolicy, stock, graphMode)
+                .startupCatalog(compiler.mode() == GraphMode.FULL ? compiler.verificationCatalog() : compiler.catalog(), excluded)
+                .program(compiler.demandProgram(graph, budget));
+        phase = 2;
+    }
+
+    private boolean returnCandidate(GraphRecipe<K> recipe) {
+        if (recipe.inputs().size() != 1 || recipe.outputs().size() != 2) return false;
+        budget.compilationCheck();
+        var inputs = compiler.producers(recipe.inputs().keySet().iterator().next());
+        if (inputs.size() != 1) return false;
+        var source = inputs.get(0);
+        return source.inputs().size() == 1 && source.outputs().size() == 1 &&
+                recipe.outputs().containsKey(source.inputs().keySet().iterator().next());
+    }
+
+    private boolean startCoupledCounts() {
+        // A selection composed of unary transfers can close a cycle even
+        // when the complete domain has an independent way to feed it.
+        boolean unitCoProducts = !graph.recipes().values().stream().allMatch(r -> r.outputs().size() == 1)
+                && graph.recipes().values().stream().noneMatch(r -> r.outputs().size() > 1 &&
+                        r.outputs().values().stream().anyMatch(n -> n > 1));
+        if (unitCoProducts) {
+            // A unit return can hide the only recycle route behind a
+            // competing, separately produced input. A second copy of the
+            // same co-production, or a returned tool with no net gain,
+            // gives no reason to delay the first regional schedule.
+            for (K key : graph.selected().keySet()) {
+                var alternatives = compiler.producers(key);
+                if (alternatives.size() < 2) continue;
+                int available = 0;
+                boolean separate = false;
+                for (var recipe : alternatives) {
+                    budget.compilationCheck();
+                    if (RecipeCountModel.change(recipe, key) <= 0) continue;
+                    separate |= recipe.outputs().size() == 1;
+                    if (++available > 1 && separate) {
+                        if (!startBalance(31)) return false;
+                        if (!supplyTried) startSupplySearch(true);
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+        return graph.selected().keySet().stream().anyMatch(k -> compiler.producers(k).size() > 1) &&
+                startBalance(31);
+    }
+
+    private boolean startBalance(int step) {
+        if (graphMode != GraphMode.FULL || nesting != 0 || !forceCraft || !requiredSeeds.isEmpty() ||
+                !excluded.isEmpty() || budget.proofJournal() != null) return false;
+        balancePending = true;
+        // Inspect the integer floors once per order. Multiple small
+        // components can be coupled through a shared resource, so use
+        // the size of their reachable union, not the largest cycle.
+        if (budget.nextEnabled() && !supplyTried && graph != null && graph.recipes().size() > 192 &&
+                graph.regions().stream().anyMatch(GraphCompiler.Region::cyclic)) startSupplySearch(false);
+        phase = step;
+        return true;
+    }
+
+    private void startSupplySearch(boolean splitOnly) {
+        supplyTried = true;
+        if (budget.remainingWork() / 8 < 32_768 || external.contains(target)) return;
+        balanceStart = -1;
+        supplySearch = new CountSupplySearch<>(compiler, target, amount, stock, external, preserve, budget, started);
+        if (splitOnly) supplySearch.preferSplit();
+    }
+
+    private void stepSupplySearch() {
+        if (!supplySearch.step() && (missingPreview || !supplySearch.blocked())) return;
+        cyclicStockTried |= supplySearch.fundedStockTried();
+        var proposal = supplySearch.result();
+        boolean blocked = supplySearch.blocked(), tight = supplySearch.tight();
+        boolean finalBill = supplySearch.acceptsBill();
+        boolean tightTransfer = supplySearch.tightTransfer();
+        if (proposal != null && (proposal.feasible() || missingPreview)) {
+            supplyBytes = supplySearch.takeCharge();
+            supplyFold = supplySearch.fold();
+        }
+        supplySearch.close();
+        supplySearch = null;
+        boolean funded = proposal != null && proposal.feasible();
+        if (funded || blocked && (!missingPreview || proposal != null && finalBill)) {
+            balancePending = false;
+            if (balance != null) { balance.close(); balance = null; }
+            if (phase == 31) firstGraphWork = frontierWork() - firstGraphStarted;
+            if (funded) {
+                beginVerifiedProposal(proposal, PlanningBudget.CandidateOrigin.INTEGER_COUNTS);
+                phase = 4;
+            } else {
+                quantityBlocked = true;
+                if (tight) terminalMinimum = proposal;
+                else if (tightTransfer) returnMinimum = proposal;
+                candidate = proposal;
+                if (missingPreview) verified = productionVerified = proposal;
+                beginMissingPreview();
+            }
+            return;
+        }
+        // Failing to exclude a zero-purchase execution keeps the funded
+        // portfolio alive. The replayed alternative is only a conditional bill.
+        if (proposal != null && missingPreview && positiveRefillVerified == null)
+            retainPositiveRefill(MissingMaterialExpansion.terminalResult(proposal));
+        if (!balancePending && balance == null) resumeAfterBalance();
+    }
+
+    private void resumeAfterBalance() {
+        if (phase == 31) solveRegions();
+        else afterSeries();
+    }
+
+    private void stepBalance() {
+        if (supplySearch != null) {
+            // Preserve the direct trial's continuation. Do not charge the
+            // integer preflight to its head start or interrupt short checks.
+            if (balanceStart < 0 && supplySearch.preferBalance()) balanceStart = frontierWork();
+            if (balanceStart < 0 || !balancePending && (balance == null ||
+                    frontierWork() - balanceStart >= 256L * graph.recipes().size() && !balance.checking())) {
+                stepSupplySearch();
+                return;
+            }
+        }
+        if (balancePending) {
+            balancePending = false;
+            balance = new BalanceTrial<>(compiler, target, amount, stock, external, preserve, missingPreview, budget, started);
+        }
+        GraphPlan<K> plan = null;
+        try {
+            if (!balance.step()) {
+                // The first source selection may be a tiny DAG that omits
+                // an entire feedback route. Count only reachable recipes
+                // already observed on this order, not the network catalog.
+                if (!supplyTried && budget.nextEnabled() && balance.discoveredRecipes() > 192)
+                    startSupplySearch(false);
+                // A balanced vector may spend the final return before it
+                // exists. Preserve this scan and try an inventory split only
+                // after a repeated stall or a rejected physical order.
+                else if (!supplyTried && budget.nextEnabled() && balance.hasAlternatives() && balance.delayedOrder())
+                    startSupplySearch(true);
+                return;
+            }
+            plan = balance.result();
+        } catch (PlanningBudget.Exhausted limit) {
+            if (limit.limit() != PlanningBudget.Limit.MEMORY_LIMIT) throw limit;
+        }
+        // Give the direct route the first opportunity on small models.
+        // A failed balance with alternative producers can still have a
+        // complete split at the integer price. An unpriced alternative
+        // here must not preempt the ordinary preview portfolio.
+        boolean split = plan == null && !supplyTried && budget.nextEnabled() && balance.hasAlternatives();
+        balance.close();
+        balance = null;
+        if (split) startSupplySearch(true);
+        if (plan == null) {
+            if (supplySearch == null) resumeAfterBalance();
+            return;
+        }
+        if (supplySearch != null) { supplySearch.close(); supplySearch = null; }
+        if (phase == 31) firstGraphWork = frontierWork() - firstGraphStarted;
+        if (plan.feasible()) {
+            beginVerifiedProposal(plan, PlanningBudget.CandidateOrigin.ALLOCATION);
+            phase = 4;
+        } else {
+            budget.note("quantity", "balanced batches meet terminal price bounds");
+            candidate = terminalMinimum = plan;
+            quantityBlocked = true;
+            beginMissingPreview();
+        }
+    }
+
+    private void stepSeries() {
+        GraphPlan<K> proposal = null;
+        boolean minimal = false;
+        try {
+            if (!series.step()) return;
+            proposal = series.result();
+            minimal = series.minimumShortfall();
+            if (phase != 33 && !minimal && proposal != null && !proposal.missingExact().isEmpty()) {
+                if (seriesComparison == null) seriesComparison = new RefillFrontier.Comparison<>(proposal, candidate, budget);
+                if (!seriesComparison.step()) return;
+                if (seriesComparison.improvesMissing()) candidate = proposal;
+            }
+        } catch (PlanningBudget.Exhausted limit) {
+            if (limit.limit() != PlanningBudget.Limit.MEMORY_LIMIT) throw limit;
+        }
+        seriesComparison = null;
+        boolean returned = series.hasReturns();
+        series.close();
+        series = null;
+        if (proposal != null && proposal.feasible()) {
+            beginVerifiedProposal(proposal, PlanningBudget.CandidateOrigin.ALLOCATION);
+            phase = 4;
+            return;
+        }
+        if (minimal) {
+            budget.note("quantity", "series minimum exceeds opening stock");
+            candidate = proposal;
+            if (returned) returnMinimum = proposal;
+            else terminalMinimum = proposal;
+            quantityBlocked = true;
+            beginMissingPreview();
+            return;
+        }
+        if (phase == 33) {
+            if (!startCoupledCounts()) solveRegions();
+            return;
+        }
+        // The pooled single-output cover has first refusal on a DAG.
+        // Unselected suppliers can still hide coupled co-products.
+        if (!startBalance(32)) afterSeries();
+    }
+
+    private void afterSeries() {
+        if (!stockViewTried && !stock.isEmpty() && !cheapCountView() && startStockView()) return;
+        afterSolve();
     }
 
     private void stepFlowReplay() {
@@ -1167,7 +1519,7 @@ public final class GraphPlanningWork<K> implements PlanningScheduler.Work<GraphP
             // checked the archive. Optional boundary metadata can finish at
             // the last work unit and must not schedule a second pass.
             if (refillChoice == null || result == refillChoice || result == positiveRefillVerified) return true;
-            refillPublication = new RefillPublication<>(refillChoice, result, budget)
+            refillPublication = new RefillPublication<>(refillChoice, result, budget).preferTerminal(compiler)
                     .recheck(new RefillWitnessCheck<>(compiler, stock, external, requiredSeeds, excluded, forceCraft, budget));
         }
         boolean complete = refillPublication.step();
@@ -1218,10 +1570,7 @@ public final class GraphPlanningWork<K> implements PlanningScheduler.Work<GraphP
             finalMandatorySeeds = null; finalSeedsChecked = true;
         }
         if (finalVerification == null) {
-            var funded = new GraphPlan<>(subject.target(), subject.amount(), subject.preserveSeeds(), subject.steps(),
-                    subject.recipes(), subject.initialExact(), subject.seeds(), Map.of(), GraphPlan.Result.FEASIBLE,
-                    subject.searchNodes(), subject.planningNanos());
-            finalVerification = new PlanVerification<>(funded, budget);
+            finalVerification = new PlanVerification<>(subject.fundedForVerification(), budget);
         }
         try {
             if (!finalVerification.step()) return false;
@@ -1294,7 +1643,7 @@ public final class GraphPlanningWork<K> implements PlanningScheduler.Work<GraphP
         long nanos = candidateObservation == null ? 0 : System.nanoTime();
         try (var costs = budget.trace(nesting == 0 ? PlanningCostTrace.Origin.valueOf(origin.name()) : null,
                 PlanningCostTrace.Stage.VERIFY)) {
-            verifying = new PlanVerification<>(candidate, budget);
+            verifying = verifyFromSupply(candidate);
         } finally {
             if (candidateObservation != null) candidateObservation.step(work, nanos);
         }
@@ -1313,10 +1662,10 @@ public final class GraphPlanningWork<K> implements PlanningScheduler.Work<GraphP
 
     private PlanningCostTrace.Origin costOrigin() {
         return switch (phase) {
-            case 0, 1, 2, 5, 16 -> PlanningCostTrace.Origin.SOURCE_GRAPH;
+            case 0, 1, 2, 5, 16, 30 -> PlanningCostTrace.Origin.SOURCE_GRAPH;
             case 3 -> bootstrap == null ? PlanningCostTrace.Origin.SOURCE_GRAPH : PlanningCostTrace.Origin.BOOTSTRAP;
             case 4 -> PlanningCostTrace.Origin.valueOf(candidateOrigin.name());
-            case 6, 13, 18 -> PlanningCostTrace.Origin.ALLOCATION;
+            case 6, 13, 18, 29, 31, 32, 33 -> PlanningCostTrace.Origin.ALLOCATION;
             case 14, 23 -> PlanningCostTrace.Origin.INTEGER_COUNTS;
             case 17 -> PlanningCostTrace.Origin.SEED_OPTIMIZATION;
             case 19 -> PlanningCostTrace.Origin.STOCK_VIEW;
@@ -1359,8 +1708,9 @@ public final class GraphPlanningWork<K> implements PlanningScheduler.Work<GraphP
             packingCompletionOwner = null;
             packingCompletionUntil = 0;
         }
-        if (!packingCompletionAttempted && budget.nodes() >= 16_777_216 &&
-                (phase == 14 || parkedCounts != null && (phase == 0 || phase == 5 || phase == 6 || phase == 9 || phase == 19))) {
+        if (!packingCompletionAttempted &&
+                (phase == 14 || parkedCounts != null && (phase == 0 || phase == 5 || phase == 6 || phase == 9 || phase == 19)) &&
+                budget.nodes() >= 16_777_216) {
             var retained = phase == 14 ? countSearch : parkedCounts;
             var owner = retained.activePackingCompletion();
             if (owner != null) {
@@ -1518,7 +1868,8 @@ public final class GraphPlanningWork<K> implements PlanningScheduler.Work<GraphP
             if (!unfundedParallelSeed) return false;
         }
         seedAttempted = true;
-        seedOptimization = new SeedPortfolio<>(compiler, plan, stock, requiredSeeds, external, excluded, forceCraft, budget);
+        seedOptimization = new SeedPortfolio<>(compiler, plan, stock, requiredSeeds, external, excluded, forceCraft,
+                budget, budget.nextEnabled() ? verifying : null);
         phase = 17;
         return true;
     }
@@ -1883,7 +2234,7 @@ public final class GraphPlanningWork<K> implements PlanningScheduler.Work<GraphP
         } else {
             // Preservation changes the accepted seed contract, not which
             // funded count strategies an ordinary crafting request can use.
-            cyclicStockPending = !stock.isEmpty();
+            cyclicStockPending = !stock.isEmpty() && !cyclicStockTried;
             afterSolve();
         }
     }
@@ -1975,20 +2326,24 @@ public final class GraphPlanningWork<K> implements PlanningScheduler.Work<GraphP
         quantityDeferred = false;
     }
 
+    private PlanVerification<K> verifyFromSupply(GraphPlan<K> funded) {
+        return supplyFold == null ? new PlanVerification<>(funded, budget) : supplyFold.verify(funded, budget);
+    }
+
     private void verifyMissing() {
-        verifying = new PlanVerification<>(new GraphPlan<>(best.target(), best.amount(), best.preserveSeeds(),
-                best.steps(), best.recipes(), best.initialExact(), best.seeds(), Map.of(),
-                GraphPlan.Result.FEASIBLE, best.searchNodes(), best.planningNanos()), budget);
+        verifying = verifyFromSupply(best.fundedForVerification());
         phase = 10;
     }
 
     private boolean expandMissing(GraphPlan<K> plan) {
         if (!missingPreview || !MissingMaterialExpansion.needed(compiler, plan, nesting == 0)) return false;
+        var known = verifying != null && budget.nextEnabled() ? verifying.checkedFold(plan) : null;
         if (verifying != null) { verifying.close(); verifying = null; }
         refillBoundaryPending = true;
         missingExpansionRequiresDeficits = false;
         missingExpansion = new MissingMaterialExpansion<>(compiler, plan, stock, external, excluded, forceCraft, false, budget)
                 .refineCycles(nesting == 0 && graphMode == GraphMode.FULL).refineSources(nesting == 0).requestedSeeds(requiredSeeds);
+        if (known != null) missingExpansion.reuseSuffix(plan, known);
         budget.note("missing_expansion", "start; verified_program_retained; initial_keys=" + plan.missingExact().size());
         phase = 21;
         return true;
@@ -2172,6 +2527,11 @@ public final class GraphPlanningWork<K> implements PlanningScheduler.Work<GraphP
     }
 
     private void closeMeasured() {
+        if (supplySearch != null) { supplySearch.close(); supplySearch = null; }
+        budget.release(supplyBytes); supplyBytes = 0; supplyFold = null;
+        if (series != null) { series.close(); series = null; }
+        if (balance != null) { balance.close(); balance = null; }
+        if (prices != null) { prices.close(); prices = null; }
         if (refillView != null) { refillView.close(); refillView = null; }
         discardFlowReplay();
         closeRefillPublication();

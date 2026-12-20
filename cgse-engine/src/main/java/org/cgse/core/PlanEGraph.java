@@ -39,12 +39,16 @@ final class PlanEGraph implements AutoCloseable {
 
     private PlanEGraph(PlanningBudget budget) {
         this.budget = budget;
-        allowance = Math.min(8192, budget.remainingWork() / 64);
+        allowance = allowance(budget);
+    }
+
+    private static long allowance(PlanningBudget budget) {
+        return Math.min(8192, budget.remainingWork() / 64);
     }
 
     static PlanStep optimize(PlanStep original, PlanningBudget budget) {
         if (original instanceof PlanStep.Batch || budget.remainingWork() < 16384) return original;
-        if (irreducibleFlat(original, budget)) return original;
+        if (skipSaturation(original, budget)) return original;
         try (var graph = new PlanEGraph(budget)) {
             try {
                 int root = graph.importProgram(original);
@@ -64,8 +68,8 @@ final class PlanEGraph implements AutoCloseable {
         }
     }
 
-    /** Unique atomic words have no identity, association or repetition to rewrite. */
-    private static boolean irreducibleFlat(PlanStep program, PlanningBudget budget) {
+    /** Prove either that the first pass cannot finish or that no rewrite applies. */
+    private static boolean skipSaturation(PlanStep program, PlanningBudget budget) {
         PlanStep body = program;
         if (program instanceof PlanStep.Repeat repeat) {
             if (repeat.times() <= 1) return false;
@@ -73,7 +77,22 @@ final class PlanEGraph implements AutoCloseable {
             // A repeated batch stays atomic; saturation must not merge dispatches.
             if (body instanceof PlanStep.Batch) return true;
         }
-        if (!(body instanceof PlanStep.Sequence sequence) || sequence.children().size() < 2 || sequence.children().size() > 4096) return false;
+        if (!(body instanceof PlanStep.Sequence sequence) || sequence.children().size() < 2) return false;
+        // Import schedules every root edge (even for shared children), collects
+        // its id and canonicalizes it. Rewrite canonicalizes and filters each edge,
+        // and rebuild must canonicalize it again. Wider roots cannot finish pass 1.
+        if (6L * sequence.children().size() > allowance(budget)) {
+            budget.checkpoint();
+            return true;
+        }
+        // Repetition factoring and association stop at 256 children.
+        if (sequence.children().size() > 256) {
+            for (var child : sequence.children()) {
+                budget.check();
+                if (!(child instanceof PlanStep.Batch)) return false;
+            }
+            return true;
+        }
         long bytes = 64L + 64L * sequence.children().size();
         if (!budget.tryReserve(bytes)) return false;
         try {

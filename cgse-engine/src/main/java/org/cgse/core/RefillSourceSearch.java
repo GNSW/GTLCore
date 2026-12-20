@@ -59,6 +59,8 @@ final class RefillSourceSearch<K> implements AutoCloseable {
     private boolean ordinaryWord = true, normalizing;
     private boolean completeTargetTrial, mixedTrialAccepted;
     private long memory;
+    private int observed, signature, previousSignature, previousMask = -1, repeated;
+    private boolean startedTrial, tracking;
 
     RefillSourceSearch(GraphCompiler<K> compiler, GraphPlan<K> original, Map<K, Long> stock,
                        Set<K> external, Set<String> excluded, boolean force, boolean ignoreTargetStock,
@@ -121,18 +123,22 @@ final class RefillSourceSearch<K> implements AutoCloseable {
                 // A replacement owes the requested production, not incidental
                 // overproduction of the old batch sizes. Final reserves are
                 // still part of the independently verified physical goal.
-                if (force) credit = credit.min(BigInteger.valueOf(original.amount()));
-                initial = new LinkedHashMap<>(); missing = new LinkedHashMap<>();
-                entries = original.seeds().entrySet().iterator(); phase = Phase.GOALS; return false;
+                prepareGoals();
+                return false;
             }
             if (phase == Phase.RANK) {
                 if (!order.step()) return false;
                 ranked = true; phase = Phase.TRIAL; return false;
             }
             if (phase == Phase.EXPAND) {
+                if (!startedTrial && redundantTrial()) {
+                    repeated++;
+                    endTrial(false);
+                    return false;
+                }
                 if (!expansion.step()) return false;
                 candidate = expansion.result();
-                if (force && expansion.prefixProduction().compareTo(credit) < 0) { endTrial(false); return false; }
+                if (candidate == null || force && expansion.prefixProduction().compareTo(credit) < 0) { endTrial(false); return false; }
                 comparison = new RefillFrontier.Comparison<>(candidate, result, budget);
                 phase = Phase.COMPARE; return false;
             }
@@ -315,6 +321,12 @@ final class RefillSourceSearch<K> implements AutoCloseable {
         if (choices.isEmpty() && !stockChoice) return finish();
         normalizing = ordinaryWord && !reallocate && !joint;
         reserve(1024);
+        if (budget.nextEnabled() && original.netProductionVerified()) {
+            // A replacement owes the requested amount, so the already
+            // verified net lower bound is all the original credit we need.
+            prepareGoals();
+            return false;
+        }
         var funded = GraphPlan.ownedRefill(original, original.steps(), original.recipes(), original.initialExact(), Map.of(),
                 GraphPlan.Result.FEASIBLE_NOT_PROVEN_OPTIMAL, budget.nodes());
         verification = PlanVerification.refill(funded, budget);
@@ -322,8 +334,60 @@ final class RefillSourceSearch<K> implements AutoCloseable {
         return false;
     }
 
+    private void prepareGoals() {
+        credit = force ? BigInteger.valueOf(original.amount()) : BigInteger.ZERO;
+        initial = new LinkedHashMap<>();
+        missing = new LinkedHashMap<>();
+        entries = original.seeds().entrySet().iterator();
+        phase = Phase.GOALS;
+    }
+
+    void variablePolicy() { tracking = false; }
+
+    // The ordered hints are fixed throughout this search. One bit per hint
+    // identifies a preference; a second bank distinguishes ordered pairs,
+    // including the same two coproduct recipes tried for different outputs.
+    // Mark every inspected key, even when its preference did not win.
+    void readChoice(K material) {
+        if (!tracking) return;
+        for (int i = 0; i < choices.size(); i++) {
+            if (choices.get(i).key().equals(material))
+                observed |= (1 << i) | (1 << (i + MAX_CHOICES));
+        }
+    }
+
+    private boolean redundantTrial() {
+        startedTrial = true;
+        if (!budget.nextEnabled()) return false;
+        expansion.requireImprovement(this);
+        // A different normalization or target policy changes the expansion
+        // even at identical preferences. Never use a conflict across them.
+        if (stockTried || completeTargetTrial || choices.size() < 2) return false;
+        observed = signature = 0;
+        for (int i = 0; i < choices.size(); i++) {
+            var option = choices.get(i);
+            if (joint) {
+                if (!option.key().equals(trialPair.key())) continue;
+                if (option.source() == trialPair.first()) signature |= 1 << i;
+                if (option.source() == trialPair.second()) signature |= 1 << (i + MAX_CHOICES);
+            } else if (option.source().id().equals(preferred.get(option.key()))) signature |= 1 << i;
+        }
+        if (previousMask >= 0 && ((signature ^ previousSignature) & previousMask) == 0) return true;
+        tracking = true;
+        return false;
+    }
+
     private void endTrial(boolean accept) {
         boolean tryCompleteTarget = !completeTargetTrial && expansion.preferredTargetPlateau();
+        // Repeating a completed construction under identical reads can
+        // produce at most the same bill. This also holds after acceptance:
+        // later incumbents can only improve componentwise. Incomplete trials
+        // never reach this point. Keep retries under changed policies open.
+        if (tracking && !tryCompleteTarget) {
+            previousMask = observed;
+            previousSignature = signature;
+        }
+        tracking = startedTrial = false;
         if (choice == null && baselineTried) normalizing = false;
         if (accept) {
             result = candidate; accepted++;
@@ -400,7 +464,7 @@ final class RefillSourceSearch<K> implements AutoCloseable {
     private boolean finish() {
         phase = Phase.DONE;
         if (!choices.isEmpty()) budget.note(joint ? "refill_joint_sources" : reallocate ? "refill_reallocate" : "refill_sources", "trials=" + next + "; accepted=" + accepted +
-                "; work=" + (budget.nodes() - started));
+                "; work=" + (budget.nodes() - started) + (repeated == 0 ? "" : "; repeated=" + repeated));
         return true;
     }
     GraphPlan<K> result() { return result; }

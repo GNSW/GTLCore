@@ -132,7 +132,7 @@ final class DemandExpansion<K> {
             }
             BigInteger gap = frame.wanted.subtract(amount(frame.key));
             BigInteger repeats = gap.signum() <= 0 ? BigInteger.ZERO : CheckedAmounts.ceilDiv(gap, gain);
-            for (K key : summary.keys()) {
+            for (K key : summary.delta().keySet()) {
                 budget.check();
                 if (external.contains(key)) continue;
                 BigInteger current = amount(key), need = summary.required(key), change = summary.delta(key);
@@ -177,28 +177,20 @@ final class DemandExpansion<K> {
             if (extra.signum() == 0 && !frame.prefixSummary && !frame.reentry &&
                     amount(frame.key).compareTo(frame.wanted) < 0 && frame.body instanceof PlanStep.Sequence sequence &&
                     sequence.children().size() > 1 && sequence.children().get(0) instanceof PlanStep.Batch setup &&
-                    !recipes.get(setup.recipe()).inputs().containsKey(frame.key) &&
-                    !recipes.get(setup.recipe()).outputs().containsKey(frame.key)) {
+                    !touches(setup, frame.key)) {
                 // Factor one-time seed setup out of an otherwise repeatable
                 // inner process. The suffix has already run once; its complete
                 // prefix requirements must be funded before adding any repeats.
                 if (frame.peeledPrefix == null) frame.peeledPrefix = new ArrayList<>();
-                frame.peeledPrefix.add(setup);
-                int offset = 1;
-                while (offset + 1 < sequence.children().size() && sequence.children().get(offset) instanceof PlanStep.Batch next &&
-                        !recipes.get(next.recipe()).inputs().containsKey(frame.key) &&
-                        !recipes.get(next.recipe()).outputs().containsKey(frame.key) && !enabled(next)) {
-                    // A suffix whose very first batch is unfunded cannot run in
-                    // this state. Skip that setup directly instead of repeatedly
-                    // summarizing all the remaining nested processes.
-                    frame.peeledPrefix.add(next);
-                    offset++;
+                int offset = firstPossibleSuffix(sequence.children(), frame.key, summary);
+                if (offset > 0) {
+                    frame.peeledPrefix.addAll(sequence.children().subList(0, offset));
+                    List<PlanStep> suffix = sequence.children().subList(offset, sequence.children().size());
+                    frame.body = suffix.size() == 1 ? suffix.get(0) : new PlanStep.Sequence(suffix);
+                    reserve(80L + 8L * suffix.size());
+                    frame.summary = new SummaryComputation<>(frame.body, recipes, budget, summaries);
+                    return false;
                 }
-                List<PlanStep> suffix = sequence.children().subList(offset, sequence.children().size());
-                frame.body = suffix.size() == 1 ? suffix.get(0) : new PlanStep.Sequence(suffix);
-                reserve(80L + 8L * suffix.size());
-                frame.summary = new SummaryComputation<>(frame.body, recipes, budget, summaries);
-                return false;
             }
             if (!frame.prefixSummary && !frame.reentry && amount(frame.key).compareTo(frame.wanted) < 0 &&
                     frame.peeledPrefix == null &&
@@ -278,6 +270,10 @@ final class DemandExpansion<K> {
             set(output.getKey(), amount(output.getKey()).add(BigInteger.valueOf(output.getValue())));
         }
         append(new PlanStep.Batch(frame.recipe.id(), 1));
+        // This payable firing already met the current goal. The summary
+        // is needed only to justify a repetition. Preserve the concrete
+        // prefix for its parent and let the normal completion check pop it.
+        if (amount(frame.key).compareTo(frame.wanted) >= 0) return false;
         List<PlanStep> unit = path.subList(frame.unitPath, path.size());
         frame.body = unit.size() == 1 ? unit.get(0) : new PlanStep.Sequence(unit);
         reserve(64L + 8L * unit.size());
@@ -299,6 +295,49 @@ final class DemandExpansion<K> {
                 return true;
         }
         return false;
+    }
+
+    private boolean touches(PlanStep.Batch batch, K key) {
+        var recipe = recipes.get(batch.recipe());
+        return recipe.inputs().containsKey(key) || recipe.outputs().containsKey(key);
+    }
+
+    /**
+     * For an executable suffix S from the current stock H, prepending P can
+     * require at most H + grossInputs(P). Even throwing every output of P
+     * away and reserving the inputs of every firing before it starts would
+     * suffice. Hence a deficit in PS has to be covered by removed inputs.
+     * This test only rules out prefixes. Always check the actual suffix.
+     */
+    private int firstPossibleSuffix(List<PlanStep> steps, K target, SequenceSummary<K> summary) {
+        long bytes = 96L + 144L * summary.required().size();
+        if (!budget.tryReserve(bytes)) return 1;
+        try {
+            Map<K, BigInteger> deficits = new HashMap<>();
+            for (var entry : summary.required().entrySet()) {
+                budget.check();
+                K key = entry.getKey();
+                if (!external.contains(key) && amount(key).compareTo(entry.getValue()) < 0)
+                    deficits.put(key, entry.getValue().subtract(amount(key)));
+            }
+            int offset = 0;
+            while (offset + 1 < steps.size() && steps.get(offset) instanceof PlanStep.Batch next && !touches(next, target)) {
+                budget.check();
+                if (offset > 0 && deficits.isEmpty() && enabled(next)) break;
+                for (var input : recipes.get(next.recipe()).inputs().entrySet()) {
+                    budget.check();
+                    BigInteger deficit = deficits.get(input.getKey());
+                    if (deficit == null) continue;
+                    BigInteger spent = BigInteger.valueOf(input.getValue()).multiply(BigInteger.valueOf(next.runs()));
+                    if (spent.compareTo(deficit) >= 0) deficits.remove(input.getKey());
+                    else deficits.put(input.getKey(), deficit.subtract(spent));
+                }
+                offset++;
+            }
+            return deficits.isEmpty() ? offset : -1;
+        } finally {
+            budget.release(bytes);
+        }
     }
 
     private boolean enabled(PlanStep.Batch batch) {

@@ -7,27 +7,27 @@ import java.math.BigInteger;
 import java.util.*;
 
 /** Sparse state equation of a bounded backward closure, including every source. */
-final class RecipeCountModel<K> implements AutoCloseable {
+final class RecipeCountModel<K> extends CountScheduleInput<K> {
 
-    final List<GraphRecipe<K>> recipes;
     List<GraphRecipe<K>> verificationRecipes;
-    GraphMode graphMode = GraphMode.FULL;
     Set<String> verificationExcluded = Set.of();
-    final List<K> keys;
     final Map<K, Integer> ids;
-    final Map<K, Long> stock;
-    final Map<K, BigInteger> goals;
     final Map<K, BigInteger> productionGoals = new LinkedHashMap<>();
-    final Set<K> external;
     final List<ExactLinearProgram.Constraint> constraints = new ArrayList<>();
     final List<K> rowKeys = new ArrayList<>();
-    final PlanningBudget budget;
     CountRecoveryTemplates<K> recoveryTemplates;
     CountRowTemplates rowTemplates;
-    private long memory;
 
     GraphCompiler<K> derivedCompiler(List<GraphRecipe<K>> recipes) {
         return new GraphCompiler<>(recipes, graphMode, verificationRecipes == null ? recipes : verificationRecipes);
+    }
+
+    private void attach(GraphCompiler<K> compiler, Set<String> excluded) {
+        verificationRecipes = compiler.verificationCatalog();
+        graphMode = compiler.mode();
+        verificationExcluded = excluded;
+        recoveryTemplates = compiler.recoveryTemplates;
+        rowTemplates = compiler.rowTemplates;
     }
 
     static <K> RecipeCountModel<K> create(GraphCompiler<K> compiler, K target, long amount, Map<K, Long> stock,
@@ -71,11 +71,7 @@ final class RecipeCountModel<K> implements AutoCloseable {
                 }
                 workspace += bytes;
                 var model = new RecipeCountModel<>(cached, stock, external, budget, goals(target, amount, seeds));
-                model.verificationRecipes = compiler.verificationCatalog();
-            model.graphMode = compiler.mode();
-            model.verificationExcluded = excluded;
-            model.recoveryTemplates = compiler.recoveryTemplates;
-                model.rowTemplates = compiler.rowTemplates;
+                model.attach(compiler, excluded);
                 if (force && !external.contains(target)) model.requireProduction(target, amount);
                 model.memory = workspace;
                 workspace = 0;
@@ -97,11 +93,7 @@ final class RecipeCountModel<K> implements AutoCloseable {
             workspace += sparseBytes;
             var model = new RecipeCountModel<>(recipes, keys, stock, external, budget, goals(target, amount, seeds),
                     compiler.catalogIndex(), compiler.reuseCountCatalogs() ? compiler : null);
-            model.verificationRecipes = compiler.verificationCatalog();
-            model.graphMode = compiler.mode();
-            model.verificationExcluded = excluded;
-            model.recoveryTemplates = compiler.recoveryTemplates;
-            model.rowTemplates = compiler.rowTemplates;
+            model.attach(compiler, excluded);
             if (force && !external.contains(target)) model.requireProduction(target, amount);
             if (compiler.reuseCountCatalogs() &&
                     GraphCompiler.cacheableCountCatalog(entries + keys.size() + recipes.size(), seeds.size(), excluded.size(), external.size()))
@@ -236,12 +228,7 @@ final class RecipeCountModel<K> implements AutoCloseable {
     private RecipeCountModel(List<GraphRecipe<K>> recipes, List<K> keys, Map<K, Long> stock,
                              Set<K> external, PlanningBudget budget, Map<K, BigInteger> goals,
                              GraphCatalogIndex<K> index, GraphCompiler<K> rowOwner) {
-        this.recipes = recipes;
-        this.keys = keys;
-        this.stock = stock;
-        this.external = external;
-        this.budget = budget;
-        this.goals = new LinkedHashMap<>(goals);
+        super(recipes, keys, stock, external, budget, goals);
         var indices = new LinkedHashMap<K, Integer>();
         for (K key : keys) indices.put(key, indices.size());
         ids = Collections.unmodifiableMap(indices);
@@ -302,15 +289,41 @@ final class RecipeCountModel<K> implements AutoCloseable {
         }
     }
 
+    private RecipeCountModel(RecipeCountModel<K> source, Set<K> relaxed) {
+        super(source.recipes, source.keys, source.stock, relaxed, source.budget, source.goals);
+        ids = source.ids;
+        graphMode = source.graphMode;
+        verificationRecipes = source.verificationRecipes;
+        verificationExcluded = source.verificationExcluded;
+        recoveryTemplates = source.recoveryTemplates;
+        rowTemplates = source.rowTemplates;
+        productionGoals.putAll(source.productionGoals);
+        for (int i = 0; i < source.constraints.size(); i++) {
+            budget.check();
+            if (i < source.rowKeys.size()) {
+                K key = source.rowKeys.get(i);
+                if (relaxed.contains(key)) continue;
+                rowKeys.add(key);
+            }
+            constraints.add(source.constraints.get(i));
+        }
+    }
+
+    RecipeCountModel<K> terminalView(Set<K> supply) {
+        long bytes = 512L + 32L * constraints.size() + 128L * (goals.size() + productionGoals.size());
+        if (!budget.tryReserve(bytes)) return null;
+        try {
+            var view = new RecipeCountModel<>(this, supply);
+            view.memory = bytes;
+            bytes = 0;
+            return view;
+        } finally { budget.release(bytes); }
+    }
+
     private RecipeCountModel(CountCatalog<K> structure, Map<K, Long> stock,
                              Set<K> external, PlanningBudget budget, Map<K, BigInteger> goals) {
-        this.recipes = structure.recipes;
-        this.keys = structure.keys;
-        this.stock = stock;
-        this.external = external;
-        this.budget = budget;
+        super(structure.recipes, structure.keys, stock, external, budget, goals);
         ids = structure.ids;
-        this.goals = new LinkedHashMap<>(goals);
         for (int i = 0; i < keys.size(); i++) {
             K key = keys.get(i);
             if (external.contains(key)) continue;
@@ -328,7 +341,7 @@ final class RecipeCountModel<K> implements AutoCloseable {
         return BigInteger.valueOf(-change(recipe, key));
     }
 
-    private static <K> long change(GraphRecipe<K> recipe, K key) {
+    static <K> long change(GraphRecipe<K> recipe, K key) {
         // Configurations are charged per real push, so omitting their consumption
         // is a safe relaxation for impossibility proofs. Witnesses retain them.
         // GraphRecipe validates 0 <= reusable <= configuration <= input <= MAX.
@@ -337,10 +350,6 @@ final class RecipeCountModel<K> implements AutoCloseable {
         long consumed = recipe.inputs().getOrDefault(key, 0L) - recipe.configurationInputs().getOrDefault(key, 0L) +
                 recipe.reusableInputs().getOrDefault(key, 0L);
         return recipe.outputs().getOrDefault(key, 0L) - consumed;
-    }
-
-    BigInteger goal(K key) {
-        return goals.getOrDefault(key, BigInteger.ZERO);
     }
 
     BigInteger[] objective(boolean minimize) {
@@ -368,11 +377,5 @@ final class RecipeCountModel<K> implements AutoCloseable {
         BigInteger divisor = common;
         if (divisor.signum() > 0) weights.replaceAll((key, value) -> value.divide(divisor));
         return weights;
-    }
-
-    @Override
-    public void close() {
-        budget.release(memory);
-        memory = 0;
     }
 }

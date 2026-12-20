@@ -13,7 +13,7 @@ final class CountPeriodSchedule<K> implements AutoCloseable {
     // score/materialization work too, not just the number of beam expansions.
     private static final int MAX_PORTS = 4096, MAX_AFFECTED_INPUTS = 512, MAX_INCIDENCE = 1024;
     private static final long COMPACT_MAX = Long.MAX_VALUE / 64;
-    private final RecipeCountModel<K> model;
+    private final CountScheduleInput<K> model;
     private final BigInteger[] counts;
     private final PlanningBudget budget;
     private final long allowance;
@@ -39,11 +39,20 @@ final class CountPeriodSchedule<K> implements AutoCloseable {
     private SequenceSummary<K> prefixSummary;
     private boolean checkingPrefix;
     private UniqueRegionPeriod<K> reverse;
+    private CountPeriodWindow<K> window;
+    private long incidences;
+    private String windowOnly;
+    private final boolean skipWindow;
     private SummaryComputation<K> summary;
     private Iterator<Map.Entry<K, BigInteger>> requirements;
 
-    CountPeriodSchedule(RecipeCountModel<K> model, BigInteger[] counts, PlanningBudget budget) {
+    CountPeriodSchedule(CountScheduleInput<K> model, BigInteger[] counts, PlanningBudget budget) {
+        this(model, counts, budget, false);
+    }
+
+    CountPeriodSchedule(CountScheduleInput<K> model, BigInteger[] counts, PlanningBudget budget, boolean skipWindow) {
         this.model = model; this.counts = counts; this.budget = budget;
+        this.skipWindow = skipWindow;
         allowance = Math.min(20_000_000, budget.remainingWork() / 4);
         if (model.graphMode != GraphMode.FULL || counts.length > 1024 || allowance < 4096) {
             complete = true; return;
@@ -59,6 +68,7 @@ final class CountPeriodSchedule<K> implements AutoCloseable {
             complete = true; return;
         }
         reason = "topology";
+        incidences = ports;
     }
 
     boolean step() {
@@ -72,12 +82,25 @@ final class CountPeriodSchedule<K> implements AutoCloseable {
     }
 
     private boolean advance() {
+        if (phase == 1 && window != null) {
+            if (!window.step()) return false;
+            candidate = window.result();
+            if (candidate != null) {
+                budget.note("count_schedule_window", "assembled; work=" + work);
+                summary = new SummaryComputation<>(candidate, bindings(), budget);
+                phase = 6;
+                return false;
+            }
+            window.close();
+            window = null;
+            if (windowOnly != null) return stop(windowOnly);
+        }
         if (phase == 0) {
             if (topology == null) topology = new CountScheduleTopology<>(model, counts, budget);
             if (!topology.step()) return false;
             components = topology.result();
             if (components == null) return stop("topology_unavailable");
-            if (!selectComponent()) return true;
+            if (!selectComponent()) return complete;
             topology.close(); topology = null;
             phase = 1; cursor = 0;
             if (prefix != null && members.length == 1) {
@@ -102,6 +125,9 @@ final class CountPeriodSchedule<K> implements AutoCloseable {
                 summarize(choice.body());
                 return false;
             }
+            // A short verified component period is cheaper to retain than
+            // flattening a long repeated core together with a one-off tail.
+            if (openWindow(repetitions)) return false;
         }
         if (phase == 1) {
             if (cursor < members.length) {
@@ -219,13 +245,40 @@ final class CountPeriodSchedule<K> implements AutoCloseable {
         return recipes;
     }
 
+    private boolean openWindow(BigInteger minimumRepeat) {
+        if (skipWindow || !budget.nextEnabled() || counts.length <= 1) return false;
+        window = CountPeriodWindow.create(model, counts, incidences, MAX_PERIOD, minimumRepeat, budget);
+        return window != null;
+    }
+
+    /** A stalled scan can try a whole repeated word without another SCC pass. */
+    boolean repeatedWindow() {
+        if (complete || !openWindow(BigInteger.TWO)) return false;
+        phase = 1;
+        windowOnly = "repeated_word_unavailable";
+        return true;
+    }
+
+    boolean widening() { return window != null && window.widening(); }
+
+    boolean windowWitness() { return window != null && witness != null; }
+
+    private boolean orderingOnly(String reason) {
+        if (openWindow(BigInteger.ONE)) {
+            topology.close(); topology = null;
+            phase = 1;
+            windowOnly = reason;
+        } else stop(reason);
+        return false;
+    }
+
     private boolean selectComponent() {
         int cyclic = -1;
         for (int i = 0; i < counts.length; i++) if (counts[i].signum() > 0) {
             for (K input : model.recipes.get(i).inputs().keySet()) {
                 budget.check();
                 if (!model.external.contains(input) && topology.component(input) == components[i]) {
-                    if (cyclic != -1 && cyclic != components[i]) { stop("multiple_cycles"); return false; }
+                    if (cyclic != -1 && cyclic != components[i]) { return orderingOnly("multiple_cycles"); }
                     cyclic = components[i];
                 }
             }
@@ -243,7 +296,7 @@ final class CountPeriodSchedule<K> implements AutoCloseable {
             else after.add(i);
         }
         if (cycle.size() > MAX_RECIPES || repetitions.compareTo(BigInteger.ONE) <= 0 &&
-                (before.isEmpty() || cycle.size() != 1)) { stop("no_short_period"); return false; }
+                (before.isEmpty() || cycle.size() != 1)) { return orderingOnly("no_short_period"); }
         if (!before.isEmpty()) {
             if (!reserve(1024L + 384L * before.size() + 256L * components.length)) { stop("prefix_workspace"); return false; }
             before.sort((a, b) -> { scan(1); return Integer.compare(components[a], components[b]); });
@@ -437,6 +490,7 @@ final class CountPeriodSchedule<K> implements AutoCloseable {
     String reason() { return reason; }
 
     @Override public void close() {
+        if (window != null) { window.close(); window = null; }
         if (topology != null) { topology.close(); topology = null; }
         if (reverse != null) { reverse.close(); reverse = null; }
         if (summary != null) { summary.close(); summary = null; }

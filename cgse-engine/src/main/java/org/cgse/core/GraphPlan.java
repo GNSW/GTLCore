@@ -29,6 +29,10 @@ public final class GraphPlan<K> {
     private volatile ExecutionDependencies<K> executionDependencies;
     private volatile JitExecutionGraph<K> jitGraph;
 
+    /** Existing, immutable first-use index. Callers with sliced work must
+     * build a missing index cooperatively instead of blocking here. */
+    Map<String, BigInteger> knownPatternTimes() { return exactTimes; }
+
     void retainCounts(PlanCountComputation counts) {
         exactTimes = counts.result();
     }
@@ -150,11 +154,15 @@ public final class GraphPlan<K> {
     }
 
     private GraphPlan(GraphPlan<K> original) {
+        this(original, original.seedOptimality);
+    }
+
+    private GraphPlan(GraphPlan<K> original, SeedOptimality proof) {
         target = original.target; amount = original.amount; preserveSeeds = original.preserveSeeds;
         steps = original.steps; recipes = original.recipes; initial = original.initial;
         seeds = original.seeds; missing = original.missing; result = original.result;
         searchNodes = original.searchNodes; planningNanos = original.planningNanos;
-        seedOptimality = original.seedOptimality; alternatives = original.alternatives;
+        seedOptimality = proof; alternatives = original.alternatives;
         netProductionVerified = original.netProductionVerified;
         initialView = original.initialView; missingView = original.missingView; exactTimes = original.exactTimes;
         executionDependencies = original.executionDependencies;
@@ -203,13 +211,7 @@ public final class GraphPlan<K> {
 
     public GraphPlan<K> withSeedOptimality(SeedOptimality proof) {
         if (proof == null) return this;
-        GraphPlan<K> copy = new GraphPlan<>(target, amount, preserveSeeds, steps, recipes, initial, seeds, missing, result,
-                searchNodes, planningNanos, proof);
-        copy.alternatives = alternatives;
-        copy.netProductionVerified = netProductionVerified;
-        copy.exactTimes = exactTimes;
-        copy.jitGraph = jitGraph;
-        return copy.withMissingSourcesFrom(this);
+        return new GraphPlan<>(this, proof);
     }
 
     /** Verified incomparable material/seed choices. Entries never contain a recursive frontier. */
@@ -261,13 +263,6 @@ public final class GraphPlan<K> {
                      Map<String, GraphRecipe<K>> recipes, Map<K, ? extends Number> initial,
                      Map<K, Long> seeds, Map<K, ? extends Number> missing, Result result,
                      long searchNodes, long planningNanos) {
-        this(target, amount, preserveSeeds, steps, recipes, initial, seeds, missing, result, searchNodes, planningNanos, null);
-    }
-
-    private GraphPlan(K target, long amount, boolean preserveSeeds, PlanStep steps,
-                      Map<String, GraphRecipe<K>> recipes, Map<K, ? extends Number> initial,
-                      Map<K, Long> seeds, Map<K, ? extends Number> missing, Result result,
-                      long searchNodes, long planningNanos, SeedOptimality seedOptimality) {
         if (amount <= 0) throw new IllegalArgumentException("Non-positive request");
         this.target = target;
         this.amount = amount;
@@ -278,13 +273,19 @@ public final class GraphPlan<K> {
         this.seeds = GraphRecipe.amounts(seeds);
         this.missing = ExactAmounts.copy(missing);
         this.result = result;
-        this.seedOptimality = seedOptimality;
+        this.seedOptimality = null;
         this.searchNodes = searchNodes;
         this.planningNanos = planningNanos;
     }
 
     public boolean feasible() {
         return result == Result.FEASIBLE || result == Result.FEASIBLE_NOT_PROVEN_OPTIMAL;
+    }
+
+    /** Hypothetical supply for a private physical check. Keep the exact
+     * immutable bindings, but do not publish this as an executable order. */
+    GraphPlan<K> fundedForVerification() {
+        return ownedRefill(this, steps, recipes, initial, Map.of(), Result.FEASIBLE, searchNodes);
     }
 
     /** Transfer validated private refill builders. Callers must never mutate
@@ -302,8 +303,8 @@ public final class GraphPlan<K> {
         this.amount = original.amount;
         this.preserveSeeds = original.preserveSeeds;
         this.steps = steps;
-        this.recipes = Collections.unmodifiableMap(recipes);
-        this.initial = Collections.unmodifiableMap(initial);
+        this.recipes = recipes == original.recipes ? recipes : Collections.unmodifiableMap(recipes);
+        this.initial = initial == original.initial ? initial : Collections.unmodifiableMap(initial);
         this.seeds = original.seeds;
         this.missing = Collections.unmodifiableMap(missing);
         this.result = result;

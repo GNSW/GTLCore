@@ -19,6 +19,7 @@ final class RefillPublication<K> implements AutoCloseable {
     private boolean distinctBill, directDone;
     private RefillDirectCover<K> direct;
     private GraphPlan<K> preferred;
+    private GraphCompiler<K> terminalSources;
 
     RefillPublication(GraphPlan<K> retained, GraphPlan<K> proposed, PlanningBudget budget) {
         this.budget = budget;
@@ -40,6 +41,13 @@ final class RefillPublication<K> implements AutoCloseable {
     /** A tie between incomparable bills can use the caller's terminal-source policy. */
     RefillPublication<K> preferProposal() {
         preferred = pending.peekFirst();
+        return this;
+    }
+
+    /** Let a complete raw-material expansion displace an early conditional
+     * bill that stopped at a producible input. Keep both incomparable words. */
+    RefillPublication<K> preferTerminal(GraphCompiler<K> compiler) {
+        terminalSources = compiler;
         return this;
     }
 
@@ -84,7 +92,8 @@ final class RefillPublication<K> implements AutoCloseable {
                     !next.missingExact().containsKey(retained.missingExact().keySet().iterator().next()))
                 distinctBill = true;
         }
-        frontier.offer(pending.removeFirst(), next == preferred);
+        frontier.offer(pending.removeFirst(), next == preferred, terminalSources);
+        terminalSources = null;
         comparing = true;
         return false;
     }

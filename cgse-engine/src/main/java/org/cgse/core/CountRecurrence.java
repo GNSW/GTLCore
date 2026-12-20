@@ -9,7 +9,7 @@ import java.util.*;
 /** Construct repeated subprograms before expanding their trace. Failure is only a heuristic miss. */
 final class CountRecurrence<K> implements AutoCloseable {
 
-    private final RecipeCountModel<K> model;
+    private final CountScheduleInput<K> model;
     private final BigInteger[] counts;
     private final List<SequenceSummary<K>> recipes;
     private final PlanningBudget budget;
@@ -21,7 +21,7 @@ final class CountRecurrence<K> implements AutoCloseable {
     private long memory;
     private boolean complete;
 
-    CountRecurrence(RecipeCountModel<K> model, BigInteger[] counts, List<SequenceSummary<K>> recipes, PlanningBudget budget) {
+    CountRecurrence(CountScheduleInput<K> model, BigInteger[] counts, List<SequenceSummary<K>> recipes, PlanningBudget budget) {
         this.model = model;
         this.counts = counts;
         this.recipes = recipes;

@@ -16,6 +16,7 @@ final class SeedPortfolio<K> implements AutoCloseable {
     private final boolean force;
     private final PlanningBudget budget;
     private SeedOptimization<K> search;
+    private final PlanVerification<K> verified;
     private GraphPlan<K> best;
     private final List<GraphPlan<K>> frontier = new ArrayList<>();
     private boolean flexible, complete;
@@ -30,6 +31,12 @@ final class SeedPortfolio<K> implements AutoCloseable {
 
     SeedPortfolio(GraphCompiler<K> compiler, GraphPlan<K> plan, Map<K, Long> stock, Map<K, Long> mandatory,
                   Set<K> external, Set<String> excluded, boolean force, PlanningBudget budget) {
+        this(compiler, plan, stock, mandatory, external, excluded, force, budget, null);
+    }
+
+    SeedPortfolio(GraphCompiler<K> compiler, GraphPlan<K> plan, Map<K, Long> stock, Map<K, Long> mandatory,
+                  Set<K> external, Set<String> excluded, boolean force, PlanningBudget budget, PlanVerification<K> verified) {
+        this.verified = verified;
         try (var costs = budget.trace(PlanningCostTrace.Origin.SEED_OPTIMIZATION, PlanningCostTrace.Stage.PREPARE)) {
             this.compiler = compiler;
             best = plan;
@@ -41,8 +48,16 @@ final class SeedPortfolio<K> implements AutoCloseable {
             this.budget = budget;
             frontier.add(plan);
             if (compiler.mode() == GraphMode.ACYCLIC) { complete = true; return; }
-            search = new SeedOptimization<>(compiler, plan, stock, mandatory, external, excluded, force, budget);
+            search = searchFor(plan);
         }
+    }
+
+    private SeedOptimization<K> searchFor(GraphPlan<K> plan) {
+        // The coordinator retains the original verifier through both passes.
+        // Re-test identity after every reschedule and option replacement.
+        var next = new SeedOptimization<>(compiler, plan, stock, mandatory, external, excluded, force, budget, flexible);
+        if (verified != null) next.reuse(verified);
+        return next;
     }
 
     boolean step() {
@@ -88,7 +103,7 @@ final class SeedPortfolio<K> implements AutoCloseable {
             assembling.close(); assembling = null;
             if (proposal != null && (dominates(proposal, best) || terminalReplacement(proposal))) {
                 retain(proposal); best = proposal;
-                search.close(); search = new SeedOptimization<>(compiler, best, stock, mandatory, external, excluded, force, budget);
+                search.close(); search = searchFor(best);
             }
             return false;
         }
@@ -103,7 +118,7 @@ final class SeedPortfolio<K> implements AutoCloseable {
         // search already considers all actual inventory on feasible orders.
         if (!flexible && !best.feasible() && !best.seeds().isEmpty() && budget.remainingWork() >= 8192) {
             flexible = true;
-            search = new SeedOptimization<>(compiler, best, stock, mandatory, external, excluded, force, budget, true);
+            search = searchFor(best);
             return false;
         }
         complete = true;

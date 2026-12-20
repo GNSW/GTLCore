@@ -5,6 +5,9 @@ package org.cgse.core;
 
 import java.math.BigInteger;
 
+import static org.cgse.core.CheckedAmounts.gcd;
+import static org.cgse.core.CheckedAmounts.quotient;
+
 /** Reduced rationals for bounded analyses; never round a long-sized deficit. */
 final class ExactRational implements Comparable<ExactRational> {
 
@@ -27,7 +30,7 @@ final class ExactRational implements Comparable<ExactRational> {
         }
         if (numerator.signum() == 0) denominator = BigInteger.ONE;
         else if (!reduced && !denominator.equals(BigInteger.ONE)) {
-            BigInteger common = numerator.gcd(denominator);
+            BigInteger common = gcd(numerator, denominator);
             if (!common.equals(BigInteger.ONE)) {
                 numerator = numerator.divide(common);
                 denominator = denominator.divide(common);
@@ -69,7 +72,7 @@ final class ExactRational implements Comparable<ExactRational> {
             BigInteger result = subtract ? numerator.subtract(other.numerator) : numerator.add(other.numerator);
             if (denominator.equals(BigInteger.ONE)) return of(result);
             if (result.signum() == 0) return ZERO;
-            BigInteger cancel = result.gcd(denominator);
+            BigInteger cancel = gcd(result, denominator);
             return new ExactRational(quotient(result, cancel), quotient(denominator, cancel), true);
         }
         // Adding an integer cannot change coprimality of a reduced fraction.
@@ -82,14 +85,37 @@ final class ExactRational implements Comparable<ExactRational> {
             BigInteger scaled = other.numerator.multiply(denominator);
             return new ExactRational(subtract ? numerator.subtract(scaled) : numerator.add(scaled), denominator, true);
         }
-        BigInteger common = denominator.gcd(other.denominator);
+        // In a sequence of price updates the denominators are often
+        // nested. Split off one division from Euclid's algorithm and keep
+        // the quotient if exact, instead of finding the GCD and dividing
+        // the larger denominator again.
+        boolean firstLarger = denominator.compareTo(other.denominator) > 0;
+        BigInteger larger = firstLarger ? denominator : other.denominator;
+        BigInteger smaller = firstLarger ? other.denominator : denominator;
+        BigInteger common;
+        if (larger.bitLength() > 63) {
+            var ratio = larger.divideAndRemainder(smaller);
+            if (ratio[1].signum() == 0) {
+                BigInteger a = firstLarger ? numerator : numerator.multiply(ratio[0]);
+                BigInteger b = firstLarger ? other.numerator.multiply(ratio[0]) : other.numerator;
+                BigInteger sum = subtract ? a.subtract(b) : a.add(b);
+                if (sum.signum() == 0) return ZERO;
+                // The unscaled numerator is coprime to larger, so the
+                // sum is coprime to ratio[0]. Only smaller can cancel.
+                var parts = sum.divideAndRemainder(smaller);
+                if (parts[1].signum() == 0) return new ExactRational(parts[0], ratio[0], true);
+                BigInteger cancel = gcd(parts[1], smaller);
+                return new ExactRational(quotient(sum, cancel), quotient(larger, cancel), true);
+            }
+            common = gcd(smaller, ratio[1]);
+        } else common = gcd(smaller, larger);
         BigInteger left = quotient(denominator, common), right = quotient(other.denominator, common);
         BigInteger a = numerator.multiply(right), b = other.numerator.multiply(left);
         BigInteger result = subtract ? a.subtract(b) : a.add(b);
         if (result.signum() == 0) return ZERO;
         // With coprime inputs, any remaining cancellation divides the old
         // denominator GCD, not the much larger new denominator product.
-        BigInteger cancel = common.equals(BigInteger.ONE) ? BigInteger.ONE : result.gcd(common);
+        BigInteger cancel = common.equals(BigInteger.ONE) ? BigInteger.ONE : gcd(result, common);
         return new ExactRational(quotient(result, cancel), left.multiply(quotient(other.denominator, cancel)), true);
     }
 
@@ -102,12 +128,66 @@ final class ExactRational implements Comparable<ExactRational> {
         if (equals(ONE)) return other;
         if (other.equals(ONE)) return this;
         if (integral() && other.integral()) return of(numerator.multiply(other.numerator));
-        BigInteger a = other.integral() ? BigInteger.ONE : numerator.gcd(other.denominator);
-        BigInteger b = integral() ? BigInteger.ONE : other.numerator.gcd(denominator);
+        // Equal reduced denominators exclude both cross-cancellations.
+        if (denominator.equals(other.denominator))
+            return new ExactRational(numerator.multiply(other.numerator), denominator.multiply(denominator), true);
+        BigInteger a = other.integral() ? BigInteger.ONE : gcd(numerator, other.denominator);
+        BigInteger b = integral() ? BigInteger.ONE : gcd(other.numerator, denominator);
         // Cross-cancellation completely reduces this product. Recomputing a
         // GCD of the products repeats the expensive part of every LP pivot.
         return new ExactRational(quotient(numerator, a).multiply(quotient(other.numerator, b)),
                 quotient(denominator, b).multiply(quotient(other.denominator, a)), true);
+    }
+
+    /**
+     * Back substitution adds integer multiples of previously solved
+     * entries. Their denominators often divide the same determinant.
+     * Keep one common denominator and reduce once, after dividing by
+     * the pivot. No partially reduced value leaves the accumulator.
+     */
+    static final class LinearSum {
+        private BigInteger n = BigInteger.ZERO, d = BigInteger.ONE;
+
+        void add(BigInteger multiplier, ExactRational value) {
+            if (value.signum() == 0 || multiplier.signum() == 0) return;
+            var x = multiplier.multiply(value.numerator);
+            var den = value.denominator;
+            if (n.signum() == 0) {
+                n = x;
+                d = den;
+            } else if (d.equals(den)) n = n.add(x);
+            else if (den.equals(BigInteger.ONE)) n = n.add(d.multiply(x));
+            else if (d.equals(BigInteger.ONE)) {
+                n = n.multiply(den).add(x);
+                d = den;
+            } else combine(x, den);
+        }
+
+        private void combine(BigInteger x, BigInteger den) {
+            boolean larger = d.bitLength() >= den.bitLength();
+            var ratio = larger ? d.divideAndRemainder(den) : den.divideAndRemainder(d);
+            if (ratio[1].signum() == 0) {
+                if (larger) n = n.add(x.multiply(ratio[0]));
+                else {
+                    n = n.multiply(ratio[0]).add(x);
+                    d = den;
+                }
+                return;
+            }
+            var common = gcd(ratio[1], larger ? den : d);
+            var factor = quotient(den, common);
+            n = n.multiply(factor).add(x.multiply(quotient(d, common)));
+            d = d.multiply(factor);
+            if (d.bitLength() > MAX_BITS) {
+                var reduced = new ExactRational(n, d);
+                n = reduced.numerator;
+                d = reduced.denominator;
+            }
+        }
+
+        ExactRational divide(BigInteger divisor) {
+            return new ExactRational(n, d.multiply(divisor));
+        }
     }
 
     /** Sufficient bound before cancellation; false means use the original operation order. */
@@ -141,14 +221,10 @@ final class ExactRational implements Comparable<ExactRational> {
         if (other.signum() == 0) throw new ArithmeticException("Zero denominator");
         if (signum() == 0) return ZERO;
         if (other.equals(ONE)) return this;
-        BigInteger a = numerator.gcd(other.numerator);
-        BigInteger b = integral() || other.integral() ? BigInteger.ONE : denominator.gcd(other.denominator);
+        BigInteger a = gcd(numerator, other.numerator);
+        BigInteger b = integral() || other.integral() ? BigInteger.ONE : gcd(denominator, other.denominator);
         return new ExactRational(quotient(numerator, a).multiply(quotient(other.denominator, b)),
                 quotient(denominator, b).multiply(quotient(other.numerator, a)), true);
-    }
-
-    private static BigInteger quotient(BigInteger value, BigInteger divisor) {
-        return divisor.equals(BigInteger.ONE) ? value : value.divide(divisor);
     }
 
     BigInteger floor() {

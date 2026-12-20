@@ -3,18 +3,33 @@
 
 package org.cgse.core;
 
-import java.util.Comparator;
 import java.util.HashMap;
 import java.util.IdentityHashMap;
 import java.util.Map;
-import java.util.TreeSet;
 
 /**
  * Owner-thread retry deadlines. An exact output ticket can move one node
  * to the ready queue early. It grants no capacity and has no saved state.
  */
 final class JitRetryQueue {
-    private record Retry(long due, int node, long ticket, Provider pool) {}
+    private static final class Retry extends JitIndexedHeap.Node<Retry> {
+        final long due, ticket;
+        final int node;
+        final Provider pool;
+
+        Retry(long due, int node, long ticket, Provider pool) {
+            this.due = due;
+            this.node = node;
+            this.ticket = ticket;
+            this.pool = pool;
+        }
+
+        @Override boolean ahead(Retry other) {
+            if (due != other.due) return due < other.due;
+            return (pool == null ? node : pool.sequence) < (other.pool == null ? other.node : other.pool.sequence);
+        }
+    }
+
     private static final class Provider {
         final Object token;
         final long sequence;
@@ -28,8 +43,7 @@ final class JitRetryQueue {
     }
 
     // Removing a returning ticket must not scan unrelated sleeping nodes.
-    private final TreeSet<Retry> timers = new TreeSet<>(
-            Comparator.comparingLong(Retry::due).thenComparingLong(r -> r.pool == null ? r.node : r.pool.sequence));
+    private final JitIndexedHeap<Retry> timers = new JitIndexedHeap<>();
     private final Map<Long, Retry> watching = new HashMap<>();
     private final Map<Object, Provider> pools = new IdentityHashMap<>();
     private long sequence = Integer.MAX_VALUE;
@@ -135,6 +149,23 @@ final class JitRetryQueue {
         var release = promoted.get(node);
         if (release == null || release.pool == null || release.pool.alarm != release) return -1;
         return release.pool.waiters.peek(true);
+    }
+
+    // The other candidate actually used the shared release. Reuse its
+    // original alarm, including time already spent waiting. On refusal or
+    // a renewed alarm the first candidate keeps its immediate probe.
+    boolean resumeAlarm(int node) {
+        var alarm = promoted.get(node);
+        if (alarm == null || alarm.pool == null) return false;
+        var group = alarm.pool;
+        if (group.alarm != alarm) return false;
+        var registered = pools.putIfAbsent(group.token, group);
+        if (registered != null && registered != group) return false;
+        promoted.remove(node);
+        group.waiters.add(node, 0);
+        timers.add(alarm);
+        firstDue = Math.min(firstDue, alarm.due);
+        return true;
     }
 
     int promoteNext(int node) {

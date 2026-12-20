@@ -4,6 +4,7 @@
 package org.cgse.core;
 
 import java.util.Collections;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -20,7 +21,8 @@ public final class GraphRecipe<K> {
     private final Map<K, Long> configurationInputs;
     private final Map<K, Long> reusableInputs;
     private final Map<K, Long> executionOutputs;
-    private final boolean inputReturns;
+    private final boolean inputReturns, productiveReturn;
+    private volatile Dispatch<K> dispatch;
 
     public GraphRecipe(String id, String binding, List<Slot<K>> slots, Map<K, Long> outputs) {
         this.id = Objects.requireNonNull(id);
@@ -44,6 +46,7 @@ public final class GraphRecipe<K> {
         // Verification then needs no scan at each immutable batch boundary.
         if (!inspectSlots) for (K key : this.outputs.keySet()) if (aggregated.containsKey(key)) { returns = true; break; }
         this.inputReturns = returns;
+        this.productiveReturn = returns && grows(aggregated, this.outputs);
         this.inputs = Collections.unmodifiableMap(aggregated);
         this.configurationInputs = Collections.unmodifiableMap(configuration);
         this.reusableInputs = reusable.isEmpty() ? Map.of() : Collections.unmodifiableMap(reusable);
@@ -106,6 +109,16 @@ public final class GraphRecipe<K> {
     /** Logical returns include reusable tokens, even without a physical output. */
     boolean hasInputReturns() { return inputReturns; }
 
+    private static <K> boolean grows(Map<K, Long> input, Map<K, Long> output) {
+        for (var key : input.size() <= output.size() ? input.keySet() : output.keySet()) {
+            Long debit = input.get(key);
+            if (debit != null && debit < output.getOrDefault(key, 0L)) return true;
+        }
+        return false;
+    }
+
+    boolean productiveReturn() { return productiveReturn; }
+
     public Map<K, Long> configurationInputs() {
         return configurationInputs;
     }
@@ -125,11 +138,49 @@ public final class GraphRecipe<K> {
         return executionOutputs;
     }
 
+    record Debit<K>(K key, long amount, long fixed) {}
+    record Credit<K>(K key, long maxRuns, long net, long withdrawn) {}
+    record Dispatch<K>(List<Debit<K>> inputs, List<Credit<K>> outputs) {}
+
+    /** Combine repeated slots and split the fixed and proportional terms once.
+     * Catalog entries never sent to a machine don't need the extra tables. */
+    Dispatch<K> dispatch() {
+        var cached = dispatch;
+        if (cached != null) return cached;
+        var debits = new ArrayList<Debit<K>>(inputs.size());
+        inputs.forEach((key, unit) -> debits.add(new Debit<>(key, unit, configurationInputs.getOrDefault(key, 0L))));
+        var credits = new ArrayList<Credit<K>>(executionOutputs.size());
+        executionOutputs.forEach((key, unit) -> {
+            long fixed = configurationInputs.getOrDefault(key, 0L);
+            long net = unit - (inputs.getOrDefault(key, 0L) - fixed);
+            credits.add(new Credit<>(key, Long.MAX_VALUE / unit, net, fixed - reusableInputs.getOrDefault(key, 0L)));
+        });
+        return dispatch = new Dispatch<>(List.copyOf(debits), List.copyOf(credits));
+    }
+
     /** Logical planning reserves a safe upper bound; each real push consumes one configuration. */
     public Map<K, Long> dispatchInputs(long batch) {
+        if (batch == 1 && reusableInputs.isEmpty()) return inputs;
+        if (batch > 0 && configurationInputs.isEmpty()) return scale(inputs, batch);
         Map<K, Long> result = new LinkedHashMap<>();
         for (Slot<K> slot : slots) if (!slot.reusable()) result.merge(slot.key(), CheckedAmounts.multiply(slot.amount(), slot.configuration() ? 1 : batch), CheckedAmounts::add);
-        return amounts(result);
+        return batch > 0 ? Collections.unmodifiableMap(result) : amounts(result);
+    }
+
+    Map<K, Long> dispatchOutputs(long batch) {
+        return scale(executionOutputs, batch);
+    }
+
+    /** Only positive batches of immutable, already validated ports. */
+    private static <K> Map<K, Long> scale(Map<K, Long> ports, long batch) {
+        if (batch == 1 || ports.isEmpty()) return ports;
+        if (ports.size() == 1) {
+            var entry = ports.entrySet().iterator().next();
+            return Collections.singletonMap(entry.getKey(), CheckedAmounts.multiply(entry.getValue(), batch));
+        }
+        var result = new LinkedHashMap<K, Long>();
+        ports.forEach((key, value) -> result.put(key, CheckedAmounts.multiply(value, batch)));
+        return Collections.unmodifiableMap(result);
     }
 
     @Override
@@ -149,6 +200,14 @@ public final class GraphRecipe<K> {
     }
 
     public static <K> Map<K, Long> amounts(Map<K, Long> source) {
+        if (source.isEmpty()) return Collections.emptyMap();
+        if (source.size() == 1) {
+            var entry = source.entrySet().iterator().next();
+            K key = Objects.requireNonNull(entry.getKey());
+            Long value = entry.getValue();
+            CheckedAmounts.nonNegative(value);
+            return value == 0 ? Collections.emptyMap() : Collections.singletonMap(key, value);
+        }
         Map<K, Long> result = new LinkedHashMap<>();
         source.forEach((key, amount) -> {
             Objects.requireNonNull(key);

@@ -15,7 +15,7 @@ import static java.math.BigInteger.*;
  * Boundary inputs remain visible to upstream planning in the forward fold.
  */
 final class UniqueRegionPeriod<K> implements AutoCloseable {
-    private enum Phase { INDEX, INPUTS, PROPAGATE, GCD, END_STOCK, UNDO, REPLAY, SEEDS, CHECK, DONE }
+    private enum Phase { INDEX, INPUTS, RETURNS, RATE, PROPAGATE, GCD, END_STOCK, UNDO, REPLAY, SEEDS, CHECK, DONE }
     private Phase phase = Phase.INDEX;
     private final List<GraphRecipe<K>> recipes;
     private final Map<String, GraphRecipe<K>> bindings;
@@ -34,8 +34,14 @@ final class UniqueRegionPeriod<K> implements AutoCloseable {
     private final long allowance;
     private long work, memory;
     private BigInteger[] remaining, deficit, held, outputSize;
-    private boolean cyclic;
-    private Set<K> consumed, demandedTerminals;
+    private boolean cyclic, ratesOnly, stocked, multipleUnits;
+    private RegionGainCycle<K> rate;
+
+    UniqueRegionPeriod<K> ratesOnly(boolean only) {
+        ratesOnly = only;
+        return this;
+    }
+    private Set<K> consumed, demandedTerminals, replenished;
     private List<K> internal;
     private BigInteger[] minimumRuns;
     private int inputCursor;
@@ -44,6 +50,7 @@ final class UniqueRegionPeriod<K> implements AutoCloseable {
     private BigInteger repeats = ZERO;
     private int cursor, updates, unfinished;
     private SummaryComputation<K> replay;
+    private SharedReturnPeriod<K> shared;
     private PlanStep body;
     private RegionSelection.Choice<K> choice;
 
@@ -62,7 +69,9 @@ final class UniqueRegionPeriod<K> implements AutoCloseable {
         this.budget = budget;
         int n = recipes.size();
         allowance = Math.min(1L << 20, budget.remainingWork() / 8);
-        if (!budget.nextEnabled() || n < 2 || n > 1024 || allowance < 4096 || !reserve(4096L + 2048L * n)) {
+        // A short repeated component often needs just one pass per stage.
+        // Size admission by the actual width, keeping the same work share.
+        if (!budget.nextEnabled() || n < 2 || n > 1024 || allowance < 4L * n || !reserve(4096L + 2048L * n)) {
             phase = Phase.DONE;
             return;
         }
@@ -79,7 +88,7 @@ final class UniqueRegionPeriod<K> implements AutoCloseable {
         return this;
     }
 
-    static <K> UniqueRegionPeriod<K> fixed(RecipeCountModel<K> model, int[] members,
+    static <K> UniqueRegionPeriod<K> fixed(CountScheduleInput<K> model, int[] members,
                                           BigInteger[] counts, SequenceSummary<K> prefix, PlanningBudget budget) {
         var recipes = new ArrayList<GraphRecipe<K>>(members.length);
         var bindings = new LinkedHashMap<String, GraphRecipe<K>>();
@@ -150,6 +159,7 @@ final class UniqueRegionPeriod<K> implements AutoCloseable {
                         // Single-output regions need no additional index or scan.
                         if (!reserve(1024L + 128L * recipes.size())) { finish("memory"); return; }
                         consumed = new HashSet<>();
+                        replenished = new HashSet<>();
                         demandedTerminals = new HashSet<>();
                         internal = new ArrayList<>(Collections.nCopies(recipes.size(), null));
                         minimumRuns = new BigInteger[recipes.size()];
@@ -157,7 +167,13 @@ final class UniqueRegionPeriod<K> implements AutoCloseable {
                     } else index(cursor++);
                 } else {
                     cursor = 0;
-                    phase = Phase.PROPAGATE;
+                    if (cyclic && !fixed && stocked && multipleUnits && (preserve || !ready.isEmpty())
+                            && reserve(1024L + 1024L * recipes.size())) {
+                        rate = new RegionGainCycle<>(recipes, producer, held, outputSize,
+                                minimumRuns, this::gap, budget);
+                        phase = Phase.RATE;
+                    } else if (ratesOnly) finish("skip");
+                    else phase = Phase.PROPAGATE;
                 }
             }
             case INPUTS -> {
@@ -170,6 +186,35 @@ final class UniqueRegionPeriod<K> implements AutoCloseable {
                     budget.check();
                     consumed.add(key);
                 }
+                // A partial refund is a boundary cost, even if it joins every
+                // recipe into the SCC. Only ignore that edge if *all* recipes
+                // returning it are strictly lossy. Keep catalysts and competing
+                // producers in the feedback graph.
+                for (var entry : recipe.outputs().entrySet()) {
+                    budget.check();
+                    if (entry.getValue() >= recipe.inputs().getOrDefault(entry.getKey(), 0L))
+                        replenished.add(entry.getKey());
+                }
+            }
+            case RETURNS -> {
+                if (!shared.step()) return;
+                body = shared.result();
+                if (body == null) { finish("coupled"); return; }
+                repeats = ONE;
+                replay = new SummaryComputation<>(body, bindings, budget);
+                phase = Phase.REPLAY;
+            }
+            case RATE -> {
+                if (!rate.step()) return;
+                body = rate.result();
+                rate = null;
+                if (body != null) {
+                    repeats = ONE;
+                    replay = new SummaryComputation<>(body, bindings, budget);
+                    phase = Phase.REPLAY;
+                    budget.note("gain_cycle", "length=" + recipes.size());
+                } else if (ratesOnly) finish("skip");
+                else phase = Phase.PROPAGATE;
             }
             case PROPAGATE -> {
                 if (!ready.isEmpty()) propagate(ready.removeFirst());
@@ -207,6 +252,13 @@ final class UniqueRegionPeriod<K> implements AutoCloseable {
             }
             case REPLAY -> {
                 if (replay.step()) {
+                    if (shared != null) {
+                        // The common input is strictly depleted, and no
+                        // returned item is borrowed in preserve mode.
+                        choice = new RegionSelection.Choice<>(body, replay.result(), ONE, Map.of());
+                        finish("shared_returns");
+                        return;
+                    }
                     cursor = 0;
                     phase = preserve ? Phase.SEEDS : Phase.CHECK;
                 }
@@ -238,24 +290,45 @@ final class UniqueRegionPeriod<K> implements AutoCloseable {
 
     private void index(int i) {
         var recipe = recipes.get(i);
-        if (recipe.inputs().size() > 32 || !recipe.configurationInputs().isEmpty()) {
+        // The rate calculation and its replay both yield between ports.
+        // Ordinary propagation still visits one whole recipe at a time.
+        if (cyclic && !fixed && recipe.inputs().size() > 32) ratesOnly = true;
+        if ((!ratesOnly && recipe.inputs().size() > 32) || !recipe.configurationInputs().isEmpty()) {
             finish("ports");
             return;
         }
         if (recipe.outputs().size() > 1 && !classify(i)) return;
         K key = output(i);
-        if (external.contains(key) || recipe.inputs().containsKey(key) || producer.putIfAbsent(key, i) != null) {
+        if (external.contains(key) || recipe.inputs().containsKey(key)) {
             finish("coupled");
+            return;
+        }
+        if (producer.putIfAbsent(key, i) != null) {
+            if (!fixed && !ratesOnly && consumed != null && consumed.contains(key) &&
+                    (!preserve || opening(key).signum() == 0) && reserve(1536L * recipes.size())) {
+                shared = new SharedReturnPeriod<>(recipes, demand, stock, key, target, amount,
+                        force, consumed, external, budget);
+                phase = Phase.RETURNS;
+            } else finish("coupled");
             return;
         }
         outputSize[i] = valueOf(recipe.outputs().get(key));
         held[i] = opening(key);
         if (!fixed) remaining[i] = ZERO;
-        deficit[i] = demand.getOrDefault(key, ZERO).subtract(held[i]);
-        if (force && key.equals(target)) deficit[i] = deficit[i].max(valueOf(amount));
+        stocked |= held[i].signum() > 0;
+        multipleUnits |= outputSize[i].compareTo(ONE) > 0;
+        deficit[i] = gap(i, ZERO);
         if (remaining[i].signum() < 0 || remaining[i].bitLength() > 256 ||
                 deficit[i].bitLength() > 256 || held[i].bitLength() > 256) finish("range");
         else if (!fixed && (deficit[i].signum() > 0 || minimumRuns != null && minimumRuns[i] != null)) enqueue(i);
+    }
+
+    private BigInteger gap(int i, BigInteger seed) {
+        var key = output(i);
+        var needed = demand.getOrDefault(key, ZERO);
+        if (preserve) needed = needed.add(seed);
+        var shortage = needed.subtract(held[i]);
+        return force && key.equals(target) ? shortage.max(valueOf(amount)) : shortage;
     }
 
     private boolean classify(int i) {
@@ -265,6 +338,7 @@ final class UniqueRegionPeriod<K> implements AutoCloseable {
             K key = port.getKey();
             if (external.contains(key)) { finish("coupled"); return false; }
             if (consumed.contains(key)) {
+                if (!replenished.contains(key) && !key.equals(target)) continue;
                 if (internal.get(i) != null) { finish("coupled"); return false; }
                 internal.set(i, key);
             } else if (!fixed) {
@@ -351,6 +425,9 @@ final class UniqueRegionPeriod<K> implements AutoCloseable {
     }
 
     private void check(K key) {
+        // Region selection sends the full prefix requirement and net debit
+        // upstream. Fixed schedules instead have to be funded by their prefix.
+        if (!fixed && replenished != null && !replenished.contains(key) && !key.equals(target)) return;
         var summary = replay.result();
         var stockAtStart = opening(key);
         var gain = summary.delta(key);
@@ -371,6 +448,7 @@ final class UniqueRegionPeriod<K> implements AutoCloseable {
     RegionSelection.Choice<K> result() { return choice; }
 
     @Override public void close() {
+        rate = null;
         if (replay != null) replay.close();
         replay = null;
         budget.release(memory);

@@ -79,6 +79,11 @@ final class SeedOptimization<K> implements AutoCloseable {
         lowerBound = mandatory.size();
     }
 
+    void reuse(PlanVerification<K> verified) {
+        if (phase != 0) throw new IllegalStateException("Seed search already started");
+        summary = verified.checkedFold(original);
+    }
+
     boolean step() {
         stepStarted = budget.threadWork();
         try {
@@ -113,13 +118,15 @@ final class SeedOptimization<K> implements AutoCloseable {
                         produced.addAll(recipe.outputs().keySet());
                     }
                 } else {
-                    summarizing = new SummaryComputation<>(original.steps(), original.recipes(), budget);
+                    if (summary == null) summarizing = new SummaryComputation<>(original.steps(), original.recipes(), budget);
                     phase = 1;
                 }
             }
             case 1 -> {
-                if (!summarizing.step()) return false;
-                summary = summarizing.result();
+                if (summary == null) {
+                    if (!summarizing.step()) return false;
+                    summary = summarizing.result();
+                }
                 macros.add(new BackwardCoverability.Action<>(original.steps(), summary));
                 summarizing = null;
                 if (flexibleMaterials) for (var recipe : recipes.values()) for (K key : recipe.inputs().keySet()) {
@@ -315,9 +322,7 @@ final class SeedOptimization<K> implements AutoCloseable {
                         low = high = null;
                     }
                     phase = quantityKeys == null ? 2 : 5;
-                } else verifying = new PlanVerification<>(new GraphPlan<>(candidate.target(), candidate.amount(), true,
-                        candidate.steps(), candidate.recipes(), candidate.initialExact(), candidate.seeds(), Map.of(),
-                        GraphPlan.Result.FEASIBLE, budget.nodes(), 0), budget);
+                } else verifying = new PlanVerification<>(candidate.fundedForVerification(), budget);
             }
             case 5 -> {
                 if (quantityIndex == quantityKeys.size()) return finish("searched");

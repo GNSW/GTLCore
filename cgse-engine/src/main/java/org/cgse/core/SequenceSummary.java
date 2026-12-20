@@ -125,25 +125,29 @@ public record SequenceSummary<K>(Map<K, BigInteger> required, Map<K, BigInteger>
             if (child == null) {
                 shared.put(frame.step, calculate(frame.step, recipes, shared));
                 pending.remove(pending.size() - 1);
-            } else if (!shared.containsKey(child)) pending.add(new SummaryFrame(child));
+            } else if (!(child instanceof PlanStep.Batch && frame.step instanceof PlanStep.Sequence)
+                    && !shared.containsKey(child)) pending.add(new SummaryFrame(child));
         }
         return shared.get(step);
     }
 
     private static <K> SequenceSummary<K> calculate(PlanStep step, Map<String, GraphRecipe<K>> recipes,
                                                     Map<PlanStep, SequenceSummary<K>> shared) {
-        if (step instanceof PlanStep.Batch batch) {
-            GraphRecipe<K> recipe = recipes.get(batch.recipe());
-            if (recipe == null) throw new IllegalArgumentException("Unknown recipe " + batch.recipe());
-            return recipe(recipe).repeat(batch.runs());
-        }
         if (step instanceof PlanStep.Repeat repeat) return shared.get(repeat.body()).repeat(repeat.times());
         Map<K, BigInteger> need = new LinkedHashMap<>(), change = new LinkedHashMap<>(), maximum = new LinkedHashMap<>();
+        if (step instanceof PlanStep.Batch batch) {
+            append(batch, recipes, need, change, maximum);
+            return owned(need, change, maximum);
+        }
         for (PlanStep child : ((PlanStep.Sequence) step).children()) {
+            if (child instanceof PlanStep.Batch batch) {
+                append(batch, recipes, need, change, maximum);
+                continue;
+            }
             SequenceSummary<K> next = shared.get(child);
             // Only visit the new child's resources. Copying the accumulated prefix
             // at every aisle/step would turn an ordinary chain into quadratic work.
-            for (K key : next.keys()) {
+            for (K key : next.delta.keySet()) {
                 BigInteger previous = change.getOrDefault(key, BigInteger.ZERO);
                 need.put(key, need.getOrDefault(key, BigInteger.ZERO).max(next.required(key).subtract(previous)));
                 maximum.put(key, maximum.getOrDefault(key, BigInteger.ZERO).max(previous.add(next.peak(key))));
@@ -151,6 +155,39 @@ public record SequenceSummary<K>(Map<K, BigInteger> required, Map<K, BigInteger>
             }
         }
         return owned(need, change, maximum);
+    }
+
+    // Fold a leaf directly into its parent. All three maps built by of()
+    // include every touched key, even if its net change is zero.
+    private static <K> void append(PlanStep.Batch batch, Map<String, GraphRecipe<K>> recipes,
+                                   Map<K, BigInteger> need, Map<K, BigInteger> change, Map<K, BigInteger> maximum) {
+        var recipe = recipes.get(batch.recipe());
+        if (recipe == null) throw new IllegalArgumentException("Unknown recipe " + batch.recipe());
+        if (batch.runs() == 0) return;
+        BigInteger runs = BigInteger.valueOf(batch.runs());
+        for (var input : recipe.inputs().entrySet()) {
+            K key = input.getKey();
+            appendPort(key, input.getValue(), recipe.outputs().getOrDefault(key, 0L), runs, need, change, maximum);
+        }
+        for (var output : recipe.outputs().entrySet()) {
+            if (!recipe.inputs().containsKey(output.getKey()))
+                appendPort(output.getKey(), 0, output.getValue(), runs, need, change, maximum);
+        }
+    }
+
+    private static <K> void appendPort(K key, long in, long out, BigInteger runs, Map<K, BigInteger> need,
+                                       Map<K, BigInteger> change, Map<K, BigInteger> maximum) {
+        var before = change.getOrDefault(key, BigInteger.ZERO);
+        // Per-run amounts are nonnegative longs. Only their difference fits
+        // unconditionally; the accumulated flow may exceed a machine word.
+        var net = BigInteger.valueOf(out - in);
+        var after = before.add(runs.equals(BigInteger.ONE) ? net : net.multiply(runs));
+        // A growing batch needs its first debit, a shrinking batch its last.
+        // Immediately after that last debit and credit we must still own out.
+        var floor = out >= in ? BigInteger.valueOf(in).subtract(before) : BigInteger.valueOf(out).subtract(after);
+        need.put(key, need.getOrDefault(key, BigInteger.ZERO).max(floor));
+        maximum.put(key, maximum.getOrDefault(key, BigInteger.ZERO).max(after));
+        change.put(key, after);
     }
 
     private static final class SummaryFrame {

@@ -5,7 +5,6 @@ package org.cgse.core;
 
 import java.lang.management.ManagementFactory;
 import java.lang.management.ThreadMXBean;
-import java.lang.ref.WeakReference;
 import java.util.ArrayDeque;
 import java.util.Deque;
 import java.util.EnumMap;
@@ -95,28 +94,52 @@ public final class PlanningBudget {
     private long cachePreparationTicks;
     private final RefillAllowance refillAllowance = new RefillAllowance();
     private final AtomicLong refillVisits = new AtomicLong();
-    // Keep one ThreadLocal key, but never carry a previous order's fractional
-    // ticks into this one's slice boundaries. The request owns the worker clocks;
-    // the last-clock fast path must not retain a completed request on idle pools.
-    private static final ThreadLocal<WorkerWork> THREAD_WORK = new ThreadLocal<>();
-    private final Map<Thread, WorkerWork> workerWork = new ConcurrentHashMap<>();
+    // The common case is a slice running repeatedly on one worker. Workers
+    // sharing a request have distinct clocks even when continuations migrate.
+    // No idle scheduler thread retains a completed request.
+    private volatile WorkerWork primaryWorker;
+    private final Map<Thread, WorkerWork> workers = new ConcurrentHashMap<>();
     private volatile boolean countThreadWork;
 
     private static final class WorkerWork {
-        final WeakReference<PlanningBudget> owner;
+        final Thread thread;
         long total, fraction, search, searchFraction;
 
-        WorkerWork(PlanningBudget owner) { this.owner = new WeakReference<>(owner); }
+        // Each call contributes fewer than 2^63 ticks and the carry is
+        // below WORK_SCALE. Their sum fits in one unsigned word.
+        private static final int SHIFT = Integer.numberOfTrailingZeros(WORK_SCALE);
+        private static final int MASK = WORK_SCALE - 1;
+
+        void advance(long ticks, boolean compilation) {
+            long all = fraction + ticks;
+            total += all >>> SHIFT;
+            fraction = all & MASK;
+            if (!compilation) {
+                long counted = searchFraction + ticks;
+                search += counted >>> SHIFT;
+                searchFraction = counted & MASK;
+            }
+        }
+        WorkScope scope;
+        final PlanningCostTrace.Stack trace = new PlanningCostTrace.Stack();
+
+        WorkerWork(Thread thread) { this.thread = thread; }
     }
 
     private WorkerWork workerWork() {
-        WorkerWork counter = THREAD_WORK.get();
-        if (counter == null || counter.owner.get() != this) {
-            counter = workerWork.computeIfAbsent(Thread.currentThread(), ignored -> new WorkerWork(this));
-            THREAD_WORK.set(counter);
-        }
-        return counter;
+        WorkerWork worker = primaryWorker;
+        Thread thread = Thread.currentThread();
+        if (worker != null && worker.thread == thread) return worker;
+        return workerFor(thread);
     }
+
+    private WorkerWork workerFor(Thread thread) {
+        WorkerWork worker = workers.get(thread);
+        if (worker == null) worker = workers.computeIfAbsent(thread, WorkerWork::new);
+        if (primaryWorker == null) primaryWorker = worker;
+        return worker;
+    }
+
     private final AtomicLong reservedBytes = new AtomicLong();
     private PlanningMemory.Account memoryAccount;
     private boolean ownsMemoryAccount;
@@ -131,7 +154,6 @@ public final class PlanningBudget {
     private static final ThreadMXBean CPU_CLOCK = ManagementFactory.getThreadMXBean();
     private final AtomicLongArray phaseNanos = new AtomicLongArray(Phase.values().length);
     private final AtomicLongArray phaseCpuNanos = new AtomicLongArray(Phase.values().length);
-    private final ThreadLocal<WorkScope> currentScope = new ThreadLocal<>();
     private final AtomicLong activeWorkers = new AtomicLong(), peakWorkers = new AtomicLong(), maxSlice = new AtomicLong();
     private volatile boolean measuring;
     private volatile PlanningCostTrace costTrace;
@@ -208,7 +230,7 @@ public final class PlanningBudget {
     public void phase(Phase next) {
         if (next != Phase.QUEUED) start();
         if (measuring) {
-            WorkScope scope = currentScope.get();
+            WorkScope scope = workerWork().scope;
             if (scope != null && scope.current != next) {
                 scope.flush();
                 scope.current = next;
@@ -358,20 +380,12 @@ public final class PlanningBudget {
             total = previous + ticks;
             if (account.compareAndSet(previous, total)) break;
         }
+        PlanningCostTrace trace = costTrace;
         if (countThreadWork) {
             WorkerWork counter = workerWork();
-            long fraction = counter.fraction + ticks % WORK_SCALE;
-            // This clock is read only through bounded differences, like
-            // nanoTime. Unit wrap is intentional; fractional ticks never wrap.
-            counter.total += ticks / WORK_SCALE + fraction / WORK_SCALE;
-            counter.fraction = fraction % WORK_SCALE;
-            if (!compilation) {
-                long searchFraction = counter.searchFraction + ticks % WORK_SCALE;
-                counter.search += ticks / WORK_SCALE + searchFraction / WORK_SCALE;
-                counter.searchFraction = searchFraction % WORK_SCALE;
-            }
-        }
-        traceCharge(ticks, compilation);
+            counter.advance(ticks, compilation);
+            if (trace != null) trace.charge(counter.trace, ticks, compilation);
+        } else if (trace != null) trace.charge(ticks, compilation);
         long limit = compilation ? maxCompilationNodes : maxNodes;
         if (units(total) > limit) throw exhausted(Limit.SEARCH_LIMIT,
                 (compilation ? "compilation_work=" : "search_work=") + units(total) + "/" + limit);
@@ -388,14 +402,14 @@ public final class PlanningBudget {
 
     /** Per-thread accounting prevents concurrent branches charging one another's work. */
     long threadWork() {
-        countThreadWork = true;
+        if (!countThreadWork) countThreadWork = true;
         WorkerWork counter = workerWork();
         return counter.total + (counter.fraction == 0 ? 0 : 1);
     }
 
     /** Search continuation quotas exclude structural cache misses as well. */
     long threadSearchWork() {
-        countThreadWork = true;
+        if (!countThreadWork) countThreadWork = true;
         WorkerWork counter = workerWork();
         return counter.search + (counter.searchFraction == 0 ? 0 : 1);
     }
@@ -625,7 +639,7 @@ public final class PlanningBudget {
     }
 
     private Phase workerPhase() {
-        var scope = currentScope.get();
+        var scope = workerWork().scope;
         return scope == null ? phase : scope.current;
     }
 
@@ -641,7 +655,7 @@ public final class PlanningBudget {
     }
 
     public synchronized void enableMetrics() {
-        if (costTrace == null) costTrace = nextEnabled ? new PlanningCostTrace(this::workerPhase) : new PlanningCostTrace();
+        if (costTrace == null) costTrace = new PlanningCostTrace(nextEnabled ? this::workerPhase : null, () -> workerWork().trace);
         measuring = true;
     }
 
@@ -688,16 +702,21 @@ public final class PlanningBudget {
 
     public WorkScope work(Phase initial) {
         if (!measuring) return null;
-        if (currentScope.get() != null) throw new IllegalStateException("Nested planning timing scope");
+        WorkerWork worker = workerWork();
+        if (worker.scope != null) throw new IllegalStateException("Nested planning timing scope");
         WorkScope scope = new WorkScope(initial);
-        currentScope.set(scope);
-        peakWorkers.accumulateAndGet(activeWorkers.incrementAndGet(), Math::max);
+        worker.scope = scope;
+        long active = activeWorkers.incrementAndGet();
+        // A server-thread snapshot may have warmed the account before
+        // handing the search to a worker. Follow single-worker handoffs.
+        if (active == 1 && primaryWorker != worker) primaryWorker = worker;
+        peakWorkers.accumulateAndGet(active, Math::max);
         return scope;
     }
 
     /** Active wall sums across workers. CPU time excludes waiting and is -1 when unavailable. */
     public Metrics metrics() {
-        WorkScope scope = currentScope.get();
+        WorkScope scope = measuring ? workerWork().scope : null;
         if (scope != null) scope.flush();
         Map<Phase, Long> wall = new EnumMap<>(Phase.class), cpu = new EnumMap<>(Phase.class);
         boolean supported = CPU_CLOCK.isCurrentThreadCpuTimeSupported() && CPU_CLOCK.isThreadCpuTimeEnabled();
@@ -799,7 +818,7 @@ public final class PlanningBudget {
             if (closed) return;
             flush();
             maxSlice.accumulateAndGet(System.nanoTime() - beginning, Math::max);
-            currentScope.remove();
+            workerWork().scope = null;
             activeWorkers.decrementAndGet();
             closed = true;
         }

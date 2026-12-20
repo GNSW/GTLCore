@@ -197,9 +197,10 @@ final class CountLcg implements AutoCloseable {
         }
 
         void add(BigInteger coefficient, BigInteger delta) {
-            if (minimum == null && finiteLong) {
-                // Immutable root endpoints and widths admit both operands.
-                // Their product and the accumulated sum still need checks:
+            if (minimum == null && (finiteLong || coefficient.bitLength() <= 63 && delta.bitLength() <= 63)) {
+                // Static finite boxes already bound both operands. Rows
+                // with initially open bounds need the dynamic check above.
+                // The product and the accumulated sum still need checks:
                 // individually small terms can overflow, including on undo.
                 try {
                     long change = Math.multiplyExact(coefficient.longValue(), delta.longValue());
@@ -254,6 +255,8 @@ final class CountLcg implements AutoCloseable {
     private CountProof.Certificate differenceProof;
     private boolean lockBranching;
     private int lowFirstStart, lowFirstColumns;
+    private boolean flowBranching;
+    private int deficitRow = -1;
     private List<Integer> zeroPreferences = List.of();
     private int nextPreference;
     private boolean cycleRestart;
@@ -431,6 +434,16 @@ final class CountLcg implements AutoCloseable {
         return 2112 + 552L * variables + 112L * terms + 256L * rows;
     }
 
+    static long searchAllowance(PlanningBudget budget) {
+        return budget.remainingWork() / 8;
+    }
+
+    // Keep the small-domain admission rules of capturedFlow even when
+    // trying the ordinary relaxation before a supplier commitment.
+    void relaxBeforeSupply() {
+        flowBranching = false;
+    }
+
     static CountLcg capturedFlow(List<ExactLinearProgram.Constraint> rows, BigInteger[] lower, BigInteger[] upper,
                                  PlanningBudget budget, long maximumWork) {
         return new CountLcg(rows, lower, upper, budget, maximumWork, false, true);
@@ -441,8 +454,9 @@ final class CountLcg implements AutoCloseable {
         this.rows = rows;
         originalRows = rows.size();
         this.budget = budget;
+        this.flowBranching = capturedFlow;
         this.retainProof = retainProof || budget.proofJournal() != null;
-        allowance = Math.min(maximumWork, budget.remainingWork() / 8);
+        allowance = Math.min(maximumWork, searchAllowance(budget));
         long terms = rows.stream().mapToLong(r -> r.terms().size()).sum();
         // Small flow models can finish inside a sub-1024 slice. The loops
         // below charge one unit per column, row and incidence. Admit them
@@ -584,6 +598,7 @@ final class CountLcg implements AutoCloseable {
                 tighten(new Literal(id, false, BigInteger.ZERO), null);
                 return false;
             }
+            if (flowBranching && conflicts == 0 && branchSupply()) return false;
             if (integerRelaxation && integerLpSession.pending()) {
                 long required = integerLpSession.continuationWork();
                 if (required > Math.min(65536, budget.remainingWork() / 8)) integerLpSession.abandonPending();
@@ -928,6 +943,14 @@ final class CountLcg implements AutoCloseable {
         return true;
     }
 
+    // A proposal can suggest which half of a domain to try first. It
+    // cannot alter either bound or supply a conflict explanation.
+    void guide(double[] estimate) {
+        if (complete || estimate.length != low.length) return;
+        finiteHint = estimate;
+        finiteHintTried = true;
+    }
+
     private void finiteHint() {
         if (finiteHintTried || learnedRelaxation || lockBranching || allowance <= finiteHintDeferredAllowance) return;
         if (finiteHintSession != null && finiteHintSession.pending() && work < finiteHintNextWork) return;
@@ -1113,7 +1136,7 @@ final class CountLcg implements AutoCloseable {
                 return row.terms().get(b).abs().compareTo(row.terms().get(a).abs());
             }).mapToInt(Integer::intValue).toArray();
         }
-        if (cached.finiteLong && cached.minimum.bitLength() <= 63) {
+        if (cached.minimum.bitLength() <= 63) {
             cached.minimumLong = cached.minimum.longValue();
             cached.minimum = null;
         }
@@ -1348,71 +1371,50 @@ final class CountLcg implements AutoCloseable {
         // Propagate using a frozen set of bounds; new implications are placed
         // on the queue, so none of their explanations can refer to themselves.
         int prefix = trail.size();
-        if (infinities == 0 && cached.finiteLong && residual.bitLength() <= 63) {
-            propagateLong(rowId, residual.longValue(), prefix);
-            return;
-        }
-        var candidates = new ArrayList<Literal>();
-        var explanations = new ArrayList<LinearReason>();
+        long available = infinities == 0 && residual.bitLength() <= 63 ? residual.longValue() : -1;
+        List<Literal> candidates = null;
+        List<LinearReason> explanations = null;
         for (var term : row.terms().entrySet()) {
             charge();
             int id = term.getKey();
             BigInteger a = term.getValue();
             if (a.signum() == 0 || infinities == 1 && id != infinite) continue;
-            BigInteger magnitude = a.abs();
-            // A finite row's residual is nonnegative. If this variable's
-            // entire domain fits, its implied bound is already true. Keep
-            // the same scan charge, but do not divide or allocate a literal.
-            if (infinities == 0 && high[id] != null &&
-                    (low[id].equals(high[id]) || residual.compareTo(magnitude.multiply(high[id].subtract(low[id]))) >= 0))
-                continue;
-            BigInteger endpoint = a.signum() > 0 ? low[id] : high[id];
-            // floor((b - (sum - a*x))/|a|) is x +/- floor(residual/|a|).
-            // Reuse the frozen residual, even when x is far beyond 64 bits.
-            BigInteger distance = floor(residual, magnitude);
-            Literal next = a.signum() > 0 ? new Literal(id, false, endpoint.add(distance)) :
-                    new Literal(id, true, endpoint == null ? distance.negate() : endpoint.subtract(distance));
-            if (truth(next) != 1) {
-                candidates.add(next);
-                // The opposite bound must violate this integer row by at
-                // least one. Spend only the surplus on relaxing its reason.
-                BigInteger slack = magnitude.multiply(distance.add(BigInteger.ONE)).subtract(residual).subtract(BigInteger.ONE);
-                explanations.add(new LinearReason(row, id, slack, prefix, rowId));
+            BigInteger first = low[id], last = high[id], value, slack;
+            // A variable may have had no upper bound at the root. Recheck
+            // these endpoints on every visit, including after backtracking.
+            if (available >= 0 && (cached.finiteLong || cached.maximumChange == null &&
+                    a.bitLength() <= 63 && a.longValue() != Long.MIN_VALUE &&
+                    first.bitLength() <= 63 && (last == null || last.bitLength() <= 63))) {
+                long magnitude = Math.abs(a.longValue()), distance = available / magnitude;
+                // Both endpoints fit but their difference can need 64 unsigned
+                // bits. A strict tightening stays inside the current box.
+                if (last != null && Long.compareUnsigned(distance, last.longValue() - first.longValue()) >= 0)
+                    continue;
+                if (last == null) {
+                    // For a finite activity this sign must be positive.
+                    value = first.add(BigInteger.valueOf(distance));
+                } else {
+                    value = BigInteger.valueOf(a.signum() > 0 ? first.longValue() + distance :
+                            last.longValue() - distance);
+                }
+                // a * (floor(r/a) + 1) - r - 1 = a - 1 - (r mod a).
+                slack = BigInteger.valueOf(magnitude - 1 - available % magnitude);
+            } else {
+                BigInteger magnitude = a.abs();
+                if (infinities == 0 && last != null &&
+                        (first.equals(last) || residual.compareTo(magnitude.multiply(last.subtract(first))) >= 0))
+                    continue;
+                BigInteger distance = floor(residual, magnitude);
+                value = a.signum() > 0 ? first.add(distance) : last == null ? distance.negate() : last.subtract(distance);
+                if (infinities != 0 && value.compareTo(first) <= 0) continue;
+                slack = magnitude.multiply(distance.add(BigInteger.ONE)).subtract(residual).subtract(BigInteger.ONE);
             }
-        }
-        for (int i = 0; i < candidates.size() && conflict == null; i++) tighten(candidates.get(i), null, explanations.get(i));
-    }
-
-    /** Exact specialization: admission bounds every endpoint and domain width, including after backtracking. */
-    private void propagateLong(int rowId, long residual, int prefix) {
-        var row = rows.get(rowId);
-        List<Literal> candidates = null;
-        List<LinearReason> explanations = null;
-        for (var term : row.terms().entrySet()) {
-            // Keep the same scan charge and implication order as the arbitrary-
-            // precision path. This changes arithmetic cost, not search budget.
-            charge();
-            long coefficient = term.getValue().longValue();
-            if (coefficient == 0) continue;
-            int id = term.getKey();
-            long first = low[id].longValue(), last = high[id].longValue();
-            if (first == last) continue;
-            long magnitude = Math.abs(coefficient);
-            long distance = residual / magnitude;
-            // Comparing the quotient avoids a potentially overflowing product
-            // magnitude * width. A tightened endpoint stays inside this domain.
-            if (distance >= last - first) continue;
-            long endpoint = coefficient > 0 ? first + distance : last - distance;
-            var next = new Literal(id, coefficient < 0, BigInteger.valueOf(endpoint));
-            // a * (floor(r/a) + 1) - r - 1 = a - 1 - (r mod a).
-            // Neither product nor distance + 1 need fit in a signed long.
-            long slack = magnitude - 1 - residual % magnitude;
             if (candidates == null) {
                 candidates = new ArrayList<>();
                 explanations = new ArrayList<>();
             }
-            candidates.add(next);
-            explanations.add(new LinearReason(row, id, BigInteger.valueOf(slack), prefix, rowId));
+            candidates.add(new Literal(id, a.signum() < 0, value));
+            explanations.add(new LinearReason(row, id, slack, prefix, rowId));
         }
         if (candidates != null)
             for (int i = 0; i < candidates.size() && conflict == null; i++)
@@ -1865,8 +1867,39 @@ final class CountLcg implements AutoCloseable {
         return -1;
     }
 
+    /**
+     * At the all-lower point only a negative term can cover a violated
+     * row. On the first descent, try fixing one such supplier at its
+     * current contribution. This exposes forced quantities on the other
+     * suppliers without bisecting every unrelated count. This is an
+     * ordinary decision with a complementary branch, never a learned cut.
+     * After conflict the existing activity search owns the next decision.
+     */
+    private boolean branchSupply() {
+        if (deficitRow < 0) return false;
+        int best = -1;
+        for (var term : rows.get(deficitRow).terms().entrySet()) {
+            charge();
+            int id = term.getKey();
+            if (term.getValue().signum() < 0 && !low[id].equals(high[id]) &&
+                    (best < 0 || activity[id] > activity[best])) best = id;
+        }
+        if (best < 0) return false;
+        level++;
+        decisions++;
+        tighten(new Literal(best, false, low[best]), null);
+        return true;
+    }
+
     private boolean satisfies(BigInteger[] value) {
-        for (var row : rows) {
+        // Recheck the last deficit first. A successful point must still
+        // traverse every original row and every imported exclusion.
+        boolean focus = flowBranching && value == low;
+        int index = focus && deficitRow >= 0 ? deficitRow : 0;
+        if (focus) deficitRow = -1;
+        for (int n = 0; n < rows.size(); n++) {
+            if (index == rows.size()) index = 0;
+            var row = rows.get(index++);
             long small = 0;
             BigInteger sum = null;
             for (var term : row.terms().entrySet()) {
@@ -1889,9 +1922,12 @@ final class CountLcg implements AutoCloseable {
                 }
                 sum = sum.add(coefficient.multiply(count));
             }
-            if (sum == null && row.upper().bitLength() <= 63) {
-                if (small > row.upper().longValue()) return false;
-            } else if ((sum == null ? BigInteger.valueOf(small) : sum).compareTo(row.upper()) > 0) return false;
+            boolean violates = sum == null && row.upper().bitLength() <= 63 ? small > row.upper().longValue() :
+                    (sum == null ? BigInteger.valueOf(small) : sum).compareTo(row.upper()) > 0;
+            if (violates) {
+                if (focus) deficitRow = index - 1;
+                return false;
+            }
         }
         // Covering relaxations may admit assignments that original-model
         // nogoods exclude. Checking rows alone would accept such a low point

@@ -5,7 +5,6 @@ package org.cgse.core;
 
 import java.math.BigInteger;
 import java.util.LinkedHashMap;
-import java.util.LinkedHashSet;
 import java.util.Map;
 import java.util.Set;
 
@@ -24,7 +23,7 @@ public final class PlanVerifier {
     public static <K> Map<K, BigInteger> initialExact(PlanStep witness, Map<String, GraphRecipe<K>> recipes,
                                                       K target, long amount, Map<K, Long> seeds) {
         SequenceSummary<K> summary = SequenceSummary.of(witness, recipes);
-        Set<K> keys = new LinkedHashSet<>(summary.keys());
+        Set<K> keys = summary.keys();
         keys.add(target);
         keys.addAll(seeds.keySet());
         Map<K, BigInteger> initial = new LinkedHashMap<>();
@@ -39,6 +38,7 @@ public final class PlanVerifier {
 
     public static <K> void verify(GraphPlan<K> plan) {
         if (!plan.feasible() || !plan.missing().isEmpty()) throw new IllegalArgumentException("Unverified plan");
+        if (fundedBatches(plan)) return;
         Map<K, BigInteger> needed = initialExact(plan.steps(), plan.recipes(), plan.target(), plan.amount(), plan.seeds());
         needed.forEach((key, amount) -> {
             if (plan.initialExact().getOrDefault(key, BigInteger.ZERO).compareTo(amount) < 0) throw new IllegalArgumentException("Unfunded prefix: " + key);

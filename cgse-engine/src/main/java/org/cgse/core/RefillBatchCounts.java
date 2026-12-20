@@ -20,8 +20,23 @@ final class RefillBatchCounts<K> {
         K input = a.inputs().keySet().iterator().next();
         ao = BigInteger.valueOf(a.outputs().get(key)); bo = BigInteger.valueOf(b.outputs().get(key));
         ai = BigInteger.valueOf(a.inputs().get(input)); bi = BigInteger.valueOf(b.inputs().get(input));
+        initialize(a.id().compareTo(b.id()));
+    }
+
+    RefillBatchCounts(BigInteger ao, BigInteger ai, BigInteger bo, BigInteger bi,
+                      BigInteger need, PlanningBudget budget) {
+        this.budget = budget;
+        this.need = need;
+        this.ao = ao;
+        this.ai = ai;
+        this.bo = bo;
+        this.bi = bi;
+        initialize(0);
+    }
+
+    private void initialize(int order) {
         int ratio = ai.multiply(bo).compareTo(bi.multiply(ao));
-        if (ratio > 0 || ratio == 0 && (ao.compareTo(bo) > 0 || ao.equals(bo) && a.id().compareTo(b.id()) > 0)) {
+        if (ratio > 0 || ratio == 0 && (ao.compareTo(bo) > 0 || ao.equals(bo) && order > 0)) {
             var n = ao; ao = bo; bo = n; n = ai; ai = bi; bi = n; swapped = true;
         }
         // Replace a full exchange period of the more expensive producer with
@@ -43,20 +58,23 @@ final class RefillBatchCounts<K> {
 
     boolean step() {
         if (done) return true;
-        if (minimum != null) {
-            // Each reduction evaluates an endpoint and performs up to
-            // three further divisions. Keep the same per-step work cap.
-            for (int i = 0; i < SCAN_PER_STEP / 4; i++) {
-                budget.charge(4);
-                if (minimum.reduce()) { done = true; return true; }
-            }
-            return false;
+        int cost = stepCost();
+        for (int i = 0; i < SCAN_PER_STEP; i += cost) {
+            budget.charge(cost);
+            if (advance()) return true;
         }
-        for (int i = 0; i < SCAN_PER_STEP; i++) {
-            budget.check();
-            if (at == limit) { done = true; return true; }
-            consider(BigInteger.valueOf(at++));
-        }
+        return false;
+    }
+
+    // The caller pays per endpoint. A Euclidean reduction needs up to
+    // three additional divisions. BatchCoverSearch owns its own slice.
+    int stepCost() { return minimum == null ? 1 : 4; }
+
+    boolean advance() {
+        if (done) return true;
+        if (minimum != null) return done = minimum.reduce();
+        if (at == limit) return done = true;
+        consider(BigInteger.valueOf(at++));
         return false;
     }
 

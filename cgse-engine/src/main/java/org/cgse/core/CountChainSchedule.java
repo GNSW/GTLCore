@@ -13,7 +13,7 @@ final class CountChainSchedule<K> implements AutoCloseable {
         Stop() { super(null, null, false, false); }
     }
 
-    private final RecipeCountModel<K> model;
+    private final CountScheduleInput<K> model;
     private final PlanningBudget budget;
     private final BigInteger[] remaining;
     private final boolean entriesOnly;
@@ -31,12 +31,12 @@ final class CountChainSchedule<K> implements AutoCloseable {
     private boolean complete, progress;
     private PlanStep witness;
 
-    CountChainSchedule(RecipeCountModel<K> model, BigInteger[] counts, PlanningBudget budget) {
+    CountChainSchedule(CountScheduleInput<K> model, BigInteger[] counts, PlanningBudget budget) {
         this(model, counts, budget, false);
     }
 
     /** A separate candidate may enter a route using its already stocked intermediates. */
-    static <K> CountChainSchedule<K> entries(RecipeCountModel<K> model, PlanningBudget budget) {
+    static <K> CountChainSchedule<K> entries(CountScheduleInput<K> model, PlanningBudget budget) {
         if (model.recipes.size() > 256 || model.keys.size() > 512) return null;
         BigInteger total = BigInteger.ZERO;
         for (K key : model.keys) {
@@ -48,7 +48,7 @@ final class CountChainSchedule<K> implements AutoCloseable {
         return new CountChainSchedule<>(model, counts, budget, true);
     }
 
-    private CountChainSchedule(RecipeCountModel<K> model, BigInteger[] counts, PlanningBudget budget, boolean entriesOnly) {
+    private CountChainSchedule(CountScheduleInput<K> model, BigInteger[] counts, PlanningBudget budget, boolean entriesOnly) {
         this.model = model;
         this.budget = budget;
         this.entriesOnly = entriesOnly;

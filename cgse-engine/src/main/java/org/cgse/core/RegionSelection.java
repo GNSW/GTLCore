@@ -56,11 +56,13 @@ public final class RegionSelection<K> implements AutoCloseable {
     private long work, stepStarted;
     private RegionCounts<K> counts;
     private UniqueRegionPeriod<K> period;
+    private boolean multipleUnits;
     private boolean triedPeriod;
     private long countWork, countsStarted;
     private RegionSelection<K> single;
     private boolean triedSingles;
     private boolean triedPartialCounts;
+    private boolean triedReturnCounts;
     private RegionBootstrap<K> bootstrap;
     private boolean triedBootstrap;
     private boolean regionScout;
@@ -147,7 +149,7 @@ public final class RegionSelection<K> implements AutoCloseable {
         // Keep a concrete candidate even when this local search is cut short.
         // Its deficits do not prove that stock is missing: the caller must still
         // try other allocations or independently prove that no plan can start.
-        if (phase != 8 && phase != 10 && phase != 11 && phase != 12 && phase != 13 && region.cyclic() && currentWork() - countWork > 32_768L + 128L * recipes.size()) {
+        if (phase != 8 && phase != 10 && phase != 11 && phase != 12 && phase != 13 && phase != 14 && region.cyclic() && currentWork() - countWork > 32_768L + 128L * recipes.size()) {
             if (ordering != null) {
                 ordering.close();
                 ordering = null;
@@ -163,14 +165,17 @@ public final class RegionSelection<K> implements AutoCloseable {
                     GraphRecipe<K> recipe = recipes.get(index++);
                     byId.put(recipe.id(), recipe);
                     produced.addAll(recipe.outputs().keySet());
+                    if (recipes.size() <= 6 && recipe.outputs().size() == 1)
+                        multipleUnits |= recipe.outputs().values().iterator().next() > 1;
                 } else {
                     // Preserve recovery contracts and partial region scouts.
                     if (budget.nextEnabled() && !triedPeriod && region.cyclic() && !regionScout &&
-                            seedCredits.isEmpty() && recipes.size() > 6 && recipes.size() <= 1024) {
+                            seedCredits.isEmpty() && recipes.size() > 1 && recipes.size() <= 1024 &&
+                            (recipes.size() > 6 || multipleUnits && !stock.isEmpty())) {
                         triedPeriod = true;
                         countsStarted = currentWork();
                         period = new UniqueRegionPeriod<>(recipes, byId, demand, stock, external, target,
-                                amount, preserve, forceTarget, budget).cyclicComponent();
+                                amount, preserve, forceTarget, budget).cyclicComponent().ratesOnly(recipes.size() <= 6);
                         return false;
                     }
                     if (region.cyclic() && recipes.size() > 6) {
@@ -350,6 +355,15 @@ public final class RegionSelection<K> implements AutoCloseable {
                 } else {
                     consider(new Choice<>(body, summary, runs, Map.copyOf(reserve)));
                     if (missing == 0) phase = 8;
+                    else if (budget.nextEnabled() && region.cyclic() && recipes.size() > 2 && recipes.size() <= 6 &&
+                            !triedReturnCounts && !regionScout && (!preserve || catalystPolicy.maxExtraCopies() == 0) &&
+                            produced.stream().anyMatch(k -> stock.getOrDefault(k, 0L) > 0)) {
+                        triedReturnCounts = true;
+                        countsStarted = currentWork();
+                        counts = new RegionCounts<>(recipes, demand, stock, external, target, amount, forceTarget, preserve,
+                                budget).seedCredits(seedCredits);
+                        phase = 14;
+                    }
                     else nextTrial();
                 }
             }
@@ -414,6 +428,26 @@ public final class RegionSelection<K> implements AutoCloseable {
                 bootstrap.close();
                 bootstrap = null;
                 phase = 8;
+            }
+            case 14 -> {
+                if (!counts.step()) return false;
+                Choice<K> choice = counts.result();
+                var topUp = counts.topUp();
+                boolean demandBlocked = counts.demandBlocked();
+                counts.close();
+                counts = null;
+                countWork += currentWork() - countsStarted;
+                if (choice != null && regionFunded(choice, topUp)) {
+                    best = choice;
+                    phase = 8;
+                    return true;
+                }
+                triedPartialCounts = true;
+                // Reordering cannot repair a net deficit in this selection.
+                // Keep the existing preview candidate and leave the other
+                // source choices and physical checks to the enclosing search.
+                if (demandBlocked && best != null) phase = 8;
+                else nextTrial();
             }
             case 13 -> {
                 if (!counts.step()) return false;
@@ -482,6 +516,10 @@ public final class RegionSelection<K> implements AutoCloseable {
     }
 
     private boolean regionFunded(Choice<K> choice) {
+        return regionFunded(choice, Map.of());
+    }
+
+    private boolean regionFunded(Choice<K> choice, Map<K, BigInteger> topUp) {
         BigInteger runs = choice.runs(), preceding = runs.subtract(BigInteger.ONE).max(BigInteger.ZERO);
         for (K key : produced) {
             budget.check();
@@ -490,7 +528,8 @@ public final class RegionSelection<K> implements AutoCloseable {
             BigInteger prefix = runs.signum() == 0 ? BigInteger.ZERO : choice.summary().required(key)
                     .add(delta.negate().max(BigInteger.ZERO).multiply(preceding));
             BigInteger goal = demand.getOrDefault(key, BigInteger.ZERO).add(BigInteger.valueOf(extraSeed(key, choice.seeds().getOrDefault(key, 0L))));
-            if (prefix.max(goal.subtract(delta.multiply(runs))).compareTo(PlanningInventory.exactAmount(stock, key)) > 0) return false;
+            if (prefix.max(goal.subtract(delta.multiply(runs))).compareTo(PlanningInventory.exactAmount(stock, key)
+                    .add(topUp.getOrDefault(key, BigInteger.ZERO))) > 0) return false;
         }
         return true;
     }

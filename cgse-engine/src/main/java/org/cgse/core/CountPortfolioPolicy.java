@@ -87,6 +87,10 @@ final class CountPortfolioPolicy {
     }
 
     Arm select() {
+        return select(null);
+    }
+
+    Arm select(Arm preferred) {
         Arm fresh = null, overdue = null, best = null;
         double bestScore = Double.NEGATIVE_INFINITY;
         int live = (int) arms.stream().filter(arm -> !arm.retired && arm.eligible).count();
@@ -110,7 +114,9 @@ final class CountPortfolioPolicy {
                 bestScore = score;
             }
         }
-        return fresh != null ? fresh : overdue != null ? overdue : best;
+        if (fresh != null) return fresh;
+        if (overdue != null) return overdue;
+        return preferred != null && preferred.eligible && !preferred.retired ? preferred : best;
     }
 
     void selected(Arm arm) {

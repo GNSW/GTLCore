@@ -75,7 +75,59 @@ final class SeedSupport<K> {
         return !unlimited.contains(target) && initial.getOrDefault(target, BigInteger.ZERO).compareTo(reserve.add(amount)) < 0;
     }
 
+    private static final class Watch<K> {
+        final GraphRecipe<K> recipe;
+        final Iterator<Map.Entry<K, Long>> inputs;
+        Watch<K> next;
+
+        Watch(GraphRecipe<K> recipe) {
+            this.recipe = recipe;
+            inputs = recipe.inputs().entrySet().iterator();
+        }
+    }
+
+    // Amounts stay fixed while unbounded supplies only grow. Park an action
+    // on its first unsatisfied input and resume just after that input as soon
+    // as it is supplied. Each physical arc is tested at most once per probe.
     private Set<K> closure(Map<K, BigInteger> initial) {
+        long memory = 512L + 224L * recipes.size();
+        if (!budget.tryReserve(memory)) return scan(initial);
+        try {
+            Set<K> unlimited = new HashSet<>(external);
+            if (!blocked(initial, unlimited)) return unlimited;
+            Map<K, Watch<K>> waiting = new HashMap<>();
+            Deque<Watch<K>> ready = new ArrayDeque<>();
+            var pending = recipes.iterator();
+            loop:
+            while (!ready.isEmpty() || pending.hasNext()) {
+                Watch<K> watch = ready.isEmpty() ? new Watch<>(pending.next()) : ready.removeLast();
+                while (watch.inputs.hasNext()) {
+                    budget.check();
+                    var input = watch.inputs.next();
+                    K key = input.getKey();
+                    if (!unlimited.contains(key) && initial.getOrDefault(key, BigInteger.ZERO)
+                            .compareTo(BigInteger.valueOf(input.getValue())) < 0) {
+                        watch.next = waiting.put(key, watch);
+                        continue loop;
+                    }
+                }
+                for (K output : watch.recipe.outputs().keySet()) {
+                    budget.check();
+                    if (!unlimited.add(output)) continue;
+                    if (target.equals(output)) return unlimited;
+                    for (var wake = waiting.remove(output); wake != null; wake = wake.next) {
+                        budget.check();
+                        ready.addLast(wake);
+                    }
+                }
+            }
+            return unlimited;
+        } finally {
+            budget.release(memory);
+        }
+    }
+
+    private Set<K> scan(Map<K, BigInteger> initial) {
         Set<K> unlimited = new HashSet<>(external);
         boolean changed;
         do {

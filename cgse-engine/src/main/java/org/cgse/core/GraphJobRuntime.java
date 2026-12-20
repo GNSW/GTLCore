@@ -6,6 +6,7 @@ package org.cgse.core;
 import java.math.BigInteger;
 import java.util.ArrayDeque;
 import java.util.Deque;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -13,6 +14,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.function.LongSupplier;
+import java.util.function.ToLongFunction;
 
 /** Single owner of a graph task. All methods are called on the server thread. */
 public final class GraphJobRuntime<K> {
@@ -68,6 +70,8 @@ public final class GraphJobRuntime<K> {
 
     private GraphPlan<K> plan;
     private final ResourceLedger<K> owned;
+    private final ToLongFunction<K> heldAmount = this::held;
+    private final ToLongFunction<K> forecastAmount = this::forecast;
     private final Backend backend;
     private JitGraphScheduler<K> jit;
     private JitStateChain<K> stateChain;
@@ -81,7 +85,7 @@ public final class GraphJobRuntime<K> {
         }
 
         public void completed(long owner, Object pool) {
-            if (jit != null && preparedOutputs == null && state == State.RUNNING && !suspended &&
+            if (jit != null && preparedInputs == null && state == State.RUNNING && !suspended &&
                     !replanning && !needsStateReplan && intelligentScheduling()) jit.poolReturned(owner, pool);
         }
     };
@@ -90,23 +94,32 @@ public final class GraphJobRuntime<K> {
     private final OutputObligations<K> obligations;
     private final String recoveryOwner;
     private long recoveryStage;
-    private final Map<String, BigInteger> acceptedRuns = new LinkedHashMap<>();
+    private final ExecutionCounts<String> acceptedRuns = new ExecutionCounts<>();
     private final Map<String, BigInteger> committedHistory = new LinkedHashMap<>();
     private boolean replanning;
     private boolean needsStateReplan;
     private long replanEpoch;
-    private final Map<String, BigInteger> pendingRuns = new LinkedHashMap<>();
-    private final Map<K, BigInteger> pendingOutputs = new LinkedHashMap<>();
-    private final Map<K, BigInteger> pendingInputs = new LinkedHashMap<>();
+    private final ExecutionCounts<String> pendingRuns = new ExecutionCounts<>();
+    private final ExecutionCounts<K> pendingOutputs = new ExecutionCounts<>();
+    private final ExecutionCounts<K> pendingInputs = new ExecutionCounts<>();
     private final Deque<K> streamingOutputs = new ArrayDeque<>();
-    private final Set<K> changedKeys = new LinkedHashSet<>();
+    private Set<K> changedKeys = new LinkedHashSet<>();
     private Map<K, Long> uncertainInputs = Map.of();
     // Absolute overrides of expected during a provider handoff. Zero is a
     // tombstone; unrelated outstanding batches stay in the base map.
-    private Map<K, Long> preparedOutputs;
+    // The owner can't dispatch again during a push. Reuse only the private
+    // scratch maps; snapshots copy them and the provider keeps immutable escrow.
+    private final StagedOutputs<K> preparedOutputs = new StagedOutputs<>();
+
     private Map<K, Long> preparedInputs;
-    private Map<K, Long> synchronousReturns;
-    private Map<K, Long> synchronousExpectedReturns;
+
+    // A provider often alternates a full lot and a shorter remainder.
+    // Memoize only their immutable arithmetic, never a grant, capacity or
+    // return contract. Keep the entries private to one outstanding job.
+    private IdentityHashMap<GraphRecipe<K>, BatchAmounts<K>> lastBatch;
+
+    private final Map<K, Long> synchronousReturns = new LinkedHashMap<>();
+    private final Map<K, Long> synchronousExpectedReturns = new LinkedHashMap<>();
     private long preparingOwner;
     private boolean preparingReturned;
     private Map<K, Long> settlementEscrow;
@@ -186,7 +199,7 @@ public final class GraphJobRuntime<K> {
         Map<String, BigInteger> remainingCounts = new LinkedHashMap<>(plannedRuns);
         acceptedRuns.forEach((id, count) -> remainingCounts.compute(id, (key, amount) -> amount.subtract(count)));
         remainingCounts.values().removeIf(value -> value.signum() == 0);
-        if (backend == Backend.GRAPH) this.dag = DagScheduler.create(plan, acceptedRuns);
+        if (backend == Backend.GRAPH) this.dag = DagScheduler.create(plan, acceptedRuns.snapshot());
         PlanStep pending = saved.pendingSteps();
         if (backend == Backend.JIT_GRAPH && pending == null)
             throw new IllegalArgumentException("Missing JIT execution cursor");
@@ -198,10 +211,13 @@ public final class GraphJobRuntime<K> {
             var previous = new PipelineScheduler<>(new PlanCursor(plan.steps(), saved.cursor()), plan.recipes(), saved.pipeline());
             pending = previous.remainingSteps();
         }
-        if (pending != null && !remainingCounts.equals(PlanCountComputation.of(pending)))
+        var pendingCounts = pending == null ? null : PlanCountComputation.of(pending);
+        if (pendingCounts != null && !remainingCounts.equals(pendingCounts))
             throw new IllegalArgumentException("Cursor and accepted batch counts disagree");
         if (backend == Backend.JIT_GRAPH) {
-            jit = new JitGraphScheduler<>(plan, pending, remainingCounts, this::forecast);
+            // The saved suffix can have a different encounter order than
+            // the original plan. Use the map we just checked against it.
+            jit = new JitGraphScheduler<>(plan, pending, pendingCounts, this::forecast);
         } else if (dag == null) pipeline = new DependencyScheduler<>(plan, pending, adaptive);
         remainingDelivery = CheckedAmounts.nonNegative(saved.remainingDelivery());
         if (remainingDelivery > plan.amount()) throw new IllegalArgumentException("Invalid delivery remainder");
@@ -218,22 +234,21 @@ public final class GraphJobRuntime<K> {
 
     private void initializePending() {
         if (state == State.CANCELLING || finished()) return;
-        Map<K, BigInteger> consumed = new LinkedHashMap<>();
+        var consumed = new ExecutionCounts<K>();
         var funding = jit != null && jit.hasWideRegions()
                 ? new java.util.HashMap<K, JitWideAnalysis.Funding>() : null;
         plan.patternTimesExact().forEach((id, count) -> {
-            BigInteger remaining = count.subtract(acceptedRuns.getOrDefault(id, BigInteger.ZERO));
+            BigInteger remaining = count.subtract(acceptedRuns.exact(id));
             if (remaining.signum() == 0) return;
             pendingRuns.put(id, remaining);
-            plan.recipes().get(id).executionOutputs().forEach((key, amount) -> pendingOutputs.merge(key,
-                    remaining.multiply(BigInteger.valueOf(amount)), BigInteger::add));
-            // Gross future input use is deliberately conservative: it cannot
-            // release a catalyst merely because its net consumption is zero.
-            plan.recipes().get(id).inputs().forEach((key, amount) -> pendingInputs.merge(key,
-                    remaining.multiply(BigInteger.valueOf(amount)), BigInteger::add));
             var recipe = plan.recipes().get(id);
-            recipe.inputs().forEach((key, amount) -> consumed.merge(key,
-                    remaining.multiply(BigInteger.valueOf(amount - recipe.configurationInputs().getOrDefault(key, 0L))), BigInteger::add));
+            recipe.executionOutputs().forEach((key, amount) -> pendingOutputs.add(key, remaining, amount));
+            // Reserve gross turnover, including reusable catalysts, but charge
+            // only per-run consumption when proving the output ceiling.
+            recipe.inputs().forEach((key, amount) -> {
+                pendingInputs.add(key, remaining, amount);
+                consumed.add(key, remaining, amount - recipe.configurationInputs().getOrDefault(key, 0L));
+            });
         });
         Set<K> supplies = new LinkedHashSet<>(pendingOutputs.keySet());
         supplies.addAll(deferredExternal.keySet());
@@ -241,10 +256,10 @@ public final class GraphJobRuntime<K> {
             // Intermediate material is drained by its consumers. Only a possible
             // final surplus needs early settlement; do not stream a repeatedly
             // returned catalyst just because its gross turnover exceeds long.
-            var made = pendingOutputs.getOrDefault(key, BigInteger.ZERO);
+            var made = pendingOutputs.exact(key);
             var held = BigInteger.valueOf(owned.get(key)).add(BigInteger.valueOf(expected.getOrDefault(key, 0L)));
             var upper = held.add(made);
-            boolean streams = upper.subtract(consumed.getOrDefault(key, BigInteger.ZERO))
+            boolean streams = upper.subtract(consumed.exact(key))
                     .add(deferredExternal.getOrDefault(key, BigInteger.ZERO)).compareTo(ExactAmounts.LONG_MAX) > 0;
             if (streams) streamingOutputs.add(key);
             if (funding != null) {
@@ -252,13 +267,13 @@ public final class GraphJobRuntime<K> {
                 // The existing exact-count pass already visits each output.
                 // Only bidirectional keys can constrain an unchanged-order wave.
                 // Gross billing also covers configurations consumed per push.
-                var used = pendingInputs.get(key);
-                if (used != null) funding.put(key, streams ? new JitWideAnalysis.Funding(null, null) :
+                var used = pendingInputs.exact(key);
+                if (used.signum() > 0) funding.put(key, streams ? new JitWideAnalysis.Funding(null, null) :
                         new JitWideAnalysis.Funding(held.subtract(used), upper));
             }
         });
         if (funding != null) jit.funding(java.util.Collections.unmodifiableMap(funding));
-        if (jit != null) jit.seedWindows(pendingInputs, pendingOutputs, expected, owned::get);
+        if (jit != null) jit.seedWindows(pendingInputs::exact, pendingOutputs::exact, expected, owned::get);
         changedKeys.addAll(owned.snapshot().keySet());
         changedKeys.addAll(expected.keySet());
     }
@@ -362,7 +377,7 @@ public final class GraphJobRuntime<K> {
     }
 
     int tick(Adapter<K> adapter, long tick, int workBudget, LongSupplier clock) {
-        if (preparedOutputs != null || settlementEscrow != null || inJitTick) return 0;
+        if (preparedInputs != null || settlementEscrow != null || inJitTick) return 0;
         if (jit == null) return dispatch(adapter, tick, workBudget, clock);
         // A provider may synchronously deliver or save, but cannot start a second dispatch.
         inJitTick = true;
@@ -380,7 +395,7 @@ public final class GraphJobRuntime<K> {
      */
     long skipIdleTicks(long tick, long limitExclusive) {
         if (tick < 0 || limitExclusive <= tick || limitExclusive - tick <= 1 ||
-                state != State.RUNNING || inJitTick || preparedOutputs != null || settlementEscrow != null ||
+                state != State.RUNNING || inJitTick || preparedInputs != null || settlementEscrow != null ||
                 suspended || replanning || needsStateReplan || expected.isEmpty() && pendingRuns.isEmpty() ||
                 !deferredExternal.isEmpty() || !streamingOutputs.isEmpty()) return 0;
         long limit = limitExclusive - tick - 1;
@@ -410,7 +425,7 @@ public final class GraphJobRuntime<K> {
         for (int work = 0; pushed < workBudget && work < checkBudget && state == State.RUNNING && !needsStateReplan; work++) {
             if (work > 0 && clock.getAsLong() - deadline >= 0) break;
             checks++;
-            PlanStep.Batch step = jit != null ? jit.poll(tick, owned::get, this::forecast) :
+            PlanStep.Batch step = jit != null ? jit.poll(tick, heldAmount, forecastAmount) :
                     dag == null ? pipeline.poll(tick, this::forecast, owned::get) : dag.poll(tick);
             if (step == null) {
                 if (expected.isEmpty() && deferredExternal.isEmpty() && (jit != null ? jit.finished() : dag == null ? pipeline.finished() : dag.finished())) {
@@ -434,52 +449,49 @@ public final class GraphJobRuntime<K> {
                 break;
             }
             long batch = step.runs();
-            Map<K, Long> recipeInputs = recipe.inputs();
-            for (var input : recipeInputs.entrySet()) {
-                long fixed = recipe.configurationInputs().getOrDefault(input.getKey(), 0L);
-                long available = owned.get(input.getKey());
-                if (available < fixed) batch = 0;
-                else if (input.getValue() > fixed) batch = Math.min(batch, (available - fixed) / (input.getValue() - fixed));
+            var ports = recipe.dispatch();
+            K missing = null, fullOutput = null;
+            for (int i = 0; i < ports.inputs().size(); i++) {
+                var input = ports.inputs().get(i);
+                long available = owned.get(input.key());
+                if (available < input.amount()) {
+                    missing = input.key();
+                    break;
+                }
+                long variable = input.amount() - input.fixed();
+                if (variable > 0) batch = Math.min(batch, (available - input.fixed()) / variable);
             }
-            boolean missingInput = batch == 0;
-            K fullOutput = null;
-            for (var output : recipe.executionOutputs().entrySet()) {
-                batch = Math.min(batch, Long.MAX_VALUE / output.getValue());
-                long fixed = recipe.configurationInputs().getOrDefault(output.getKey(), 0L);
-                long net = output.getValue() - (recipeInputs.getOrDefault(output.getKey(), 0L) - fixed);
+            if (missing != null) {
+                reason = "WAIT_INPUT";
+                // A single actual shortfall suffices to subscribe for a wake.
+                if (jit != null) jit.blocked(missing);
+                continue;
+            }
+            for (int i = 0; i < ports.outputs().size(); i++) {
+                var output = ports.outputs().get(i);
+                batch = Math.min(batch, output.maxRuns());
+                long net = output.net();
                 if (net > 0) {
-                    // Unreceived external supply can wait; actual inventory and
-                    // accepted machine returns retain their physical headroom.
-                    long physicalReturns = expected.getOrDefault(output.getKey(), 0L) - obligations.external(output.getKey());
-                    long future = CheckedAmounts.add(owned.get(output.getKey()), physicalReturns);
-                    batch = Math.min(batch, java.math.BigInteger.valueOf(Long.MAX_VALUE - future).add(java.math.BigInteger.valueOf(fixed))
-                            .divide(java.math.BigInteger.valueOf(net)).min(java.math.BigInteger.valueOf(Long.MAX_VALUE)).longValueExact());
-                    if (batch == 0 && !missingInput) fullOutput = output.getKey();
+                    // Only physical debits free room. External supply can wait.
+                    long future = CheckedAmounts.add(owned.get(output.key()), inFlight(output.key()));
+                    long debit = output.withdrawn();
+                    if (future > debit) batch = Math.min(batch, (Long.MAX_VALUE - (future - debit)) / net);
+                    if (batch == 0) fullOutput = output.key();
                 }
             }
             if (batch == 0) {
-                reason = missingInput ? "WAIT_INPUT" : "WAIT_INVENTORY_CAPACITY";
-                if (!missingInput && jit != null && fullOutput != null) jit.capacityBlocked(fullOutput);
-                else if (!missingInput) retry(tick + 5);
-                else if (jit != null) {
-                    // Subscribe to one actual shortfall. A second missing input will
-                    // be identified when this one arrives, without a fan-out scan.
-                    for (var input : recipeInputs.entrySet()) {
-                        if (owned.get(input.getKey()) < input.getValue()) {
-                            jit.blocked(input.getKey());
-                            break;
-                        }
-                    }
-                }
+                reason = "WAIT_INVENTORY_CAPACITY";
+                if (jit != null) jit.capacityBlocked(fullOutput);
+                else retry(tick + 5);
                 continue;
             }
             if (jit != null) {
-                if (batch < step.runs() && jit.gather(recipe, batch, this::forecast)) {
+                if (batch < step.runs() && jit.gather(recipe, batch, forecastAmount)) {
                     reason = "WAIT_INPUT";
                     jit.retry(tick + 1);
                     continue;
                 }
-                batch = jit.limit(batch, this::forecast);
+                batch = jit.limit(batch, forecastAmount);
                 if (batch == 0) {
                     reason = "WAIT_JIT_PREFIX";
                     jit.retry(tick + 1);
@@ -523,30 +535,34 @@ public final class GraphJobRuntime<K> {
                     probe = false;
                 }
                 if (staleGrant(selection, grantVersion, tick)) break;
+                if (providerPool != null) selection.providerQueue(ports);
             }
             if (batch == 0) {
                 reason = "WAIT_PROVIDER_OR_ENERGY";
                 adaptive.blocked(recipe.id());
                 long due = tick + PROVIDER_RETRY_TICKS;
                 if (selection == null) retry(due);
-                else if (!probe) selection.retry(due);
+                else if (!probe) selection.providerBlocked(due, 0);
                 else if (providerPool != null) selection.retryPool(due, providerPool, requestedCapacity);
                 else {
                     long ticket = retryTicket(recipe, adapter);
                     if (staleGrant(selection, grantVersion, tick)) break;
-                    selection.retry(due, ticket);
+                    selection.providerBlocked(due, ticket);
                 }
                 continue;
             }
-            Map<K, Long> outputs = new LinkedHashMap<>();
-            for (var output : recipe.executionOutputs().entrySet()) outputs.put(output.getKey(), CheckedAmounts.multiply(output.getValue(), batch));
+            boolean scale = selection != null && (batch != 1 || !recipe.reusableInputs().isEmpty());
+            var cached = scale && lastBatch != null ? lastBatch.get(recipe) : null;
+            var escrow = cached == null ? null : cached.inputs(batch);
+            var outputs = escrow == null ? recipe.dispatchOutputs(batch) : cached.outputs(batch);
             List<OutputObligations.ReturnChoice<K>> returns;
             try {
                 returns = List.copyOf(adapter.returnChoices(recipe, batch));
                 if (selection != null && staleGrant(selection, grantVersion, tick)) break;
                 // Variable returns are guarded by their actual domains and space
                 // below. Only a received change invalidates the remaining witness.
-                for (var choice : returns) {
+                for (int i = 0; i < returns.size(); i++) {
+                    var choice = returns.get(i);
                     boolean found = false;
                     for (int slot = 0; slot < recipe.slots().size(); slot++) {
                         int inputSlot = recipe.slots().get(slot).inputSlot();
@@ -565,64 +581,55 @@ public final class GraphJobRuntime<K> {
                 changed();
                 break;
             }
-            if (selection != null && selection.limit(batch, this::forecast) != batch) {
+            if (selection != null && selection.limit(batch, forecastAmount) != batch) {
                 reason = "WAIT_JIT_PREFIX";
                 selection.retry(tick + 1);
                 continue;
             }
-            Map<K, Long> dispatchInputs = recipe.dispatchInputs(batch);
-            boolean returnCapacity = true;
-            Map<K, BigInteger> returnDemand = new LinkedHashMap<>();
-            for (var choice : returns) for (K key : choice.allowed()) {
-                returnDemand.merge(key, BigInteger.valueOf(choice.amount()), BigInteger::add);
+            if (escrow == null) {
+                escrow = recipe.dispatchInputs(batch);
+                if (scale && batch < step.runs()) {
+                    if (lastBatch == null) lastBatch = new IdentityHashMap<>();
+                    lastBatch.computeIfAbsent(recipe, ignored -> new BatchAmounts<>()).remember(batch, escrow, outputs);
+                }
             }
-            for (var demand : returnDemand.entrySet()) {
-                K key = demand.getKey();
-                long heldAfterDispatch = owned.get(key) - dispatchInputs.getOrDefault(key, 0L);
-                // Equivalent parallel owners can all return the same legal key.
-                // Reserve their aggregate physical headroom, including older
-                // flights, before any input leaves the CPU.
-                BigInteger future = BigInteger.valueOf(heldAfterDispatch)
-                        .add(BigInteger.valueOf(obligations.receivable(key))).add(demand.getValue());
-                if (future.compareTo(ExactAmounts.LONG_MAX) > 0) returnCapacity = false;
-            }
-            if (!returnCapacity) {
+            if (!returns.isEmpty() && !returnCapacity(returns, escrow)) {
                 reason = "WAIT_RETURN_CAPACITY";
                 retry(tick + 5);
                 continue;
             }
-            for (var output : outputs.entrySet()) {
-                K key = output.getKey();
-                BigInteger over = BigInteger.valueOf(owned.get(key) - dispatchInputs.getOrDefault(key, 0L))
-                        .add(BigInteger.valueOf(expected.getOrDefault(key, 0L))).add(BigInteger.valueOf(output.getValue()))
-                        .subtract(ExactAmounts.LONG_MAX);
-                if (over.signum() > 0) {
-                    long postponed = over.longValueExact();
+            for (int i = 0; i < ports.outputs().size(); i++) {
+                K key = ports.outputs().get(i).key();
+                long credit = outputs.get(key);
+                // Physical output fits after the debit by the earlier bound.
+                // The only remaining pressure can be deferrable external stock.
+                long room = Long.MAX_VALUE - (owned.get(key) - escrow.getOrDefault(key, 0L));
+                long outstanding = expected.getOrDefault(key, 0L);
+                if (outstanding > room - credit) {
+                    long postponed = Math.subtractExact(outstanding, room - credit);
                     obligations.deferExternal(key, postponed);
                     long left = expected.get(key) - postponed;
                     if (left == 0) expected.remove(key);
                     else expected.put(key, left);
-                    deferredExternal.merge(key, over, BigInteger::add);
+                    deferredExternal.merge(key, BigInteger.valueOf(postponed), BigInteger::add);
                     changedKeys.add(key);
                     changed();
+                    outstanding = left;
                 }
+                preparedOutputs.put(key, CheckedAmounts.add(outstanding, credit));
             }
-            Map<K, Long> combined = new LinkedHashMap<>();
-            outputs.forEach((key, amount) -> combined.put(key, CheckedAmounts.add(expected.getOrDefault(key, 0L), amount)));
-            Map<K, Long> escrow = owned.take(dispatchInputs, 1);
-            changedKeys.addAll(escrow.keySet());
-            changedKeys.addAll(outputs.keySet());
+            owned.takeDispatch(escrow);
+            escrow.forEach((key, amount) -> changedKeys.add(key));
+            for (int i = 0; i < ports.outputs().size(); i++) changedKeys.add(ports.outputs().get(i).key());
             // Host adapters may subscribe every alternative during push, before
             // publish observes this owner. Include even unused third/fourth keys
             // so a rejection or entirely synchronous return removes them too.
-            for (var choice : returns) changedKeys.addAll(choice.allowed());
-            preparedOutputs = combined;
+            for (int i = 0; i < returns.size(); i++) changedKeys.addAll(returns.get(i).allowed());
             preparedInputs = escrow;
-            synchronousReturns = new LinkedHashMap<>();
-            synchronousExpectedReturns = new LinkedHashMap<>();
             // Install an ambiguous owner before calling the provider: synchronous
             // receipts and synchronous saves must already have a real owner.
-            preparingOwner = obligations.dispatch(recipe.id(), batch, outputs, true, returns);
+            Long owner = obligations.prepare(recipe, batch, outputs, returns);
+            preparingOwner = owner;
             // Variable state returns trigger replanning; do not train an ordinary
             // cycle timer on a prediction whose actual material can differ.
             if (returns.isEmpty()) adaptive.begin(preparingOwner, recipe.id(), batch, outputs, batch < requestedCapacity);
@@ -644,39 +651,35 @@ public final class GraphJobRuntime<K> {
                 if (preparingReturned) outcome = Outcome.IN_DOUBT;
             }
             if (outcome == Outcome.ACCEPTED) {
-                obligations.confirm(preparingOwner, returns.isEmpty() ? providerPool : null);
+                obligations.confirm(owner, returns.isEmpty() ? providerPool : null);
                 adaptive.confirm(preparingOwner);
                 recoveryStage = CheckedAmounts.add(recoveryStage, 1);
                 if (selection != null) selection.accepted(batch,
                         key -> CheckedAmounts.add(owned.get(key), synchronousReturns.getOrDefault(key, 0L)),
-                        key -> preparedOutputs.getOrDefault(key, 0L) > 0);
+                        preparedOutputs::positive);
                 else if (dag == null) pipeline.accepted(batch);
                 else dag.accepted(batch);
-                acceptedRuns.merge(recipe.id(), BigInteger.valueOf(batch), BigInteger::add);
-                BigInteger sent = BigInteger.valueOf(batch);
-                recipe.inputs().forEach((key, amount) -> {
-                    BigInteger remaining = pendingInputs.get(key).subtract(sent.multiply(BigInteger.valueOf(amount)));
-                    if (remaining.signum() == 0) pendingInputs.remove(key);
-                    else pendingInputs.put(key, remaining);
-                });
-                BigInteger undispatched = pendingRuns.get(recipe.id()).subtract(BigInteger.valueOf(batch));
-                if (undispatched.signum() == 0) pendingRuns.remove(recipe.id());
-                else pendingRuns.put(recipe.id(), undispatched);
-                for (var output : recipe.executionOutputs().entrySet()) {
-                    BigInteger remaining = pendingOutputs.get(output.getKey()).subtract(BigInteger.valueOf(output.getValue()).multiply(BigInteger.valueOf(batch)));
-                    if (remaining.signum() == 0) pendingOutputs.remove(output.getKey());
-                    else pendingOutputs.put(output.getKey(), remaining);
+                acceptedRuns.add(recipe.id(), batch);
+                for (int i = 0; i < ports.inputs().size(); i++) {
+                    var input = ports.inputs().get(i);
+                    pendingInputs.take(input.key(), batch, input.amount());
                 }
-                commitPreparedOutputs();
+                pendingRuns.take(recipe.id(), batch, 1);
+                if (lastBatch != null && batch == step.runs() && pendingRuns.capped(recipe.id()) == 0)
+                    lastBatch.remove(recipe);
+                outputs.forEach((key, amount) -> pendingOutputs.take(key, amount, 1));
+                preparedOutputs.apply(expected);
                 owned.restore(synchronousReturns);
                 if (selection != null && returns.isEmpty()) selection.confirmed(outputs, expected, batch);
+                if (selection != null && selection.waitingForSpace())
+                    selection.freeSpace(escrow.keySet(), this::allOutputsFit, heldAmount);
                 dispatches++;
                 pushed++;
                 reason = needsStateReplan ? "STATE_RETURN_CHANGED" : "";
             } else if (outcome == Outcome.IN_DOUBT) {
                 adaptive.reject(preparingOwner);
                 uncertainInputs = escrow; // evidence of a possible transfer, NOT held inventory
-                commitPreparedOutputs();
+                preparedOutputs.apply(expected);
                 owned.restore(synchronousReturns);
                 state = State.NEEDS_ATTENTION;
                 reason = "DISPATCH_IN_DOUBT";
@@ -697,10 +700,10 @@ public final class GraphJobRuntime<K> {
                 for (var key : synchronousExpectedReturns.keySet())
                     if (!expected.containsKey(key)) selection.timing.drained(key);
             }
-            preparedOutputs = null;
+            preparedOutputs.clear();
             preparedInputs = null;
-            synchronousReturns = null;
-            synchronousExpectedReturns = null;
+            synchronousReturns.clear();
+            synchronousExpectedReturns.clear();
             preparingOwner = 0;
             preparingReturned = false;
             changed();
@@ -710,13 +713,36 @@ public final class GraphJobRuntime<K> {
         return pushed;
     }
 
+    // Called only after the adapter has accepted the debit and both ledgers
+    // have been updated. Include every outstanding and deferred receipt.
+    private boolean allOutputsFit(K key) {
+        if (obligations.variableKey(key)) return false;
+        return pendingOutputs.exact(key).add(deferredExternal.getOrDefault(key, BigInteger.ZERO))
+                .compareTo(BigInteger.valueOf(Long.MAX_VALUE - forecast(key))) <= 0;
+    }
+
+    private boolean returnCapacity(List<OutputObligations.ReturnChoice<K>> returns, Map<K, Long> escrow) {
+        // Equivalent parallel owners may all return the same legal key.
+        // Reserve their aggregate headroom before anything leaves the CPU.
+        Map<K, BigInteger> demand = new LinkedHashMap<>();
+        for (var choice : returns) for (K key : choice.allowed())
+            demand.merge(key, BigInteger.valueOf(choice.amount()), BigInteger::add);
+        for (var entry : demand.entrySet()) {
+            K key = entry.getKey();
+            long after = owned.get(key) - escrow.getOrDefault(key, 0L);
+            if (entry.getValue().compareTo(BigInteger.valueOf(Long.MAX_VALUE - after - obligations.receivable(key))) > 0)
+                return false;
+        }
+        return true;
+    }
+
     private long retryTicket(GraphRecipe<K> recipe, Adapter<K> adapter) {
         if (!intelligentScheduling() || recipe.executionOutputs().isEmpty()) return 0;
         long ticket;
         if (recipe.executionOutputs().size() > 1) {
             ticket = obligations.multiOutputProbeTicket(recipe, plan.executionGraph());
         } else {
-            K key = recipe.executionOutputs().keySet().iterator().next();
+            K key = recipe.dispatch().outputs().get(0).key();
             ticket = obligations.outputProbeTicket(key, recipe.id(), Long.MAX_VALUE, plan.executionGraph().singleSource(key));
             if (ticket == 0) {
                 K sibling = jit.peerReturn(recipe);
@@ -739,7 +765,74 @@ public final class GraphJobRuntime<K> {
         return true;
     }
 
+    // Absolute overrides in first-change order. A callback can change
+    // an unrelated binding while this provider is handing off a batch.
+    private static final class StagedOutputs<K> {
+        private K first;
+        private Long amount;
+        private Map<K, Long> rest;
+
+        void put(K key, long value) {
+            if (first == null || first.equals(key)) {
+                if (first == null) first = key;
+                amount = value;
+            } else {
+                if (rest == null) rest = new LinkedHashMap<>();
+                rest.put(key, value);
+            }
+        }
+
+        Long get(K key) {
+            if (first != null && first.equals(key)) return amount;
+            return rest == null ? null : rest.get(key);
+        }
+
+        boolean positive(K key) {
+            var value = get(key);
+            return value != null && value > 0;
+        }
+
+        void apply(Map<K, Long> target) {
+            if (first == null) return;
+            if (amount == 0) target.remove(first);
+            else target.put(first, amount);
+            if (rest != null) rest.forEach((key, count) -> {
+                if (count == 0) target.remove(key);
+                else target.put(key, count);
+            });
+        }
+
+        void clear() {
+            first = null;
+            amount = null;
+            if (rest != null) rest.clear();
+        }
+    }
+
+    private static final class BatchAmounts<K> {
+        private long runs, previous;
+        private Map<K, Long> inputs, outputs, previousInputs, previousOutputs;
+
+        Map<K, Long> inputs(long size) {
+            return size == runs ? inputs : size == previous ? previousInputs : null;
+        }
+
+        Map<K, Long> outputs(long size) {
+            return size == runs ? outputs : size == previous ? previousOutputs : null;
+        }
+
+        void remember(long size, Map<K, Long> escrow, Map<K, Long> production) {
+            previous = runs;
+            previousInputs = inputs;
+            previousOutputs = outputs;
+            runs = size;
+            inputs = escrow;
+            outputs = production;
+        }
+    }
+
     private void replenishExternal() {
+        if (deferredExternal.isEmpty()) return;
         var iterator = deferredExternal.entrySet().iterator();
         while (iterator.hasNext()) {
             var entry = iterator.next();
@@ -761,29 +854,29 @@ public final class GraphJobRuntime<K> {
     public long accept(K key, long amount, boolean simulate) {
         if (amount <= 0 || state == State.CANCELLED || state == State.COMPLETED || state == State.CANCELLING) return 0;
         long requested = receivable(key);
-        long alreadyBuffered = synchronousReturns == null ? 0 : synchronousReturns.getOrDefault(key, 0L);
+        long alreadyBuffered = preparedInputs == null ? 0 : synchronousReturns.getOrDefault(key, 0L);
         long accepted = Math.min(Math.min(amount, requested), Long.MAX_VALUE - owned.get(key) - alreadyBuffered);
         if (accepted <= 0 || simulate) return Math.max(0, accepted);
         // Capture the id before receive retires it. Simulations, partial
         // results and callbacks during a provider handoff cannot wake a retry.
-        long ticket = jit != null && preparedOutputs == null && jit.watchingProvider() &&
+        long ticket = jit != null && preparedInputs == null && jit.watchingProvider() &&
                 state == State.RUNNING && !suspended && !replanning && !needsStateReplan &&
                 intelligentScheduling() ? obligations.outputProbeTicket(key, null, accepted, plan.executionGraph().singleSource(key)) : 0;
         var receipt = obligations.receive(key, accepted, preparingOwner,
                 adaptive.observing() || jit != null && jit.watchingPools() ? returnObserver : null);
         K predicted = receipt.predicted();
         long left = waiting(predicted) - accepted;
-        if (preparedOutputs != null) preparedOutputs.put(predicted, left);
+        if (preparedInputs != null) preparedOutputs.put(predicted, left);
         else if (left == 0) expected.remove(predicted);
         else expected.put(predicted, left);
-        if (synchronousReturns == null) {
+        if (preparedInputs == null) {
             owned.add(key, accepted);
         } else {
             synchronousReturns.merge(key, accepted, CheckedAmounts::add);
             synchronousExpectedReturns.merge(predicted, accepted, CheckedAmounts::add);
             preparingReturned |= receipt.preparingAmount() > 0;
         }
-        if (jit != null && preparedOutputs == null) {
+        if (jit != null && preparedInputs == null) {
             if (left == 0) jit.timing.drained(predicted);
             if (ticket != 0 && !receipt.changed()) jit.providerReturned(ticket);
         }
@@ -804,7 +897,7 @@ public final class GraphJobRuntime<K> {
      * never fabricate a book, waive missing inputs, or discard real byproducts.
      */
     public boolean completePlaceholder() {
-        if (state != State.RUNNING || suspended || replanning || needsStateReplan || preparedOutputs != null ||
+        if (state != State.RUNNING || suspended || replanning || needsStateReplan || preparedInputs != null ||
                 settlementEscrow != null || !pendingRuns.isEmpty() || !uncertainInputs.isEmpty() ||
                 obligations.ambiguous() || obligations.hasChoices() || !obligations.external().isEmpty() || !deferredExternal.isEmpty() || !seedsHeld())
             return false;
@@ -870,7 +963,7 @@ public final class GraphJobRuntime<K> {
             // A full destination must not starve other keys of their headroom.
             K key = streamingOutputs.removeFirst();
             streamingOutputs.addLast(key);
-            BigInteger reserved = pendingInputs.getOrDefault(key, BigInteger.ZERO)
+            BigInteger reserved = pendingInputs.exact(key)
                     .add(BigInteger.valueOf(plan.seeds().getOrDefault(key, 0L)));
             BigInteger spare = BigInteger.valueOf(owned.get(key)).subtract(reserved);
             if (spare.signum() <= 0) continue;
@@ -930,7 +1023,7 @@ public final class GraphJobRuntime<K> {
     }
 
     public void cancel() {
-        if (preparedOutputs != null || settlementEscrow != null) {
+        if (preparedInputs != null || settlementEscrow != null) {
             cancelRequested = true;
             return;
         }
@@ -970,7 +1063,7 @@ public final class GraphJobRuntime<K> {
 
     /** Freeze only future dispatch; existing physical returns remain receivable. */
     public ReplanCheckpoint<K> beginReplan() {
-        if (state != State.RUNNING || replanning || preparedOutputs != null || settlementEscrow != null || !uncertainInputs.isEmpty())
+        if (state != State.RUNNING || replanning || preparedInputs != null || settlementEscrow != null || !uncertainInputs.isEmpty())
             throw new IllegalStateException("Task cannot be replanned during an ambiguous handoff");
         if (obligations.hasChoices()) throw new IllegalStateException("Unresolved state returns cannot fund a replacement");
         if (jit != null) jit.invalidateTemplate();
@@ -1046,6 +1139,7 @@ public final class GraphJobRuntime<K> {
         pendingInputs.clear();
         streamingOutputs.clear();
         plan = replacement;
+        lastBatch = null;
         dag = newDag;
         pipeline = newPipeline;
         jit = newJit;
@@ -1080,7 +1174,7 @@ public final class GraphJobRuntime<K> {
         }
         if (stateChain == null) stateChain = JitStateChain.capture(plan);
         if (stateChain == null) return false;
-        var replacement = stateChain.resume(plan, forecastInventory(), pendingOutputs.getOrDefault(plan.target(), BigInteger.ZERO));
+        var replacement = stateChain.resume(plan, forecastInventory(), pendingOutputs.exact(plan.target()));
         // The immutable candidate includes the full forecast. Independently
         // replay every concrete batch before touching any live account.
         if (replacement == null || !PlanVerifier.fundedBatches(replacement)) return false;
@@ -1094,8 +1188,9 @@ public final class GraphJobRuntime<K> {
         acceptedRuns.clear();
         stateChain.reconcile(plan.target(), steps, pendingRuns, pendingInputs, pendingOutputs, changedKeys);
         plan = replacement;
+        lastBatch = null;
         jit = next;
-        next.seedWindows(pendingInputs, pendingOutputs, expected, owned::get);
+        next.seedWindows(pendingInputs::exact, pendingOutputs::exact, expected, owned::get);
         needsStateReplan = false;
         reason = "";
         changed();
@@ -1103,6 +1198,7 @@ public final class GraphJobRuntime<K> {
     }
 
     public Map<String, Long> committedRuns() {
+        if (committedHistory.isEmpty()) return acceptedRuns.longView();
         Map<String, BigInteger> all = new LinkedHashMap<>(committedHistory);
         acceptedRuns.forEach((id, count) -> all.merge(id, count, BigInteger::add));
         return ExactAmounts.longView(all);
@@ -1145,7 +1241,7 @@ public final class GraphJobRuntime<K> {
 
     public boolean stateReplanReady() {
         return needsStateReplan && !obligations.hasChoices() && state == State.RUNNING &&
-                !replanning && preparedOutputs == null && settlementEscrow == null && uncertainInputs.isEmpty();
+                !replanning && preparedInputs == null && settlementEscrow == null && uncertainInputs.isEmpty();
     }
 
     public Map<K, Long> externalWaiting() {
@@ -1186,25 +1282,15 @@ public final class GraphJobRuntime<K> {
     }
 
     public long waiting(K key) {
-        Long prepared = preparedOutputs == null ? null : preparedOutputs.get(key);
+        Long prepared = preparedInputs == null ? null : preparedOutputs.get(key);
         return prepared == null ? expected.getOrDefault(key, 0L) : prepared;
-    }
-
-    private void commitPreparedOutputs() {
-        preparedOutputs.forEach((key, count) -> {
-            if (count == 0) expected.remove(key);
-            else expected.put(key, count);
-        });
     }
 
     private Map<K, Long> preparedExpected() {
         // A synchronous save needs the complete view. Ordinary dispatch only
         // reads or commits keys changed by this handoff, including older returns.
         Map<K, Long> result = new LinkedHashMap<>(expected);
-        preparedOutputs.forEach((key, count) -> {
-            if (count == 0) result.remove(key);
-            else result.put(key, count);
-        });
+        preparedOutputs.apply(result);
         return GraphRecipe.amounts(result);
     }
 
@@ -1229,7 +1315,7 @@ public final class GraphJobRuntime<K> {
     }
 
     public long pendingOutput(K key) {
-        return ExactAmounts.capped(pendingOutputs.getOrDefault(key, BigInteger.ZERO));
+        return pendingOutputs.capped(key);
     }
 
     public Set<K> pendingKeys() {
@@ -1237,9 +1323,17 @@ public final class GraphJobRuntime<K> {
     }
 
     public Set<K> drainChangedKeys() {
-        Set<K> keys = Set.copyOf(changedKeys);
-        changedKeys.clear();
-        return keys;
+        int size = changedKeys.size();
+        if (size == 0) return Set.of();
+        if (size == 1) {
+            K key = changedKeys.iterator().next();
+            changedKeys.clear();
+            return Set.of(key);
+        }
+        // Transfer the batch without copying or retaining its peak capacity.
+        var keys = changedKeys;
+        changedKeys = new LinkedHashSet<>();
+        return java.util.Collections.unmodifiableSet(keys);
     }
 
     public boolean finished() {
@@ -1258,7 +1352,7 @@ public final class GraphJobRuntime<K> {
 
     public Map<String, Long> pendingRuns() {
         if (state == State.CANCELLING || finished()) return Map.of();
-        return ExactAmounts.longView(pendingRuns);
+        return pendingRuns.longView();
     }
 
     private void changed() {
@@ -1268,23 +1362,23 @@ public final class GraphJobRuntime<K> {
     public Snapshot<K> snapshot() {
         if (settlementEscrow != null) {
             return new Snapshot<>(plan, owned.snapshot(), GraphRecipe.amounts(expected), settlementEscrow,
-                    Map.copyOf(acceptedRuns), List.of(), List.of(), remainingDelivery,
+                    acceptedRuns.snapshot(), List.of(), List.of(), remainingDelivery,
                     State.NEEDS_ATTENTION, suspended, "SETTLEMENT_IN_DOUBT_SAVED_DURING_HANDOFF", obligations.snapshot(), recovery(), Map.copyOf(committedHistory), ExactAmounts.copy(deferredExternal),
                     pendingSteps(), needsStateReplan, backend);
         }
-        if (preparedOutputs != null) {
+        if (preparedInputs != null) {
             Map<K, Long> held = new LinkedHashMap<>(owned.snapshot());
             synchronousReturns.forEach((key, amount) -> held.merge(key, amount, CheckedAmounts::add));
             // A provider may cause a synchronous save. Its handoff has not
             // returned, so persist an ambiguous ticket rather than a retryable
             // pre-dispatch state or a duplicate copy of escrow as held material.
             return new Snapshot<>(plan, GraphRecipe.amounts(held), preparedExpected(), preparedInputs,
-                    Map.copyOf(acceptedRuns), List.of(), List.of(), remainingDelivery,
+                    acceptedRuns.snapshot(), List.of(), List.of(), remainingDelivery,
                     State.NEEDS_ATTENTION, suspended, "DISPATCH_IN_DOUBT_SAVED_DURING_HANDOFF", obligations.snapshot(), recovery(), Map.copyOf(committedHistory), ExactAmounts.copy(deferredExternal),
                     pendingSteps(), needsStateReplan, backend);
         }
         return new Snapshot<>(plan, owned.snapshot(), GraphRecipe.amounts(expected), uncertainInputs,
-                Map.copyOf(acceptedRuns), List.of(), List.of(), remainingDelivery, state, suspended, reason,
+                acceptedRuns.snapshot(), List.of(), List.of(), remainingDelivery, state, suspended, reason,
                 obligations.snapshot(), recovery(), Map.copyOf(committedHistory), ExactAmounts.copy(deferredExternal), pendingSteps(), needsStateReplan, backend);
     }
 

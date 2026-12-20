@@ -52,6 +52,15 @@ public final class ResourceLedger<K> {
         return GraphRecipe.amounts(escrow);
     }
 
+    /** GraphRecipe has already scaled, validated and frozen this escrow.
+     * Do not copy it again or debit anything until every key is funded. */
+    void takeDispatch(Map<K, Long> escrow) {
+        escrow.forEach((key, amount) -> {
+            if (get(key) < amount) throw new IllegalStateException("Unfunded dispatch");
+        });
+        escrow.forEach(this::remove);
+    }
+
     /**
      * Restore one escrow atomically with respect to invalid keys/amounts and
      * arithmetic overflow. Validate and compute every balance before publishing
@@ -59,6 +68,7 @@ public final class ResourceLedger<K> {
      * a rollback guarantee for allocation failures or arbitrary key callbacks.
      */
     public void restore(Map<K, Long> escrow) {
+        if (escrow.isEmpty()) return;
         Map<K, Long> balances = new LinkedHashMap<>();
         escrow.forEach((key, amount) -> {
             Objects.requireNonNull(key, "Null material key");

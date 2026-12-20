@@ -57,6 +57,8 @@ final class CountJump implements AutoCloseable {
     private long cachedGainBytes;
     private final List<List<Term>> affected = new ArrayList<>();
     private final BitSet dirty = new BitSet(), violated = new BitSet();
+    private BinaryFrontier frontier;
+    private int widest = -1;
     private final PlanningBudget budget;
     private final long pairAfter;
     private long allowance;
@@ -161,7 +163,16 @@ final class CountJump implements AutoCloseable {
         complete = false;
     }
 
-    /** Best unweighted violation observed; repeated moves earn no new reward. */
+    /**
+     * Sum of positive row violations in units of the largest coefficient in
+     * each row, at the best point visited. Only compare binary walks with a
+     * dense resource row. This is a priority hint, never a feasibility test.
+     */
+    double binaryShortfall() {
+        return frontier == null || frontier.deferred < 0 ? Double.POSITIVE_INFINITY : bestViolation;
+    }
+
+    /** Repeated visits to the same best point earn no new reward. */
     long progress() {
         return improvements;
     }
@@ -229,7 +240,8 @@ final class CountJump implements AutoCloseable {
                     // For a binary flip, the hinge gain is bounded by |coefficient|.
                     if (binary(id)) cacheBytes += 64L + (term.getValue().bitLength() + 7L) / 8;
                 }
-                if (budget.tryReserve(cacheBytes)) {
+                // Small gains are cheaper to recompute than to retain.
+                if ((!budget.nextEnabled() || scale.bitLength() > 52) && budget.tryReserve(cacheBytes)) {
                     // Refusing this optional cache keeps the same arithmetic
                     // and candidate order, without retaining gain objects.
                     cacheGains[r] = true;
@@ -239,13 +251,23 @@ final class CountJump implements AutoCloseable {
             }
             residual[r] = value;
             scales[r] = scale;
+            if (widest < 0 || neighbors.get(r).size() > neighbors.get(widest).size()) widest = r;
             violation += ratio(value.max(BigInteger.ZERO), scale);
             violated.set(r, value.signum() > 0);
             if (wideDomains && value.signum() > 0) for (Term term : neighbors.get(r)) {
                 charge();
                 if (violatedIncidences[term.variable]++ == 0) relevant.set(term.variable);
             }
-            if (initialized == rows.size()) dirty.or(movable);
+            if (initialized == rows.size()) {
+                dirty.or(movable);
+                if (budget.nextEnabled() && retained && !wideDomains && !compoundEligible) {
+                    long bytes = 320L + 8L * values.length + 24L * ((values.length + 63L) >>> 6);
+                    if (budget.tryReserve(bytes)) {
+                        memory += bytes;
+                        frontier = new BinaryFrontier();
+                    }
+                }
+            }
             return false;
         }
         if (scout != null) return scoutStep();
@@ -278,7 +300,10 @@ final class CountJump implements AutoCloseable {
             // A coordinate outside every violated row cannot improve the
             // weighted violation. Keep its expensive integer hinge sweep lazy;
             // touching an affected row makes the coordinate dirty again.
-            if (!retained || !wideDomains || relevant.get(next)) recompute(next);
+            if (!retained || !wideDomains || relevant.get(next)) {
+                recompute(next);
+                if (frontier != null) frontier.scoreChanged(next);
+            }
             else {
                 // A later binary delta update must not reuse a score that was
                 // left stale while this coordinate was outside the frontier.
@@ -288,14 +313,20 @@ final class CountJump implements AutoCloseable {
             return false;
         }
         int best = -1;
-        // Retain the existing Boolean/compound trajectory. For general integer
-        // walks this smaller frontier contains every improving single move.
-        BitSet scan = retained && wideDomains ? relevant : movable;
+        // Compound moves can need both endpoints, including an initially
+        // unfavourable one. Keep their original scores and complete scan.
+        double bestScore = Double.POSITIVE_INFINITY;
+        BitSet scan = frontier != null ? frontier.candidates() : retained && wideDomains ? relevant : movable;
         for (int i = scan.nextSetBit(0); i >= 0; i = scan.nextSetBit(i + 1)) {
             charge();
-            if (jumps[i] != null && (best < 0 || scores[i] < scores[best] || scores[i] == scores[best] && i != last && best == last)) best = i;
+            if (jumps[i] == null) continue;
+            double score = frontier == null ? scores[i] : frontier.combinedScore(i);
+            if (best < 0 || score < bestScore || score == bestScore && i != last && best == last) {
+                best = i;
+                bestScore = score;
+            }
         }
-        if (best >= 0 && scores[best] < -1e-12) {
+        if (best >= 0 && bestScore < -1e-12) {
             move(best, jumps[best]);
             stale = 0;
         } else if (best >= 0 && pairMode && pair()) {
@@ -412,12 +443,91 @@ final class CountJump implements AutoCloseable {
         for (Term term : affected.get(variable)) {
             charge();
             int r = term.row();
+            if (frontier != null && frontier.deferred == r) continue;
+            if (budget.nextEnabled() && binary(variable) && scales[r].bitLength() <= 52) {
+                score += weights[r] * smallGain(term);
+                continue;
+            }
             BigInteger changed = residual[r].add(term.coefficient().multiply(delta));
             BigInteger difference = changed.max(BigInteger.ZERO).subtract(residual[r].max(BigInteger.ZERO));
             if (binary(variable) && cacheGains[r]) term.gain = difference;
             score += weights[r] * ratio(difference, scales[r]);
         }
         return score;
+    }
+
+    // With a one-unit move and a 52-bit scale, the hinge difference
+    // is exactly representable as a double. A very large residual cannot
+    // cross zero. In that case only its sign is needed, even for a
+    // multi-precision stock row. Residuals and verification stay exact.
+    private static long hinge(long delta, BigInteger residual) {
+        if (residual.bitLength() > 53) return residual.signum() > 0 ? delta : 0;
+        long n = residual.longValue();
+        return Math.max(0L, n + delta) - Math.max(0L, n);
+    }
+
+    private long flip(Term edge) {
+        long a = edge.coefficient.longValueExact();
+        return values[edge.variable].equals(lower[edge.variable]) ? a : -a;
+    }
+
+    private double smallGain(Term edge) {
+        return hinge(flip(edge), residual[edge.row]) / (double) scales[edge.row].longValueExact();
+    }
+
+    /**
+     * Keep improving single flips indexed. One dense capacity row would
+     * otherwise invalidate almost the entire index on every move. Leave
+     * its hinge out of the cached scores and evaluate it only on demand.
+     * A negative full score needs either a negative partial score or a
+     * decrease of the violated capacity. The latter flips change direction
+     * one at a time, even when the row's activity crosses zero.
+     */
+    private final class BinaryFrontier {
+        private final BitSet improving = new BitSet(values.length);
+        private final BitSet decreasing = new BitSet(values.length);
+        private final BitSet union = new BitSet(values.length);
+        private final int deferred;
+        private final Term[] dense;
+
+        BinaryFrontier() {
+            // A row wider than sqrt(n) can cause more than a full scan
+            // worth of updates in one sweep of its own coordinates.
+            int width = neighbors.get(widest).size();
+            deferred = (long) width * width > values.length ? widest : -1;
+            if (deferred < 0) { dense = null; return; }
+            dense = new Term[values.length];
+            for (Term t : neighbors.get(deferred)) {
+                charge();
+                int i = t.variable;
+                dense[i] = t;
+                decreasing.set(i, values[i].equals(lower[i]) == (t.coefficient.signum() < 0));
+            }
+        }
+
+        void scoreChanged(int i) { improving.set(i, scores[i] < -1e-12); }
+
+        BitSet candidates() {
+            if (deferred < 0 || !violated.get(deferred)) return improving;
+            for (int word = 0; word < values.length; word += Long.SIZE) charge();
+            union.clear();
+            union.or(improving);
+            union.or(decreasing);
+            return union;
+        }
+
+        double combinedScore(int i) {
+            if (dense == null || dense[i] == null) return scores[i];
+            var t = dense[i];
+            double gain;
+            if (scales[deferred].bitLength() <= 52) gain = smallGain(t);
+            else {
+                var old = residual[deferred];
+                var next = values[i].equals(lower[i]) ? old.add(t.coefficient) : old.subtract(t.coefficient);
+                gain = ratio(next.max(BigInteger.ZERO).subtract(old.max(BigInteger.ZERO)), scales[deferred]);
+            }
+            return scores[i] + weights[deferred] * gain;
+        }
     }
 
     private void move(int variable, BigInteger value) {
@@ -433,6 +543,13 @@ final class CountJump implements AutoCloseable {
             residual[r] = old.add(term.coefficient().multiply(delta));
             violation += ratio(residual[r].max(BigInteger.ZERO).subtract(old.max(BigInteger.ZERO)), scales[r]);
             violated.set(r, residual[r].signum() > 0);
+            if (frontier != null && r == frontier.deferred) {
+                frontier.decreasing.flip(variable);
+                continue;
+            }
+            // All possible flips stayed on the same linear piece.
+            if (budget.nextEnabled() && !wideDomains && old.signum() == residual[r].signum() &&
+                    old.abs().compareTo(scales[r]) >= 0 && residual[r].abs().compareTo(scales[r]) >= 0) continue;
             for (Term entry : neighbors.get(r)) {
                 charge();
                 int id = entry.variable;
@@ -442,11 +559,21 @@ final class CountJump implements AutoCloseable {
                 }
                 if (dirty.get(id)) continue;
                 if (binary(id) && jumps[id] != null) {
+                    if (budget.nextEnabled() && scales[r].bitLength() <= 52) {
+                        long change = flip(entry);
+                        long diff = hinge(change, residual[r]) - hinge(change, old);
+                        if (diff != 0) {
+                            scores[id] += weights[r] * (diff / (double) scales[r].longValueExact());
+                            if (frontier != null) frontier.scoreChanged(id);
+                        }
+                        continue;
+                    }
                     BigInteger change = entry.coefficient.multiply(jumps[id].subtract(values[id]));
                     BigInteger previous = cacheGains[r] && entry.gain != null ? entry.gain :
                             old.add(change).max(BigInteger.ZERO).subtract(old.max(BigInteger.ZERO));
                     BigInteger next = residual[r].add(change).max(BigInteger.ZERO).subtract(residual[r].max(BigInteger.ZERO));
                     scores[id] += weights[r] * ratio(next.subtract(previous), scales[r]);
+                    if (frontier != null) frontier.scoreChanged(id);
                     if (cacheGains[r]) entry.gain = next;
                 } else dirty.set(id);
             }
@@ -459,17 +586,24 @@ final class CountJump implements AutoCloseable {
         for (int r = violated.nextSetBit(0); r >= 0; r = violated.nextSetBit(r + 1)) {
             charge();
             weights[r] += 1.0;
+            if (frontier != null && r == frontier.deferred) continue;
             for (Term entry : neighbors.get(r)) {
                 charge();
                 int id = entry.variable;
                 if (dirty.get(id)) continue;
                 if (binary(id) && jumps[id] != null) {
+                    if (budget.nextEnabled() && scales[r].bitLength() <= 52) {
+                        scores[id] += smallGain(entry);
+                        if (frontier != null) frontier.scoreChanged(id);
+                        continue;
+                    }
                     BigInteger gain = cacheGains[r] ? entry.gain : null;
                     if (gain == null) {
                         BigInteger next = residual[r].add(entry.coefficient.multiply(jumps[id].subtract(values[id])));
                         gain = next.max(BigInteger.ZERO).subtract(residual[r].max(BigInteger.ZERO));
                     }
                     scores[id] += ratio(gain, scales[r]);
+                    if (frontier != null) frontier.scoreChanged(id);
                 } else dirty.set(id);
             }
         }

@@ -25,6 +25,10 @@ final class CountKernelSearch implements AutoCloseable {
     private ExactRational minimum = ExactRational.ZERO, maximum = ExactRational.ZERO;
     private int phase, row, coordinate;
     private CountJump search;
+    private CountInterior interior;
+    private boolean center;
+
+    void tryInterior() { center = true; }
     private CountRangedKernel ranged;
     private BigInteger[] counts;
     private long memory, work, started, checkpoints;
@@ -123,15 +127,23 @@ final class CountKernelSearch implements AutoCloseable {
             phase = 6;
             return;
         }
-        beginJump();
+        proposeJump();
     }
 
-    private void beginJump() {
+    private void proposeJump() {
+        if (center) interior = CountInterior.create(projected, low, high, budget, CountInterior.Margin.KERNEL);
+        if (interior == null) beginJump(null);
+        else phase = 7;
+    }
+
+    private void beginJump(BigInteger[] initial) {
         long remaining = allowance - work - (budget.threadWork() - started);
         if (retaining) remaining = Math.max(2048, remaining);
         else if (remaining < 1024) throw new Stop();
-        var initial = new BigInteger[basis.size()];
-        Arrays.fill(initial, BigInteger.ZERO);
+        if (initial == null) {
+            initial = new BigInteger[basis.size()];
+            Arrays.fill(initial, BigInteger.ZERO);
+        }
         search = new CountJump(projected, low, high, budget, remaining, initial);
         if (retaining) search.retained();
         phase = 3;
@@ -170,13 +182,21 @@ final class CountKernelSearch implements AutoCloseable {
                 return complete = true;
             }
             if (phase < 3) { prepareStep(); return false; }
+            if (phase == 7) {
+                if (!interior.step()) return false;
+                var initial = interior.target();
+                interior.close();
+                interior = null;
+                beginJump(initial);
+                return false;
+            }
             if (phase == 6) {
                 if (!ranged.step()) return false;
                 values = ranged.counts();
                 checkpoints += ranged.progress();
                 ranged.close();
                 ranged = null;
-                if (values == null) beginJump();
+                if (values == null) proposeJump();
                 else {
                     restored = point.clone();
                     coordinate = 0;
@@ -255,6 +275,8 @@ final class CountKernelSearch implements AutoCloseable {
         paused = false;
     }
     @Override public void close() {
+        if (interior != null) interior.close();
+        interior = null;
         if (search != null) search.close();
         if (ranged != null) ranged.close();
         ranged = null;

@@ -11,7 +11,7 @@ import java.util.*;
 final class CountDemandProjection implements AutoCloseable {
     private record Edge(int row, BigInteger coefficient) {}
     private static final class Limit extends RuntimeException {}
-    private static final int MAX_VARIABLES = 8192, MAX_TERMS = 65536, MAX_BLOCK = 32, MAX_EXPRESSION = 128;
+    private static final int MAX_VARIABLES = 8192, MAX_TERMS = 65536, MAX_EXPRESSION = 128;
     private final int variables;
     private final int expressionLimit;
     private final int freeVariableLimit;
@@ -23,6 +23,13 @@ final class CountDemandProjection implements AutoCloseable {
     private final long allowance;
     private long memory, work, projectionBase;
     private final List<List<Edge>> columns = new ArrayList<>();
+    // While its only supplier has no ceiling, a material can tighten
+    // just that supplier's lower bound. Keep the consumer side current
+    // instead of summing all its inputs on each pass around a cycle.
+    private int[] supplier, cause;
+    private BigInteger[] demand;
+    private long activityBytes;
+    private double[] gain;
     private final ArrayDeque<Integer> queue = new ArrayDeque<>();
     private final BitSet queued = new BitSet();
     private BigInteger[] low, high, counts, debts, result;
@@ -30,7 +37,14 @@ final class CountDemandProjection implements AutoCloseable {
     private final List<Integer> free = new ArrayList<>();
     private final List<ExactLinearProgram.Constraint> rows = new ArrayList<>();
     private final List<int[]> blocks = new ArrayList<>();
-    private final Map<Integer, Map<Integer, ExactRational>> expressions = new LinkedHashMap<>();
+    private static final int TERM_BYTES = 768;
+    private Map<Integer, Map<Integer, ExactRational>> expressions = new LinkedHashMap<>();
+    private Map<Integer, Map<Integer, ExactRational>> retained;
+    private List<List<Integer>> dependents;
+    private final BitSet equalities = new BitSet();
+    private final BitSet inCoupledBlock = new BitSet();
+    private BitSet relaxedStock;
+    private final BitSet nonnegative = new BitSet();
     private final LinkedHashMap<Map<Integer, BigInteger>, BigInteger> projected = new LinkedHashMap<>();
     private final Map<Map<Integer, BigInteger>, List<Integer>> projectedRoots = new LinkedHashMap<>();
     private final Map<Integer, ExactLinearProgram.Constraint> neutralRows = new HashMap<>();
@@ -38,12 +52,21 @@ final class CountDemandProjection implements AutoCloseable {
     private BigInteger[] costs;
     private final CountNumericRelaxation.Session numeric;
     private CountDemandProjection roundingRetry;
+    private CoupledBlock coupled;
     private CountDemandResidual residual;
     private BigInteger[] roundedCounts, roundingSeed;
+    private BigInteger[] floorSeed;
+    private int projectedRows;
+    private boolean comparing;
     private long roundingSeedMemory;
     private long neutralMemory;
     private int phase, block, cursor, updates, validation;
+    private static final int MAX_NEUTRAL_RELEASES = 128;
+    // Rebuild once per wave of conflicts. A single broad numerical ray
+    // should leave room for later independent rows in the same allowance.
+    private static final int RELEASE_WAVE = 32;
     private int neutralReleases;
+    private boolean useFixedStock;
     private long visitStart;
     private boolean done, stockPivoted;
 
@@ -103,19 +126,46 @@ final class CountDemandProjection implements AutoCloseable {
                 }
                 rows = proposal = guarded;
             }
+            // An activity can hold a sum of products of two 1024-bit
+            // integers. This index is optional under a tight memory limit.
+            long bytes = 128L + 352L * rows.size();
+            if (budget.tryReserve(bytes)) {
+                memory += bytes;
+                activityBytes = bytes;
+                demand = new BigInteger[rows.size()];
+                supplier = new int[rows.size()];
+                cause = new int[rows.size()];
+            }
             low = new BigInteger[variables]; high = new BigInteger[variables]; Arrays.fill(low, BigInteger.ZERO);
             for (int i = 0; i < variables; i++) columns.add(new ArrayList<>());
             for (int r = 0; r < rows.size(); r++) {
+                int producer = -1;
                 for (var t : rows.get(r).terms().entrySet()) {
+                    if (t.getValue().signum() < 0) producer = producer == -1 ? t.getKey() : -2;
                     hit(); bounded(t.getValue());
                     if (t.getKey() < 0 || t.getKey() >= variables) throw new Limit();
                     columns.get(t.getKey()).add(new Edge(r, t.getValue()));
+                }
+                if (demand != null) {
+                    supplier[r] = producer;
+                    if (producer >= 0) {
+                        cause[r] = -1;
+                        demand[r] = rows.get(r).upper().negate();
+                        if (demand[r].signum() <= 0) continue;
+                    }
                 }
                 enqueue(r);
             }
         } catch (Limit ignored) { done = true; }
         catch (RuntimeException | Error error) { close(); throw error; }
         finally { work += budget.threadWork() - visitStart; }
+    }
+
+    /** Preserve hints within this funded search only. A priced refill
+     * can prefer a different split, so it always reprices from scratch. */
+    CountDemandProjection reuseStockChoices() {
+        if (!done) relaxedStock = new BitSet(variables);
+        return this;
     }
 
     boolean step() {
@@ -140,23 +190,52 @@ final class CountDemandProjection implements AutoCloseable {
             hit();
             switch (phase) {
                 case 0 -> {
-                    if (!queue.isEmpty()) { int r = pop(); propagate(r); }
-                    else { prepareProjection(); phase = 1; }
+                    if (!queue.isEmpty() && !stalled()) propagate(pop());
+                    else {
+                        queue.clear();
+                        queued.clear();
+                        if (feedback != null && !roundingGuard && feedback.jumped()) {
+                            if (demand != null && boundColumns < variables - boundColumns) {
+                                endpoint = new BigInteger[variables];
+                                phase = 9;
+                            } else {
+                                discardActivity();
+                                phase = 7;
+                            }
+                        } else resumeProjection();
+                    }
                 }
                 case 1 -> {
-                    if (block < blocks.size()) eliminate(blocks.get(block++));
-                    else { cursor = 0; phase = 2; }
+                    if (coupled != null) {
+                        if (coupled.step()) {
+                            coupled.close();
+                            coupled = null;
+                        }
+                    } else if (block < blocks.size()) eliminate(blocks.get(block++));
+                    else {
+                        retained = null;
+                        cursor = 0;
+                        phase = 2;
+                    }
                 }
                 case 2 -> {
-                    if (cursor < rows.size()) project(rows.get(cursor++));
+                    if (cursor < rows.size()) {
+                        // The eliminated equalities already hold identically
+                        // in the rational expressions. Substituting them again
+                        // can build a wide intermediate just to obtain 0 <= 0.
+                        int r = cursor++;
+                        if (!equalities.get(r)) project(rows.get(r));
+                    }
                     else { cursor = 0; phase = 3; }
                 }
                 case 3 -> {
                     if (cursor < variables) {
                         int v = cursor++;
                         if (canonical[v] == v && pivot[v] >= 0) {
+                            var source = expressions.get(v);
+                            if (nonnegative.get(v) || positiveExpression(source)) break;
                             var expression = new LinkedHashMap<Integer, ExactRational>();
-                            add(expression, expressions.get(v), ExactRational.ONE.negate());
+                            add(expression, source, ExactRational.ONE.negate());
                             if (repairPivots && expression.size() == 1 &&
                                     expression.getOrDefault(-1, ExactRational.ZERO).signum() > 0) {
                                 releasePivot(v);
@@ -175,11 +254,26 @@ final class CountDemandProjection implements AutoCloseable {
                         if (releaseNumericalAssumption(answer.dual())) return false;
                         throw new Limit();
                     }
-                    else { restore(answer.point()); numeric.close(); phase = 5; }
+                    else {
+                        restore(answer.point());
+                        numeric.close();
+                        phase = 5;
+                    }
                 }
                 case 5 -> {
-                    if (!queue.isEmpty()) repair(pop());
-                    else { validation = 0; phase = 6; }
+                    if (sweep != null) {
+                        if (sweep.step()) { validation = 0; phase = 6; }
+                    } else if (queued.isEmpty()) {
+                        validation = 0;
+                        phase = 6;
+                    } else if (!sweepTried && !mixed && free.isEmpty() && updates >= variables) {
+                        sweepTried = true;
+                        long bytes = 2048L + 1040L * original.size() + 24L * variables;
+                        if (budget.tryReserve(bytes)) {
+                            memory += bytes;
+                            sweep = new ForcedSweep();
+                        }
+                    } else repair(repairOrder == null ? pop() : repairOrder.next());
                 }
                 case 6 -> {
                     if (validation < original.size()) {
@@ -188,53 +282,214 @@ final class CountDemandProjection implements AutoCloseable {
                         if (sum.compareTo(row.upper()) > 0) throw new Limit();
                     } else {
                         result = counts; done = true;
-                        budget.note("count_demand_projection", "verified; variables=" + variables + "; projected=" +
-                                free.size() + "; rows=" + reduced.size() + "; repairs=" + updates);
+                        budget.note("count_demand_projection", "verified; variables=" + variables +
+                                (adjusting ? "; adjusted" : "; projected=" + free.size() + "; rows=" + projectedRows) +
+                                "; repairs=" + updates +
+                                (sweep == null ? "" : "; rounds=" + sweep.rounds + "; jumps=" + sweep.jumps));
                     }
                 }
+                case 7 -> checkFeedbackPoint();
+                case 9 -> checkResidualOrigin();
+                case 8 -> { restoreFloor(); phase = 5; }
                 default -> throw new IllegalStateException("projection phase");
             }
         } catch (Limit | ExactRational.PrecisionLimit ignored) {
             budget.failureDetail(detail);
-            if (!retryRounding()) done = true;
+            if (comparing || !retryRounding()) done = true;
         } finally { work += budget.threadWork() - visitStart; }
         return done;
     }
 
+    private CountLowerCycle feedback;
+    private long propagated, lastActivation;
+    private int boundColumns;
+    private BigInteger[] endpoint;
+    private boolean sharedOutputs;
+
+    /**
+     * Projection only uses the bounds to select a basis and seed the
+     * candidate. Once a complete pass has failed to activate a new
+     * producer or a finite ceiling, let elimination handle the remaining
+     * feedback. A partially propagated bound stays valid. The replay
+     * below still checks every original inequality.
+     */
+    private boolean stalled() {
+        return feedback != null && propagated - lastActivation > proposal.size();
+    }
+
+    private void discardActivity() {
+        if (activityBytes == 0) return;
+        budget.release(activityBytes);
+        memory -= activityBytes;
+        activityBytes = 0;
+        demand = null;
+        supplier = cause = null;
+    }
+
     private void propagate(int id) {
-        var row = proposal.get(id); BigInteger minimum = BigInteger.ZERO; int unbounded = 0;
-        for (var t : row.terms().entrySet()) {
-            hit(); BigInteger value = t.getValue().signum() > 0 ? low[t.getKey()] : high[t.getKey()];
-            if (value == null) unbounded++; else minimum = minimum.add(t.getValue().multiply(value));
+        propagated++;
+        var row = proposal.get(id);
+        // A finite ceiling can also propagate back to consumers. Once
+        // one is set we use the general two-sided row for all later visits.
+        if (demand != null && supplier[id] >= 0 && high[supplier[id]] == null) {
+            int v = supplier[id];
+            if (feedback != null) {
+                feedback.beginRow();
+                if (cause[id] >= 0) feedback.observe(cause[id], false);
+            }
+            hit();
+            var next = CheckedAmounts.ceilDiv(demand[id], row.terms().get(v).negate());
+            if (next.compareTo(low[v]) > 0) tighten(id, v, false, next);
+            return;
         }
-        if (unbounded == 0 && minimum.compareTo(row.upper()) > 0) throw new Limit();
+        BigInteger minimum = BigInteger.ZERO;
+        int unknown = -1;
+        if (feedback != null) feedback.beginRow();
+        for (var term : row.terms().entrySet()) {
+            hit();
+            BigInteger a = term.getValue();
+            if (a.signum() == 0) continue;
+            int v = term.getKey();
+            BigInteger x = a.signum() > 0 ? low[v] : high[v];
+            if (feedback != null && x != null) feedback.observe(v, a.signum() < 0);
+            if (x != null) minimum = CountBounds.addProduct(minimum, a, x);
+            else if (unknown >= 0) return; // Every residual still contains an unbounded term.
+            else unknown = v;
+        }
+        if (unknown >= 0) {
+            if (minimum.compareTo(row.upper()) <= 0) return;
+            hit();
+            BigInteger next = CountBounds.lowerQuotient(row.upper().subtract(minimum), row.terms().get(unknown));
+            if (next.compareTo(low[unknown]) <= 0) return;
+            tighten(id, unknown, false, next);
+            return;
+        }
+        if (minimum.compareTo(row.upper()) > 0) throw new Limit();
         BigInteger slack = row.upper().subtract(minimum);
         for (var t : row.terms().entrySet()) {
-            hit(); int v = t.getKey(); BigInteger a = t.getValue();
-            BigInteger old = a.signum() > 0 ? low[v] : high[v];
-            if (unbounded - (old == null ? 1 : 0) != 0 || a.signum() == 0) continue;
-            BigInteger rhs = slack;
-            if (old != null) rhs = rhs.add(a.multiply(old));
-            BigInteger next;
-            if (a.signum() > 0) {
-                if (rhs.signum() < 0) throw new Limit();
-                // Test the existing integer bound before allocating a quotient.
-                // floor(rhs / a) >= high is exactly rhs >= a * high.
-                if (high[v] != null && rhs.compareTo(a.multiply(high[v])) >= 0) continue;
-                next = rhs.divide(a);
-                high[v] = next;
-            } else {
-                if (rhs.signum() >= 0) continue;
-                // With a negative coefficient, ceil(rhs / a) <= low is
-                // equivalent to rhs >= a * low, including equality.
-                if (rhs.compareTo(a.multiply(low[v])) >= 0) continue;
-                next = CheckedAmounts.ceilDiv(rhs.negate(), a.negate());
-                low[v] = next;
-            }
-            bounded(next);
-            if (high[v] != null && low[v].compareTo(high[v]) > 0) throw new Limit();
-            for (var e : columns.get(v)) { hit(); enqueue(e.row()); }
+            hit();
+            int v = t.getKey();
+            BigInteger next = CountBounds.tightenedEnd(slack, t.getValue(), low[v], high[v]);
+            if (next != null) tighten(id, v, t.getValue().signum() > 0, next);
         }
+    }
+
+    private void tighten(int id, int v, boolean upper, BigInteger next) {
+        bounded(next);
+        // Record causes from the first changed endpoint. Waiting for a
+        // second visit leaves an empty history exactly when the inactivity
+        // test is about to hand the rows off to matrix elimination.
+        if (feedback == null) {
+            long bytes = CountLowerCycle.bytes(variables);
+            if (budget.tryReserve(bytes)) {
+                memory += bytes;
+                feedback = new CountLowerCycle(proposal, low, high, budget, this::hit, null);
+            }
+        }
+        var previous = low[v];
+        if (previous.signum() == 0 && high[v] == null) boundColumns++;
+        if (upper ? high[v] == null : previous.signum() == 0) lastActivation = propagated;
+        if (upper) high[v] = next;
+        else low[v] = next;
+        if (feedback != null) {
+            // Reject only this optional projection, including any rounding
+            // guard. No conflict is exported to the parent problem.
+            if (feedback.update(v, upper, id, propagated)) throw new Limit();
+            bounded(upper ? high[v] : low[v]);
+        }
+        // Use the final endpoint, including any jump across a feedback
+        // cycle. The producer itself is excluded from the consumer sum.
+        var delta = demand != null && !upper ? low[v].subtract(previous) : null;
+        for (var edge : columns.get(v)) {
+            hit();
+            var a = edge.coefficient();
+            if (upper ? a.signum() >= 0 : a.signum() <= 0) continue;
+            int r = edge.row();
+            if (delta != null && supplier[r] >= 0 && high[supplier[r]] == null) {
+                demand[r] = CountBounds.addProduct(demand[r], a, delta);
+                cause[r] = v;
+                if (demand[r].signum() <= 0) continue;
+            }
+            enqueue(r);
+        }
+    }
+
+    /**
+     * A signed cycle can close against a mix of stock maxima and production
+     * minima. Try the most recently tightened ends as a complete point. The
+     * row replay is mandatory even if all the cycles projected exactly.
+     * A failed guess leaves the affine search and rounding repair intact.
+     */
+    private void checkFeedbackPoint() {
+        if (validation == original.size()) {
+            var point = new BigInteger[variables];
+            for (int v = 0; v < variables; v++) {
+                hit();
+                point[v] = feedback.preferred(v);
+            }
+            result = point;
+            done = true;
+            budget.note("count_demand_projection", "verified; feedback point; variables=" + variables);
+            return;
+        }
+        var row = original.get(validation++);
+        BigInteger total = BigInteger.ZERO;
+        for (var term : row.terms().entrySet()) {
+            hit();
+            total = CountBounds.addProduct(total, term.getValue(), feedback.preferred(term.getKey()));
+        }
+        if (total.compareTo(row.upper()) > 0) resumeProjection();
+    }
+
+    /**
+     * Substitute the propagated endpoints, leaving the columns still on
+     * [0, infinity) free. Test the origin of that projection directly.
+     * Scatter only the fixed nonzeros through the column index, so a
+     * large stocked subnetwork does not require replaying every edge.
+     * The proposal is unguarded here: columns correspond to original.
+     * Reuse the empty work queue mask to mark residuals stored in demand.
+     * Untouched rows keep their original bounds.
+     */
+    private void checkResidualOrigin() {
+        if (cursor < variables) {
+            int v = cursor++;
+            var x = feedback.preferred(v);
+            endpoint[v] = x;
+            if (x.signum() == 0) return;
+            for (var edge : columns.get(v)) {
+                hit();
+                int r = edge.row();
+                if (!queued.get(r)) {
+                    demand[r] = original.get(r).upper();
+                    queued.set(r);
+                }
+                demand[r] = demand[r].subtract(edge.coefficient().multiply(x));
+            }
+            return;
+        }
+        if (validation < original.size()) {
+            int r = validation++;
+            var rhs = queued.get(r) ? demand[r] : original.get(r).upper();
+            if (rhs.signum() < 0) {
+                queued.clear();
+                endpoint = null;
+                cursor = 0;
+                resumeProjection();
+            }
+            return;
+        }
+        discardActivity();
+        result = endpoint;
+        done = true;
+        budget.note("count_demand_projection", "verified; feedback residual origin; variables=" + variables
+                + "; projected=" + (variables - boundColumns) + "; rows=" + original.size());
+    }
+
+    private void resumeProjection() {
+        discardActivity();
+        validation = 0;
+        prepareProjection();
+        phase = 1;
     }
 
     private void prepareProjection() {
@@ -254,6 +509,11 @@ final class CountDemandProjection implements AutoCloseable {
             // Forced gross production can repeat the target material row.
             // Count distinct obligations when identifying single-output
             // pivots; a duplicate row is not another physical coproduct.
+            // A positive stock smaller than the row lattice spacing has
+            // exactly the same integer balances as zero stock. In particular
+            // it need not free a whole single-supplier chain in the LP.
+            if (repairPivots && row.upper().signum() > 0 && belowSpacing(terms, row.upper()))
+                row = new ExactLinearProgram.Constraint(row.terms(), BigInteger.ZERO);
             BigInteger old = distinct.get(terms);
             if (old == null) { reserve(192L + 80L * terms.size()); distinct.put(terms, row.upper()); }
             else if (row.upper().compareTo(old) < 0) distinct.put(terms, row.upper());
@@ -261,7 +521,9 @@ final class CountDemandProjection implements AutoCloseable {
         for (var entry : distinct.entrySet()) {
             hit(); var terms = entry.getKey();
             rows.add(new ExactLinearProgram.Constraint(terms, entry.getValue()));
-            for (var t : terms.entrySet()) if (t.getValue().signum() < 0) produced[t.getKey()]++;
+            for (var t : terms.entrySet()) {
+                if (t.getValue().signum() < 0 && ++produced[t.getKey()] > 1) sharedOutputs = true;
+            }
         }
         ExactRational[] strength = new ExactRational[variables];
         for (int r = 0; r < rows.size(); r++) {
@@ -284,26 +546,52 @@ final class CountDemandProjection implements AutoCloseable {
         buildExpressions();
     }
 
+    private boolean belowSpacing(Map<Integer, BigInteger> terms, BigInteger stock) {
+        BigInteger spacing = BigInteger.ZERO;
+        for (BigInteger coefficient : terms.values()) {
+            hit();
+            spacing = spacing.gcd(coefficient);
+            if (spacing.compareTo(stock) <= 0) return false;
+        }
+        return spacing.signum() > 0;
+    }
+
+    private boolean positiveExpression(Map<Integer, ExactRational> source) {
+        for (var coefficient : source.values()) {
+            hit();
+            if (coefficient.signum() < 0) return false;
+        }
+        return true;
+    }
+
     private void buildExpressions() {
-        buildBlocks();
+        if (dependents == null) {
+            inCoupledBlock.clear();
+            equalities.clear();
+            nonnegative.clear();
+            buildBlocks();
+        }
         for (int v = 0; v < variables; v++) {
             hit(); if (canonical[v] != v || pivot[v] >= 0) continue;
             free.add(v); var expression = new LinkedHashMap<Integer, ExactRational>(); put(expression, v, ExactRational.ONE);
             expressions.put(v, expression);
         }
-        if (free.size() > freeVariableLimit) {
-            if (repairPivots && !stockPivoted && stockPivots()) { buildExpressions(); return; }
-            throw new Limit();
+        boolean wide = free.size() > freeVariableLimit;
+        if (repairPivots && !stockPivoted && free.size() > freeVariableLimit / 4 && stockPivots(wide)) {
+            buildExpressions();
+            return;
         }
+        if (wide) throw new Limit();
         freeIndex = new int[variables]; Arrays.fill(freeIndex, -1);
         for (int i = 0; i < free.size(); i++) freeIndex[free.get(i)] = i;
     }
 
-    private boolean stockPivots() {
-        // Existing successful projections never enter this extra candidate.
-        // Abundant intermediate stock otherwise leaves whole single-producer
-        // chains free. Propose preserving that stock, using zero net material
-        // equalities, while keeping the original inequalities for validation.
+    private boolean stockPivots(boolean all) {
+        // A reserve below the smallest consumption lot can still
+        // introduce a free column in each layer. Try neutral production for
+        // those rows first, using available stock at fixed demands. Only
+        // apply this to larger reserves if the LP would otherwise not fit.
+        // These assumptions are releasable; validation uses the original rows.
         stockPivoted = true;
         long bytes = 256L + 160L * variables + 4L * variables;
         if (!budget.tryReserve(bytes)) throw new Limit();
@@ -325,36 +613,133 @@ final class CountDemandProjection implements AutoCloseable {
                 }
             }
             if (producer < 0 || produced[producer] != 1 || pivot[producer] >= 0) continue;
+            if (!all) {
+                boolean belowLot = false;
+                for (var cost : row.terms().values()) {
+                    hit();
+                    if (cost.signum() > 0) {
+                        belowLot = cost.compareTo(row.upper()) > 0;
+                        if (!belowLot) break;
+                    }
+                }
+                if (!belowLot) continue;
+            }
             neutralRows.put(r, row);
             rows.set(r, new ExactLinearProgram.Constraint(row.terms(), BigInteger.ZERO));
             pivot[producer] = r;
             added++;
         }
         budget.note("count_demand_stock_projection", "optional_neutral_pivots=" + added + "; previous_free=" + free.size());
-        if (added == 0) return false;
+        if (added == 0) {
+            budget.release(neutralMemory);
+            neutralMemory = 0;
+            return false;
+        }
+        if (!all || roundingGuard) useFixedStock = true;
+        // Rounding changes the right-hand sides. Only keep previous choices
+        // that are still optional here and fit in the original dimension.
+        if (roundingGuard && relaxedStock != null) {
+            for (int v = relaxedStock.nextSetBit(0); v >= 0 && free.size() - added < freeVariableLimit;
+                 v = relaxedStock.nextSetBit(v + 1)) {
+                hit();
+                var originalRow = neutralRows.remove(pivot[v]);
+                if (originalRow == null) continue;
+                rows.set(pivot[v], originalRow);
+                pivot[v] = -1;
+                neutralReleases++;
+                added--;
+            }
+        }
+        dependents = null;
         free.clear(); blocks.clear(); expressions.clear(); projected.clear(); projectedRoots.clear(); freeIndex = null;
         budget.release(memory - projectionBase); memory = projectionBase;
         return true;
     }
 
+    // Retain exactly the expressions whose defining equations cannot
+    // reach the released pivot. Their keys are variable ids, independent
+    // of the new compact indices of the free variables. Every old SCC is
+    // either discarded in full or reusable in full. Deleting a pivot can
+    // split a discarded SCC but cannot merge two retained ones.
+    private long retainIndependent(BitSet changed) {
+        if (dependents == null) return 0;
+        long scratch = 128L + 12L * variables;
+        if (!budget.tryReserve(scratch)) return 0;
+        try {
+            var affected = (BitSet) changed.clone();
+            int[] stack = new int[variables];
+            int n = 0;
+            for (int v = changed.nextSetBit(0); v >= 0; v = changed.nextSetBit(v + 1)) stack[n++] = v;
+            while (n > 0) {
+                hit();
+                for (int v : dependents.get(stack[--n])) {
+                    hit();
+                    if (!affected.get(v)) {
+                        stack[n++] = v;
+                        affected.set(v);
+                    }
+                }
+            }
+            long held = 0;
+            for (var it = expressions.entrySet().iterator(); it.hasNext();) {
+                hit();
+                var e = it.next();
+                int v = e.getKey();
+                if (affected.get(v) || pivot[v] < 0) it.remove();
+                else held += (long) TERM_BYTES * e.getValue().size();
+            }
+            retained = expressions;
+            expressions = new LinkedHashMap<>();
+            return held;
+        } finally {
+            budget.release(scratch);
+        }
+    }
+
     private void releasePivot(int variable) {
+        var changed = new BitSet(variables);
+        changed.set(variable);
+        releasePivots(changed, false);
+    }
+
+    private void releasePivots(BitSet changed, boolean rebuild) {
         // Tight material equalities are a candidate choice. Integer lower
         // bounds can select a row whose fractional equality fixes a producer
         // below zero. Keep that row as an inequality and free its producer;
         // the original integer rows still decide whether any candidate is valid.
         // Each retry removes a pivot and spends the same finite allowance.
-        budget.note("count_demand_repivot", "released_optional_equality; variable=" + variable + "; row=" + pivot[variable]);
-        // Releasing a neutral equality also restores its stock allowance.
-        // Leaving the zero RHS behind would retain the rejected assumption.
-        var neutral = neutralRows.remove(pivot[variable]);
-        if (neutral != null) rows.set(pivot[variable], neutral);
-        pivot[variable] = -1;
+        int first = changed.nextSetBit(0);
+        budget.note("count_demand_repivot", "released_optional_equality; variable=" + first + "; row=" +
+                pivot[first] + "; released=" + changed.cardinality());
+        for (int v = first; v >= 0; v = changed.nextSetBit(v + 1)) {
+            hit();
+            // Restore the stock allowance together with the inequality.
+            equalities.clear(pivot[v]);
+            nonnegative.clear(v);
+            var neutral = neutralRows.remove(pivot[v]);
+            if (neutral != null) {
+                rows.set(pivot[v], neutral);
+                if (!roundingGuard && relaxedStock != null) relaxedStock.set(v);
+            }
+            pivot[v] = -1;
+        }
+        // A change of stock policy can also affect independent expressions.
+        long held = rebuild ? 0 : retainIndependent(changed);
+        // Removing singleton components can only delete edges in the
+        // condensation DAG. The same topological order remains valid.
+        // Old reverse edges can over-invalidate but cannot hide a change.
+        // Removing a member of a coupled block may split it, so rebuild.
+        if (dependents == null || changed.intersects(inCoupledBlock)) {
+            dependents = null;
+            blocks.clear();
+        }
         numeric.close();
-        free.clear(); blocks.clear(); expressions.clear(); projected.clear(); projectedRoots.clear();
+        free.clear(); expressions.clear(); projected.clear(); projectedRoots.clear();
         reduced = null; costs = null;
         freeIndex = null;
-        budget.release(memory - projectionBase);
-        memory = projectionBase;
+        // Keep the original charge for every retained coefficient.
+        budget.release(memory - projectionBase - held);
+        memory = projectionBase + held;
         block = cursor = 0;
         phase = 1;
         buildExpressions();
@@ -366,6 +751,7 @@ final class CountDemandProjection implements AutoCloseable {
         for (int v = 0; v < variables; v++) { edges.add(new ArrayList<>()); reverse.add(new ArrayList<>()); }
         for (int v = 0; v < variables; v++) {
             if (pivot[v] < 0) continue;
+            equalities.set(pivot[v]);
             for (int k : rows.get(pivot[v]).terms().keySet()) {
                 hit(); if (k != v && pivot[k] >= 0) { edges.get(v).add(k); reverse.get(k).add(v); }
             }
@@ -389,43 +775,153 @@ final class CountDemandProjection implements AutoCloseable {
                 hit(); int v = stack[--size]; members.add(v);
                 for (int k : reverse.get(v)) { hit(); if (!seen.get(k)) { seen.set(k); stack[size++] = k; } }
             }
-            if (members.size() > MAX_BLOCK) throw new Limit();
+            if (members.size() > 1) for (int v : members) inCoupledBlock.set(v);
             members.sort(Integer::compare); blocks.add(members.stream().mapToInt(Integer::intValue).toArray());
         }
         Collections.reverse(blocks);
+        if (repairPivots) dependents = reverse;
     }
 
     private void eliminate(int[] block) {
-        int n = block.length; reserve(1024L + 768L * n * n);
-        var indices = new HashMap<Integer, Integer>();
-        for (int i = 0; i < n; i++) indices.put(block[i], i);
-        var matrix = new ExactRational[n][n]; var rhs = new ArrayList<Map<Integer, ExactRational>>();
-        for (int p = 0; p < n; p++) {
-            Arrays.fill(matrix[p], ExactRational.ZERO); var row = rows.get(pivot[block[p]]);
-            var value = new LinkedHashMap<Integer, ExactRational>(); put(value, -1, ExactRational.of(row.upper()));
+        if (pivot[block[0]] < 0) return; // removed singleton
+        // A singleton pivot is the only negative coefficient of its
+        // row. With a nonpositive RHS its value is a nonnegative sum of
+        // already constrained components and a nonnegative constant.
+        // Do not use this induction inside a coupled block.
+        if (block.length == 1 && rows.get(pivot[block[0]]).upper().signum() <= 0)
+            nonnegative.set(block[0]);
+        if (retained != null && retained.containsKey(block[0])) {
+            for (int v : block) {
+                hit();
+                expressions.put(v, Objects.requireNonNull(retained.remove(v)));
+            }
+            return;
+        }
+        if (block.length == 1) {
+            int v = block[0];
+            var row = rows.get(pivot[v]);
+            var value = new LinkedHashMap<Integer, ExactRational>();
+            put(value, -1, ExactRational.of(row.upper()));
             for (var t : row.terms().entrySet()) {
-                hit(); Integer at = indices.get(t.getKey());
-                if (at != null) matrix[p][at] = ExactRational.of(t.getValue());
-                else add(value, expressions.get(t.getKey()), ExactRational.of(t.getValue().negate()));
+                hit();
+                if (t.getKey() != v)
+                    add(value, expressions.get(t.getKey()), ExactRational.of(t.getValue().negate()));
             }
-            rhs.add(value);
-        }
-        for (int c = 0; c < n; c++) {
-            int p = c; while (p < n && matrix[p][c].signum() == 0) { hit(); p++; }
-            if (p == n) throw new Limit();
-            var saved = matrix[c]; matrix[c] = matrix[p]; matrix[p] = saved;
-            var value = rhs.get(c); rhs.set(c, rhs.get(p)); rhs.set(p, value);
-            var divisor = matrix[c][c];
-            for (int j = c; j < n; j++) { hit(); matrix[c][j] = matrix[c][j].divide(divisor); }
-            divide(rhs.get(c), divisor);
-            for (p = 0; p < n; p++) {
-                if (p == c || matrix[p][c].signum() == 0) continue;
-                var scale = matrix[p][c];
-                for (int j = c; j < n; j++) { hit(); matrix[p][j] = matrix[p][j].subtract(matrix[c][j].multiply(scale)); }
-                add(rhs.get(p), rhs.get(c), scale.negate());
+            // An optional zero-net pivot at a known, constant demand can
+            // spend its own stock without introducing a new LP dimension.
+            // This supplier has no other net product. The proposed minimum
+            // is max(0, demand - stock) / yield. Original integer rows and
+            // the physical schedule still decide acceptance.
+            if (useFixedStock && value.size() == 1 && value.containsKey(-1)) {
+                var originalRow = neutralRows.get(pivot[v]);
+                if (originalRow != null) {
+                    hit();
+                    var negativeNeed = value.get(-1).add(ExactRational.of(originalRow.upper()));
+                    if (negativeNeed.signum() >= 0) value.clear();
+                    else value.put(-1, negativeNeed);
+                }
             }
+            divide(value, ExactRational.of(row.terms().get(v)));
+            expressions.put(v, value);
+            return;
         }
-        for (int i = 0; i < n; i++) expressions.put(block[i], rhs.get(i));
+        coupled = new CoupledBlock(block);
+    }
+
+    /**
+     * Only eliminate members of this SCC. In particular a sparse ring
+     * needs no square workspace, and a boundary term must never replace
+     * an internal pivot. Substitute the boundary expressions once while
+     * reading the triangular system backwards.
+     */
+    private final class CoupledBlock implements AutoCloseable {
+        private final int[] members;
+        private final CountBalance matrix;
+        private final Map<Integer, ExactRational.LinearSum> sums = new LinkedHashMap<>();
+        private int index, scratch;
+        private Iterator<Map.Entry<Integer, BigInteger>> terms;
+        private CountBalance.Equation equation;
+        private boolean triangular;
+
+        CoupledBlock(int[] members) {
+            this.members = members;
+            var unknown = new BitSet(variables);
+            for (int v : members) { hit(); unknown.set(v); }
+            matrix = new CountBalance(variables, budget, unknown);
+        }
+
+        boolean step() {
+            if (!triangular) {
+                if (index < members.length) {
+                    var source = rows.get(pivot[members[index]]);
+                    if (terms == null) {
+                        if (!matrix.begin(false, source.upper())) throw new Limit();
+                        terms = source.terms().entrySet().iterator();
+                    }
+                    for (int i = 0; i < 32 && terms.hasNext(); i++) {
+                        hit();
+                        var t = terms.next();
+                        if (!matrix.add(t.getKey(), t.getValue())) throw new Limit();
+                    }
+                    if (!terms.hasNext()) {
+                        terms = null;
+                        matrix.end();
+                        index++;
+                    }
+                    return false;
+                }
+                if (!matrix.step((int) Math.min(32L, remaining()))) return false;
+                triangular = true;
+                index = 0;
+                return false;
+            }
+            if (equation == null) {
+                equation = matrix.takeEquation();
+                if (equation == null) throw new Limit();
+                terms = equation.terms().entrySet().iterator();
+                if (equation.rhs().signum() != 0) sum(-1).add(equation.rhs(), ExactRational.ONE);
+            }
+            if (terms.hasNext()) {
+                var t = terms.next();
+                if (t.getKey() == equation.subject()) return false;
+                var known = expressions.get(t.getKey());
+                if (known == null) throw new Limit();
+                var multiplier = t.getValue().negate();
+                for (var part : known.entrySet()) {
+                    hit();
+                    sum(part.getKey()).add(multiplier, part.getValue());
+                }
+                return false;
+            }
+            var result = new LinkedHashMap<Integer, ExactRational>();
+            var divisor = equation.terms().get(equation.subject());
+            for (var t : sums.entrySet()) {
+                hit();
+                put(result, t.getKey(), t.getValue().divide(divisor));
+            }
+            expressions.put(equation.subject(), result);
+            equation = null;
+            sums.clear();
+            return ++index == members.length;
+        }
+
+        private ExactRational.LinearSum sum(int key) {
+            var value = sums.get(key);
+            if (value != null) return value;
+            if (sums.size() >= scratch) {
+                reserve(TERM_BYTES);
+                scratch++;
+            }
+            sums.put(key, value = new ExactRational.LinearSum());
+            return value;
+        }
+
+        @Override public void close() {
+            matrix.close();
+            long released = (long) scratch * TERM_BYTES;
+            memory -= released;
+            budget.release(released);
+        }
     }
 
     private void project(ExactLinearProgram.Constraint row) {
@@ -441,8 +937,15 @@ final class CountDemandProjection implements AutoCloseable {
     }
 
     private boolean releaseNeutral(Collection<Integer> roots) {
-        if (neutralRows.isEmpty() || neutralReleases >= 128) return false;
-        int variable = neutralAncestor(roots);
+        if (neutralRows.isEmpty() || neutralReleases >= MAX_NEUTRAL_RELEASES) return false;
+        long bytes = 256L + 40L * variables;
+        if (!budget.tryReserve(bytes)) throw new Limit();
+        int variable;
+        try {
+            var changed = new BitSet(variables);
+            nearestNeutral(roots, new BitSet(variables), new ArrayDeque<>(), changed, 1);
+            variable = changed.nextSetBit(0);
+        } finally { budget.release(bytes); }
         if (variable < 0) return false;
         neutralReleases++;
         budget.note("count_demand_stock_release", "variable=" + variable + "; row=" + pivot[variable]);
@@ -450,33 +953,41 @@ final class CountDemandProjection implements AutoCloseable {
         return true;
     }
 
-    private int neutralAncestor(Collection<Integer> roots) {
-        long bytes = 256L + 40L * variables;
-        if (!budget.tryReserve(bytes)) throw new Limit();
-        try {
-            var pending = new ArrayDeque<Integer>();
-            var seen = new BitSet();
-            for (int root : roots) {
-                hit(); if (!seen.get(root)) { seen.set(root); pending.addLast(root); }
+    // Follow each conflicting branch only as far as its first optional
+    // inventory assumption. A shared ancestor is released once. Continuing
+    // past that boundary would make an entire chain free at the same time.
+    private void nearestNeutral(Collection<Integer> roots, BitSet seen, ArrayDeque<Integer> pending,
+                                BitSet changed, int limit) {
+        for (int root : roots) {
+            hit();
+            if (!seen.get(root)) { seen.set(root); pending.addLast(root); }
+        }
+        int room = limit - changed.cardinality();
+        while (!pending.isEmpty() && room > 0) {
+            hit();
+            int v = pending.removeFirst(), r = pivot[v];
+            if (r < 0) continue;
+            if (neutralRows.containsKey(r)) {
+                changed.set(v);
+                room--;
+                continue;
             }
-            while (!pending.isEmpty()) {
-                hit(); int v = pending.removeFirst(), r = pivot[v];
-                if (r < 0) continue;
-                if (neutralRows.containsKey(r)) return v;
-                for (int k : rows.get(r).terms().keySet()) {
-                    hit(); if (!seen.get(k)) { seen.set(k); pending.addLast(k); }
-                }
+            for (int k : rows.get(r).terms().keySet()) {
+                hit();
+                if (!seen.get(k)) { seen.set(k); pending.addLast(k); }
             }
-            return -1;
-        } finally { budget.release(bytes); }
+        }
     }
 
     private boolean releaseNumericalAssumption(double[] dual) {
         if (dual == null || dual.length != reduced.size() || neutralRows.isEmpty()) return false;
+        int limit = Math.min(RELEASE_WAVE, Math.min(MAX_NEUTRAL_RELEASES - neutralReleases,
+                freeVariableLimit - free.size()));
+        if (limit <= 0) return false;
         // A numerical ray only ranks assumptions to relax. It never proves a
         // shortage or infeasibility of the original request. Tiny nonzero
         // weights remain relevant after scaling very large exact coefficients.
-        long bytes = 128L + 32L * dual.length;
+        long bytes = 512L + 32L * dual.length + 40L * variables;
         if (!budget.tryReserve(bytes)) throw new Limit();
         try {
             var order = new ArrayList<Integer>();
@@ -484,11 +995,22 @@ final class CountDemandProjection implements AutoCloseable {
                 hit(); if (Double.isFinite(dual[i]) && dual[i] != 0) order.add(i);
             }
             order.sort((a, b) -> { hit(); return Double.compare(Math.abs(dual[b]), Math.abs(dual[a])); });
+            var changed = new BitSet(variables);
+            var seen = new BitSet(variables);
+            var pending = new ArrayDeque<Integer>();
             for (int i : order) {
-                hit(); var roots = projectedRoots.get(reduced.get(i).terms());
-                if (roots != null && releaseNeutral(roots)) return true;
+                hit();
+                var roots = projectedRoots.get(reduced.get(i).terms());
+                if (roots != null) nearestNeutral(roots, seen, pending, changed, limit);
+                if (changed.cardinality() >= limit) break;
             }
-            return false;
+            if (changed.isEmpty()) return false;
+            neutralReleases += changed.cardinality();
+            budget.note("count_demand_stock_release", "numerical; pivots=" + changed.cardinality());
+            boolean rebuild = !useFixedStock;
+            useFixedStock = true;
+            releasePivots(changed, rebuild);
+            return true;
         } finally { budget.release(bytes); }
     }
 
@@ -500,14 +1022,18 @@ final class CountDemandProjection implements AutoCloseable {
         for (var v : terms.values()) { hit(); denominator = lcm(denominator, v.denominator()); }
         var integers = new LinkedHashMap<Integer, BigInteger>(); BigInteger common = BigInteger.ZERO;
         for (var t : terms.entrySet()) {
-            hit(); BigInteger a = t.getValue().numerator().multiply(denominator.divide(t.getValue().denominator())); bounded(a);
+            hit(); BigInteger a = scaled(t.getValue(), denominator); bounded(a);
             integers.put(freeIndex[t.getKey()], a);
             if (!common.equals(BigInteger.ONE)) common = common.gcd(a.abs());
         }
-        BigInteger b = bound.numerator().multiply(denominator.divide(bound.denominator()));
+        BigInteger b = scaled(bound, denominator);
         if (common.signum() == 0) throw new Limit();
         BigInteger divisor = common;
-        integers.replaceAll((k, v) -> v.divide(divisor)); b = floor(b, common); bounded(b);
+        if (!divisor.equals(BigInteger.ONE)) {
+            integers.replaceAll((k, v) -> v.divide(divisor));
+            b = floor(b, common);
+        }
+        bounded(b);
         BigInteger old = projected.get(integers);
         if (!neutralRows.isEmpty() && (old == null || b.compareTo(old) < 0)) {
             Collection<Integer> roots = phase == 2 ? rows.get(cursor - 1).terms().keySet() : List.of(cursor - 1);
@@ -547,6 +1073,9 @@ final class CountDemandProjection implements AutoCloseable {
                     ExactRational.of(number.unscaledValue().multiply(BigInteger.TEN.pow(-scale)));
         }
         counts = new BigInteger[variables]; Arrays.fill(counts, BigInteger.ZERO);
+        // Only a wide proposal gets a second corner. Collect the coordinates
+        // that actually round in both directions after exact clipping.
+        var rounded = !repairPivots || free.isEmpty() ? null : new BitSet(variables);
         for (var entry : expressions.entrySet()) {
             var sum = ExactRational.ZERO;
             for (var t : entry.getValue().entrySet()) {
@@ -554,6 +1083,9 @@ final class CountDemandProjection implements AutoCloseable {
             }
             hit(); int v = entry.getKey();
             BigInteger proposed = sum.signum() <= 0 ? BigInteger.ZERO : sum.ceil();
+            if (rounded != null && !sum.denominator().equals(BigInteger.ONE) &&
+                    proposed.compareTo(low[v]) > 0 && (high[v] == null || proposed.compareTo(high[v]) <= 0))
+                rounded.set(v);
             // These bounds come from exact propagation of the original rows.
             // A numerical point just above an integer capacity must not seed
             // an irreversible overrun in the increment-only repair. Clipping
@@ -562,12 +1094,279 @@ final class CountDemandProjection implements AutoCloseable {
             if (high[v] != null) proposed = proposed.min(high[v]);
             counts[v] = proposed; bounded(counts[v]);
         }
+        // Materialization is complete. Neither repair needs the rational
+        // expressions, the equality transform, or a second LP solve.
+        projectedRows = reduced.size();
+        reduced = null;
+        costs = null;
+        expressions.clear();
+        projected.clear();
+        projectedRoots.clear();
+        dependents = null;
+        freeIndex = null;
+        budget.release(memory - projectionBase);
+        memory = projectionBase;
         if (!roundingGuard && variables <= 128) roundedCounts = counts.clone();
+        if (rounded != null && !rounded.isEmpty()) {
+            long bytes = 64L + 208L * variables;
+            if (budget.tryReserve(bytes)) {
+                memory += bytes;
+                floorSeed = counts.clone();
+                for (int v = rounded.nextSetBit(0); v >= 0; v = rounded.nextSetBit(v + 1)) {
+                    hit();
+                    floorSeed[v] = counts[v].subtract(BigInteger.ONE);
+                }
+            }
+        }
+        beginRepair();
+    }
+
+    /** Try an increment to a previously checked point after a goal changes.
+     * No old bound, balance, row price or activation is assumed valid. */
+    CountDemandProjection repairFrom(BigInteger[] seed) {
+        if (done) return this;
+        visitStart = budget.threadWork();
+        try {
+            if (phase != 0 || seed.length != variables) throw new IllegalArgumentException("Invalid repair origin");
+            adjusting = true;
+            discardActivity();
+            counts = seed.clone();
+            canonical = new int[variables];
+            for (int i = 0; i < variables; i++) {
+                hit();
+                if (counts[i].signum() < 0) throw new Limit();
+                bounded(counts[i]);
+                canonical[i] = i;
+            }
+            beginRepair();
+            phase = 5;
+        } catch (Limit ignored) { done = true; }
+        catch (RuntimeException | Error error) { close(); throw error; }
+        finally { work += budget.threadWork() - visitStart; }
+        return this;
+    }
+
+    /** Once the upper rounding passes physical checks, its owner may
+     * also ask for a cheaper bill. The first plan stays with the owner. */
+    boolean compareFloor() {
+        if (result == null || floorSeed == null || work >= allowance) return false;
+        result = null;
+        done = false;
+        comparing = true;
+        phase = 8;
+        return true;
+    }
+
+    private void restoreFloor() {
+        counts = floorSeed;
+        floorSeed = null;
+        repairOrder = null;
+        feedbackCost = null;
+        sweep = null;
+        sweepTried = false;
+        beginRepair();
+    }
+
+    private void beginRepair() {
         debts = new BigInteger[original.size()]; queue.clear(); queued.clear();
+        reserve(64L + 12L * original.size());
+        supplier = new int[original.size()];
+        gain = new double[original.size()];
         for (int r = 0; r < original.size(); r++) {
             var row = original.get(r); BigInteger value = row.upper().negate();
-            for (var t : row.terms().entrySet()) { hit(); value = value.add(t.getValue().multiply(counts[t.getKey()])); }
+            // After substitution several producers may denote the same
+            // column. Score only genuine choices. The normalization still
+            // includes every coefficient of the original inequality.
+            int producer = -1;
+            double largest = 1;
+            for (var t : row.terms().entrySet()) {
+                hit();
+                int v = t.getKey();
+                var a = t.getValue();
+                value = CountBounds.addProduct(value, a, counts[v]);
+                if (a.signum() < 0) {
+                    if (canonical[v] == v) producer = producer == -1 ? v : -2;
+                    largest = Math.max(largest, -a.doubleValue());
+                }
+            }
+            supplier[r] = producer;
+            if (producer == -2) {
+                // A forced sweep requires a unique supplier on every row,
+                // even for a residual point with no affine coordinates.
+                mixed = true;
+            }
+            gain[r] = largest;
             debts[r] = value; if (value.signum() > 0) enqueue(r);
+        }
+        if (!queue.isEmpty() && mixed) {
+            long bytes = 256L + 8L * original.size();
+            if (budget.tryReserve(bytes)) {
+                memory += bytes;
+                feedbackCost = new CountRepairFeedback(original, supplier, debts, this::hit);
+            }
+        }
+        if (!queue.isEmpty() && sharedOutputs && !free.isEmpty() && stalled()) repairOrder = new RepairOrder();
+    }
+
+    /**
+     * A multi-output source can pay a second demand before it reaches
+     * the alternatives queue. Accumulate the forced demands in SCC order,
+     * then serve the free and shared suppliers. Defer earlier components
+     * to the next pass so a tight feedback loop cannot starve other rows.
+     */
+    private final class RepairOrder {
+        final int[] position, rowAt;
+        int cursor;
+
+        RepairOrder() {
+            int n = original.size();
+            reserve(256L + 8L * (variables + n + 2));
+            position = new int[n];
+            rowAt = new int[n];
+            int[] rank = new int[variables];
+            Arrays.fill(rank, blocks.size());
+            int[] starts = new int[blocks.size() + 2];
+            int group = 0;
+            for (var component : blocks) {
+                for (int v : component) { hit(); if (pivot[v] >= 0) rank[v] = group; }
+                group++;
+            }
+            for (int r = 0; r < n; r++) {
+                hit();
+                position[r] = supplier[r] < 0 ? group + 1 : rank[supplier[r]];
+                starts[position[r]]++;
+            }
+            int offset = 0;
+            for (int i = 0; i < starts.length; i++) {
+                hit();
+                int count = starts[i];
+                starts[i] = offset;
+                offset += count;
+            }
+            for (int r = 0; r < n; r++) {
+                hit();
+                position[r] = starts[position[r]]++;
+                rowAt[position[r]] = r;
+            }
+            queued.clear();
+            while (!queue.isEmpty()) { hit(); queued.set(position[queue.removeFirst()]); }
+        }
+
+        int next() {
+            int index = queued.nextSetBit(cursor);
+            if (index < 0) index = queued.nextSetBit(0);
+            queued.clear(index);
+            cursor = index + 1;
+            return rowAt[index];
+        }
+    }
+
+    private RepairOrder repairOrder;
+    private ForcedSweep sweep;
+    private boolean sweepTried, adjusting, mixed;
+    private CountRepairFeedback feedbackCost;
+
+    /**
+     * A closed block may need many rounds of unit repairs. With one
+     * supplier per row, positive debt forces that supplier to increase.
+     * Raise each such variable once, recording the debt just before its
+     * move. A second identical sequence is forced while each recorded
+     * debt stays positive. Across k repeats that debt is
+     *
+     *     recorded + k * (end - start)
+     *
+     * so the earliest zero gives an exact stopping point. This holds
+     * for partial rounds too. Only the actual change is used to skip;
+     * the full-round estimate below only orders the queue. All changes
+     * belong to this rounded candidate, never to global lower bounds.
+     */
+    private final class ForcedSweep {
+        int rounds, jumps;
+        final BigInteger[] start = new BigInteger[debts.length];
+        final BigInteger[] recorded = new BigInteger[debts.length];
+        final BigInteger[] loss = new BigInteger[debts.length];
+        final BigInteger[] priority = new BigInteger[debts.length];
+        final BitSet moved = new BitSet(variables);
+        final TreeSet<Integer> ready = new TreeSet<>(Comparator
+                .<Integer, BigInteger>comparing(i -> priority[i], Comparator.nullsFirst(Comparator.reverseOrder()))
+                .thenComparingInt(Integer::intValue));
+
+        ForcedSweep() {
+            queue.clear();
+            queued.clear();
+            for (int r = 0; r < debts.length; r++) {
+                hit();
+                if (supplier[r] == -2) throw new Limit();
+                var delta = BigInteger.ZERO;
+                for (var t : original.get(r).terms().entrySet()) {
+                    hit();
+                    int v = t.getKey();
+                    if (canonical[v] == v) delta = delta.subtract(t.getValue());
+                }
+                loss[r] = delta;
+                start[r] = debts[r];
+                offer(r);
+            }
+        }
+
+        private void offer(int r) {
+            if (debts[r].signum() <= 0) return;
+            if (supplier[r] < 0) throw new Limit();
+            if (moved.get(supplier[r])) return;
+            // A row losing no debt in a full round can lead indefinitely.
+            // Prefer generous margins so later rows collect more demand.
+            priority[r] = loss[r].signum() <= 0 ? null :
+                    debts[r].subtract(BigInteger.ONE).divide(loss[r]);
+            ready.add(r);
+        }
+
+        boolean step() {
+            if (!ready.isEmpty()) {
+                int r = ready.pollFirst(), v = supplier[r];
+                if (moved.get(v)) return false;
+                moved.set(v);
+                recorded[r] = debts[r];
+                for (var edge : columns.get(v)) {
+                    hit();
+                    int i = edge.row();
+                    if (debts[i].signum() > 0) ready.remove(i);
+                    debts[i] = debts[i].add(edge.coefficient());
+                    offer(i);
+                }
+                return false;
+            }
+            if (moved.isEmpty()) return true;
+            BigInteger extra = null;
+            for (int i = 0; i < debts.length; i++) {
+                hit();
+                if (recorded[i] == null) continue;
+                if (start[i].compareTo(debts[i]) > 0) {
+                    var bound = recorded[i].subtract(BigInteger.ONE).divide(start[i].subtract(debts[i]));
+                    extra = extra == null ? bound : extra.min(bound);
+                }
+                recorded[i] = null;
+            }
+            // An indefinitely repeatable forced sequence has no finite
+            // completion above this point. Decline only this proposal.
+            if (extra == null) throw new Limit();
+            rounds++;
+            if (extra.signum() > 0) jumps++;
+            var stride = extra.add(BigInteger.ONE);
+            for (int v = moved.nextSetBit(0); v >= 0; v = moved.nextSetBit(v + 1)) {
+                hit();
+                counts[v] = counts[v].add(stride);
+                bounded(counts[v]);
+                if (!roundingGuard && high[v] != null && counts[v].compareTo(high[v]) > 0) throw new Limit();
+            }
+            moved.clear();
+            for (int i = 0; i < debts.length; i++) {
+                hit();
+                if (extra.signum() != 0 && debts[i] != start[i])
+                    debts[i] = CountBounds.addProduct(debts[i], debts[i].subtract(start[i]), extra);
+                start[i] = debts[i];
+                offer(i);
+            }
+            return ready.isEmpty();
         }
     }
 
@@ -576,25 +1375,54 @@ final class CountDemandProjection implements AutoCloseable {
         if (++updates > 131072) throw new Limit();
         int best = -1, bestDebts = Integer.MAX_VALUE; double bestWeight = Double.POSITIVE_INFINITY;
         BigInteger runs = null;
-        for (var source : original.get(row).terms().entrySet()) {
-            hit(); int v = source.getKey(); if (source.getValue().signum() >= 0 || canonical[v] != v) continue;
-            BigInteger extra = CheckedAmounts.ceilDiv(debts[row], source.getValue().negate()); int negative = 0; double weight = 0;
+        boolean bestReturns = false;
+        if (supplier[row] >= 0) {
+            hit();
+            best = supplier[row];
+            runs = CheckedAmounts.ceilDiv(debts[row], original.get(row).terms().get(best).negate());
+        } else for (var source : original.get(row).terms().entrySet()) {
+            hit();
+            int v = source.getKey();
+            if (source.getValue().signum() >= 0 || canonical[v] != v) continue;
+            var output = source.getValue().negate();
+            var extra = CheckedAmounts.ceilDiv(debts[row], output);
+            int negative = 0;
+            double weight = 0;
+            boolean cyclicLoss = false;
             for (var e : columns.get(v)) {
-                hit(); BigInteger after = debts[e.row()].add(e.coefficient().multiply(extra));
+                hit();
+                BigInteger after = CountBounds.addProduct(debts[e.row()], e.coefficient(), extra);
                 if (after.signum() <= 0) continue;
-                negative++; BigInteger gain = BigInteger.ONE;
-                for (var a : original.get(e.row()).terms().values()) { hit(); if (a.signum() < 0) gain = gain.max(a.negate()); }
-                weight += after.doubleValue() / gain.doubleValue();
+                if (++negative > bestDebts && !bestReturns) break;
+                if (!cyclicLoss && feedbackCost != null && e.coefficient().signum() > 0)
+                    cyclicLoss = feedbackCost.directLoss(row, output, e.row(), e.coefficient());
+                weight += after.doubleValue() / gain[e.row()];
             }
-            if (negative < bestDebts || negative == bestDebts && (weight < bestWeight || weight == bestWeight && (runs == null || extra.compareTo(runs) < 0))) {
-                best = v; runs = extra; bestDebts = negative; bestWeight = weight;
+            if (negative > bestDebts && !bestReturns) continue;
+            if (!cyclicLoss && feedbackCost != null) cyclicLoss = feedbackCost.pathLoss(row, v, output);
+            boolean cheaper = negative < bestDebts || negative == bestDebts &&
+                    (weight < bestWeight || weight == bestWeight && (runs == null || extra.compareTo(runs) < 0));
+            if (best < 0 || (bestReturns != cyclicLoss ? bestReturns : cheaper)) {
+                best = v; runs = extra; bestDebts = negative; bestWeight = weight; bestReturns = cyclicLoss;
             }
         }
-        if (best < 0) throw new Limit();
+        if (best < 0) {
+            if (floorSeed == null || supplier[row] != -1) throw new Limit();
+            // Only increases are possible on this path. A row without
+            // a producer cannot be repaired by any more increases. Keep
+            // the same LP basis, restart from its other integer corner,
+            // and let the ordinary repair restore actual batch demands.
+            budget.note("count_demand_rounding", "retry_floor; exhausted_material_row=" + row);
+            phase = 8;
+            return;
+        }
         counts[best] = counts[best].add(runs); bounded(counts[best]);
         for (var e : columns.get(best)) {
-            hit(); debts[e.row()] = debts[e.row()].add(e.coefficient().multiply(runs));
-            if (debts[e.row()].signum() > 0) enqueue(e.row());
+            hit(); debts[e.row()] = CountBounds.addProduct(debts[e.row()], e.coefficient(), runs);
+            if (debts[e.row()].signum() > 0) {
+                if (feedbackCost != null && e.coefficient().signum() > 0) feedbackCost.raised(e.row(), row, updates);
+                enqueue(e.row());
+            }
         }
     }
 
@@ -604,7 +1432,7 @@ final class CountDemandProjection implements AutoCloseable {
     }
     private void put(Map<Integer, ExactRational> target, int key, ExactRational value) {
         if (value.signum() == 0) { target.remove(key); return; }
-        if (!target.containsKey(key)) { if (target.size() >= expressionLimit) throw new Limit(); reserve(768); }
+        if (!target.containsKey(key)) { if (target.size() >= expressionLimit) throw new Limit(); reserve(TERM_BYTES); }
         target.put(key, value);
     }
     private void divide(Map<Integer, ExactRational> row, ExactRational divisor) {
@@ -614,12 +1442,21 @@ final class CountDemandProjection implements AutoCloseable {
         var parts = value.divideAndRemainder(positive);
         return value.signum() < 0 && parts[1].signum() != 0 ? parts[0].subtract(BigInteger.ONE) : parts[0];
     }
+    private static BigInteger scaled(ExactRational value, BigInteger denominator) {
+        var d = value.denominator();
+        if (d.equals(denominator)) return value.numerator();
+        return value.numerator().multiply(d.equals(BigInteger.ONE) ? denominator : denominator.divide(d));
+    }
+
     private static BigInteger lcm(BigInteger a, BigInteger b) {
         BigInteger next = a.equals(b) || b.equals(BigInteger.ONE) ? a : a.equals(BigInteger.ONE) ? b : a.divide(a.gcd(b)).multiply(b);
         bounded(next); return next;
     }
     private static void bounded(BigInteger value) { if (value.bitLength() > 1024) throw new Limit(); }
-    private void enqueue(int row) { if (!queued.get(row)) { queued.set(row); queue.addLast(row); } }
+    private void enqueue(int row) {
+        if (repairOrder != null) queued.set(repairOrder.position[row]);
+        else if (!queued.get(row)) { queued.set(row); queue.addLast(row); }
+    }
     private int pop() { int row = queue.removeFirst(); queued.clear(row); return row; }
     private long remaining() { return allowance - work - (budget.threadWork() - visitStart); }
     private void hit() { budget.check(); if (remaining() <= 0) throw new Limit(); }
@@ -632,7 +1469,7 @@ final class CountDemandProjection implements AutoCloseable {
         // integer restoration may try this interior point, once, with the
         // same account. Failure of the stricter rows proves nothing about the
         // original model; both repair and final validation still use original.
-        if (roundingGuard || roundingRetry != null || counts == null || phase < 5 || remaining() < 32768) return false;
+        if (adjusting || roundingGuard || roundingRetry != null || counts == null || phase < 5 || remaining() < 32768) return false;
         try {
             var active = new BitSet(variables);
             long seedBytes = 128L + 16L * variables;
@@ -648,16 +1485,31 @@ final class CountDemandProjection implements AutoCloseable {
             budget.note("count_demand_rounding", "retry_with_consumer_slack; active=" + active.cardinality());
             roundingRetry = new CountDemandProjection(variables, original, budget, remaining(),
                     expressionLimit, repairPivots, active);
+            roundingRetry.relaxedStock = relaxedStock;
+            relaxedStock = null;
             return true;
         } catch (Limit | ExactRational.PrecisionLimit ignored) { return false; }
     }
 
     private void clearWorkspace() {
+        if (coupled != null) { coupled.close(); coupled = null; }
         numeric.close(); budget.release(memory); memory = 0;
         columns.clear(); rows.clear(); blocks.clear(); queue.clear(); expressions.clear(); projected.clear(); projectedRoots.clear();
+        retained = null;
+        dependents = null;
+        inCoupledBlock.clear();
         neutralRows.clear(); budget.release(neutralMemory); neutralMemory = 0;
         free.clear(); reduced = null; costs = null; canonical = pivot = freeIndex = null;
-        low = high = debts = counts = roundedCounts = null; proposal = original;
+        feedback = null;
+        repairOrder = null;
+        feedbackCost = null;
+        sweep = null;
+        demand = null;
+        supplier = cause = null;
+        activityBytes = 0;
+        gain = null;
+        floorSeed = null;
+        low = high = debts = endpoint = counts = roundedCounts = null; proposal = original;
     }
 
     @Override public void close() {

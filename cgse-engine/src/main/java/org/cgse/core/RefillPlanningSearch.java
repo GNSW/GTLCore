@@ -145,7 +145,8 @@ final class RefillPlanningSearch<K> implements AutoCloseable {
                     proposal = next.feasible() ? next : GraphPlan.ownedRefill(next, next.steps(), next.recipes(),
                             next.initialExact(), next.missingExact(), original.result(), budget.nodes())
                             .withMissingSourcesFrom(next).withAlternatives(next.alternatives());
-                    canonicalSelection = new RefillPreviewSelection<>(result, proposal, budget);
+                    canonicalSelection = new RefillPreviewSelection<>(result, proposal, budget,
+                            budget.nextEnabled() ? produced : null, stock);
                 }
                 if (!canonicalSelection.step()) return false;
                 boolean accept = canonicalSelection.result() == proposal;
@@ -232,17 +233,7 @@ final class RefillPlanningSearch<K> implements AutoCloseable {
                         } else if (originalProduced == 0) return finish();
                         else {
                             phase = 1;
-                            if (retainTrades && !components.isEmpty()) {
-                                // A solver word may have traded cheap startup
-                                // stock for new feed purchases. Rebuild that
-                                // tradeoff with the SAME backward constructor,
-                                // then apply the existing funded-cycle refiners.
-                                // Disable recursive source/boundary portfolios.
-                                canonical = MissingMaterialExpansion.fromRequest(compiler, original.target(), original.amount(),
-                                        stock, external, original.seeds(), excluded, original.preserveSeeds(), force, budget)
-                                        .refineSources(false).refineCycles(true).deferDiagnostics();
-                                return false;
-                            }
+                            if (!budget.nextEnabled() && startCanonical()) return false;
                         }
                     }
                     case 1 -> {
@@ -259,6 +250,11 @@ final class RefillPlanningSearch<K> implements AutoCloseable {
                             producing = recipes.next(); outputs = producing.outputs().entrySet().iterator();
                         } else {
                             producing = null; outputs = null; recipes = compiler.catalog().iterator(); phase = 5;
+                            // The boundary traversal may not have visited keys
+                            // of an alternative bill. Use the complete positive
+                            // producer index for a comparison independent of
+                            // traversal order and the remaining work slice.
+                            if (budget.nextEnabled() && startCanonical()) return false;
                         }
                     }
                     case 5 -> {
@@ -433,6 +429,14 @@ final class RefillPlanningSearch<K> implements AutoCloseable {
             }
             return false;
         } catch (PlanningBudget.Exhausted exhausted) { budget.failureDetail(failure); return finish(); }
+    }
+
+    private boolean startCanonical() {
+        if (!retainTrades || components.isEmpty()) return false;
+        canonical = MissingMaterialExpansion.fromRequest(compiler, original.target(), original.amount(),
+                stock, external, original.seeds(), excluded, original.preserveSeeds(), force, budget)
+                .refineSources(false).refineCycles(true).deferDiagnostics();
+        return true;
     }
 
     private void beginComparison() {

@@ -13,7 +13,7 @@ import java.util.*;
  */
 final class CountBoundedSchedule<K> implements AutoCloseable {
 
-    private final RecipeCountModel<K> model;
+    private final CountScheduleInput<K> model;
     private final BigInteger[] counts;
     private final PlanningBudget budget;
     private final List<Integer> active = new ArrayList<>();
@@ -26,7 +26,7 @@ final class CountBoundedSchedule<K> implements AutoCloseable {
     private final Set<K> keys = new LinkedHashSet<>();
     private List<K> resources;
 
-    CountBoundedSchedule(RecipeCountModel<K> model, BigInteger[] counts, PlanningBudget budget) {
+    CountBoundedSchedule(CountScheduleInput<K> model, BigInteger[] counts, PlanningBudget budget) {
         this.model = model;
         this.counts = counts.clone();
         this.budget = budget;

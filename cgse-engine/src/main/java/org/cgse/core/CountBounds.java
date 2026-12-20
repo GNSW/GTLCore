@@ -26,6 +26,15 @@ final class CountBounds implements AutoCloseable {
     private boolean complete, blocked;
     private boolean combined;
     private long propagated;
+    private boolean tryRatios;
+    private long ratioMemory;
+    private CountRatioForest ratios;
+    private CountRatioForest.Proposal proposal, candidate;
+    private CountParameterSearch parameters;
+    private boolean offerCounts;
+    private int checkedRows;
+
+    void enableCandidates() { offerCounts = true; }
     private final boolean explain;
     private final List<BitSet> rowReasons = new ArrayList<>();
     private final BitSet[] lowerReasons, upperReasons;
@@ -146,6 +155,13 @@ final class CountBounds implements AutoCloseable {
                 rowReasons.add(reason);
                 var row = normalized(rows.get(r));
                 this.rows.set(r, row);
+                // Root-only inference. Descendants inherit already justified
+                // intervals, never an assumption from an unrelated branch.
+                if (explain && assumptionStart == rows.size() && !tryRatios && row.terms().size() >= 2)
+                    for (var c : row.terms().values()) if (c.abs().compareTo(BigInteger.ONE) > 0) {
+                        tryRatios = true;
+                        break;
+                    }
                 Integer same = known.get(row.terms());
                 if (same != null && this.rows.get(same).upper().compareTo(row.upper()) <= 0) {
                     redundant.set(r);
@@ -168,7 +184,7 @@ final class CountBounds implements AutoCloseable {
             }
             for (int i = 0; i < variables; i++) affected.add(new ArrayList<>());
             for (int r = 0; r < this.rows.size(); r++) if (!redundant.get(r)) {
-                for (int variable : this.rows.get(r).terms().keySet()) affected.get(variable).add(r);
+                subscribe(r, this.rows.get(r));
                 enqueue(r);
             }
             if (combine) {
@@ -325,12 +341,47 @@ final class CountBounds implements AutoCloseable {
             int id = rows.size();
             if (addConsequence(new ExactLinearProgram.Constraint(terms, bound), reason, known)) capacities.add(id);
         }
+        if (capacities.isEmpty()) return;
+        // Every coefficient of a cancelling capacity must be present and
+        // negative in the source. Index one necessary term, then walk only
+        // matching postings in the original descending priority order.
+        long bytes = 256L + 4L * lower.length + 5L * capacities.size();
+        if (!budget.tryReserve(bytes)) {
+            cancelGroups(initial, capacities, known, null, null);
+            return;
+        }
+        try {
+            int[] head = new int[lower.length], next = new int[capacities.size()];
+            for (int c = 0; c < capacities.size(); c++) {
+                charge();
+                int anchor = rows.get(capacities.get(c)).terms().keySet().iterator().next();
+                next[c] = head[anchor];
+                head[anchor] = c + 1;
+            }
+            cancelGroups(initial, capacities, known, head, next);
+        } finally {
+            budget.release(bytes);
+        }
+    }
+
+    private void cancelGroups(int initial, List<Integer> capacities, Set<ExactLinearProgram.Constraint> known,
+                              int[] head, int[] next) {
+        BitSet matchesByKey = new BitSet();
         // Replace a proportional negative group by its proved upper bound.
         // This handles f-a-b-c <= 0, a+b+c <= 1 without assuming f=1.
         int added = 0;
         for (int r = 0; r < initial && work < allowance / 2; r++) {
             var source = rows.get(r);
-            if (source.terms().values().stream().noneMatch(v -> v.signum() < 0)) continue;
+            if (head == null) {
+                if (source.terms().values().stream().noneMatch(v -> v.signum() < 0)) continue;
+            } else {
+                matchesByKey.clear();
+                for (var term : source.terms().entrySet()) if (term.getValue().signum() < 0) {
+                    charge();
+                    for (int c = head[term.getKey()] - 1; c >= 0; c = next[c] - 1) matchesByKey.set(c);
+                }
+                if (matchesByKey.isEmpty()) continue;
+            }
             Map<Integer, BigInteger> terms = new LinkedHashMap<>(source.terms());
             BigInteger bound = source.upper();
             BitSet reason = explain ? new BitSet() : null;
@@ -338,7 +389,8 @@ final class CountBounds implements AutoCloseable {
             boolean changed = false;
             // Large summed capacities first expose parity/covering bounds;
             // individual private resource rows still handle multiway sources.
-            for (int c = capacities.size() - 1; c >= 0 && work < allowance / 2; c--) {
+            int last = head == null ? capacities.size() - 1 : matchesByKey.length() - 1;
+            for (int c = last; c >= 0 && work < allowance / 2; c = head == null ? c - 1 : matchesByKey.previousSetBit(c - 1)) {
                 var cap = rows.get(capacities.get(c));
                 BigInteger numerator = null, denominator = null;
                 boolean matches = true;
@@ -501,7 +553,7 @@ final class CountBounds implements AutoCloseable {
         var normalized = normalized(row);
         rows.add(normalized);
         rowReasons.add(reason);
-        for (int variable : normalized.terms().keySet()) affected.get(variable).add(id);
+        subscribe(id, normalized);
         enqueue(id);
     }
 
@@ -519,6 +571,19 @@ final class CountBounds implements AutoCloseable {
             return false;
         }
         if (queue.isEmpty()) return finish(false);
+        if (tryRatios && rows.get(queue.getFirst()).terms().size() >= 2) {
+            // All singleton demand and capacity rows precede the first
+            // transfer. None of the wider rows have left the work queue.
+            tryRatios = false;
+            long bytes = CountRatioForest.bytes(lower.length, rows.size());
+            if (budget.tryReserve(bytes)) {
+                memory += bytes;
+                ratioMemory = bytes;
+                ratios = new CountRatioForest(lower, upper, rows, budget);
+                if (offerCounts) ratios.enableCandidates(originalRows.size());
+            }
+        }
+        if (ratios != null) return advanceRatios();
         // Several complete passes without draining the queue indicate feedback
         // rather than an ordinary DAG wave. Try the existing exact sparse
         // elimination before spending tens of thousands of bound updates on a
@@ -553,50 +618,64 @@ final class CountBounds implements AutoCloseable {
         int id = queue.removeFirst();
         queued.clear(id);
         var row = rows.get(id);
-        BigInteger finite = BigInteger.ZERO, fixed = BigInteger.ZERO, gcd = BigInteger.ZERO;
-        int unknown = 0;
+        int unknown = -1;
+        if (lowerCycle != null) lowerCycle.beginRow();
+        BigInteger finite = BigInteger.ZERO;
         for (var term : row.terms().entrySet()) {
             charge();
             int variable = term.getKey();
             BigInteger bound = term.getValue().signum() >= 0 ? lower[variable] : upper[variable];
-            if (bound == null) unknown++;
-            else finite = addProduct(finite, term.getValue(), bound);
-            if (lower[variable].equals(upper[variable])) fixed = addProduct(fixed, term.getValue(), lower[variable]);
-            else if (!gcd.equals(BigInteger.ONE)) gcd = gcd.gcd(term.getValue());
+            if (lowerCycle != null && bound != null && term.getValue().signum() != 0)
+                lowerCycle.observe(variable, term.getValue().signum() < 0);
+            if (bound != null) finite = addProduct(finite, term.getValue(), bound);
+            else if (unknown >= 0) return false; // Every residual still includes an unbounded term.
+            else unknown = variable;
         }
-        // Once counts become fixed, the remaining terms may share a new GCD.
-        // Keep their integer residue instead of reintroducing fractional slack.
-        BigInteger rowLimit = gcd.compareTo(BigInteger.ONE) > 0 ?
-                fixed.add(floorDiv(row.upper().subtract(fixed), gcd).multiply(gcd)) : row.upper();
-        if (unknown == 0 && finite.compareTo(rowLimit) > 0) return contradiction(id);
+        BigInteger rowLimit = row.upper();
+        if (unknown >= 0) {
+            // Lower bounds are finite. Only this negative term has a
+            // finite residual, so a second walk over the row is unnecessary.
+            charge();
+            BigInteger next = lowerQuotient(rowLimit.subtract(finite), row.terms().get(unknown));
+            if (next.bitLength() > 2048) return finish(false);
+            if (next.compareTo(lower[unknown]) > 0) {
+                if (explain) lowerReasons[unknown] = reason(id, unknown);
+                if (lowerCycle == null && lower[unknown].signum() != 0) watchCycles();
+                lower[unknown] = next;
+                if (lowerCycle != null && lowerCycle.update(unknown, false, id, propagated)) {
+                    if (explain) conflict = lowerCycle.conflict();
+                    return finish(true);
+                }
+                conflictCursor = 0;
+                notifyRows(unknown, false);
+            }
+            return false;
+        }
+        if (finite.compareTo(rowLimit) > 0) return contradiction(id);
+
+        BigInteger slack = rowLimit.subtract(finite);
         for (var term : row.terms().entrySet()) {
             charge();
             int variable = term.getKey();
             BigInteger coefficient = term.getValue();
-            if (coefficient.signum() == 0) continue;
-            BigInteger old = coefficient.signum() > 0 ? lower[variable] : upper[variable];
-            if (unknown - (old == null ? 1 : 0) != 0) continue;
-            BigInteger limit = residual(rowLimit, finite, coefficient, old);
-            if (coefficient.signum() > 0) {
-                if (limit.signum() < 0) return contradiction(id);
-                BigInteger next = limit.bitLength() <= 63 && coefficient.bitLength() <= 63 ?
-                        BigInteger.valueOf(limit.longValue() / coefficient.longValue()) : limit.divide(coefficient);
-                if (next.bitLength() > 2048) return finish(false);
-                if (upper[variable] == null || next.compareTo(upper[variable]) < 0) {
-                    if (explain) upperReasons[variable] = reason(id, variable);
-                    upper[variable] = next;
-                    conflictCursor = 0;
-                    affected.get(variable).forEach(this::enqueue);
-                }
+            BigInteger next = tightenedEnd(slack, coefficient, lower[variable], upper[variable]);
+            if (next == null) continue;
+            if (next.bitLength() > 2048) return finish(false);
+            boolean positive = coefficient.signum() > 0;
+            if (lowerCycle == null && propagated > rows.size() && (positive ? upper[variable] != null : lower[variable].signum() != 0))
+                watchCycles();
+            if (positive) {
+                if (explain) upperReasons[variable] = reason(id, variable);
+                upper[variable] = next;
             } else {
-                BigInteger next = lowerQuotient(limit, coefficient);
-                if (next.bitLength() > 2048) return finish(false);
-                if (next.compareTo(lower[variable]) > 0) {
-                    if (explain) lowerReasons[variable] = reason(id, variable);
-                    lower[variable] = next;
-                    conflictCursor = 0;
-                    affected.get(variable).forEach(this::enqueue);
-                }
+                if (explain) lowerReasons[variable] = reason(id, variable);
+                lower[variable] = next;
+            }
+            conflictCursor = 0;
+            notifyRows(variable, positive);
+            if (lowerCycle != null && lowerCycle.update(variable, positive, id, propagated)) {
+                if (explain) conflict = lowerCycle.conflict();
+                return finish(true);
             }
             if (upper[variable] != null && lower[variable].compareTo(upper[variable]) > 0) {
                 if (explain) {
@@ -610,10 +689,60 @@ final class CountBounds implements AutoCloseable {
         return false;
     }
 
+    private boolean advanceRatios() {
+        long start = budget.threadWork();
+        try {
+            if (work < allowance && candidate != null) {
+                // A complete count witness can skip slow fixed-point waves.
+                // Retain the queue in the snapshot. An invalid candidate
+                // leaves the entire queue for ordinary propagation.
+                if (checkedRows == rows.size()) {
+                    proposal = candidate;
+                    budget.note("count_parameter_witness", "rows=" + checkedRows);
+                    return finish(false);
+                }
+                if (CountParameterSearch.holds(rows.get(checkedRows++), candidate.counts(), budget))
+                    return false;
+            } else if (work < allowance && parameters != null) {
+                if (!parameters.step()) return false;
+                candidate = parameters.result();
+                if (candidate != null) return false;
+            } else if (work < allowance) {
+                if (!ratios.advance()) return false;
+                if (ratios.blocked()) {
+                    conflict = new BitSet();
+                    return finish(true);
+                }
+                var endpoint = ratios.publish(lower, upper);
+                if (endpoint != null) {
+                    conflictCursor = 0;
+                    if (ratios.hasEqualities()) proposal = endpoint;
+                    if (offerCounts) {
+                        parameters = ratios.candidate(endpoint);
+                        if (parameters != null) return false;
+                    }
+                }
+            }
+            if (parameters != null) parameters.close();
+            parameters = null;
+            candidate = null;
+            ratios = null;
+            budget.release(ratioMemory);
+            memory -= ratioMemory;
+            ratioMemory = 0;
+            return false;
+        } finally {
+            work += budget.threadWork() - start;
+        }
+    }
+
+    CountRatioForest.Proposal proposal() { return proposal; }
+
     /** No saturation: promote the entire operation if the product or sum overflows. */
-    private static BigInteger addProduct(BigInteger sum, BigInteger coefficient, BigInteger bound) {
+    static BigInteger addProduct(BigInteger sum, BigInteger coefficient, BigInteger bound) {
         if (coefficient.signum() == 0 || bound.signum() == 0) return sum;
-        if (sum.signum() == 0 && coefficient.equals(BigInteger.ONE)) return bound;
+        if (bound.equals(BigInteger.ONE)) return sum.add(coefficient);
+        if (coefficient.equals(BigInteger.ONE)) return sum.add(bound);
         if (sum.bitLength() <= 63 && coefficient.bitLength() <= 63 && bound.bitLength() <= 63) {
             long a = coefficient.longValue(), b = bound.longValue(), s = sum.longValue();
             long product = a * b, result = s + product;
@@ -623,19 +752,40 @@ final class CountBounds implements AutoCloseable {
         return sum.add(coefficient.multiply(bound));
     }
 
-    private static BigInteger residual(BigInteger rowLimit, BigInteger finite, BigInteger coefficient, BigInteger bound) {
-        if (bound == null || bound.signum() == 0) return rowLimit.subtract(finite);
-        if (rowLimit.bitLength() <= 63 && finite.bitLength() <= 63 && coefficient.bitLength() <= 63 && bound.bitLength() <= 63) {
-            long a = rowLimit.longValue(), b = finite.longValue(), c = coefficient.longValue(), d = bound.longValue();
-            long difference = a - b, product = c * d, result = difference + product;
-            if (((a ^ b) & (a ^ difference)) >= 0 && Math.multiplyHigh(c, d) == product >> 63 &&
-                    ((difference ^ result) & (product ^ result)) >= 0) return BigInteger.valueOf(result);
+    /**
+     * With a finite minimizing corner, each count can move floor(slack/|a|)
+     * from its corner before violating the row. The opposite endpoint is
+     * unchanged when that distance spans its whole domain. For a negative
+     * coefficient this requires a finite upper bound at the corner.
+     */
+    static BigInteger tightenedEnd(BigInteger slack, BigInteger a, BigInteger lo, BigInteger hi) {
+        if (a.signum() == 0 || lo.equals(hi)) return null;
+        boolean positive = a.signum() > 0;
+        if (slack.signum() == 0) return positive ? lo : hi;
+        if (slack.bitLength() <= 63 && lo.bitLength() <= 63 && (hi == null || hi.bitLength() <= 63)) {
+            long c = a.longValue();
+            long distance = a.bitLength() > 63 || c == Long.MIN_VALUE ? 0 : slack.longValue() / Math.abs(c);
+            // A signed interval can span the full unsigned width. Once
+            // strictly inside it, moving either endpoint fits in a long.
+            if (hi != null && Long.compareUnsigned(distance, hi.longValue() - lo.longValue()) >= 0) return null;
+            if (!positive) return BigInteger.valueOf(hi.longValue() - distance);
+            if (lo.longValue() <= Long.MAX_VALUE - distance) return BigInteger.valueOf(lo.longValue() + distance);
+            return lo.add(BigInteger.valueOf(distance));
         }
-        return rowLimit.subtract(finite.subtract(coefficient.multiply(bound)));
+        BigInteger divisor = a.abs();
+        BigInteger distance = divisor.equals(BigInteger.ONE) ? slack : slack.divide(divisor);
+        BigInteger next = positive ? lo.add(distance) : hi.subtract(distance);
+        return (positive ? hi != null && next.compareTo(hi) >= 0 : next.compareTo(lo) <= 0) ? null : next;
+    }
+
+    /** Remove the chosen term from a row minimum before comparing the remainder with its limit. */
+    static BigInteger residual(BigInteger limit, BigInteger minimum, BigInteger coefficient, BigInteger bound) {
+        BigInteger slack = limit.subtract(minimum);
+        return bound == null ? slack : addProduct(slack, coefficient, bound);
     }
 
     /** A negative coefficient derives max(0, ceil(limit/coefficient)). */
-    private static BigInteger lowerQuotient(BigInteger limit, BigInteger coefficient) {
+    static BigInteger lowerQuotient(BigInteger limit, BigInteger coefficient) {
         if (limit.signum() >= 0) return BigInteger.ZERO;
         if (limit.bitLength() <= 63 && coefficient.bitLength() <= 63) {
             long n = limit.longValue(), d = coefficient.longValue(), quotient = n / d;
@@ -668,6 +818,31 @@ final class CountBounds implements AutoCloseable {
         }
     }
 
+    // A lower bound only raises the minimum of rows with positive
+    // coefficients. An upper bound can only affect negative coefficients.
+    // Preserve incidence order, including in suspended branch seeds.
+    private void subscribe(int id, ExactLinearProgram.Constraint row) {
+        for (var term : row.terms().entrySet())
+            affected.get(term.getKey()).add(term.getValue().signum() < 0 ? ~id : id);
+    }
+
+    private void notifyRows(int variable, boolean upperChanged) {
+        for (int edge : affected.get(variable)) {
+            if ((edge < 0) == upperChanged) enqueue(edge < 0 ? ~edge : edge);
+        }
+    }
+
+    private CountLowerCycle lowerCycle;
+
+    private void watchCycles() {
+        long bytes = CountLowerCycle.bytes(lower.length);
+        if (!budget.tryReserve(bytes)) return;
+        memory += bytes;
+        var reasons = explain && assumptionStart < originalRows.size()
+                ? new CountLowerCycle.Reasons(rowReasons, lowerReasons, upperReasons) : null;
+        lowerCycle = new CountLowerCycle(rows, lower, upper, budget, this::charge, reasons);
+    }
+
     private void enqueue(int row) {
         if (!queued.get(row)) {
             queued.set(row);
@@ -694,7 +869,8 @@ final class CountBounds implements AutoCloseable {
             for (int variable : variables) {
                 if (budget.threadWork() - started >= 65_536) return added > 0;
                 List<Integer> positive = new ArrayList<>(), negative = new ArrayList<>();
-                for (int row : affected.get(variable)) {
+                for (int edge : affected.get(variable)) {
+                    int row = edge < 0 ? ~edge : edge;
                     budget.check();
                     var terms = rows.get(row).terms();
                     if (terms.size() < 2 || terms.size() > MAX_ELIMINATION_TERMS) continue;
@@ -716,7 +892,7 @@ final class CountBounds implements AutoCloseable {
                         union(reason, rowReasons.get(second));
                         rowReasons.add(reason);
                     }
-                    for (int key : consequence.terms().keySet()) affected.get(key).add(id);
+                    subscribe(id, consequence);
                     enqueue(id);
                     if (++added >= 256) return true;
                 }
@@ -793,29 +969,22 @@ final class CountBounds implements AutoCloseable {
     }
 
     private BitSet reason(int row, int except) {
+        // All rows are global at the root. No ancestor in a compatible
+        // seed can have assumed a local bound. Bound reasons can remain
+        // implicit, but a root contradiction still needs the empty clause.
+        if (assumptionStart == originalRows.size()) return except < 0 ? new BitSet() : null;
         BitSet result = new BitSet();
         union(result, rowReasons.get(row));
         for (var term : rows.get(row).terms().entrySet()) {
             charge();
             int id = term.getKey();
             if (id != except) union(result, term.getValue().signum() >= 0 ? lowerReasons[id] : upperReasons[id]);
-            // Integer residue tightening also uses the equal lower/upper pair
-            // of every eliminated count, even when its coefficient is positive.
-            if (lower[id].equals(upper[id])) {
-                union(result, lowerReasons[id]);
-                union(result, upperReasons[id]);
-            }
         }
         return result;
     }
 
     private static void union(BitSet into, BitSet from) {
         if (from != null) into.or(from);
-    }
-
-    private static BigInteger floorDiv(BigInteger value, BigInteger divisor) {
-        BigInteger[] parts = value.divideAndRemainder(divisor);
-        return parts[1].signum() < 0 ? parts[0].subtract(BigInteger.ONE) : parts[0];
     }
 
     private void charge() {
@@ -832,6 +1001,10 @@ final class CountBounds implements AutoCloseable {
 
     @Override
     public void close() {
+        if (parameters != null) parameters.close();
+        parameters = null;
+        candidate = null;
+        ratios = null;
         budget.release(memory);
         memory = 0;
     }

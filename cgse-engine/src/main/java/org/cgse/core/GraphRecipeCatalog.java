@@ -12,7 +12,8 @@ final class GraphRecipeCatalog<K> extends AbstractList<GraphRecipe<K>> implement
     // Borrow the owning compiler's immutable physical-output index. No second
     // per-key hash table or unbudgeted recipe scan is needed for boundaries.
     private Set<K> producedKeys;
-    record Startup<K>(Map<K, List<GraphRecipe<K>>> growing, Map<K, List<GraphRecipe<K>>> returned) {}
+    record Startup<K>(Map<K, List<GraphRecipe<K>>> growing, Map<K, List<GraphRecipe<K>>> returned,
+                      Set<K> transfers) {}
     private volatile Startup<K> startup;
     private long startupBytes;
 
@@ -33,10 +34,11 @@ final class GraphRecipeCatalog<K> extends AbstractList<GraphRecipe<K>> implement
 
     /** The caller transfers a completed index and must never mutate it again. */
     synchronized Startup<K> rememberStartup(Map<K, List<GraphRecipe<K>>> index,
-                                           Map<K, List<GraphRecipe<K>>> returned, long bytes) {
+                                           Map<K, List<GraphRecipe<K>>> returned, Set<K> transfers, long bytes) {
         if (startup == null && bytes <= MAX_STARTUP_BYTES) {
             startupBytes = bytes;
-            startup = new Startup<>(Collections.unmodifiableMap(index), Collections.unmodifiableMap(returned));
+            startup = new Startup<>(Collections.unmodifiableMap(index), Collections.unmodifiableMap(returned),
+                    Collections.unmodifiableSet(transfers));
         }
         return startup;
     }

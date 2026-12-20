@@ -1,0 +1,308 @@
+// Copyright (c) 2026 autumn
+// SPDX-License-Identifier: MPL-2.0
+package org.cgse.core;
+
+import java.math.BigInteger;
+import java.util.*;
+import java.util.function.IntFunction;
+
+import static java.math.BigInteger.ZERO;
+
+/**
+ * Restricted integer descent from a physically checked purchase plan.
+ * Only existing positive columns move. A signed lot exchange need not
+ * preserve balances on every input. Remove redundant supply first, then
+ * close the unpaid rows from actual stock. The result remains a proposal
+ * until the original physical word and purchase checks have passed.
+ */
+final class CountBillDescent<K> implements AutoCloseable {
+    private record Arc(int row, BigInteger unit, Arc next) {}
+    private record Offer(int recipe, BigInteger unit, Offer next) {}
+    private final PlanningBudget budget;
+    private final List<BalancedFlow.Material<K>> materials;
+    private final Map<K, Long> stock;
+    private final Map<K, Long> retained;
+    private final BigInteger amount;
+    private final IntFunction<String> pattern;
+    private int sweep;
+    private final BitSet pending = new BitSet();
+    private final int size;
+    private final Map<String, Integer> active = new HashMap<>();
+    private int[] order;
+    private Iterator<String> firstUse;
+    private PlanCountComputation counting;
+    private Map<String, BigInteger> times;
+    private BigInteger[] count, limit, slack;
+    private Arc[] inputs;
+    private Offer[] suppliers;
+    private Iterator<Map.Entry<Integer, BigInteger>> terms;
+    private long memory;
+    private int index, variable, other, moved, reductions, repairs;
+    private BigInteger up, down, steps, delta;
+    private Offer offer, wake;
+    private Arc arc;
+    private boolean shared;
+    private enum Phase {
+        COUNTS, PLAN, ORDER, ROWS, PAIR, TEST, RAISE, LOWER,
+        QUEUE, TRIM, REDUCE, REPAIR, FUND, DONE, FAIL
+    }
+    private Phase phase = Phase.COUNTS;
+
+    CountBillDescent(List<BalancedFlow.Material<K>> materials, Map<K, Long> stock, BigInteger amount,
+                     int size, IntFunction<String> pattern, GraphPlan<K> plan, PlanningBudget budget) {
+        this.materials = materials;
+        this.stock = stock;
+        retained = plan.seeds();
+        this.amount = amount;
+        this.size = size;
+        this.pattern = pattern;
+        this.budget = budget;
+        if (size == 0 || materials.isEmpty()) { phase = Phase.FAIL; return; }
+        if (!reserve(2048L + 768L * size + 432L * materials.size())) return;
+        inputs = new Arc[size];
+        suppliers = new Offer[materials.size()];
+        count = new BigInteger[size];
+        limit = new BigInteger[size];
+        slack = new BigInteger[materials.size()];
+        times = plan.knownPatternTimes();
+        if (times == null) counting = new PlanCountComputation(plan.steps());
+        else phase = Phase.PLAN;
+    }
+
+    int active() { return order.length; }
+    int column(int position) { return order[position]; }
+    BigInteger[] result() { return phase == Phase.DONE ? count : null; }
+
+    boolean step() {
+        if (phase == Phase.DONE || phase == Phase.FAIL) return true;
+        budget.checkpoint();
+        for (int i = 0; i < 64; i++) {
+            budget.check();
+            if (wake != null) {
+                var candidate = wake;
+                wake = wake.next;
+                if (slack[arc.row].compareTo(candidate.unit) >= 0 && count[candidate.recipe].signum() > 0)
+                    enqueue(candidate.recipe);
+                if (wake == null) arc = arc.next;
+                continue;
+            }
+            switch (phase) {
+                case COUNTS -> {
+                    if (!reserve(32L * 256)) return true;
+                    if (counting.step(budget)) {
+                        times = counting.result();
+                        counting = null;
+                        phase = Phase.PLAN;
+                    }
+                    return false;
+                }
+                case PLAN -> {
+                    var id = pattern.apply(index);
+                    var x = times.getOrDefault(id, ZERO);
+                    if (x.bitLength() > 1024) { phase = Phase.FAIL; return true; }
+                    if (x.signum() > 0) active.put(id, index);
+                    count[index] = limit[index] = x;
+                    if (++index == size) {
+                        // Changes are local to columns of this exact witness.
+                        if (active.size() != times.size()) { phase = Phase.FAIL; return true; }
+                        firstUse = times.keySet().iterator();
+                        order = new int[active.size()];
+                        index = order.length;
+                        phase = Phase.ORDER;
+                    }
+                }
+                case ORDER -> {
+                    if (index > 0) order[--index] = active.get(firstUse.next());
+                    else phase = Phase.ROWS;
+                }
+                case ROWS -> load();
+                case PAIR -> pair();
+                case TEST -> test();
+                case RAISE, LOWER, REDUCE, FUND -> adjust();
+                case QUEUE -> {
+                    if (count[index].signum() > 0) enqueue(index);
+                    if (++index == size) { index = 0; phase = Phase.TRIM; variable = -1; }
+                }
+                case TRIM -> trim();
+                case REPAIR -> repair();
+                case DONE, FAIL -> { return true; }
+            }
+        }
+        return false;
+    }
+
+    private void load() {
+        var m = materials.get(index);
+        if (terms == null) {
+            // A nominal saving can consist entirely of spending a
+            // circulating token. Charge its final balance before trading.
+            slack[index] = index == 0 ? amount.negate() : m.available(stock);
+            if (retained.containsKey(m.key)) {
+                var held = index == 0 ? slack[index] : PlanningInventory.exactAmount(stock, m.key);
+                slack[index] = held.subtract(BigInteger.valueOf(retained.get(m.key)));
+            }
+            terms = m.terms.entrySet().iterator();
+        }
+        if (terms.hasNext()) {
+            var t = terms.next();
+            int v = t.getKey();
+            var n = count[v];
+            var unit = t.getValue();
+            if (n.signum() == 0 || unit.signum() == 0 || !reserve(112)) return;
+            slack[index] = CountBounds.addProduct(slack[index], unit, n);
+            inputs[v] = new Arc(index, unit, inputs[v]);
+            if (unit.signum() > 0) suppliers[index] = new Offer(v, unit, suppliers[index]);
+        } else {
+            terms = null;
+            if (++index == materials.size()) { index = 0; phase = Phase.PAIR; }
+        }
+    }
+
+    // q_i * u = q_j * v. Pick the primitive positive integer move
+    // (+u, -v), stopping at the first binding co-product or zero count.
+    private void pair() {
+        if (index == materials.size()) { index = 0; phase = Phase.QUEUE; return; }
+        var a = suppliers[index++];
+        if (a == null || a.next == null || a.next.next != null) return;
+        var b = a.next;
+        var gcd = a.unit.gcd(b.unit);
+        up = b.unit.divide(gcd);
+        down = a.unit.divide(gcd);
+        variable = a.recipe;
+        other = b.recipe;
+        steps = count[other].divide(down);
+        arc = inputs[variable];
+        shared = false;
+        phase = Phase.TEST;
+        offer = b;
+    }
+
+    private void test() {
+        if (arc != null && steps.signum() > 0) {
+            var m = materials.get(arc.row);
+            if (arc.unit.signum() < 0) {
+                var lost = m.terms.get(other);
+                if (lost != null && lost.signum() > 0) {
+                    var debit = lost.multiply(down).subtract(arc.unit.multiply(up));
+                    steps = steps.min(slack[arc.row].divide(debit));
+                    shared = true;
+                }
+            }
+            arc = arc.next;
+        } else if (shared && steps.signum() > 0) {
+            moved++;
+            var extra = steps.multiply(up);
+            limit[variable] = limit[variable].add(extra);
+            change(extra, Phase.RAISE);
+        } else if (offer != null) {
+            other = variable;
+            variable = offer.recipe;
+            offer = null;
+            var temp = up; up = down; down = temp;
+            steps = count[other].divide(down);
+            arc = inputs[variable];
+            shared = false;
+        } else phase = Phase.PAIR;
+    }
+
+    // Only a positive output can block a decrease. Its slack can only
+    // grow when a downstream consumer is reduced, so wake those producers.
+    private void trim() {
+        if (variable < 0) {
+            if (pending.isEmpty()) { sweep = 0; phase = Phase.REPAIR; return; }
+            variable = take();
+            arc = inputs[variable];
+            steps = count[variable];
+        } else if (arc == null) {
+            reductions++;
+            change(steps.negate(), Phase.REDUCE);
+        } else if (arc.unit.signum() > 0 && slack[arc.row].compareTo(arc.unit) < 0) {
+            variable = -1;
+        } else {
+            if (arc.unit.signum() > 0) steps = steps.min(slack[arc.row].divide(arc.unit));
+            arc = arc.next;
+        }
+    }
+
+    // Once reductions stop, use the columns that previously paid for
+    // each input. Bound shared choices by their incumbent runs plus the
+    // exchange. A sole supplier may grow to meet new upstream demand.
+    private void repair() {
+        if (variable < 0) {
+            if (index < materials.size()) {
+                if (slack[index].signum() < 0 && !materials.get(index).raw) enqueue(index);
+                index++;
+                return;
+            }
+            if (pending.isEmpty()) {
+                budget.note("stock_descent", "swaps=" + moved + "; releases=" + reductions + "; repairs=" + repairs);
+                phase = Phase.DONE;
+                return;
+            }
+            variable = take();
+            if (slack[variable].signum() >= 0) { variable = -1; return; }
+            other = variable;
+            offer = suppliers[other];
+        }
+        if (offer == null) { phase = Phase.FAIL; return; }
+        variable = offer.recipe;
+        var n = offer.unit;
+        steps = slack[other].negate().add(n).subtract(BigInteger.ONE).divide(n);
+        if (suppliers[other].next != null) steps = steps.min(limit[variable].subtract(count[variable]));
+        offer = offer.next;
+        if (steps.signum() > 0) {
+            repairs++;
+            change(steps, Phase.FUND);
+        }
+    }
+
+    private void change(BigInteger value, Phase next) {
+        var n = count[variable].add(value);
+        if (n.signum() < 0 || n.bitLength() > 1024) { phase = Phase.FAIL; return; }
+        count[variable] = n;
+        delta = value;
+        arc = inputs[variable];
+        phase = next;
+    }
+
+    private void adjust() {
+        if (arc != null) {
+            int key = arc.row;
+            slack[key] = CountBounds.addProduct(slack[key], arc.unit, delta);
+            if (arc.unit.signum() < 0) {
+                if (phase == Phase.REDUCE) wake = suppliers[key];
+                if (phase == Phase.FUND && slack[key].signum() < 0 && !materials.get(key).raw) enqueue(key);
+            }
+            if (wake == null) arc = arc.next;
+            return;
+        }
+        switch (phase) {
+            case RAISE -> { variable = other; change(steps.multiply(down).negate(), Phase.LOWER); }
+            case LOWER -> phase = Phase.PAIR;
+            case REDUCE -> { variable = -1; phase = Phase.TRIM; }
+            case FUND -> { variable = slack[other].signum() >= 0 ? -1 : other; phase = Phase.REPAIR; }
+            default -> throw new IllegalStateException("Unexpected phase " + phase);
+        }
+    }
+
+    private void enqueue(int key) {
+        pending.set(key);
+    }
+
+    private int take() {
+        // Follow demand discovery order. A credit passed backwards
+        // waits until the next sweep so adjacent changes coalesce.
+        int n = pending.nextSetBit(sweep);
+        if (n < 0) n = pending.nextSetBit(0);
+        sweep = n + 1;
+        pending.clear(n);
+        return n;
+    }
+
+    private boolean reserve(long bytes) {
+        if (!budget.tryReserve(bytes)) { phase = Phase.FAIL; return false; }
+        memory += bytes;
+        return true;
+    }
+    @Override public void close() { budget.release(memory); memory = 0; }
+}

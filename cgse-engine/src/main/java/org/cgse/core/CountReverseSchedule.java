@@ -11,19 +11,19 @@ import java.util.*;
  * Every returned word is checked again against the original recipes and stock. */
 final class CountReverseSchedule<K> implements AutoCloseable {
     private static final int SINK = 0;
-    private final RecipeCountModel<K> original;
+    private final CountScheduleInput<K> original;
     private final BigInteger[] counts;
     private final PlanningBudget budget;
     private final long allowance;
     private final Map<K, Integer> keys = new LinkedHashMap<>();
     private final Map<Integer, BigInteger> finalStock = new LinkedHashMap<>();
-    private final Map<String, GraphRecipe<K>> originals = new LinkedHashMap<>();
+    private Map<String, GraphRecipe<K>> originals = new LinkedHashMap<>();
     private final Map<String, BigInteger> expected = new LinkedHashMap<>();
     private final List<GraphRecipe<Integer>> recipes = new ArrayList<>();
     private final List<BigInteger> positiveCounts = new ArrayList<>();
     private final Map<PlanStep, PlanStep> reversed = new IdentityHashMap<>();
     private final Deque<Frame> frames = new ArrayDeque<>();
-    private RecipeCountModel<Integer> model;
+    private CountScheduleInput<Integer> model;
     private CountScheduleTopology<Integer> topology;
     private CountSchedule<Integer> schedule;
     private SummaryComputation<K> summary;
@@ -34,11 +34,11 @@ final class CountReverseSchedule<K> implements AutoCloseable {
     private long memory, work;
     private boolean done;
 
-    CountReverseSchedule(RecipeCountModel<K> original, BigInteger[] counts, PlanningBudget budget) {
+    CountReverseSchedule(CountScheduleInput<K> original, BigInteger[] counts, PlanningBudget budget) {
         this(original, counts, budget, Math.min(1_048_576, budget.remainingWork() / 2));
     }
 
-    CountReverseSchedule(RecipeCountModel<K> original, BigInteger[] counts, PlanningBudget budget, long maximumWork) {
+    CountReverseSchedule(CountScheduleInput<K> original, BigInteger[] counts, PlanningBudget budget, long maximumWork) {
         this.original = original;
         this.budget = budget;
         allowance = Math.max(0, Math.min(maximumWork, budget.remainingWork()));
@@ -86,7 +86,7 @@ final class CountReverseSchedule<K> implements AutoCloseable {
                     if (amount.signum() < 0) return stop();
                 }
                 values = positiveCounts.toArray(BigInteger[]::new);
-                model = RecipeCountModel.forShell(recipes, Map.of(), PlanningInventory.exactSnapshot(finalStock), Set.of(SINK), budget);
+                model = CountScheduleInput.fixed(recipes, Map.of(), PlanningInventory.exactSnapshot(finalStock), Set.of(SINK), budget);
                 if (model == null) return stop();
                 topology = new CountScheduleTopology<>(model, values, budget);
                 phase = 1;
@@ -240,6 +240,22 @@ final class CountReverseSchedule<K> implements AutoCloseable {
     private boolean stop() { done = true; return true; }
     PlanStep witness() { return witness; }
 
+    /** Only the exact forward word was folded and counted, using the
+     * original recipes (including any ports external to this schedule).
+     * No stock, force-craft or seed conclusion transfers with this data. */
+    record Fold<K>(PlanStep word, Map<String, GraphRecipe<K>> bindings,
+                   SequenceSummary<K> summary, PlanCountComputation counts) {
+        long bytes() {
+            return 512L + 448L * bindings.size() + 128L *
+                    (summary.required().size() + summary.delta().size() + summary.peak().size());
+        }
+    }
+
+    Fold<K> fold() {
+        return witness == null || originals == null ? null :
+                new Fold<>(witness, Collections.unmodifiableMap(originals), summary.result(), counting);
+    }
+
     @Override public void close() {
         done = true;
         if (summary != null) { summary.close(); summary = null; }
@@ -248,7 +264,7 @@ final class CountReverseSchedule<K> implements AutoCloseable {
         if (model != null) { model.close(); model = null; }
         counting = null; values = null; backwards = proposed = null;
         recipes.clear(); positiveCounts.clear(); keys.clear(); finalStock.clear();
-        originals.clear(); expected.clear(); reversed.clear(); frames.clear();
+        originals = null; expected.clear(); reversed.clear(); frames.clear();
         budget.release(memory); memory = 0;
     }
 }

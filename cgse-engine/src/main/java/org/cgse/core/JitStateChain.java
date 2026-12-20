@@ -116,8 +116,8 @@ final class JitStateChain<K> {
     /** Both words have the same number of unit deliveries and the same
      * non-state inputs. Each state has exactly one consumer and one producer
      * at most. Refresh only the changed rows, including any truncated tail. */
-    void reconcile(K target, List<PlanStep> word, Map<String, BigInteger> runs, Map<K, BigInteger> inputs,
-                   Map<K, BigInteger> outputs, Set<K> changed) {
+    void reconcile(K target, List<PlanStep> word, ExecutionCounts<String> runs, ExecutionCounts<K> inputs,
+                   ExecutionCounts<K> outputs, Set<K> changed) {
         int pos = 0;
         for (var stage : stages) {
             var batch = pos < word.size() ? (PlanStep.Batch) word.get(pos) : null;
@@ -127,7 +127,7 @@ final class JitStateChain<K> {
                 pos++;
             }
             var n = BigInteger.valueOf(count);
-            if (n.equals(runs.getOrDefault(stage.id(), BigInteger.ZERO))) continue;
+            if (n.equals(runs.exact(stage.id()))) continue;
             K input = stage.slots().get(slot).key();
             K output = null;
             for (K key : stage.outputs().keySet()) if (!key.equals(target)) output = key;

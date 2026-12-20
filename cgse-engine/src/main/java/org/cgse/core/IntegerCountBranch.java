@@ -42,6 +42,9 @@ final class IntegerCountBranch<K> implements AutoCloseable {
     CountBounds propagating;
     CountBounds.Seed inheritedBounds, sharedBounds;
     CountReduction reduction;
+    private CountRatioForest.Proposal ratioProposal;
+    private int ratioRow;
+    private int[] ratioCoordinates;
     boolean compiled, reducedLinear;
     CountPartition partition;
     CountComponents components;
@@ -244,6 +247,8 @@ final class IntegerCountBranch<K> implements AutoCloseable {
                 globalRows = linearConstraints.size();
                 linearConstraints.addAll(current);
                 propagating = new CountBounds(model.recipes.size(), linearConstraints, budget, globalRows, inheritedBounds);
+                if (budget.nextEnabled() && auxiliaryMode == 0 && current.isEmpty() && !proofTask)
+                    propagating.enableCandidates();
                 if (inheritedBounds != null) {
                     inheritedBounds.close();
                     inheritedBounds = null;
@@ -273,7 +278,10 @@ final class IntegerCountBranch<K> implements AutoCloseable {
                     }
                 } else advance(before, quantum, stopped);
                 if (inSchedule) schedulingWork += budget.threadWork() - scheduleBefore;
-                if (scheduling != null && speculativeCandidate() && schedulingWork >= 8192) {
+                // When all domains are singletons there is no other vector
+                // to scout. Keep advancing this schedule in normal slices.
+                if (scheduling != null && speculativeCandidate() && schedulingWork >= 8192 &&
+                        (ratioCoordinates == null || ratioCoordinates.length != 0)) {
                     rejectSpeculativeCandidate(true);
                     return;
                 }
@@ -1011,9 +1019,15 @@ final class IntegerCountBranch<K> implements AutoCloseable {
             }
             return;
         }
+        if (ratioProposal != null) {
+            checkRatioPoint();
+            return;
+        }
         if (propagating != null) {
             if (!propagating.step()) return;
             boolean blocked = propagating.blocked();
+            if (auxiliaryMode == 0 && current.isEmpty() && !proofTask)
+                ratioProposal = propagating.proposal();
             lower = propagating.lowerBounds();
             upper = propagating.upperBounds();
             BitSet conflict = propagating.conflictingAssumptions();
@@ -1034,9 +1048,7 @@ final class IntegerCountBranch<K> implements AutoCloseable {
                 return;
             }
             linearConstraints.addAll(tightened);
-            if (current.isEmpty() && auxiliaryMode == 0)
-                zeroHalf = CountZeroHalfCuts.pairs(linearConstraints, lower, upper, budget);
-            if (zeroHalf == null) beginReduction();
+            if (ratioProposal == null) afterBounds();
             return;
         }
         if (!compiled) {
@@ -1287,6 +1299,39 @@ final class IntegerCountBranch<K> implements AutoCloseable {
         uncutRepairPoint = null;
     }
 
+    /**
+     * A projected endpoint is only a candidate. Recheck the complete original
+     * model and the subsequently tightened intervals, one row per visit.
+     */
+    private void checkRatioPoint() {
+        var point = ratioProposal.counts();
+        if (ratioRow < linearConstraints.size()) {
+            var row = linearConstraints.get(ratioRow++);
+            BigInteger sum = BigInteger.ZERO;
+            for (var term : row.terms().entrySet()) {
+                budget.check();
+                sum = CountBounds.addProduct(sum, term.getValue(), point[term.getKey()]);
+            }
+            if (sum.compareTo(row.upper()) > 0) {
+                ratioProposal = null;
+                afterBounds();
+            }
+            return;
+        }
+        counts = point;
+        int[] roots = ratioProposal.independent();
+        ratioCoordinates = Arrays.stream(roots).filter(i -> !lower[i].equals(upper[i])).toArray();
+        ratioProposal = null;
+        budget.note("count_ratio_point", "checked; free_coordinates=" + ratioCoordinates.length);
+        beginScheduling();
+    }
+
+    private void afterBounds() {
+        if (current.isEmpty() && auxiliaryMode == 0)
+            zeroHalf = CountZeroHalfCuts.pairs(linearConstraints, lower, upper, budget);
+        if (zeroHalf == null) beginReduction();
+    }
+
     private void beginReduction() {
         reduction = new CountReduction(linearConstraints, lower, upper, budget, auxiliaryMode == 3);
         if (current.isEmpty()) reduction.strengthenCapacities();
@@ -1299,7 +1344,9 @@ final class IntegerCountBranch<K> implements AutoCloseable {
                 viewSearch = new CountViewSearch(modelViews, budget);
                 viewSearch.mode(portfolioMode);
                 viewSearch.commonWork(commonCompilationWork);
-                if (!CountBoolean.preferred(linearConstraints, lower, upper, budget)) {
+                if (viewSearch.startResourceFlow()) {
+                    viewStage = 1;
+                } else if (!CountBoolean.preferred(linearConstraints, lower, upper, budget)) {
                     viewSearch.resume(32768);
                     viewStage = 1;
                 }
@@ -1501,7 +1548,7 @@ final class IntegerCountBranch<K> implements AutoCloseable {
     }
 
     private boolean speculativeCandidate() {
-        return failureCandidate || jumpCandidate || neighborhoodCandidate || domainCandidate || separatorCandidate || structuralCandidate || viewCandidateStage != 0;
+        return ratioCoordinates != null || failureCandidate || jumpCandidate || neighborhoodCandidate || domainCandidate || separatorCandidate || structuralCandidate || viewCandidateStage != 0;
     }
 
     private void learnUnexecutableCounts() {
@@ -1539,6 +1586,15 @@ final class IntegerCountBranch<K> implements AutoCloseable {
     }
 
     private void rejectSpeculativeCandidate(boolean retainSchedule) {
+        if (ratioCoordinates != null) {
+            // Physical rejection, a verification failure, or a local pause
+            // leaves the ordinary presolve and every other view available.
+            ratioCoordinates = null;
+            clearCandidate(retainSchedule);
+            counts = null;
+            afterBounds();
+            return;
+        }
         if (failureCandidate) {
             clearCandidate(retainSchedule);
             failureCandidate = false;
@@ -2045,7 +2101,7 @@ final class IntegerCountBranch<K> implements AutoCloseable {
         // Disjoint lexicographic siblings cover every OTHER integer vector.
         // An undecided fixed vector stays owned by this retained branch.
         var prefix = new ArrayList<>(current);
-        int[] coordinates = compiled ? reduction.representatives() : java.util.stream.IntStream.range(0, counts.length).toArray();
+        int[] coordinates = ratioCoordinates != null ? ratioCoordinates : compiled ? reduction.representatives() : java.util.stream.IntStream.range(0, counts.length).toArray();
         for (int i : coordinates) {
             if (counts[i].compareTo(lower[i]) > 0) enqueue(prefix, bound(i, counts[i].subtract(BigInteger.ONE), false));
             if (upper[i] == null || counts[i].compareTo(upper[i]) < 0) enqueue(prefix, bound(i, counts[i].add(BigInteger.ONE), true));

@@ -10,19 +10,30 @@ import java.util.HashMap;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Function;
 
 /** Remove a prefix of each recipe's occurrences while retaining the serial order of all other runs. */
 final class JitResidualWord {
     private JitResidualWord() {}
 
     static PlanStep remove(PlanStep witness, Map<String, BigInteger> accepted) {
-        // A cut is the exclusive end of the last removed run in the ORIGINAL word.
+        return remove(witness, accepted, Function.identity());
+    }
+
+    static <T> PlanStep remove(PlanStep witness, Map<String, T> payments, Function<T, BigInteger> paid) {
         var cuts = new HashMap<String, BigInteger>();
-        accepted.forEach((id, n) -> {
+        payments.forEach((id, entry) -> {
+            var n = paid.apply(entry);
             if (n.signum() < 0) throw new IllegalArgumentException("Negative accepted count for " + id);
             if (n.signum() > 0) cuts.put(id, n);
         });
         if (!cuts.isEmpty()) {
+            if (witness instanceof PlanStep.Sequence seq && batches(seq))
+                return remainder(seq, cuts);
+            if (witness instanceof PlanStep.Repeat loop && loop.body() instanceof PlanStep.Sequence body &&
+                    batches(body)) return repeated(body, loop.times(), cuts);
+            // For arbitrary nesting convert each paid count to the exclusive
+            // end of its last removed run in the original word.
             var positions = new JitRunPositions(witness, cuts.keySet());
             cuts.replaceAll((id, n) -> {
                 try {
@@ -49,6 +60,144 @@ final class JitResidualWord {
             } else stack.push(new Frame(child, frame.start));
         }
         return root.result == null ? new PlanStep.Sequence(List.of()) : root.result;
+    }
+
+    private static boolean batches(PlanStep.Sequence sequence) {
+        for (var child : sequence.children()) if (!(child instanceof PlanStep.Batch)) return false;
+        return true;
+    }
+
+    // No repeated subtree. Delete the exact prefix of each binding in
+    // encounter order without building rank and interval indexes.
+    private static PlanStep remainder(PlanStep.Sequence sequence, Map<String, BigInteger> cuts) {
+        var kept = new ArrayList<PlanStep>();
+        for (var child : sequence.children()) {
+            var batch = (PlanStep.Batch) child;
+            if (batch.runs() == 0) continue;
+            var n = cuts.get(batch.recipe());
+            if (n == null) kept.add(batch);
+            else if (n.bitLength() > 63 || n.longValue() > batch.runs())
+                cuts.put(batch.recipe(), n.subtract(BigInteger.valueOf(batch.runs())));
+            else {
+                cuts.remove(batch.recipe());
+                long left = batch.runs() - n.longValue();
+                if (left > 0) kept.add(new PlanStep.Batch(batch.recipe(), left));
+            }
+        }
+        if (!cuts.isEmpty())
+            throw new IllegalArgumentException("Accepted count exceeds witness for " + cuts.keySet().iterator().next());
+        return kept.size() == 1 ? kept.get(0) : FrozenPlanSteps.owned(kept);
+    }
+
+    private static final class Progress {
+        BigInteger per = BigInteger.ZERO, pending = BigInteger.ZERO;
+        long turns;
+
+        void split(BigInteger runs, long limit) {
+            if (per.bitLength() <= 63 && runs.bitLength() <= 63) {
+                turns = runs.longValue() / per.longValue();
+                pending = BigInteger.valueOf(runs.longValue() % per.longValue());
+            } else {
+                var qr = runs.divideAndRemainder(per);
+                if (qr[0].bitLength() > 63) throw new IllegalArgumentException("Excess runs");
+                turns = qr[0].longValue();
+                pending = qr[1];
+            }
+            if (turns > limit || turns == limit && pending.signum() > 0)
+                throw new IllegalArgumentException("Excess runs");
+        }
+    }
+
+    // One row per distinct binding. Each batch passes through at most
+    // three states: removed, partially paid, and fully retained. Group
+    // adjacent turns with identical remainders, sharing every unchanged
+    // part between consecutive states.
+    private static PlanStep repeated(PlanStep.Sequence body, long times, Map<String, BigInteger> cuts) {
+        var rows = new HashMap<String, Progress>();
+        for (var step : body.children()) {
+            var b = (PlanStep.Batch) step;
+            if (b.runs() == 0) continue;
+            var row = rows.computeIfAbsent(b.recipe(), k -> new Progress());
+            row.per = row.per.add(BigInteger.valueOf(b.runs()));
+        }
+        for (var e : cuts.entrySet()) {
+            var row = rows.get(e.getKey());
+            if (row == null) throw new IllegalArgumentException("Unknown run " + e.getKey());
+            row.split(e.getValue(), times);
+        }
+        long lo = times, hi = 0;
+        for (var row : rows.values()) {
+            lo = Math.min(lo, row.turns);
+            hi = Math.max(hi, row.pending.signum() == 0 ? row.turns : row.turns + 1);
+        }
+        var parts = new ArrayList<PlanStep>();
+        if (hi > lo) {
+            var tree = new TurnTree(body.children(), 0, body.children().size(), rows);
+            while (lo < hi) {
+                tree.advance(lo);
+                // A row at the minimum quotient still has at least one
+                // unpaid run in this turn. Visibility only increases.
+                long end = Math.min(hi, tree.next);
+                parts.add(end == lo + 1 ? tree.visible : new PlanStep.Repeat(tree.visible, end - lo));
+                lo = end;
+            }
+        }
+        if (times > hi) parts.add(times == hi + 1 ? body : new PlanStep.Repeat(body, times - hi));
+        return parts.size() == 1 ? parts.get(0) : FrozenPlanSteps.owned(parts);
+    }
+
+    // A batch becoming visible only invalidates the logarithmic path
+    // from its slot to the root. Tree depth depends on list width only.
+    private static final class TurnTree {
+        final TurnTree left, right;
+        final PlanStep.Batch batch;
+        long next, partial;
+        PlanStep visible;
+
+        TurnTree(List<PlanStep> steps, int from, int to, Map<String, Progress> rows) {
+            if (from + 1 == to) {
+                left = right = null;
+                batch = (PlanStep.Batch) steps.get(from);
+                if (batch.runs() == 0) {
+                    next = Long.MAX_VALUE;
+                    return;
+                }
+                var row = rows.get(batch.recipe());
+                next = row.turns;
+                if (row.pending.signum() == 0) return;
+                if (row.pending.bitLength() > 63 || row.pending.longValue() >= batch.runs()) {
+                    row.pending = row.pending.subtract(BigInteger.valueOf(batch.runs()));
+                    next++;
+                } else {
+                    partial = batch.runs() - row.pending.longValue();
+                    row.pending = BigInteger.ZERO;
+                }
+            } else {
+                batch = null;
+                int mid = (from + to) >>> 1;
+                left = new TurnTree(steps, from, mid, rows);
+                right = new TurnTree(steps, mid, to, rows);
+                next = Math.min(left.next, right.next);
+            }
+        }
+
+        void advance(long turn) {
+            if (next > turn) return;
+            if (batch == null) {
+                left.advance(turn);
+                right.advance(turn);
+                next = Math.min(left.next, right.next);
+                visible = left.visible == null ? right.visible : right.visible == null ? left.visible :
+                        new PlanStep.Sequence(List.of(left.visible, right.visible));
+            } else if (partial > 0) {
+                visible = new PlanStep.Batch(batch.recipe(), partial);
+                partial = 0;
+                next++;
+            } else {
+                visible = batch;
+                next = Long.MAX_VALUE;
+            }
+        }
     }
 
     // One cached rendering per structural node. Visits are chronological, so a

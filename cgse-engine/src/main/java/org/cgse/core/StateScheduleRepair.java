@@ -13,7 +13,7 @@ final class StateScheduleRepair<K> implements AutoCloseable {
     private final PlanningBudget budget;
     private final long started, allowance;
     private long memory;
-    private RecipeCountModel<K> model;
+    private CountScheduleInput<K> model;
     private CountSchedule<K> schedule, preferred;
     private BigInteger[] counts;
     private int[] order;
@@ -53,7 +53,7 @@ final class StateScheduleRepair<K> implements AutoCloseable {
             if (active.size() < 2) return null;
             // Original physical stock and every auxiliary port stay in this
             // view. No boundary input becomes free, and no count is changed.
-            work.model = RecipeCountModel.forShell(active, Map.of(), stock, external, budget);
+            work.model = CountScheduleInput.fixed(active, Map.of(), stock, external, budget);
             if (work.model == null) return null;
             work.counts = new BigInteger[active.size()];
             work.order = new int[active.size()];

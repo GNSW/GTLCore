@@ -184,6 +184,13 @@ public final class PlanVerification<K> implements AutoCloseable {
         return summary;
     }
 
+    /** A seed search under this verifier may borrow only its completed
+     * arithmetic. A new candidate still needs its own full physical check. */
+    SequenceSummary<K> checkedFold(GraphPlan<K> candidate) {
+        return phase == 4 && candidate.steps() == plan.steps() && candidate.recipes() == plan.recipes()
+                ? summary : null;
+    }
+
     BigInteger physicalProduced(K key) {
         if (phase != 4) throw new IllegalStateException("Verification incomplete");
         if (counts == null) throw new IllegalStateException("Production totals were not requested");

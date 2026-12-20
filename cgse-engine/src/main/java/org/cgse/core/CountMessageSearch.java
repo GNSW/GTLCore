@@ -16,8 +16,9 @@ final class CountMessageSearch implements CountContinuation {
     static final int MAX_WIDTH = 15;
     private static final int MAX_TERMS = 12, MAX_RANGE = 2048;
     private static final int PROPAGATE = 0, COLLECT = 1, FACTOR = 2, BELIEF = 3,
-            SELECT = 4, VERIFY = 5, ROUND = 6;
+            SELECT = 4, VERIFY = 5, ROUND = 6, RESET = 7;
     private static final int ROOT_SWEEPS = 8;
+    private static final double SEQUENTIAL_WEIGHT = .95;
 
     static final class Factor {
         final int minimum, rhs, range, warmup;
@@ -80,6 +81,8 @@ final class CountMessageSearch implements CountContinuation {
     private final long[] scratch = new long[(MAX_RANGE >>> 6) + 1];
     private Factor[] factors;
     private CountMessageRounding rounding;
+    private boolean sequential;
+    private long initialSweeps;
     private final double[] previous = new double[MAX_WIDTH + 1];
     private double movement, correction, feedback;
     private int feedbackAt, attempts;
@@ -186,6 +189,11 @@ final class CountMessageSearch implements CountContinuation {
                 memory += bytes;
                 feedback = coupled == 0 ? 0 : (double) coupled / otherTerms;
                 rounding = new CountMessageRounding(factors, n, MAX_TERMS, scratch.length, budget);
+                // Dense short kernels already use exact affine elimination.
+                // On coupled equalities try Gauss-Seidel messages first.
+                // Mixed inequalities keep their staggered warmup.
+                sequential = n > 48;
+                for (var factor : factors) if (factor.warmup != 0) sequential = false;
             }
         }
         sweepsLeft = ROOT_SWEEPS;
@@ -295,6 +303,7 @@ final class CountMessageSearch implements CountContinuation {
                 case SELECT -> select();
                 case VERIFY -> verify();
                 case ROUND -> round();
+                case RESET -> resetMarginals();
                 default -> throw new IllegalStateException("Unknown equality message phase");
             }
             return complete;
@@ -341,7 +350,11 @@ final class CountMessageSearch implements CountContinuation {
 
     /** A single convolution slice still visits at most 2049 live cells. */
     private void factor() {
-        if (cursor == factors.length) { beginCollect(true); return; }
+        if (cursor == factors.length) {
+            if (sequential && branches == 0) { cursor = 0; phase = BELIEF; }
+            else beginCollect(true);
+            return;
+        }
         Factor f = factors[cursor];
         // First let the equality core settle. Then introduce bands and
         // finally one-sided capacities. All rows already constrain exact
@@ -371,7 +384,7 @@ final class CountMessageSearch implements CountContinuation {
                 incoming[term][v] = StrictMath.exp(Math.max(-700, (1 + correction) * logs[i][v] -
                         f.logMessages[term][v] - maximum));
             normalize(incoming[term], widths[i] + 1);
-            if (term + 1 < f.ids.length) f.paths.clear(term + 1, prefix[term + 1], budget);
+            if (term != 0 && term + 1 < f.ids.length) f.paths.clear(term + 1, prefix[term + 1], budget);
             value = 0; factorPart = 2; return;
         }
         if (factorPart == 2) {
@@ -379,12 +392,40 @@ final class CountMessageSearch implements CountContinuation {
             // The reverse pass consumes the last input distribution and the
             // terminal interval directly. It never reads the final prefix.
             if (term + 1 == f.ids.length || value > widths[i]) { term++; factorPart = 1; return; }
+            if (term == 0) {
+                // Only sum zero enters the first layer. Each supported value
+                // writes its unique live cell. No other cells will be read.
+                budget.charge(2L * Integer.bitCount(masks[i]));
+                for (int bits = masks[i]; bits != 0; bits &= bits - 1) {
+                    int v = Integer.numberOfTrailingZeros(bits);
+                    prefix[1][f.paths.shift(0, v)] = incoming[0][v];
+                }
+                term++; factorPart = 1; return;
+            }
             value = f.paths.advance(term, value, incoming[term], prefix[term], prefix[term + 1], null, null, budget);
             return;
         }
         if (factorPart == 3) {
             budget.charge(MAX_WIDTH + 1);
-            f.paths.clear(term, nextAdjoint, budget); Arrays.fill(message, 0);
+            Arrays.fill(message, 0);
+            // At either singleton boundary a term value determines both
+            // endpoints. An interval has more than one terminal sum and
+            // still needs the ordinary reverse pass on its last term.
+            if (term == 0 || term + 1 == f.ids.length && f.rhs == f.minimum) {
+                int mask = masks[f.ids[term]];
+                budget.charge((term == 0 ? 1L : 3L) * Integer.bitCount(mask));
+                for (int bits = mask; bits != 0; bits &= bits - 1) {
+                    int v = Integer.numberOfTrailingZeros(bits);
+                    int d = f.paths.shift(term, v);
+                    if (term == 0) message[v] = adjoint[d];
+                    else {
+                        message[v] = prefix[term][f.rhs - d];
+                        nextAdjoint[f.rhs - d] = incoming[term][v];
+                    }
+                }
+                value = MAX_WIDTH + 1; factorPart = 4; return;
+            }
+            f.paths.clear(term, nextAdjoint, budget);
             value = 0; factorPart = 4; return;
         }
         int i = f.ids[term];
@@ -398,8 +439,18 @@ final class CountMessageSearch implements CountContinuation {
             // cancel in both cavity and marginal normalization.
             budget.charge(widths[i] + 1L);
             double[] log = f.logMessages[term];
-            for (int v = 0; v <= widths[i]; v++)
-                log[v] = .35 * log[v] + .65 * StrictMath.log(Math.max(1e-100, message[v]));
+            // One edge changes the log marginal by exactly its message
+            // difference. Later factors in this sweep see the change and
+            // no second pass over all edges is necessary.
+            boolean update = sequential && branches == 0;
+            if (update) budget.charge(widths[i] + 1L);
+            for (int v = 0; v <= widths[i]; v++) {
+                double old = log[v], fresh = StrictMath.log(Math.max(1e-100, message[v]));
+                if (update) {
+                    log[v] = (1 - SEQUENTIAL_WEIGHT) * old + SEQUENTIAL_WEIGHT * fresh;
+                    logs[i][v] += log[v] - old;
+                } else log[v] = .35 * old + .65 * fresh;
+            }
         } else {
             for (int v = 0; v <= widths[i]; v++) f.messages[term][v] = .35 * f.messages[term][v] + .65 * message[v];
         }
@@ -461,7 +512,7 @@ final class CountMessageSearch implements CountContinuation {
                 }
                 if (movement >= 1 || sweeps - feedbackAt < ROOT_SWEEPS) sweepsLeft = 1;
             }
-            if (sweeps % (ROOT_SWEEPS / 2) == 0 || sweepsLeft == 0) {
+            if (sweeps % (ROOT_SWEEPS / 2) == 0 || sweeps == 1 && initialSweeps == 0 || sweepsLeft == 0) {
                 rounding.begin(masks);
                 attempts++;
                 phase = ROUND;
@@ -486,7 +537,33 @@ final class CountMessageSearch implements CountContinuation {
         verifyCursor = 0;
     }
 
+    // A stalled or overconfident numerical pass is never a conflict.
+    // Retain only the exact masks and path supports, restart synchronous
+    // updates from uniform priors, and charge each cleared vector.
+    private void resetMarginals() {
+        if (cursor < factors.length) {
+            for (double[] log : factors[cursor++].logMessages) {
+                budget.charge(log.length);
+                Arrays.fill(log, 0);
+            }
+        } else if (cursor < factors.length + lower.length) {
+            double[] prior = belief[cursor++ - factors.length];
+            budget.charge(prior.length);
+            Arrays.fill(prior, 1.0 / prior.length);
+        } else beginCollect(false);
+    }
+
     private void afterSweep() {
+        if (sequential && sweepsLeft == 0 && correction == 0) {
+            sequential = false;
+            initialSweeps = sweeps;
+            sweeps = 0;
+            cursor = factorPart = feedbackAt = 0;
+            sweepsLeft = ROOT_SWEEPS;
+            phase = RESET;
+            return;
+        }
+        if (sweepsLeft <= 0) sequential = false;
         if (sweepsLeft > 0) {
             // Belief scoring reads the previous collection without changing
             // its domains or messages. A new branch still collects afresh.
@@ -564,11 +641,11 @@ final class CountMessageSearch implements CountContinuation {
         return original == rows && Arrays.equals(lower, low) && Arrays.equals(upper, high);
     }
     @Override public long work() { return work; }
-    @Override public long progress() { return sweeps; }
+    @Override public long progress() { return initialSweeps + sweeps; }
     @Override public void close() {
         complete = true; paused = false;
         if (memory == 0) return;
-        budget.note("count_equality_messages", "sweeps=" + sweeps + "; branches=" + branches + "; failures=" + failures +
+        budget.note("count_equality_messages", "sweeps=" + progress() + "; branches=" + branches + "; failures=" + failures +
                 "; best_unsatisfied=" + bestUnsatisfied + "; witness=" + (counts != null) +
                 "; rounding_attempts=" + attempts + "; feedback_sweep=" + feedbackAt);
         if (factors != null) for (Factor f : factors) f.paths.release(budget);

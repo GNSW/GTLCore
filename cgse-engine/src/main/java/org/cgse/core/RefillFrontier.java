@@ -19,13 +19,14 @@ final class RefillFrontier<K> {
         this.primary = published = primary; this.budget = budget;
         if (!primary.alternatives().isEmpty()) throw new IllegalArgumentException("Existing frontier must be retained by its owner");
     }
-    void offer(GraphPlan<K> plan) { offer(plan, false); }
+    void offer(GraphPlan<K> plan) { offer(plan, false, null); }
 
-    void offer(GraphPlan<K> plan, boolean preferTrade) {
+    void offer(GraphPlan<K> plan, boolean preferTrade, GraphCompiler<K> sources) {
         this.preferTrade = preferTrade;
         if (!plan.alternatives().isEmpty()) throw new IllegalArgumentException("Nested refill frontier");
         candidate = plan; at = -1; promote = false; Arrays.fill(removed, false);
         comparison = new Comparison<>(candidate, primary, budget);
+        if (primary.conditionalPreview() && !candidate.conditionalPreview()) comparison.sources = sources;
     }
     boolean step() {
         if (candidate == null) return true;
@@ -40,7 +41,8 @@ final class RefillFrontier<K> {
         }
         removed[at + 1] = comparison.leftDominates();
         if (at < 0) promote = comparison.leftDominates() || comparison.improvesMissing() ||
-                candidate.feasible() && !primary.feasible() || preferTrade && !comparison.worsensMissing();
+                candidate.feasible() && !primary.feasible() ||
+                (preferTrade || comparison.replacesIntermediateBill()) && !comparison.worsensMissing();
         if (++at < options.size()) { comparison = new Comparison<>(candidate, options.get(at), budget); return false; }
         // At most four options: this is a constant-sized publication, after all
         // comparisons have completed. Interrupted comparisons cannot mutate it.
@@ -67,6 +69,8 @@ final class RefillFrontier<K> {
         private Map<K, ? extends Number> a, b;
         private Iterator<? extends Map.Entry<K, ? extends Number>> entries;
         private int dimension;
+        private GraphCompiler<K> sources;
+        private boolean leftIntermediate, rightIntermediate;
         private boolean reverse, leftBetter, rightBetter, missingLess, missingMore, done;
         Comparison(GraphPlan<K> left, GraphPlan<K> right, PlanningBudget budget) {
             this.left = left; this.right = right; this.budget = budget;
@@ -78,7 +82,14 @@ final class RefillFrontier<K> {
             for (int i = 0; i < 64; i++) {
                 budget.check();
                 if (entries.hasNext()) {
-                    var e = entries.next(); if (reverse && a.containsKey(e.getKey())) continue;
+                    var e = entries.next();
+                    if (reverse && a.containsKey(e.getKey())) continue;
+                    // Price only a tie in display priority. A shared intermediate
+                    // already makes the left bill non-terminal on the first pass.
+                    if (dimension == 0 && sources != null && !sources.producers(e.getKey()).isEmpty()) {
+                        if (reverse) rightIntermediate = true;
+                        else leftIntermediate = true;
+                    }
                     Number other = (reverse ? a : b).get(e.getKey());
                     int sign = amount(e.getValue()).compareTo(other == null ? BigInteger.ZERO : amount(other));
                     if (reverse) sign = -sign;
@@ -100,6 +111,7 @@ final class RefillFrontier<K> {
         boolean leftDominates() { return !rightBetter; }
         boolean rightDominates() { return !leftBetter; }
         boolean improvesMissing() { return missingLess && !missingMore; }
+        boolean replacesIntermediateBill() { return rightIntermediate && !leftIntermediate; }
         boolean worsensMissing() { return missingMore && !missingLess; }
     }
 }

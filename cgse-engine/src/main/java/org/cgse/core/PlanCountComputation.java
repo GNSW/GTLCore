@@ -41,9 +41,19 @@ public final class PlanCountComputation {
                     if (frame.step instanceof PlanStep.Batch batch && batch.runs() > 0) counts.putIfAbsent(batch.recipe(), BigInteger.ZERO);
                     order.add(frame.step);
                     stack.pop();
-                } else if (!weights.containsKey(next)) {
-                    weights.put(next, BigInteger.ZERO);
-                    stack.push(new Frame(next));
+                } else if (next instanceof PlanStep.Batch batch) {
+                    // A leaf has no successors. Preserve first-encounter order,
+                    // then credit it directly from each parent's total weight.
+                    if (batch.runs() > 0) counts.putIfAbsent(batch.recipe(), BigInteger.ZERO);
+                } else {
+                    // A repeated leaf is still one recipe occurrence in the
+                    // ordered index. Its multiplicity belongs to this edge.
+                    var first = RepeatedBatch.first(next);
+                    if (first != null) counts.putIfAbsent(first.recipe(), BigInteger.ZERO);
+                    else if (!weights.containsKey(next)) {
+                        weights.put(next, BigInteger.ZERO);
+                        stack.push(new Frame(next));
+                    }
                 }
                 continue;
             }
@@ -59,15 +69,14 @@ public final class PlanCountComputation {
             }
             PlanStep node = order.get(cursor);
             BigInteger copies = weights.get(node);
-            if (node instanceof PlanStep.Batch batch) {
-                BigInteger runs = copies.multiply(BigInteger.valueOf(batch.runs()));
-                if (runs.signum() > 0) counts.merge(batch.recipe(), runs, BigInteger::add);
+            if (node instanceof PlanStep.Batch) {
+                credit(node, copies);
             } else if (node instanceof PlanStep.Repeat repeat) {
-                if (repeat.times() > 0) weights.merge(repeat.body(), copies.multiply(BigInteger.valueOf(repeat.times())), BigInteger::add);
+                if (repeat.times() > 0) credit(repeat.body(), copies.multiply(BigInteger.valueOf(repeat.times())));
             } else {
                 var children = ((PlanStep.Sequence) node).children();
                 if (child < children.size()) {
-                    weights.merge(children.get(child++), copies, BigInteger::add);
+                    credit(children.get(child++), copies);
                     continue;
                 }
             }
@@ -75,6 +84,23 @@ public final class PlanCountComputation {
             child = 0;
         }
         return complete;
+    }
+
+    private void credit(PlanStep step, BigInteger copies) {
+        if (step instanceof PlanStep.Batch batch) {
+            if (batch.runs() == 0) return;
+            BigInteger runs = batch.runs() == 1 ? copies : BigInteger.valueOf(batch.runs());
+            if (batch.runs() != 1 && !copies.equals(BigInteger.ONE)) runs = runs.multiply(copies);
+            counts.merge(batch.recipe(), runs, BigInteger::add);
+        } else {
+            var first = RepeatedBatch.first(step);
+            if (first == null) weights.merge(step, copies, BigInteger::add);
+            else {
+                BigInteger runs = RepeatedBatch.runs(step, first);
+                if (!copies.equals(BigInteger.ONE)) runs = runs.multiply(copies);
+                counts.merge(first.recipe(), runs, BigInteger::add);
+            }
+        }
     }
 
     public Map<String, BigInteger> result() {

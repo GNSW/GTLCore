@@ -66,6 +66,7 @@ final class CapturedFlowAllocation<K> implements AutoCloseable {
     private CapturedSlotMatching<K> separated;
     private int choiceTerms;
     private long solveStart, solveAllowance;
+    private boolean sharedWindow, boundsReserved, relaxFirst;
     private boolean matching, bindingHints;
     private boolean terminalPreview;
     private GraphMode mode;
@@ -83,6 +84,9 @@ final class CapturedFlowAllocation<K> implements AutoCloseable {
     private final Map<K, BigInteger> gaps = new LinkedHashMap<>();
     private Map<K, BigInteger> advance = Map.of();
     private BigInteger[] provisional;
+    private boolean retryPreviousBill;
+    private int poolRows;
+    private CreditFloor floor;
     private record Alternative(int column, BigInteger upper) {}
     private final ArrayDeque<Alternative> alternatives = new ArrayDeque<>();
     private Alternative restricted;
@@ -152,6 +156,35 @@ final class CapturedFlowAllocation<K> implements AutoCloseable {
         return this;
     }
 
+    // The projection and the general count solver spend the same
+    // symbolic search share. Starting with a live dictionary advances
+    // the start counter, never the deadline or the remaining work.
+    void startSymbolicSearch() {
+        if (sharedWindow || mode == null) throw new IllegalStateException();
+        sharedWindow = true;
+        solveStart = budget.searchWork();
+        solveAllowance = budget.remainingWork() / 3;
+    }
+
+    // Both stages spend the same share. After a stalled projection,
+    // branch on the original relaxation before forcing a deficit supplier.
+    boolean reserveCountSearch() {
+        if (solveAllowance - (budget.searchWork() - solveStart) > CountLcg.searchAllowance(budget)) return false;
+        preferRelaxation();
+        return true;
+    }
+
+    boolean tightOrderWindow() {
+        return solveAllowance - CountLcg.searchAllowance(budget) < CapturedFlowWitness.BASE_ORDER_WORK;
+    }
+
+    void preferRelaxation() { relaxFirst = true; }
+    boolean relaxFirst() { return relaxFirst; }
+
+    boolean symbolicWorkRemaining() {
+        return !done && budget.searchWork() - solveStart < solveAllowance;
+    }
+
     // The session keeps the stock search separate from the expanded credit
     // model. A filtered input or an inconclusive count search can still hide
     // a payable binding in the original domains.
@@ -159,7 +192,8 @@ final class CapturedFlowAllocation<K> implements AutoCloseable {
     boolean hasPhysicalOrder() { return frontier != null && !frontier.path().isEmpty(); }
     boolean unreachable() { return support != null && !support.supports(target); }
 
-    CapturedFlowAllocation<K> symbolicSupply(GraphMode mode) {
+    CapturedFlowAllocation<K> symbolicSupply(GraphMode mode, boolean relaxFirst) {
+        this.relaxFirst = relaxFirst;
         symbolic(mode, false);
         supplying = true;
         return this;
@@ -212,7 +246,7 @@ final class CapturedFlowAllocation<K> implements AutoCloseable {
         close();
         previews = false;
         supplied = new CapturedFlowAllocation<>(entries, producers, target, amount, stock, external,
-                seeds, force, budget).symbolicSupply(mode);
+                seeds, force, budget).symbolicSupply(mode, relaxFirst);
         return true;
     }
 
@@ -433,7 +467,10 @@ final class CapturedFlowAllocation<K> implements AutoCloseable {
         releasePoint();
         restricted = alternatives.removeFirst();
         pairing = 0;
-        gaps.clear();
+        // An order rejection invalidates the sequence, not the prices
+        // already paid for its raw inputs. Try the same bill on the next
+        // branch before allowing purchases of more or different keys.
+        retryPreviousBill = relaxFirst && !gaps.isEmpty();
         budget.note("candidate_flow", "local alternative; column=" + restricted.column() + "; max=" + restricted.upper());
         return true;
     }
@@ -472,6 +509,10 @@ final class CapturedFlowAllocation<K> implements AutoCloseable {
     private boolean stepMeasured() {
         if (done) return true;
         budget.checkpoint();
+        if (sharedWindow && !boundsReserved && !symbolicWorkRemaining()) {
+            done = true;
+            return true;
+        }
         if ((separated != null || bindingHints) && solveAllowance > 0 && (matching || counts == null) &&
                 budget.searchWork() - solveStart >= solveAllowance) {
             done = true;
@@ -487,6 +528,16 @@ final class CapturedFlowAllocation<K> implements AutoCloseable {
                 budget.release(bytes); memory -= bytes;
                 counts = null;
             }
+        } else if (floor != null) {
+            if (!floor.step()) return false;
+            boolean tight = floor.tight;
+            floor = null;
+            budget.release(CreditFloor.BYTES);
+            memory -= CreditFloor.BYTES;
+            if (tight) {
+                budget.note("candidate_refill", "tight pooled credit");
+                prepareRestore();
+            } else minimizeCredits();
         } else if (counts != null) restore();
         else if (search != null) {
             budget.phase(PlanningBudget.Phase.SOLVE);
@@ -508,6 +559,12 @@ final class CapturedFlowAllocation<K> implements AutoCloseable {
                 budget.note("candidate_startup", "stock blocked; discover refill bindings");
                 return false;
             }
+            if (retryPreviousBill && counts == null) {
+                // A restricted failure cannot rule out this branch.
+                // Reopen it with the original time, work and memory ledger.
+                retryPreviousBill = false;
+                return false;
+            }
             if (provisional != null) {
                 if (counts == null) counts = provisional;
                 else {
@@ -526,29 +583,15 @@ final class CapturedFlowAllocation<K> implements AutoCloseable {
                 provisional = null;
             } else if (counts == null || !reserve(96L * counts.length)) {
                 counts = null; done = true; return true;
-            } else if (supplying && !supplies.isEmpty() && solveAllowance - (budget.searchWork() - solveStart) >= 1024) {
-                // Bound each key by its own first feasible credit. Minimize the
-                // resulting finite columns from below without pricing unlike keys.
-                provisional = counts;
-                counts = null;
+            } else if (!retryPreviousBill && supplying && !supplies.isEmpty() &&
+                    solveAllowance - (budget.searchWork() - solveStart) >= 1024) {
+                if (pooledModel && restricted == null && budget.tryReserve(CreditFloor.BYTES)) {
+                    memory += CreditFloor.BYTES;
+                    floor = new CreditFloor();
+                } else minimizeCredits();
                 return false;
             }
-            if (supplying) {
-                for (var supply : supplies.entrySet()) {
-                    budget.compilationCheck();
-                    // A relaxation may leave unused credit. Only a raw key with
-                    // no producer is admitted, so its aggregate debit is exact.
-                    var key = supply.getKey();
-                    BigInteger gap = available(key).negate();
-                    for (var term : resources.get(key).entrySet()) {
-                        budget.compilationCheck();
-                        if (!term.getKey().equals(supply.getValue()))
-                            gap = gap.add(term.getValue().multiply(counts[term.getKey()]));
-                    }
-                    if (gap.signum() > 0) gaps.put(key, gap);
-                }
-            }
-            if (separated != null) { separated.begin(counts); matching = true; }
+            prepareRestore();
         } else if (!built) {
             budget.compilationCheck();
             if (budget.compilationWork() - buildStarted >= buildAllowance) {
@@ -569,6 +612,7 @@ final class CapturedFlowAllocation<K> implements AutoCloseable {
                     if (pools.fits(variables, rows.size(), rowTerms)) {
                         reversible = pools.reversible();
                         units = pools.units();
+                        poolRows = rows.size();
                         memory += pools.admit(rows);
                         pooledModel = true;
                     }
@@ -577,14 +621,17 @@ final class CapturedFlowAllocation<K> implements AutoCloseable {
                 }
                 poolsChecked = true;
             }
-            if (solveAllowance == 0) {
+            if (!sharedWindow && solveAllowance == 0) {
                 solveStart = budget.searchWork();
                 long matchWork = separated == null ? 0 : separated.matchingWork();
                 // Keep room for restoration, verification and the funded pass.
                 // Symbolic search has no subsequent enumeration to budget for.
                 solveAllowance = mode != null ? budget.remainingWork() / 3 :
                         Math.min((budget.nextEnabled() ? 131072 : 32768) + matchWork, budget.remainingWork() / 8);
+            }
+            if (!boundsReserved) {
                 if (!reserve(32L * variables)) { done = true; return true; }
+                boundsReserved = true;
             }
             BigInteger[] low = new BigInteger[variables], high = new BigInteger[variables];
             Arrays.fill(low, BigInteger.ZERO);
@@ -600,6 +647,10 @@ final class CapturedFlowAllocation<K> implements AutoCloseable {
                 high[column++] = refillCaps.size() == 1 ? cap.subtract(BigInteger.ONE) : cap;
             }
             if (restricted != null) high[restricted.column()] = restricted.upper();
+            if (retryPreviousBill) for (var supply : supplies.entrySet()) {
+                budget.compilationCheck();
+                high[supply.getValue()] = gaps.getOrDefault(supply.getKey(), BigInteger.ZERO);
+            }
             if (provisional != null) for (int id : supplies.values()) {
                 budget.compilationCheck();
                 high[id] = provisional[id];
@@ -609,6 +660,7 @@ final class CapturedFlowAllocation<K> implements AutoCloseable {
             search = mode == GraphMode.FULL && budget.nextEnabled() && refillCaps.isEmpty()
                     ? CountLcg.capturedFlow(rows, low, high, budget, remaining)
                     : new CountLcg(rows, low, high, budget, remaining);
+            if (relaxFirst) search.relaxBeforeSupply();
             if (!reversible.isEmpty()) search.preferZeroOnStall(reversible);
             if (column != 0) search.lowFirstColumns(column);
             // Credits are appended during row finalization, after guards
@@ -1024,6 +1076,90 @@ final class CapturedFlowAllocation<K> implements AutoCloseable {
         }
     }
 
+    private void prepareRestore() {
+        if (supplying) {
+            retryPreviousBill = false;
+            gaps.clear();
+            for (var supply : supplies.entrySet()) {
+                budget.compilationCheck();
+                // A relaxation may leave unused credit. Only a raw key with
+                // no producer is admitted, so its aggregate debit is exact.
+                var key = supply.getKey();
+                BigInteger gap = available(key).negate();
+                for (var term : resources.get(key).entrySet()) {
+                    budget.compilationCheck();
+                    if (!term.getKey().equals(supply.getValue()))
+                        gap = gap.add(term.getValue().multiply(counts[term.getKey()]));
+                }
+                if (gap.signum() > 0) gaps.put(key, gap);
+            }
+        }
+        if (separated != null) { separated.begin(counts); matching = true; }
+    }
+
+    private void minimizeCredits() {
+        // Cap each key by its own first feasible credit. Minimize the
+        // resulting finite columns from below without pricing unlike keys.
+        provisional = counts;
+        counts = null;
+    }
+
+    /**
+     * For a pooled inequality p*x - a*c <= b with p, x, a nonnegative
+     * and integer credits 0 <= c <= incumbent, dropping p*x leaves slack
+     * b + a*incumbent. If every active credit contributes more than this
+     * slack per unit, no componentwise reduction is possible. This only
+     * skips a redundant capped search. Binding, startup, order and the
+     * actual inventory gap still have to be checked from the witness.
+     */
+    private final class CreditFloor {
+        static final long BYTES = 384;
+        private int cursor = variables - supplies.size(), row = poolRows, active, covered;
+        private Iterator<Map.Entry<Integer, BigInteger>> terms;
+        private BigInteger slack, least;
+        private boolean tight;
+
+        boolean step() {
+            for (int i = 0; i < 64; i++) {
+                budget.check();
+                if (cursor < variables) {
+                    // Supply variables occupy the whole suffix (see lowFirstRange).
+                    if (counts[cursor++].signum() > 0) active++;
+                } else if (active == 0) {
+                    tight = true;
+                    return true;
+                } else if (terms == null) {
+                    if (row == rows.size()) return true;
+                    var cut = rows.get(row++);
+                    if (cut.upper().signum() >= 0) continue;
+                    slack = cut.upper();
+                    least = null;
+                    covered = 0;
+                    terms = cut.terms().entrySet().iterator();
+                } else if (terms.hasNext()) {
+                    var entry = terms.next();
+                    if (entry.getValue().signum() >= 0) continue;
+                    int column = entry.getKey();
+                    if (column < variables - supplies.size()) {
+                        terms = null; // Other production could cover the deficit.
+                    } else if (counts[column].signum() > 0) {
+                        covered++;
+                        var weight = entry.getValue().negate();
+                        slack = slack.add(weight.multiply(counts[column]));
+                        least = least == null ? weight : least.min(weight);
+                    }
+                } else {
+                    if (covered == active && slack.signum() >= 0 && slack.compareTo(least) < 0) {
+                        tight = true;
+                        return true;
+                    }
+                    terms = null;
+                }
+            }
+            return false;
+        }
+    }
+
     private void restore() {
         budget.compilationCheck();
         if (recovery != null) {
@@ -1116,6 +1252,7 @@ final class CapturedFlowAllocation<K> implements AutoCloseable {
 
     @Override public void close() {
         closeFrontier();
+        floor = null;
         if (pools != null) pools.close();
         pools = null;
         reversible = List.of();

@@ -157,7 +157,7 @@ final class CountNumericRelaxation {
                 solver = new CountNumericRelaxation(variables, rows.size(), budget, remaining);
                 Result result;
                 try {
-                    solver.initialize(rows, costs);
+                    solver.initialize(rows, costs, wideProjection);
                     if (retainCold) {
                         matrix = List.copyOf(rows);
                         objective = costs.clone();
@@ -322,7 +322,7 @@ final class CountNumericRelaxation {
             solver = new CountNumericRelaxation(variables, rows.size(), budget, maximumWork);
             // Initialize only after assigning solver so a rejected conversion
             // still charges its last partial batch and releases its workspace.
-            solver.initialize(rows, objective);
+            solver.initialize(rows, objective, wideProjection);
             return solver.solve();
         } catch (Stop stopped) {
             return null;
@@ -577,6 +577,10 @@ final class CountNumericRelaxation {
     }
 
     private void initialize(List<ExactLinearProgram.Constraint> rows, BigInteger[] objective) {
+        initialize(rows, objective, false);
+    }
+
+    private void initialize(List<ExactLinearProgram.Constraint> rows, BigInteger[] objective, boolean sparse) {
         for (int row = 0; row < rowCount; row++) {
             double scale = 1;
             for (var coefficient : rows.get(row).terms().values()) {
@@ -590,7 +594,12 @@ final class CountNumericRelaxation {
                 tableau[row][term.getKey()] = finite(term.getValue().doubleValue() / scale);
             }
             basic[row] = variables + row;
-            tableau[row][variables] = -1;
+            // For a wide projection only relax violated or tight rows.
+            // At x=0 the other rows already have slack. The worst deficit
+            // therefore still supplies a feasible initial artificial basis.
+            // At zero artificial value all original inequalities are back.
+            // Leaving positive RHS rows untouched avoids phase-I fill.
+            if (!sparse || rows.get(row).upper().signum() <= 0) tableau[row][variables] = -1;
             tableau[row][variables + 1] = finite(rows.get(row).upper().doubleValue() / scale);
         }
         double scale = 1;

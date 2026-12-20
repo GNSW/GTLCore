@@ -11,6 +11,8 @@ import java.util.Set;
 
 /** Reuse an auxiliary count assignment through the canonical scheduling and validation tools. */
 final class CapturedFlowWitness<K> implements AutoCloseable {
+    static final long BASE_ORDER_WORK = 32_768;
+
 
     private final K target;
     private final long amount, started = System.nanoTime();
@@ -21,7 +23,7 @@ final class CapturedFlowWitness<K> implements AutoCloseable {
     private final PlanningBudget budget;
     private final Map<String, GraphRecipe<K>> recipes = new LinkedHashMap<>();
     private final long searchStarted, allowance;
-    private RecipeCountModel<K> model;
+    private CountScheduleInput<K> model;
     private CountSchedule<K> schedule;
     private AllocationSearch.Candidate<K> assembly;
     private PlanVerification<K> verification;
@@ -29,10 +31,8 @@ final class CapturedFlowWitness<K> implements AutoCloseable {
     private PlanningBudget.CandidateObservation observation;
     private GraphPlan<K> result;
     private long memory;
-    private boolean done, orderRejected, fundedPreview;
-
-    /** Hypothetical arrivals must not start the first real execution metric. */
-    CapturedFlowWitness<K> fundedPreview() { fundedPreview = true; return this; }
+    private boolean done, orderRejected;
+    private final boolean fundedPreview;
 
     CapturedFlowWitness(List<GraphRecipe<K>> recipes, Map<String, BigInteger> counts, K target, long amount,
                         Map<K, Long> stock, Set<K> external, Map<K, Long> seeds, boolean preserve, boolean force,
@@ -43,12 +43,16 @@ final class CapturedFlowWitness<K> implements AutoCloseable {
     CapturedFlowWitness(List<GraphRecipe<K>> recipes, Map<String, BigInteger> counts, K target, long amount,
                         Map<K, Long> stock, Set<K> external, Map<K, Long> seeds, boolean preserve, boolean force,
                         PlanningBudget budget, GraphMode mode) {
-        this(recipes, counts, target, amount, stock, external, seeds, preserve, force, budget, mode, null);
+        this(recipes, counts, target, amount, stock, external, seeds, preserve, force, budget, mode, null, false, false);
     }
 
     CapturedFlowWitness(List<GraphRecipe<K>> recipes, Map<String, BigInteger> counts, K target, long amount,
                         Map<K, Long> stock, Set<K> external, Map<K, Long> seeds, boolean preserve, boolean force,
-                        PlanningBudget budget, GraphMode mode, PlanStep order) {
+                        PlanningBudget budget, GraphMode mode, PlanStep order, boolean fundedPreview,
+                        boolean balancedFirst) {
+        // An ordered witness begins assembly in this constructor. Hypothetical
+        // arrivals must not start the first real execution metric.
+        this.fundedPreview = fundedPreview;
         this.mode = mode;
         this.target = target; this.amount = amount; this.stock = stock; this.external = external;
         this.seeds = seeds; this.preserve = preserve; this.force = force; this.budget = budget;
@@ -56,7 +60,7 @@ final class CapturedFlowWitness<K> implements AutoCloseable {
         // A dense binding can be cheap to find but expensive to restore and replay.
         // Scale this positive trial by the actual witness, retaining the order cap
         // and at least three quarters of remaining search for general planning.
-        long work = 32768;
+        long work = BASE_ORDER_WORK;
         if (budget.nextEnabled()) {
             for (var recipe : recipes) {
                 budget.compilationCheck();
@@ -84,7 +88,7 @@ final class CapturedFlowWitness<K> implements AutoCloseable {
             Map<K, BigInteger> goals = new LinkedHashMap<>();
             seeds.forEach((key, value) -> { budget.compilationCheck(); goals.put(key, BigInteger.valueOf(value)); });
             goals.merge(target, BigInteger.valueOf(amount), BigInteger::add);
-            model = RecipeCountModel.forShell(recipes, goals, stock, external, budget);
+            model = CountScheduleInput.fixed(recipes, goals, stock, external, budget);
             if (model == null) { done = true; return; }
             model.graphMode = mode;
             BigInteger[] values = new BigInteger[recipes.size()];
@@ -92,7 +96,10 @@ final class CapturedFlowWitness<K> implements AutoCloseable {
                 budget.compilationCheck(); var recipe = recipes.get(i);
                 this.recipes.put(recipe.id(), recipe); values[i] = counts.getOrDefault(recipe.id(), BigInteger.ZERO);
             }
-            schedule = new CountSchedule<>(model, values, budget).retainWitnessForAssembly();
+            // After an unfunded or stalled projection, share scarce stock
+            // on the first pass. The same rotations and replay checks apply.
+            schedule = new CountSchedule<>(model, values, budget, balancedFirst)
+                    .preferComponents().retainWitnessForAssembly();
         } catch (RuntimeException | Error failure) { close(); throw failure; }
     }
 
@@ -150,6 +157,10 @@ final class CapturedFlowWitness<K> implements AutoCloseable {
         if (verification != null) verification.close(); verification = null;
         assembly.close(); assembly = null;
         orderRejected = done = schedule == null || !schedule.retryAfterRejectedWitness();
+    }
+
+    void lotQuotas(Map<String, CountLotProjection.Quota> quotas) {
+        if (schedule != null) schedule.lotQuotas(quotas);
     }
 
     boolean orderRejected() { return orderRejected; }

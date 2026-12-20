@@ -23,46 +23,131 @@ import java.util.function.ToLongFunction;
 final class JitExecutionGraph<K> {
     record Stage(String recipe, int region, int depth, int ordinal, long priority) {}
     record Ring<K>(PlanStep.Repeat word, List<Stage> stages, List<K> inputs) {}
-    record Projection<K>(List<Stage> stages, PlanStep residual, List<Ring<K>> rings,
+    record Projection<K>(List<Stage> stages, PlanStep residual, Map<String, BigInteger> residualCounts,
+                         List<Ring<K>> rings,
                          JitShadowPlanner.Network network) {}
 
     private final List<Stage> stages;
-    private final Map<K, Integer> buffers;
-    private final Map<K, BigInteger> production;
-    private final Set<K> singleSource;
-    private final Set<K> feeds;
+    // Largest occupancy that still leaves room for every planned output.
+    // A negative value means even an empty buffer cannot cover the peak.
+    private record Material(int region, boolean unique, boolean shared, long headroom) {}
+    private static final Material SINK = new Material(-1, true, false, 0);
+    private final Map<K, Material> materials;
+    private final boolean forks;
     private final List<Ring<K>> rings;
     final JitShadowPlanner.Network network;
     private final int selected;
 
-    private JitExecutionGraph(List<Stage> stages, Map<K, Integer> buffers,
-                              Map<K, BigInteger> production, Set<K> singleSource, List<Ring<K>> rings, int selected,
-                              JitShadowPlanner.Network network, Set<K> feeds) {
+    private JitExecutionGraph(List<Stage> stages, Map<K, Port> ports, List<Ring<K>> rings, int selected,
+                              JitShadowPlanner.Network network) {
         // Transfer the private builders. Rehashing all keys into compact
         // open-addressed tables can be quadratic for strided material ids.
         this.stages = Collections.unmodifiableList(stages);
-        this.buffers = Collections.unmodifiableMap(buffers);
-        this.production = Collections.unmodifiableMap(production);
-        this.singleSource = Collections.unmodifiableSet(singleSource);
+        // Keep only queried metadata. Never retain ports, their consumer
+        // arrays or the temporary recipe incidence in a published graph.
+        materials = new HashMap<>(Math.min(selected, ports.size()));
+        boolean shared = false;
+        for (var e : ports.entrySet()) {
+            Port p = e.getValue();
+            if (p.region >= 0) {
+                long room = p.produced.bitLength() > 63 ? -1L : Long.MAX_VALUE - p.produced.longValue();
+                materials.put(e.getKey(), new Material(p.region, p.sources == 1, p.users > 1, room));
+                shared |= p.users > 1;
+            } else if (p.sources == 1) materials.put(e.getKey(), SINK);
+        }
+        forks = shared;
         this.rings = Collections.unmodifiableList(rings);
         this.selected = selected;
         this.network = network;
-        this.feeds = Collections.unmodifiableSet(feeds);
     }
 
-    boolean singleSource(K key) { return singleSource.contains(key); }
+    boolean singleSource(K key) {
+        var material = materials.get(key);
+        return material != null && material.unique;
+    }
 
-    boolean sharedFeed(K key) { return feeds.contains(key); }
+    boolean sharedFeed(K key) {
+        var material = materials.get(key);
+        return material != null && material.shared;
+    }
 
-    boolean hasForks() { return !feeds.isEmpty(); }
+    private boolean buffered(K key) {
+        var material = materials.get(key);
+        return material != null && material.region >= 0;
+    }
+
+    boolean hasForks() { return forks; }
 
     private static final class Port {
-        final List<Integer> users = new ArrayList<>();
+        // Chain ports have a single consumer. Allocate a spill array only
+        // at a fork, retaining encounter order for stable topological ties.
+        int users, first;
+        int[] other;
+
+        void addUser(int user) {
+            if (users == 0) first = user;
+            else {
+                if (other == null) other = new int[3];
+                else if (other.length == users - 1) other = java.util.Arrays.copyOf(other, users * 2 - 1);
+                other[users - 1] = user;
+            }
+            users++;
+        }
+
         int writer = -1, writers, sources, depth;
-        int channel = -1;
+        int channel = -1, region = -1;
         long peak;
         boolean conserved = true, reads, feedsJoin;
         BigInteger produced = BigInteger.ZERO;
+    }
+
+    /** Reuse one visitor over the immutable, aggregated port maps. */
+    private static final class Incidence<K> implements java.util.function.BiConsumer<K, Long> {
+        private final Map<K, Port> ports;
+        private GraphRecipe<K> recipe;
+        private int index, at;
+        private Port[] links;
+        private BigInteger count;
+        private boolean input;
+
+        Incidence(Map<K, Port> ports) { this.ports = ports; }
+
+        int bind(int i, GraphRecipe<K> rule, BigInteger runs, Port[] target) {
+            recipe = rule;
+            count = runs;
+            index = i;
+            links = target;
+            at = 0;
+            input = true;
+            recipe.inputs().forEach(this);
+            int split = at;
+            input = false;
+            recipe.executionOutputs().forEach(this);
+            return split;
+        }
+
+        @Override public void accept(K key, Long amount) {
+            Port p = ports.computeIfAbsent(key, ignored -> new Port());
+            links[at++] = p;
+            // Even a non-conserved port can have read arcs on other
+            // recipes. The per-recipe flag rules out only this binding.
+            if (!recipe.hasInputReturns()) p.conserved = false;
+            if (input) {
+                p.addUser(index);
+                if (!recipe.hasInputReturns()) return;
+                long read = recipe.reusableInputs().getOrDefault(key, 0L);
+                p.reads |= read != 0;
+                // Only a pure read or an exact physical return is a conserved tool.
+                p.conserved &= read == amount && !recipe.executionOutputs().containsKey(key) ||
+                        !recipe.configurationInputs().containsKey(key) && amount.equals(recipe.executionOutputs().get(key));
+            } else {
+                if (p.conserved) p.conserved = amount.equals(recipe.inputs().get(key));
+                p.produced = p.produced.add(amount == 1 ? count : count.multiply(BigInteger.valueOf(amount)));
+                p.writers++;
+                p.sources++;
+                p.writer = index;
+            }
+        }
     }
 
     private static final class Regions {
@@ -101,37 +186,28 @@ final class JitExecutionGraph<K> {
                 reserved = bytes;
             }
             var ids = new ArrayList<>(counts.keySet());
-            var ports = new HashMap<K, Port>();
+            var ports = new HashMap<K, Port>(ids.size());
+            var binder = new Incidence<K>(ports);
             var regions = new Regions(ids.size());
+            // Bind the ordered ports once. Region discovery, Kahn's queue
+            // and reverse critical-path propagation use the same incidence.
+            var incidence = new Port[ids.size()][];
+            var inputCount = new int[ids.size()];
+            var repetitions = new long[ids.size()];
             boolean repeated = false;
             for (int i = 0; i < ids.size(); i++) {
                 var recipe = plan.recipes().get(ids.get(i));
-                repeated |= counts.get(ids.get(i)).compareTo(BigInteger.ONE) > 0;
+                BigInteger count = counts.get(ids.get(i));
+                repeated |= count.compareTo(BigInteger.ONE) > 0;
+                repetitions[i] = ExactAmounts.capped(count);
+                int size = Math.addExact(recipe.inputs().size(), recipe.executionOutputs().size());
                 if (budget != null) {
-                    int size = Math.addExact(recipe.inputs().size(), recipe.executionOutputs().size());
                     long bytes = 336L * size;
                     if (!budget.tryCacheScan(size) || !budget.tryReserve(bytes)) return null;
                     reserved += bytes;
                 }
-                for (var e : recipe.inputs().entrySet()) {
-                    K key = e.getKey();
-                    Port p = ports.computeIfAbsent(key, ignored -> new Port());
-                    p.users.add(i);
-                    long read = recipe.reusableInputs().getOrDefault(key, 0L);
-                    p.reads |= read != 0;
-                    // Only a pure read or an exact physical return is a conserved tool.
-                    p.conserved &= read == e.getValue() && !recipe.executionOutputs().containsKey(key) ||
-                            !recipe.configurationInputs().containsKey(key) &&
-                                    e.getValue().equals(recipe.executionOutputs().get(key));
-                }
-                for (var e : recipe.executionOutputs().entrySet()) {
-                    Port p = ports.computeIfAbsent(e.getKey(), ignored -> new Port());
-                    p.conserved &= e.getValue().equals(recipe.inputs().get(e.getKey()));
-                    p.produced = p.produced.add(counts.get(ids.get(i)).multiply(BigInteger.valueOf(e.getValue())));
-                    p.writers++;
-                    p.sources++;
-                    p.writer = i;
-                }
+                incidence[i] = new Port[size];
+                inputCount[i] = binder.bind(i, recipe, count, incidence[i]);
             }
 
             // Join all writers, including those encountered before the first reader.
@@ -139,14 +215,14 @@ final class JitExecutionGraph<K> {
             // the bill of a later consumer because all uses are already funded.
             int[] incoming = new int[ids.size()];
             for (int i = 0; i < ids.size(); i++) {
-                var recipe = plan.recipes().get(ids.get(i));
                 if (budget != null && (i & 127) == 0) budget.checkpoint();
-                for (K key : recipe.executionOutputs().keySet()) {
-                    var p = ports.get(key);
-                    if (!p.conserved && !p.users.isEmpty()) regions.join(i, p.writer);
+                var links = incidence[i];
+                for (int j = inputCount[i]; j < links.length; j++) {
+                    var p = links[j];
+                    if (p.sources > 1 && !p.conserved && p.users != 0) regions.join(i, p.writer);
                 }
-                for (K key : recipe.inputs().keySet()) {
-                    Port p = ports.get(key);
+                for (int j = 0; j < inputCount[i]; j++) {
+                    var p = links[j];
                     if (p.conserved) continue;
                     if (p.writers != 0) {
                         incoming[i]++;
@@ -156,55 +232,55 @@ final class JitExecutionGraph<K> {
                     if (p.reads) incoming[i]++;
                 }
             }
-            var order = new ArrayList<Integer>();
-            var singleSource = new HashSet<K>();
-            ports.forEach((key, port) -> { if (port.writers == 1) singleSource.add(key); });
-            for (int i = 0; i < ids.size(); i++) if (incoming[i] == 0) order.add(i);
-            for (int pos = 0; pos < order.size(); pos++) {
+            var order = new int[ids.size()];
+            int ordered = 0;
+            for (int i = 0; i < ids.size(); i++) if (incoming[i] == 0) order[ordered++] = i;
+            for (int pos = 0; pos < ordered; pos++) {
                 if (budget != null && (pos & 127) == 0) budget.checkpoint();
-                for (K key : plan.recipes().get(ids.get(order.get(pos))).executionOutputs().keySet()) {
-                    var p = ports.get(key);
-                    if (!p.conserved && --p.writers == 0)
-                        for (int user : p.users) if (--incoming[user] == 0) order.add(user);
+                int i = order[pos];
+                var links = incidence[i];
+                for (int k = inputCount[i]; k < links.length; k++) {
+                    var p = links[k];
+                    if (p.conserved || --p.writers != 0) continue;
+                    for (int j = 0; j < p.users; j++) {
+                        int user = j == 0 ? p.first : p.other[j - 1];
+                        if (--incoming[user] == 0) order[ordered++] = user;
+                    }
                 }
             }
             boolean[] coupled = new boolean[ids.size()];
             for (int i = 0; i < ids.size(); i++) if (incoming[i] != 0) coupled[regions.find(i)] = true;
-            var buffers = new HashMap<K, Integer>();
-            var feeds = new HashSet<K>();
-            var production = new HashMap<K, BigInteger>();
-            var stages = new ArrayList<Stage>();
-            var routes = new ArrayList<JitShadowPlanner.Route>();
+            var stages = new ArrayList<Stage>(ordered);
+            var routes = new ArrayList<JitShadowPlanner.Route>(repeated ? ordered : 0);
             int channels = 0, longest = 0, rootDepth = 0;
             long commonRuns = 0;
             boolean uniform = true;
-            for (int pos = order.size() - 1; pos >= 0; pos--) {
+            for (int pos = ordered - 1; pos >= 0; pos--) {
                 if (budget != null && (pos & 127) == 0) budget.checkpoint();
-                int i = order.get(pos), region = regions.find(i);
+                int i = order[pos], region = regions.find(i);
                 if (coupled[region]) continue;
-                var recipe = plan.recipes().get(ids.get(i));
+                var links = incidence[i];
+                int split = inputCount[i];
                 int depth = 1, written = 0, read = 0;
                 boolean feedsJoin = false;
-                long runs = ExactAmounts.capped(counts.get(ids.get(i)));
+                long runs = repetitions[i];
                 long peak = runs;
                 if (commonRuns == 0) commonRuns = runs;
                 uniform &= commonRuns == runs;
-                int[] outputs = repeated ? new int[recipe.executionOutputs().size()] : null;
-                for (K key : recipe.executionOutputs().keySet()) {
-                    var p = ports.get(key);
-                    if (p.conserved || p.users.isEmpty()) continue;
-                    buffers.put(key, region);
+                int[] outputs = repeated ? new int[links.length - split] : null;
+                for (int k = split; k < links.length; k++) {
+                    var p = links[k];
+                    if (p.conserved || p.users == 0) continue;
+                    p.region = region;
                     feedsJoin |= p.feedsJoin;
-                    if (p.users.size() > 1) feeds.add(key);
-                    production.put(key, p.produced);
                     depth = Math.max(depth, p.depth + 1);
                     peak = Math.max(peak, p.peak);
                     if (repeated) outputs[written++] = p.channel;
-                    uniform &= p.users.size() == 1 && p.sources == 1;
+                    uniform &= p.users == 1 && p.sources == 1;
                 }
-                int[] inputs = repeated ? new int[recipe.inputs().size()] : null;
-                for (K key : recipe.inputs().keySet()) {
-                    var p = ports.get(key);
+                int[] inputs = repeated ? new int[split] : null;
+                for (int k = 0; k < split; k++) {
+                    var p = links[k];
                     if (p.conserved || p.sources == 0) continue;
                     if (repeated) {
                         if (p.channel == -1) p.channel = channels++;
@@ -221,7 +297,7 @@ final class JitExecutionGraph<K> {
                         JitShadowPlanner.plus(depth - 1L, peak)));
                 if (repeated) {
                     feedsJoin |= read > 1;
-                    if (feedsJoin) for (K key : recipe.inputs().keySet()) ports.get(key).feedsJoin = true;
+                    if (feedsJoin) for (int k = 0; k < split; k++) links[k].feedsJoin = true;
                     routes.add(new JitShadowPlanner.Route(inputs, read, outputs, written, runs, feedsJoin));
                 }
                 longest = Math.max(longest, depth);
@@ -262,7 +338,7 @@ final class JitExecutionGraph<K> {
                 network = new JitShadowPlanner.Network(routes.toArray(JitShadowPlanner.Route[]::new), channels,
                         uniform, starts, next);
             }
-            return new JitExecutionGraph<>(stages, buffers, production, singleSource, rings, ids.size(), network, feeds);
+            return new JitExecutionGraph<>(stages, ports, rings, ids.size(), network);
         } finally {
             if (reserved != 0) budget.release(reserved);
         }
@@ -275,24 +351,30 @@ final class JitExecutionGraph<K> {
      */
     Projection<K> project(PlanStep pending, Map<String, BigInteger> remaining,
                        Map<String, GraphRecipe<K>> recipes, ToLongFunction<K> forecast, boolean fresh) {
-        if (stages.isEmpty() && rings.isEmpty()) return new Projection<>(List.of(), pending, List.of(), null);
+        if (stages.isEmpty() && rings.isEmpty()) return new Projection<>(List.of(), pending, remaining, List.of(), null);
         var coupled = new HashSet<Integer>();
-        Map<K, BigInteger> outputs = production;
-        if (!fresh) {
-            outputs = new HashMap<>();
+        if (fresh) {
+            for (var e : materials.entrySet()) {
+                var p = e.getValue();
+                if (p.region < 0) continue;
+                long occupied = forecast.applyAsLong(e.getKey());
+                if (occupied < 0 || occupied > p.headroom) coupled.add(p.region);
+            }
+        } else {
+            var outputs = new HashMap<K, BigInteger>();
             for (Stage stage : stages) {
                 var count = remaining.get(stage.recipe);
                 if (count == null || count.signum() == 0) continue;
                 for (var e : recipes.get(stage.recipe).executionOutputs().entrySet())
-                    if (buffers.containsKey(e.getKey()))
+                    if (buffered(e.getKey()))
                         outputs.merge(e.getKey(), count.multiply(BigInteger.valueOf(e.getValue())), BigInteger::add);
             }
+            for (var entry : outputs.entrySet()) {
+                if (entry.getValue().compareTo(BigInteger.valueOf(Long.MAX_VALUE - forecast.applyAsLong(entry.getKey()))) > 0)
+                    coupled.add(materials.get(entry.getKey()).region);
+            }
         }
-        for (var entry : outputs.entrySet()) {
-            if (entry.getValue().compareTo(BigInteger.valueOf(Long.MAX_VALUE - forecast.applyAsLong(entry.getKey()))) > 0)
-                coupled.add(buffers.get(entry.getKey()));
-        }
-        if (fresh && coupled.isEmpty() && stages.size() == selected) return new Projection<>(stages, null, List.of(), network);
+        if (fresh && coupled.isEmpty() && stages.size() == selected) return new Projection<>(stages, null, Map.of(), List.of(), network);
         var lifted = new HashSet<String>();
         var pipelines = new ArrayList<Ring<K>>();
         for (var ring : rings) {
@@ -306,10 +388,17 @@ final class JitExecutionGraph<K> {
             lifted.add(stage.recipe);
             safe.add(stage);
         }
-        if (lifted.isEmpty()) return new Projection<>(List.of(), pending, pipelines, null);
+        if (lifted.isEmpty()) return new Projection<>(List.of(), pending, remaining, pipelines, null);
         var projected = fresh && safe.size() == stages.size() ? network : rankRemaining(safe, remaining, recipes);
-        return new Projection<>(safe, lifted.containsAll(remaining.keySet()) ? null : without(pending, lifted),
-                pipelines, projected);
+        if (lifted.containsAll(remaining.keySet()))
+            return new Projection<>(safe, null, Map.of(), pipelines, projected);
+        // Projection drops whole bindings. Filter the already verified
+        // counts in the same first-occurrence order as the pending word.
+        var counts = new java.util.LinkedHashMap<String, BigInteger>();
+        remaining.forEach((id, n) -> {
+            if (!lifted.contains(id)) counts.put(id, n);
+        });
+        return new Projection<>(safe, without(pending, lifted), counts, pipelines, projected);
     }
 
     private static final class Rank {
@@ -337,7 +426,7 @@ final class JitExecutionGraph<K> {
                     peak = Math.max(peak, next.peak);
                 }
                 live.set(i, new Stage(stage.recipe, stage.region, depth, -1, JitShadowPlanner.plus(depth - 1L, peak)));
-                for (K key : recipe.inputs().keySet()) if (buffers.containsKey(key)) {
+                for (K key : recipe.inputs().keySet()) if (buffered(key)) {
                     var rank = downstream.computeIfAbsent(key, ignored -> new Rank());
                     rank.depth = Math.max(rank.depth, depth);
                     rank.peak = Math.max(rank.peak, peak);
@@ -462,7 +551,7 @@ final class JitExecutionGraph<K> {
                 if (p.conserved) continue;
                 if (p.reads) return null;
                 if (p.writer < 0) continue;
-                if (token != null || p.users.size() != 1 || p.sources != 1 ||
+                if (token != null || p.users != 1 || p.sources != 1 ||
                         r.configurationInputs().containsKey(key)) return null;
                 token = key;
             }
@@ -478,7 +567,7 @@ final class JitExecutionGraph<K> {
                 return null;
             for (K output : r.executionOutputs().keySet()) {
                 var p = ports.get(output);
-                if (!p.conserved && !p.users.isEmpty() && !output.equals(key)) return null;
+                if (!p.conserved && p.users != 0 && !output.equals(key)) return null;
             }
         }
         return new Ring<>(word, List.copyOf(stages), List.copyOf(inputs));

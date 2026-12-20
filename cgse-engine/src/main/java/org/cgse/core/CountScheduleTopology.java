@@ -7,23 +7,27 @@ import java.util.*;
 
 /** Sparse recipe/material SCCs of one proposed multiset, never shared between requests. */
 final class CountScheduleTopology<K> implements AutoCloseable {
-    private final RecipeCountModel<K> model;
+    private final CountScheduleInput<K> model;
     private final BigInteger[] counts;
     private final PlanningBudget budget;
     private final Map<K, Integer> keys = new HashMap<>();
-    private final List<List<Integer>> forward = new ArrayList<>(), reverse = new ArrayList<>();
-    private final ArrayList<Integer> finish = new ArrayList<>();
-    private int[] stack, edge, component;
-    private byte[] seen;
-    private int phase, recipe, root, depth, nextComponent;
+    // Preserve the input traversal order so unrelated components retain
+    // their existing order. Edge zero terminates each adjacency list.
+    private int[] head, tail, next, to;
+    private int[] path, pending, index, low, component;
+    private int nodes, edges, root, depth, top, serial, groups, recipe;
+    private int[] recipeGroup;
+    private int recipeGroups, members, largest, dimensions;
+    private BitSet singleResource;
+    private int closing = -1;
     private long memory;
     private boolean done;
 
-    CountScheduleTopology(RecipeCountModel<K> model, BigInteger[] counts, PlanningBudget budget) {
+    CountScheduleTopology(CountScheduleInput<K> model, BigInteger[] counts, PlanningBudget budget) {
         this(model, counts, budget, false);
     }
 
-    CountScheduleTopology(RecipeCountModel<K> model, BigInteger[] counts, PlanningBudget budget,
+    CountScheduleTopology(CountScheduleInput<K> model, BigInteger[] counts, PlanningBudget budget,
                           boolean allowExternalConfiguration) {
         this.model = model; this.counts = counts; this.budget = budget;
         if (!allowExternalConfiguration) {
@@ -31,7 +35,8 @@ final class CountScheduleTopology<K> implements AutoCloseable {
         } else {
             // Unused recipes and unlimited configuration supplies introduce no
             // finite per-push resource constraint in this proposed multiset.
-            for (int i = 0; i < counts.length; i++) if (counts[i].signum() > 0) {
+            for (int i = 0; i < counts.length; i++) {
+                if (counts[i].signum() == 0 || !model.recipes.get(i).batchSensitiveInputs()) continue;
                 for (var slot : model.recipes.get(i).slots()) {
                     budget.check();
                     if (slot.configuration() && !slot.reusable() && !model.external.contains(slot.key())) {
@@ -46,46 +51,48 @@ final class CountScheduleTopology<K> implements AutoCloseable {
             budget.check();
             if (counts[i].signum() > 0) ports += model.recipes.get(i).inputs().size() + (long) model.recipes.get(i).outputs().size();
         }
-        long bytes = 2048L + 160L * counts.length + 320L * ports;
+        if (ports >= Integer.MAX_VALUE - counts.length) { done = true; return; }
+        long bytes = 2048L + 64L * counts.length + 224L * ports;
         if (!budget.tryReserve(bytes)) { done = true; return; }
         memory = bytes;
-        for (int i = 0; i < counts.length; i++) { forward.add(new ArrayList<>()); reverse.add(new ArrayList<>()); }
+        nodes = counts.length;
+        head = new int[nodes + (int) ports];
+        tail = new int[head.length];
+        next = new int[(int) ports + 1];
+        to = new int[next.length];
     }
 
     boolean step() {
         if (done) return true;
         for (int operation = 0; operation < 64; operation++) {
             budget.check();
-            if (phase == 0) {
-                if (recipe < counts.length) {
-                    int id = recipe++;
-                    if (counts[id].signum() == 0) continue;
-                    var rule = model.recipes.get(id);
-                    for (K key : rule.inputs().keySet()) { budget.check(); if (!model.external.contains(key)) link(node(key), id); }
-                    for (K key : rule.outputs().keySet()) { budget.check(); if (!model.external.contains(key)) link(id, node(key)); }
-                } else {
-                    int n = forward.size(); stack = new int[n]; edge = new int[n]; component = new int[n]; seen = new byte[n];
-                    phase = 1;
+            if (recipe < counts.length) {
+                int id = recipe++;
+                if (counts[id].signum() == 0) continue;
+                var rule = model.recipes.get(id);
+                for (K key : rule.inputs().keySet()) {
+                    budget.check();
+                    if (!model.external.contains(key)) link(node(key), id);
                 }
-            } else if (phase == 1) {
-                if (depth == 0) {
-                    if (root == forward.size()) { phase = 2; root = finish.size() - 1; continue; }
-                    int id = root++; if (seen[id] == 0) { seen[id] = 1; stack[depth++] = id; }
-                } else {
-                    int id = stack[depth - 1];
-                    if (edge[id] == forward.get(id).size()) { finish.add(id); depth--; }
-                    else { int child = forward.get(id).get(edge[id]++); if (seen[child] == 0) { seen[child] = 1; stack[depth++] = child; } }
+                for (K key : rule.outputs().keySet()) {
+                    budget.check();
+                    if (!model.external.contains(key)) link(id, node(key));
                 }
+            } else if (component == null) {
+                path = new int[nodes];
+                pending = new int[nodes];
+                index = new int[nodes];
+                low = new int[nodes];
+                component = new int[nodes];
+                recipeGroup = new int[counts.length];
+            } else if (closing >= 0) {
+                assign();
+            } else if (depth == 0) {
+                if (serial == nodes) return done = true;
+                if (index[root] == 0) visit(root);
+                root++;
             } else {
-                if (depth == 0) {
-                    if (root < 0) return done = true;
-                    int id = finish.get(root--);
-                    if (seen[id] != 2) { nextComponent++; visit(id); }
-                } else {
-                    int id = stack[depth - 1];
-                    if (edge[id] == reverse.get(id).size()) depth--;
-                    else { int child = reverse.get(id).get(edge[id]++); if (seen[child] != 2) visit(child); }
-                }
+                advance();
             }
         }
         return false;
@@ -94,19 +101,110 @@ final class CountScheduleTopology<K> implements AutoCloseable {
     private int node(K key) {
         Integer old = keys.get(key);
         if (old != null) return old;
-        int id = forward.size(); keys.put(key, id);
-        forward.add(new ArrayList<>()); reverse.add(new ArrayList<>());
-        return id;
+        keys.put(key, nodes);
+        return nodes++;
     }
 
-    private void link(int from, int to) { forward.get(from).add(to); reverse.get(to).add(from); }
-    private void visit(int id) { seen[id] = 2; component[id] = nextComponent; edge[id] = 0; stack[depth++] = id; }
+    private void link(int from, int dest) {
+        int end = tail[from];
+        edges++;
+        if (end == 0) head[from] = edges;
+        else next[end] = edges;
+        to[edges] = dest;
+        tail[from] = edges;
+    }
 
-    int[] result() { return component == null ? null : Arrays.copyOf(component, counts.length); }
+    // Iterative Tarjan. The active DFS path and the set not yet assigned
+    // to an SCC differ when a back edge has kept a child open.
+    private void visit(int id) {
+        index[id] = low[id] = ++serial;
+        // A sink is a finished singleton. Preserve its original SCC
+        // number, but omit inactive recipes from the dispatch index.
+        if (head[id] == 0) {
+            component[id] = ++groups;
+            if (id < counts.length && counts[id].signum() != 0) {
+                largest = Math.max(largest, 1);
+                recipeGroup[id] = ++recipeGroups;
+            }
+            return;
+        }
+        path[depth++] = id;
+        pending[top++] = id;
+    }
+
+    private void advance() {
+        int id = path[depth - 1];
+        int edge = head[id];
+        if (edge != 0) {
+            head[id] = next[edge];
+            int child = to[edge];
+            if (index[child] == 0) visit(child);
+            else if (component[child] == 0) low[id] = Math.min(low[id], index[child]);
+            return;
+        }
+        depth--;
+        if (low[id] == index[id]) {
+            groups++;
+            closing = id;
+            members = dimensions = 0;
+            assign();
+        } else {
+            int parent = path[depth - 1];
+            low[parent] = Math.min(low[parent], low[id]);
+        }
+    }
+
+    private void assign() {
+        int id = pending[--top];
+        component[id] = groups;
+        // Material-only components have a place in the graph, but never
+        // contain a dispatch. Keep a compact order for ready scans.
+        if (id < counts.length) {
+            if (members == 0) recipeGroups++;
+            largest = Math.max(largest, ++members);
+            recipeGroup[id] = recipeGroups;
+        } else dimensions++;
+        if (id == closing) {
+            if (members > 1 && dimensions == 1 && budget.nextEnabled()) {
+                if (singleResource == null) singleResource = new BitSet();
+                singleResource.set(recipeGroups);
+            }
+            closing = -1;
+        }
+    }
+
+    boolean available() { return done && component != null; }
+    int recipeGroups() { return recipeGroups; }
+    int largestGroup() { return largest; }
+    BitSet singleResource() { return singleResource; }
+
+    // Every recipe in a nontrivial SCC has at least one input in it.
+    K resource(int recipe) {
+        for (var key : model.recipes.get(recipe).inputs().keySet()) {
+            budget.check();
+            var node = keys.get(key);
+            if (node != null && component[recipe] == component[node]) return key;
+        }
+        throw new IllegalStateException();
+    }
+
+    int[] membership() { return recipeGroup; }
+    int position(int recipe) { return recipeGroups + 1 - recipeGroup[recipe]; }
+
+    // Roots close in reverse topological order.
+    int[] result() {
+        if (!available()) return null;
+        int[] result = new int[counts.length];
+        for (int i = 0; i < result.length; i++) {
+            budget.check();
+            result[i] = groups + 1 - component[i];
+        }
+        return result;
+    }
 
     int component(K key) {
-        Integer node = keys.get(key);
-        return component == null || node == null ? -1 : component[node];
+        Integer id = keys.get(key);
+        return !available() || id == null ? -1 : groups + 1 - component[id];
     }
 
     @Override public void close() { budget.release(memory); memory = 0; }

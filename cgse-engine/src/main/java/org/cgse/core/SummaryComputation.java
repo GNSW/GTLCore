@@ -5,7 +5,6 @@ package org.cgse.core;
 
 import java.math.BigInteger;
 import java.util.ArrayDeque;
-import java.util.Collections;
 import java.util.Deque;
 import java.util.IdentityHashMap;
 import java.util.Iterator;
@@ -56,60 +55,80 @@ public final class SummaryComputation<K> implements AutoCloseable {
         // Identity wrappers preserve the complete prefix/delta/peak fold. Peel
         // one per charged continuation instead of copying all material vectors
         // on the way back up. The original node remains the memoization key.
-        // Keep the existing ordinary-batch sequence fold: it is already cheaper
+        // Keep the existing direct batch fold: it is already cheaper
         // than a standalone batch frame and does not copy a child summary.
         PlanStep identity = frame.step instanceof PlanStep.Repeat r && r.times() == 1 ? r.body() :
                 frame.step instanceof PlanStep.Sequence s && s.children().size() == 1 ? s.children().get(0) : null;
-        if (identity != null && (frame.step instanceof PlanStep.Repeat || !ordinaryBatch(identity))) {
+        if (identity != null && (frame.step instanceof PlanStep.Repeat || !directBatch(identity))) {
             frame.step = identity;
             SequenceSummary<K> previous = shared == null ? null : shared.get(identity);
             frame.cached = previous == null ? known.get(identity) : previous;
             return false;
         }
-        if (frame.ordinary != null) {
+        if (frame.spanRecipe != null) {
             int operations = 0;
             while (operations < 32) {
-                if (frame.ordinaryEntries.hasNext()) {
+                if (frame.ports.hasNext()) {
                     budget.check(); operations++;
-                    var entry = frame.ordinaryEntries.next();
+                    var entry = frame.ports.next();
                     K key = entry.getKey();
-                    if (foldOrdinaryLong(frame, key, entry.getValue())) continue;
-                    BigInteger quantity = entry.getValue() == 1 ? frame.ordinaryRuns :
-                            BigInteger.valueOf(entry.getValue()).multiply(frame.ordinaryRuns);
+                    if (frame.returns) {
+                        if (!frame.debiting) {
+                            if (frame.spanRecipe.inputs().containsKey(key)) continue;
+                        } else {
+                            var out = frame.spanRecipe.outputs().get(key);
+                            if (out != null) {
+                                foldReturn(frame, key, entry.getValue(), out);
+                                continue;
+                            }
+                        }
+                    }
+                    if (frame.narrow && foldOrdinaryLong(frame, key, entry.getValue())) continue;
+                    BigInteger quantity = entry.getValue() == 1 ? frame.spanRuns :
+                            BigInteger.valueOf(entry.getValue()).multiply(frame.spanRuns);
                     BigInteger change = frame.change.getOrDefault(key, BigInteger.ZERO);
-                    if (frame.ordinaryInputs) {
-                        require(frame.need, key, quantity.subtract(change));
-                        require(frame.peak, key, change);
-                        frame.change.put(key, change.subtract(quantity));
+                    if (frame.debiting) {
+                        BigInteger after = change.subtract(quantity);
+                        require(frame.need, key, after.negate());
+                        frame.change.put(key, after);
                     } else {
                         BigInteger after = change.add(quantity);
-                        require(frame.need, key, change.negate());
                         require(frame.peak, key, after);
                         frame.change.put(key, after);
                     }
                     continue;
                 }
-                if (frame.ordinaryInputs) {
-                    frame.ordinaryInputs = false;
-                    frame.ordinaryEntries = frame.ordinary.outputs().entrySet().iterator();
+                if (frame.debiting) {
+                    frame.debiting = false;
+                    frame.ports = frame.spanRecipe.outputs().entrySet().iterator();
                     continue;
                 }
-                frame.ordinary = null;
-                // Fold adjacent ordinary batches in one bounded continuation.
+                frame.spanRecipe = null;
+                // Fold adjacent batches in one bounded continuation.
                 // Their ports still pay for every arithmetic operation, but
                 // iterator hand-offs need no separate step/frame/fold maps.
                 var sequence = (PlanStep.Sequence) frame.step;
-                if (frame.child < sequence.children().size() && startOrdinary(frame, sequence.children().get(frame.child))) {
-                    frame.child++;
-                    continue;
+                if (frame.child < sequence.children().size()) {
+                    PlanStep next = sequence.children().get(frame.child);
+                    if (!(next instanceof PlanStep.Batch) && operations > 29) return false;
+                    if (startSpan(frame, next)) {
+                        operations += frame.spanCost;
+                        frame.child++;
+                        continue;
+                    }
                 }
                 break;
             }
-            if (frame.ordinary != null) return false;
+            if (frame.spanRecipe != null) return false;
         }
         if (frame.pending != null) {
             if (frame.keys.hasNext()) {
                 K key = frame.keys.next();
+                if (frame.step instanceof PlanStep.Repeat r) {
+                    foldRepetitions(frame, key, r.times(), frame.pending.required(key),
+                            frame.pending.delta(key), frame.pending.peak(key));
+                    return false;
+                }
                 BigInteger change = frame.change.getOrDefault(key, BigInteger.ZERO);
                 require(frame.need, key, frame.pending.required(key).subtract(change));
                 require(frame.peak, key, change.add(frame.pending.peak(key)));
@@ -118,7 +137,6 @@ public final class SummaryComputation<K> implements AutoCloseable {
             }
             frame.pending = null;
             frame.keys = null;
-            if (frame.step instanceof PlanStep.Repeat repeat) frame.repeat = repeat.times();
         }
         if (frame.step instanceof PlanStep.Batch batch) {
             if (frame.entries == null && frame.phase == 0) {
@@ -142,13 +160,12 @@ public final class SummaryComputation<K> implements AutoCloseable {
                     frame.change.merge(output.getKey(), BigInteger.valueOf(output.getValue()), BigInteger::add);
                     return false;
                 }
-                frame.repeat = batch.runs();
                 frame.phase = 2;
             }
         } else if (frame.step instanceof PlanStep.Sequence sequence) {
             if (frame.child < sequence.children().size()) {
                 PlanStep child = sequence.children().get(frame.child++);
-                if (startOrdinary(frame, child)) return false;
+                if (startSpan(frame, child)) return false;
                 stack.push(new Frame(child));
                 return false;
             }
@@ -157,30 +174,15 @@ public final class SummaryComputation<K> implements AutoCloseable {
             stack.push(new Frame(((PlanStep.Repeat) frame.step).body()));
             return false;
         }
-        // A sequence already contains its exact prefix need, delta and peak.
-        // Rewriting every entry for repeat(1) only repeats the same arithmetic
-        // and budget bookkeeping. Batches still need their peak initialized.
-        if (frame.keys == null) frame.keys = frame.repeat == 1 && !(frame.step instanceof PlanStep.Batch) ?
-                Collections.emptyIterator() : frame.change.keySet().iterator();
-        if (frame.keys.hasNext()) {
-            K key = frame.keys.next();
-            BigInteger delta = frame.change.get(key);
-            if (frame.repeat == 0) {
-                frame.need.put(key, BigInteger.ZERO);
-                frame.change.put(key, BigInteger.ZERO);
-                frame.peak.put(key, BigInteger.ZERO);
-            } else {
-                BigInteger peak = frame.step instanceof PlanStep.Batch ? delta.max(BigInteger.ZERO) : frame.peak.getOrDefault(key, BigInteger.ZERO);
-                if (frame.repetitions == null) {
-                    frame.repetitions = BigInteger.valueOf(frame.repeat);
-                    frame.preceding = BigInteger.valueOf(frame.repeat - 1);
-                }
-                if (delta.signum() < 0 && frame.repeat > 1)
-                    require(frame.need, key, frame.need.getOrDefault(key, BigInteger.ZERO).subtract(delta.multiply(frame.preceding)));
-                frame.change.put(key, delta.multiply(frame.repetitions));
-                require(frame.peak, key, delta.signum() > 0 && frame.repeat > 1 ? peak.add(delta.multiply(frame.preceding)) : peak);
+        if (frame.step instanceof PlanStep.Batch batch) {
+            if (frame.keys == null) frame.keys = frame.change.keySet().iterator();
+            if (frame.keys.hasNext()) {
+                K key = frame.keys.next();
+                BigInteger delta = frame.change.get(key);
+                foldRepetitions(frame, key, batch.runs(), frame.need.getOrDefault(key, BigInteger.ZERO),
+                        delta, delta.max(BigInteger.ZERO));
+                return false;
             }
-            return false;
         }
         // The completed frame relinquishes these vectors to the immutable summary.
         SequenceSummary<K> complete = SequenceSummary.owned(frame.need, frame.change, frame.peak);
@@ -188,24 +190,74 @@ public final class SummaryComputation<K> implements AutoCloseable {
         return result != null;
     }
 
-    private boolean startOrdinary(Frame frame, PlanStep child) {
-        if (!(child instanceof PlanStep.Batch batch) || batch.runs() == 0) return false;
+    /** Fold a repeated child directly from its immutable summary into the
+     * parent. A net loss shifts the lowest prefix to the last repetition,
+     * a net gain shifts the peak there. No first-copy pass is necessary. */
+    private void foldRepetitions(Frame frame, K key, long runs, BigInteger need, BigInteger delta, BigInteger peak) {
+        if (runs == 0) {
+            frame.need.put(key, BigInteger.ZERO);
+            frame.change.put(key, BigInteger.ZERO);
+            frame.peak.put(key, BigInteger.ZERO);
+            return;
+        }
+        if (runs > 1 && delta.signum() != 0) {
+            if (frame.repetitions == null) frame.repetitions = BigInteger.valueOf(runs);
+            BigInteger total = delta.multiply(frame.repetitions);
+            if (delta.signum() < 0) need = need.add(delta).subtract(total);
+            else peak = peak.equals(delta) ? total : peak.subtract(delta).add(total);
+            delta = total;
+        }
+        if (need.signum() > 0) frame.need.put(key, need);
+        frame.change.put(key, delta);
+        if (peak.signum() > 0) frame.peak.put(key, peak);
+    }
+
+    private boolean startSpan(Frame frame, PlanStep child) {
+        boolean direct = child instanceof PlanStep.Batch;
+        var batch = direct ? (PlanStep.Batch) child : RepeatedBatch.first(child);
+        if (batch == null || batch.runs() == 0) return false;
         var recipe = recipes.get(batch.recipe());
         if (recipe == null) throw new IllegalArgumentException("Unknown recipe " + batch.recipe());
-        if (recipe.hasInputReturns()) return false;
-        // For an ordinary batch, exact prefix need and peak have a closed
-        // form. No input may also be returned by this same batch.
-        frame.ordinary = recipe;
-        frame.ordinaryRuns = BigInteger.valueOf(batch.runs());
-        frame.ordinaryInputs = true;
-        frame.ordinaryEntries = recipe.inputs().entrySet().iterator();
+        frame.returns = recipe.hasInputReturns();
+        frame.spanRecipe = recipe;
+        // This can include the same-recipe tail of a wide repeat.
+        // Fold both sides of a returned key at its input port.
+        frame.spanCost = direct ? 0 : child instanceof PlanStep.Sequence ? 3 : 1;
+        for (int i = 0; i < frame.spanCost; i++) budget.check();
+        frame.spanRuns = direct ? BigInteger.valueOf(batch.runs()) : RepeatedBatch.runs(child, batch);
+        frame.narrow = direct || frame.spanRuns.bitLength() <= 63;
+        frame.debiting = true;
+        frame.ports = recipe.inputs().entrySet().iterator();
         return true;
     }
 
-    private boolean ordinaryBatch(PlanStep step) {
+    /**
+     * For n firings the pre-credit levels are start - debit + j * net
+     * for 0 <= j < n. The lowest is start - debit for a gain and
+     * end - credit for a loss. The prior endpoint already contributes
+     * to the peak. A zero-net catalyst still belongs in the key set.
+     */
+    private void foldReturn(Frame frame, K key, long debit, long credit) {
+        BigInteger start = frame.change.getOrDefault(key, BigInteger.ZERO);
+        if (debit == credit) {
+            frame.change.putIfAbsent(key, start);
+            require(frame.need, key, BigInteger.valueOf(debit).subtract(start));
+            return;
+        }
+        BigInteger net = BigInteger.valueOf(credit - debit);
+        BigInteger end = start.add(frame.spanRuns.equals(BigInteger.ONE) ? net : net.multiply(frame.spanRuns));
+        if (debit > credit) require(frame.need, key, BigInteger.valueOf(credit).subtract(end));
+        else {
+            require(frame.need, key, BigInteger.valueOf(debit).subtract(start));
+            require(frame.peak, key, end);
+        }
+        frame.change.put(key, end);
+    }
+
+    private boolean directBatch(PlanStep step) {
         if (!(step instanceof PlanStep.Batch b) || b.runs() == 0) return false;
         var recipe = recipes.get(b.recipe());
-        return recipe != null && !recipe.hasInputReturns();
+        return recipe != null;
     }
 
     private void complete(SequenceSummary<K> complete) {
@@ -238,22 +290,21 @@ public final class SummaryComputation<K> implements AutoCloseable {
 
     /** Ordinary ports use exact machine arithmetic when both product and prefix fit. */
     private boolean foldOrdinaryLong(Frame frame, K key, long amount) {
-        long runs = frame.ordinaryRuns.longValue(), quantity = amount * runs;
+        long runs = frame.spanRuns.longValue(), quantity = amount * runs;
         if (Math.multiplyHigh(amount, runs) != quantity >> 63) return false;
         BigInteger change = frame.change.getOrDefault(key, BigInteger.ZERO);
         if (change.bitLength() > 63) return false;
         long before = change.longValue();
-        long after = frame.ordinaryInputs ? before - quantity : before + quantity;
-        if (frame.ordinaryInputs) {
+        long after = frame.debiting ? before - quantity : before + quantity;
+        if (frame.debiting) {
             if (((before ^ quantity) & (before ^ after)) < 0 || after == Long.MIN_VALUE) return false;
             require(frame.need, key, -after);
-            require(frame.peak, key, before);
-        } else {
-            if (((before ^ after) & (quantity ^ after)) < 0 || before == Long.MIN_VALUE) return false;
-            require(frame.need, key, -before);
-            require(frame.peak, key, after);
-        }
-        frame.change.put(key, BigInteger.valueOf(after));
+        } else if (((before ^ after) & (quantity ^ after)) < 0) return false;
+        // The previous endpoint already belongs to the prefix extrema.
+        // A debit can only lower the minimum, a credit only raise the peak.
+        BigInteger end = BigInteger.valueOf(after);
+        if (!frame.debiting) require(frame.peak, key, end);
+        frame.change.put(key, end);
         return true;
     }
 
@@ -289,13 +340,13 @@ public final class SummaryComputation<K> implements AutoCloseable {
         private Iterator<Map.Entry<K, Long>> entries;
         private Iterator<K> keys;
         private SequenceSummary<K> pending;
-        private GraphRecipe<K> ordinary;
-        private Iterator<Map.Entry<K, Long>> ordinaryEntries;
-        private boolean ordinaryInputs;
-        private BigInteger ordinaryRuns;
-        private BigInteger repetitions, preceding;
+        private GraphRecipe<K> spanRecipe;
+        private Iterator<Map.Entry<K, Long>> ports;
+        private int spanCost;
+        private boolean debiting, narrow, returns;
+        private BigInteger spanRuns;
+        private BigInteger repetitions;
         private int child, phase;
-        private long repeat = 1;
 
         private Frame(PlanStep step) {
             this.original = this.step = step;

@@ -20,15 +20,10 @@ final class PlanFlowPruning<K> {
 
         final PlanStep step;
         int next;
+        List<PlanStep> result;
 
         Frame(PlanStep step) {
             this.step = step;
-        }
-
-        PlanStep child() {
-            if (step instanceof PlanStep.Repeat repeat) return next++ == 0 ? repeat.body() : null;
-            if (step instanceof PlanStep.Sequence sequence && next < sequence.children().size()) return sequence.children().get(next++);
-            return null;
         }
     }
 
@@ -61,7 +56,7 @@ final class PlanFlowPruning<K> {
         var pruning = new PlanFlowPruning<>(recipes, budget);
         PlanStep result = original;
         try {
-            if (!pruning.oversizedFlat(original)) result = pruning.rewrite(original);
+            result = pruning.rewrite(original);
         } catch (Stop limit) { /* Retain the unmodified word. */ }
         finally {
             budget.release(pruning.memory);
@@ -69,71 +64,85 @@ final class PlanFlowPruning<K> {
         return mode == GraphMode.FULL ? PlanSourceCycles.optimize(result, recipes, budget, target, amount, seeds, preserve) : result;
     }
 
-    /** The only run in a flat word is already outside prune's 256-atom
-     * bound. A bounded scan avoids building an identity DAG and copying the
-     * same ineligible run; nested words still need their original traversal. */
-    private boolean oversizedFlat(PlanStep original) {
-        if (!(original instanceof PlanStep.Sequence sequence) || sequence.children().size() <= 256 ||
-                sequence.children().size() > 4096) return false;
-        for (var child : sequence.children()) {
+    /** Batches are immutable atoms. Only compound nodes can change or be
+     * shared rewrites; visit each maximal atomic run once in its parent. */
+    private int runEnd(List<PlanStep> children, int at) {
+        while (at < children.size() && children.get(at) instanceof PlanStep.Batch) {
             charge();
-            if (!(child instanceof PlanStep.Batch)) return false;
+            at++;
         }
-        return true;
+        return at;
     }
 
     private PlanStep rewrite(PlanStep original) {
+        int firstEnd = 0;
+        if (original instanceof PlanStep.Sequence sequence) {
+            firstEnd = runEnd(sequence.children(), 0);
+            if (firstEnd > 256 && firstEnd == sequence.children().size()) return original;
+        }
         var memo = new IdentityHashMap<PlanStep, PlanStep>();
         var stack = new ArrayDeque<Frame>();
         reserve(128);
-        stack.push(new Frame(original));
+        var root = new Frame(original);
+        stack.push(root);
         while (!stack.isEmpty()) {
             charge();
             Frame frame = stack.peek();
-            PlanStep child = frame.child();
-            if (child != null) {
-                if (!memo.containsKey(child)) {
-                    reserve(128);
-                    stack.push(new Frame(child));
-                }
-                continue;
-            }
             PlanStep result = frame.step;
             if (result instanceof PlanStep.Repeat repeat) {
-                var body = memo.get(repeat.body());
-                if (body != repeat.body()) result = new PlanStep.Repeat(body, repeat.times());
-            } else if (result instanceof PlanStep.Sequence sequence) {
-                reserve(64L + 16L * sequence.children().size());
-                var children = new ArrayList<PlanStep>();
-                boolean changed = false;
-                for (int i = 0; i < sequence.children().size();) {
-                    charge();
-                    var next = memo.get(sequence.children().get(i));
-                    changed |= next != sequence.children().get(i);
-                    if (!(next instanceof PlanStep.Batch)) {
-                        children.add(next);
-                        i++;
+                var body = repeat.body();
+                if (!(body instanceof PlanStep.Batch)) {
+                    var next = memo.get(body);
+                    if (next == null) {
+                        reserve(128);
+                        stack.push(new Frame(body));
                         continue;
                     }
-                    int end = i + 1;
-                    while (end < sequence.children().size() && memo.get(sequence.children().get(end)) instanceof PlanStep.Batch) {
-                        charge();
-                        end++;
-                    }
-                    var run = new ArrayList<PlanStep>();
-                    for (int j = i; j < end; j++) run.add(memo.get(sequence.children().get(j)));
-                    var replacement = prune(run);
-                    changed |= replacement != run;
-                    children.addAll(replacement);
-                    i = end;
+                    if (next != body) result = new PlanStep.Repeat(next, repeat.times());
                 }
-                if (changed) result = new PlanStep.Sequence(children);
+            } else if (result instanceof PlanStep.Sequence sequence) {
+                var children = sequence.children();
+                int at = frame.next;
+                if (at < children.size()) {
+                    var child = children.get(at);
+                    if (child instanceof PlanStep.Batch) {
+                        int end = frame == root && at == 0 ? firstEnd : runEnd(children, at);
+                        var run = children.subList(at, end);
+                        var replacement = prune(run);
+                        if (replacement != run || frame.result != null)
+                            collect(frame, children).addAll(replacement);
+                        frame.next = end;
+                    } else {
+                        var next = memo.get(child);
+                        if (next == null) {
+                            reserve(128);
+                            stack.push(new Frame(child));
+                            continue;
+                        }
+                        if (next != child || frame.result != null) collect(frame, children).add(next);
+                        frame.next++;
+                    }
+                    continue;
+                }
+                if (frame.result != null) result = FrozenPlanSteps.owned(frame.result);
             }
             memo.put(frame.step, result);
             stack.pop();
         }
         if (pruned > 0) budget.note("plan_flow_pruning", "proven_reductions=" + pruned + "; work=" + (budget.threadWork() - started));
         return memo.get(original);
+    }
+
+    private List<PlanStep> collect(Frame frame, List<PlanStep> children) {
+        if (frame.result == null) {
+            reserve(64L + 16L * children.size());
+            frame.result = new ArrayList<>(children.size());
+            for (int i = 0; i < frame.next; i++) {
+                charge();
+                frame.result.add(children.get(i));
+            }
+        }
+        return frame.result;
     }
 
     private List<PlanStep> prune(List<PlanStep> run) {

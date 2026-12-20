@@ -35,6 +35,8 @@ final class QuantityAnalysis<K> {
     private ConservationAnalysis<K> conservation;
     private CountBounds bounds;
     private MissingStockAnalysis<K> startup;
+    private ReturnedStockBounds<K> returns;
+    private BigInteger[] lower;
     private QuantityPotential<K> potential;
     private final boolean forceCraft;
 
@@ -148,10 +150,19 @@ final class QuantityAnalysis<K> {
         if (phase == 7) {
             if (!startup.step()) return false;
             if (startup.blocked()) return finish(true);
+            if (budget.nextEnabled() && compiler.mode() == GraphMode.FULL) returns = new ReturnedStockBounds<>(model);
+            phase = 10;
+        }
+        if (phase == 10) {
+            if (returns != null && !returns.step()) return false;
             Set<String> unreachable = startup.unreachableRecipes();
             startup.close();
             startup = null;
             List<ExactLinearProgram.Constraint> rows = new ArrayList<>(model.constraints);
+            if (returns != null && !returns.cuts().isEmpty()) {
+                rows.addAll(returns.cuts());
+                budget.note("quantity_returns", "retained_balance_rows=" + returns.cuts().size());
+            }
             // A returned credential or catalyst has zero net consumption but
             // still has to exist before its first use. Transitions unreachable
             // even without consuming any input must execute zero times.
@@ -182,7 +193,19 @@ final class QuantityAnalysis<K> {
                 budget.note("quantity_bounds", "proven_blocked; recipes=" + model.recipes.size() + "; keys=" + model.keys.size());
                 return finish(true);
             }
-            BigInteger[] low = bounds.lowerBounds(), high = bounds.upperBounds();
+            lower = bounds.lowerBounds();
+            phase = 11;
+        }
+        if (phase == 11) {
+            if (returns != null) {
+                if (!returns.prefixStep(lower)) return false;
+                if (returns.prefixBlocked()) {
+                    budget.note("quantity_returns", "proven_blocked; return prefix");
+                    return finish(true);
+                }
+            }
+            BigInteger[] low = lower, high = bounds.upperBounds();
+            lower = null;
             binaryChoices = CountPartition.binaryChoices(low, high, 8) || finiteChoices(low, high);
             // A single final product can demand enormous intermediate batches.
             // Scout their finite count domains too; the raw graph may shrink
@@ -192,6 +215,7 @@ final class QuantityAnalysis<K> {
             recoveryChoices = !binaryChoices && !largeChoices && CountRecoveryShape.compact(model, low, high, budget);
             bounds.close();
             bounds = null;
+            if (returns != null) { returns.close(); returns = null; }
             if ((model.recipes.size() > 192 || model.keys.size() > 128) && !binaryChoices && !largeChoices && !recoveryChoices &&
                     !QuantityPotential.applicable(model, target, budget)) return finish(false);
             // Keep the exact model, but let the caller try cheap executable
@@ -292,6 +316,7 @@ final class QuantityAnalysis<K> {
         if (model != null) model.close();
         if (bounds != null) bounds.close();
         if (startup != null) startup.close();
+        if (returns != null) returns.close();
         if (potential != null) potential.close();
         startup = null;
         budget.release(memory);

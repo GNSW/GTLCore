@@ -30,7 +30,7 @@ final class CountViewSearch implements AutoCloseable {
     private boolean relaxationNeighborhoodAttempted;
     private boolean packingCoreAttempted;
     private boolean equalitySupportAttempted, equalityDomainsAttempted, equalityMessageAttempted;
-    private boolean earlyEqualityMessage;
+    private boolean earlyEqualityMessage, sampledEqualityMessage;
     private final Set<CountModelViews.View> partitionViews = Collections.newSetFromMap(new IdentityHashMap<>());
     private final Set<CountModelViews.View> wideAllocationViews = Collections.newSetFromMap(new IdentityHashMap<>());
     private long commonWork, reportedCommonWork, restorationWork;
@@ -110,6 +110,10 @@ final class CountViewSearch implements AutoCloseable {
             if (domains != null && domains.version() > 0)
                 budget.note("count_view_facts", "destination=" + view.name() + "; engine=" + engine + "; imported_version=" + domains.version());
             if (specialist != null) specialist.resume(quantum);
+            else if (engine == Engine.RESOURCE_FLOW) {
+                specialist = new CountNetwork(view.rows(), domains.lower(), domains.upper(), budget,
+                        view.shape().resourceRow(), quantum);
+            }
             else if (engine == Engine.SEPARATOR) {
                 specialist = new CountSeparator(view.rows(), domains.lower(), domains.upper(), budget, quantum).retained();
             } else if (engine == Engine.MITM) {
@@ -143,6 +147,7 @@ final class CountViewSearch implements AutoCloseable {
         }
 
         void publish(CountModelViews models) {
+            if (specialist instanceof CountNetwork flow) flow.publishBounds(models, view);
             var learned = solver != null ? solver.learnedConflicts() : cdcl != null ? cdcl.learnedConflicts() : List.<CountConflict>of();
             models.publishConflicts(view, scope, learned, publishedConflicts, this);
             publishedConflicts = learned.size();
@@ -187,6 +192,8 @@ final class CountViewSearch implements AutoCloseable {
         }
 
         boolean infeasible() {
+            // A verified cut of the resource relaxation excludes the full view.
+            if (specialist instanceof CountNetwork network) return network.infeasible();
             // These brief scouts only propose original-coordinate candidates.
             // Their cutoff or local proof never displaces the retained engines.
             if (specialist != null) return false;
@@ -197,6 +204,7 @@ final class CountViewSearch implements AutoCloseable {
     private enum Engine {
 
         LCG,
+        RESOURCE_FLOW,
         INTEGER_LP,
         INTEGER_LP_HINT,
         PB,
@@ -216,7 +224,7 @@ final class CountViewSearch implements AutoCloseable {
         DIOPHANTINE;
 
         boolean provesInfeasibility() {
-            return this == LCG || this == INTEGER_LP || this == PB || this == LOCKS;
+            return this == LCG || this == INTEGER_LP || this == PB || this == LOCKS || this == RESOURCE_FLOW;
         }
     }
 
@@ -242,6 +250,17 @@ final class CountViewSearch implements AutoCloseable {
             compiledUntil = saturatedAdd(work, Math.min(allowance, remaining / 3));
     }
 
+    /** Try the sole capacity row on the original incidence matrix before
+     * dense reductions. Reuse this same arm if ordinary searches are needed.
+     * The initial handoff uses the normal quarter-request ceiling. */
+    boolean startResourceFlow() {
+        var view = models.original();
+        if (!budget.nextEnabled() || budget.proofJournal() != null || !view.shape().singleResource()) return false;
+        addSearch(view, Engine.RESOURCE_FLOW);
+        until = saturatedAdd(work, budget.remainingWork() / 4);
+        return true;
+    }
+
     void resume(long allowance) {
         if (allowance <= 0 || infeasible) throw new IllegalStateException("Invalid view search continuation");
         counts = null;
@@ -251,6 +270,9 @@ final class CountViewSearch implements AutoCloseable {
         // visit. Once those exist, do not rescan domains at every handoff.
         for (var view : models.available()) if (searches.stream().noneMatch(search -> search.view == view && search.engine == Engine.LCG)) {
             boolean binary = binary(view);
+            if (budget.nextEnabled() && budget.proofJournal() == null && view.shape().resourceRow() >= 0 &&
+                    view == models.original())
+                addSearch(view, Engine.RESOURCE_FLOW);
             addSearch(view, Engine.LCG);
             // The weighted Boolean engine has different propagation, phase
             // saving and conflicts. Retain that complementary search too;
@@ -610,7 +632,10 @@ final class CountViewSearch implements AutoCloseable {
                 // A later general-integer scout starts with the policy's normal
                 // sample; bypassing that limit can displace established exact
                 // searches under a tight request budget.
-                if (active.engine == Engine.JUMP && !active.integerJump) quantum = Math.min(CountPortfolioPolicy.MAX_QUANTUM, budget.remainingWork());
+                // Pricing constructs one flow over many augmentations. Use a
+                // full portfolio batch and yield between paths on long runs.
+                if (active.engine == Engine.RESOURCE_FLOW || active.engine == Engine.JUMP && !active.integerJump)
+                    quantum = Math.min(CountPortfolioPolicy.MAX_QUANTUM, budget.remainingWork());
                 if (quantum <= 0) {
                     // Another worker can consume the shared last unit between
                     // parent handoffs. Report budget exhaustion, not an invalid
@@ -755,16 +780,25 @@ final class CountViewSearch implements AutoCloseable {
         if (equalityMessageAttempted || !models.compiledAlternatives() ||
                 policy.mode() == CountPortfolioPolicy.Mode.PROOF || budget.proofJournal() != null) return false;
         boolean early = budget.nodes() < 16_777_216;
-        if (early && !earlyEqualityMessage) return false;
+        // Reached only after the original searches have all stalled or
+        // taken their initial slices. Probe a sparse coupled model once,
+        // without waiting for the later exact domain support checkpoint.
+        boolean probe = early && !earlyEqualityMessage;
+        if (probe && (!budget.nextEnabled() || work == 0 || sampledEqualityMessage)) return false;
+        if (probe) sampledEqualityMessage = true;
         earlyEqualityMessage = false;
         if (!early) equalityMessageAttempted = true;
         // Preserve the cheap exact and supported paths before trying a different
         // value ordering. Declared bounds keep this private candidate independent
         // of arrival timing of shared facts; every result still passes restoration.
         for (var view : models.available()) {
-            if (view.shape().variables() <= 128 || view.shape().variables() > 512 ||
-                    view.shape().terms() > 12L * view.shape().variables() || view.shape().vectorAllocation()) continue;
-            if (early && !CountMessageSearch.wideEqualities(view, budget)) continue;
+            var shape = view.shape();
+            if (shape.variables() <= (probe ? 48 : 128) || shape.variables() > 512 ||
+                    shape.terms() > 12L * shape.variables() || shape.vectorAllocation()) continue;
+            if (probe) {
+                if (shape.unfixed() <= 48 || shape.terms() <= 2L * shape.unfixed() || shape.coefficientBits() > 16)
+                    continue;
+            } else if (early && !CountMessageSearch.wideEqualities(view, budget)) continue;
             var candidate = CountMessageSearch.create(view.rows(), view.lower(), view.upper(), budget,
                     CountPortfolioPolicy.MIN_QUANTUM);
             if (candidate == null) continue;
@@ -773,7 +807,14 @@ final class CountViewSearch implements AutoCloseable {
             arm.scope = new CountModelViews.Domains(view.lower(), view.upper(), 0);
             arm.specialist = candidate;
             long remaining = budget.remainingWork();
-            arm.continuationLimit = Math.min(33_554_432, remaining - remaining / 8);
+            long priority = 33_554_432;
+            // Paired rows are an estimate of rank used only for scheduling.
+            // Hand small nearly determined systems back to the affine kernel
+            // early. The message frontier remains resumable.
+            if (probe && shape.variables() <= 128 && shape.unfixed() - view.rows().size() / 2 <= 48)
+                priority = Math.min(priority, Math.max(CountPortfolioPolicy.MIN_QUANTUM,
+                        8L * shape.cost() * shape.variables()));
+            arm.continuationLimit = Math.min(priority, remaining - remaining / 8);
             searches.add(arm);
             budget.note("count_message_completion", "view=" + view.name() + "; allowance=" + arm.continuationLimit +
                     "; candidate_only; retained_exact_frontiers");
@@ -900,7 +941,26 @@ final class CountViewSearch implements AutoCloseable {
             if (search.work < search.continuationLimit && search.work - search.continuationCheckpoint < 262144)
                 return search;
         }
-        var chosen = policy.select();
+        // Across differently reduced binary models, raw progress counts also
+        // reward a distant walk with many small improvements. Near a resource
+        // boundary, prefer the smallest normalized shortfall below one unit.
+        // A single quiet batch can be a barrier crossing. As with the stall
+        // test above, two quiet samples end the preference. First visits and
+        // aging still take precedence, with unchanged quanta and deadlines.
+        CountPortfolioPolicy.Arm preferred = null;
+        if (sampled && policy.mode() == CountPortfolioPolicy.Mode.FIRST_WITNESS) {
+            double best = 1;
+            for (var search : searches) {
+                if (search.done || !search.scheduling.eligible || search.jump == null ||
+                        policy.idleSlices(search.scheduling) >= 2) continue;
+                double shortfall = search.jump.binaryShortfall();
+                if (shortfall < best) {
+                    preferred = search.scheduling;
+                    best = shortfall;
+                }
+            }
+        }
+        var chosen = policy.select(preferred);
         return searches.stream().filter(search -> search.scheduling == chosen).findFirst().orElse(null);
     }
 

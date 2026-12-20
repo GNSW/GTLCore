@@ -14,6 +14,7 @@ import java.util.function.UnaryOperator;
  * and seed verification still happen separately on the original recipes.
  */
 final class CountModelViews implements AutoCloseable {
+    private static final BigInteger MINUS_ONE = BigInteger.ONE.negate();
 
     /** Count coverage only. Every positive candidate still needs original execution validation. */
     enum Semantics {
@@ -28,11 +29,16 @@ final class CountModelViews implements AutoCloseable {
         }
     }
 
-    record Shape(int variables, long terms, int coefficientBits, int unfixed, boolean vectorAllocation) {
+    record Shape(int variables, long terms, int coefficientBits, int unfixed, boolean vectorAllocation, int resourceRow,
+                 boolean singleResource) {
 
         Shape(int variables, long terms, int coefficientBits, int unfixed) {
             // A manually supplied cost estimate has not ruled out this shape.
             this(variables, terms, coefficientBits, unfixed, true);
+        }
+
+        Shape(int variables, long terms, int coefficientBits, int unfixed, boolean vectorAllocation) {
+            this(variables, terms, coefficientBits, unfixed, vectorAllocation, -1, false);
         }
 
         long cost() {
@@ -99,6 +105,10 @@ final class CountModelViews implements AutoCloseable {
 
     List<View> available() {
         return List.copyOf(views);
+    }
+
+    View original() {
+        return original;
     }
 
     /** Actual input of the existing reduced-model specialists, even after view deduplication. */
@@ -493,13 +503,14 @@ final class CountModelViews implements AutoCloseable {
     }
 
     private static Shape shape(List<ExactLinearProgram.Constraint> rows, BigInteger[] low, BigInteger[] high, PlanningBudget budget) {
-        long terms = 0;
+        long terms = 0, unitTerms = 0;
         int bits = 1, unfixed = 0, possibleGroups = 0;
+        int index = 0, resourceRow = -1, widest = 0, unitRows = 0, weightedRows = 0;
         boolean uniformRows = true;
         for (var row : rows) {
             int signs = 0, freeTerms = 0;
             BigInteger first = null;
-            boolean equal = true;
+            boolean equal = true, unit = true;
             for (var term : row.terms().entrySet()) {
                 budget.check();
                 terms++;
@@ -508,18 +519,34 @@ final class CountModelViews implements AutoCloseable {
                 if (coefficient.signum() != 0 && !low[term.getKey()].equals(high[term.getKey()])) {
                     signs |= coefficient.signum() > 0 ? 1 : 2;
                     freeTerms++;
+                    if (unit) unit = coefficient.equals(BigInteger.ONE) || coefficient.equals(MINUS_ONE);
                     if (first == null) first = coefficient;
                     else equal &= first.equals(coefficient);
                 }
             }
             uniformRows &= signs != 3;
             if (signs == 1 && equal && freeTerms >= 2 && freeTerms <= 8) possibleGroups++;
+            if (unit && freeTerms >= 2) {
+                unitRows++;
+                unitTerms += freeTerms;
+            }
+            if (!unit && freeTerms >= 2) weightedRows++;
+            if (!equal && signs == 1 && freeTerms > widest) {
+                resourceRow = index;
+                widest = freeTerms;
+            }
+            index++;
         }
         for (int i = 0; i < low.length; i++) if (!low[i].equals(high[i])) unfixed++;
         // Four disjoint capacity groups of at least two coordinates are needed.
         // Counting possible rows only rejects impossible shapes; overlap and
         // exact capacities remain the specialist's admission responsibility.
-        return new Shape(low.length, terms, bits, unfixed, uniformRows && possibleGroups >= 4 && unfixed >= 8);
+        // Price only a broad capacity backed by enough unit incidences
+        // to cover its variables. A small unrelated incidence subgraph
+        // gives a weak relaxation of a dense packing problem.
+        boolean price = unitRows >= 2 && unitTerms >= widest && (long) widest * widest > terms;
+        return new Shape(low.length, terms, bits, unfixed, uniformRows && possibleGroups >= 4 && unfixed >= 8,
+                price ? resourceRow : -1, price && weightedRows == 1);
     }
 
     @Override

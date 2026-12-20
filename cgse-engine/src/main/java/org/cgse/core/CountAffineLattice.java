@@ -20,6 +20,16 @@ final class CountAffineLattice implements AutoCloseable {
     private final PlanningBudget budget;
     private long allowance;
     private final boolean lowerFirst;
+    private BigInteger[] targetHint;
+    private boolean interiorKernel;
+
+    /** Only for an optional projected witness. Give its remaining work
+     * to the shared-resource kernel after the first nearest trial. */
+    CountAffineLattice interior(BigInteger[] target) {
+        interiorKernel = true;
+        targetHint = target;
+        return this;
+    }
     private final List<ExactLinearProgram.Constraint> equations = new ArrayList<>();
     private final Map<ExactLinearProgram.Constraint, ExactLinearProgram.Constraint> oppositeFaces = new HashMap<>();
     private final List<BigInteger[]> basis = new ArrayList<>();
@@ -110,7 +120,8 @@ final class CountAffineLattice implements AutoCloseable {
             } else if (phase == 3) {
                 nearest();
                 if (counts != null) return finish();
-                if (++attempt == (lowerFirst ? 1 : 9)) {
+                if (interiorKernel) beginKernel();
+                else if (++attempt == (lowerFirst ? 1 : 9)) {
                     if (!lowerFirst && !strengthened) {
                         // Preserve the cheap ordinary LLL/nearest attempts.
                         // Only their failure admits a stronger retained pass.
@@ -626,6 +637,7 @@ final class CountAffineLattice implements AutoCloseable {
         try {
             kernel = new CountKernelSearch(rows, lower, upper, repairPoint, basis, mu, norms, budget,
                     retaining ? Math.max(2048, allowance - work) : allowance - work);
+            if (interiorKernel) kernel.tryInterior();
             if (retaining) kernel.retained();
         } finally { work += budget.threadWork() - started; }
         phase = 4;
@@ -681,6 +693,7 @@ final class CountAffineLattice implements AutoCloseable {
             // corner and kernel repair. Targets never restrict feasible counts.
             int fraction = phase == 8 ? alternativeFraction(i) : lowerFirst ? 0 : attempt == 0 ? 8 : attempt == 8 ? 0 : 2 + Math.floorMod(i * 7 + attempt * 5, 13);
             var target = ExactRational.of(lower[i]).add(new ExactRational(upper[i].subtract(lower[i]).multiply(BigInteger.valueOf(fraction)), BigInteger.valueOf(16)));
+            if (targetHint != null && phase == 3) target = ExactRational.of(targetHint[i]);
             residual[i] = target.subtract(ExactRational.of(point[i]));
         }
         // LLL keeps mu and squared norms exact as columns are changed. Compute

@@ -13,6 +13,23 @@ final class JitPoolTiming<K> {
     private final Map<K, Pool> pools = new HashMap<>();
     private boolean enabled, ticking;
     private JitShadowPlanner shadow;
+    private Service[] services;
+
+    // Several bindings can write the same key. Receipts then do not tell
+    // us which binding is slow. Instead observe only the interval from
+    // a busy preflight to a confirmed push while its inputs stay ready.
+    private static final class Service {
+        long blockedAt = -1, mean;
+        int samples;
+
+        void accepted(long now) {
+            if (blockedAt >= 0 && now > blockedAt) {
+                samples = Math.min(5, samples + 1);
+                mean += (now - blockedAt - mean) / samples;
+            }
+            blockedAt = -1;
+        }
+    }
     private long previousTick, now;
 
     private static final class Pool {
@@ -35,7 +52,10 @@ final class JitPoolTiming<K> {
     }
 
     void tick(long tick, boolean enabled) {
-        if (!enabled && this.enabled) pools.clear();
+        if (!enabled && this.enabled) {
+            pools.clear();
+            services = null;
+        }
         this.enabled = enabled;
         if (!enabled) return;
         if (!ticking || tick != previousTick) {
@@ -43,6 +63,32 @@ final class JitPoolTiming<K> {
             previousTick = tick;
             if (now != Long.MAX_VALUE) now++;
         }
+    }
+
+    boolean tracking(int route) {
+        return services != null && services[route] != null;
+    }
+
+    void served(int route, int count) {
+        if (services == null) services = new Service[count];
+        if (services[route] == null) services[route] = new Service();
+        services[route].accepted(now);
+    }
+
+    void busy(int route) {
+        if (tracking(route) && services[route].blockedAt < 0) services[route].blockedAt = now;
+    }
+
+    void unfunded(int route) {
+        if (tracking(route)) services[route].blockedAt = -1;
+    }
+
+    long servicePressure(int route, long demand) {
+        if (!tracking(route) || demand == 0) return demand;
+        // A soft rank only. Add one sixteenth of a wave per observed
+        // tick of contention, with a one-tick prior for an unmeasured route.
+        long latency = Math.max(1, services[route].mean);
+        return JitShadowPlanner.plus(demand, JitShadowPlanner.times(1 + (demand - 1) / 16, latency));
     }
 
     /** Start only on confirmed dispatch. Immediate synchronous receipts have duration zero. */

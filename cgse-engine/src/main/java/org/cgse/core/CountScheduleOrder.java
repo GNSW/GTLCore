@@ -9,7 +9,7 @@ import java.util.*;
 /** Bounded startup/return-path ordering hints. Never removes a firing or proves failure. */
 final class CountScheduleOrder<K> implements AutoCloseable {
 
-    private final RecipeCountModel<K> model;
+    private final CountScheduleInput<K> model;
     private final List<SequenceSummary<K>> actions;
     private final PlanningBudget budget;
     private final long allowance;
@@ -17,7 +17,7 @@ final class CountScheduleOrder<K> implements AutoCloseable {
     private final BitSet cyclic = new BitSet();
     private long memory, work;
 
-    CountScheduleOrder(RecipeCountModel<K> model, List<SequenceSummary<K>> actions, PlanningBudget budget) {
+    CountScheduleOrder(CountScheduleInput<K> model, List<SequenceSummary<K>> actions, PlanningBudget budget) {
         this.model = model;
         this.actions = actions;
         this.budget = budget;

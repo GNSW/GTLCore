@@ -18,6 +18,18 @@ final class CountRefinedProjection<K> implements AutoCloseable {
     private final long allowance;
     private final int expressionLimit;
     private final boolean wide;
+    private boolean reuseStockChoices, keepCorner;
+
+    void keepCorner() { keepCorner = true; }
+
+    boolean compareFloor() {
+        if (!keepCorner || result == null || projection == null || work >= allowance ||
+                !projection.compareFloor()) return false;
+        keepCorner = false;
+        result = null;
+        done = false;
+        return true;
+    }
     private final List<ExactLinearProgram.Constraint> original;
     private final ArrayDeque<Path> pending = new ArrayDeque<>();
     private Path path;
@@ -52,6 +64,11 @@ final class CountRefinedProjection<K> implements AutoCloseable {
         path = new Path(List.of(), 0);
         checking = initialCounts == null ? null : initialCounts.clone();
         validateInitial = initialCounts != null;
+    }
+
+    CountRefinedProjection<K> reuseStockChoices() {
+        reuseStockChoices = true;
+        return this;
     }
 
     boolean step() {
@@ -94,7 +111,13 @@ final class CountRefinedProjection<K> implements AutoCloseable {
             }
             if (projection != null) {
                 if (!projection.step()) return false;
-                checking = projection.result(); projection.close(); projection = null;
+                checking = projection.result();
+                if (keepCorner && checking != null) {
+                    result = checking;
+                    checking = null;
+                    return done = true;
+                }
+                projection.close(); projection = null;
                 releaseRows();
                 if (checking != null) return false;
                 releasePath();
@@ -109,6 +132,7 @@ final class CountRefinedProjection<K> implements AutoCloseable {
             rows.addAll(path.extra());
             projection = new CountDemandProjection(model.recipes.size(), rows, budget,
                     remaining, expressionLimit, wide);
+            if (reuseStockChoices) projection.reuseStockChoices();
             return false;
         } finally { work += budget.threadWork() - before; }
     }
@@ -121,6 +145,7 @@ final class CountRefinedProjection<K> implements AutoCloseable {
         if (projection == null) {
             projection = new CountDemandProjection(model.recipes.size(), original, budget,
                     allowance - work, expressionLimit, wide);
+            if (reuseStockChoices) projection.reuseStockChoices();
             return false;
         }
         if (!projection.step()) return false;
@@ -208,6 +233,12 @@ final class CountRefinedProjection<K> implements AutoCloseable {
      * timeout/failed order is not published as a count exclusion or a proof. */
     boolean reject() {
         if (bare || result == null || work >= allowance) return false;
+        if (keepCorner && projection != null) {
+            projection.close();
+            projection = null;
+            releaseRows();
+        }
+        keepCorner = false;
         checking = result; result = null;
         rejected = true; refinePools = true; evidenceEnabled = true; done = false;
         return true;

@@ -16,7 +16,6 @@ import java.util.*;
 final class SeedStartupGuard<K> implements AutoCloseable {
     private record Wait(int recipe, long amount) {}
     private final PlanningBudget budget;
-    private final Collection<GraphRecipe<K>> available;
     private final Set<String> excluded;
     private final SequenceSummary<K> summary;
     private final Map<K, Long> stock, retained;
@@ -49,9 +48,13 @@ final class SeedStartupGuard<K> implements AutoCloseable {
     private K suppliedKey;
     private int scanIndex, scanBlocked;
     private SeedConversionCertificate<K> conversion;
+    private ClosedGain<K> finite;
+    private Iterator<Map.Entry<K, ExactRational>> equivalents;
+    private ExactRational credit;
     private K current, scanRoot;
     private long minimum, memory;
     private int phase, visitedCapacity;
+    private Set<K> transfers = new HashSet<>();
     private boolean targetChecked;
     private CapturedStateReturnClosure<K> wear;
 
@@ -64,7 +67,7 @@ final class SeedStartupGuard<K> implements AutoCloseable {
     SeedStartupGuard(Collection<GraphRecipe<K>> available, Set<String> excluded, SequenceSummary<K> summary,
                      Map<K, Long> stock, Map<K, Long> retained, Set<K> external,
                      K target, long amount, PlanningBudget budget) {
-        this.available = available; this.summary = summary; this.stock = stock;
+        this.summary = summary; this.stock = stock;
         this.excluded = excluded;
         this.retained = retained; this.external = external; this.target = target;
         this.amount = amount; this.budget = budget;
@@ -84,6 +87,10 @@ final class SeedStartupGuard<K> implements AutoCloseable {
 
     private boolean advance() {
         budget.check();
+        if (finite != null) {
+            inspectConversions();
+            return false;
+        }
         if (phase == 1 && unresolvedRoots.isEmpty()) { phase = 4; return true; }
         if (enabledOutputs != null || !enabled.isEmpty()) {
             if (enabledOutputs == null) {
@@ -127,6 +134,12 @@ final class SeedStartupGuard<K> implements AutoCloseable {
             if (indexedOutputs != null) {
                 if (!indexedOutputs.hasNext()) { indexedOutputs = null; indexing = null; return false; }
                 K key = indexedOutputs.next();
+                if (indexing.outputs().size() == 1 && indexing.inputs().size() == 1 &&
+                        indexing.configurationInputs().isEmpty() &&
+                        transfers.add(indexing.inputs().keySet().iterator().next())) {
+                    reserve(64);
+                    indexMemory += 64;
+                }
                 if (indexing.outputs().get(key) > indexing.inputs().getOrDefault(key, 0L)) {
                     reserve(96); indexMemory += 96;
                     producers.computeIfAbsent(key, ignored -> new ArrayList<>()).add(indexing);
@@ -143,7 +156,7 @@ final class SeedStartupGuard<K> implements AutoCloseable {
                 indexedOutputs = indexing.outputs().keySet().iterator();
             } else {
                 if (catalog != null) {
-                    var known = catalog.rememberStartup(producers, returned, indexMemory);
+                    var known = catalog.rememberStartup(producers, returned, transfers, indexMemory);
                     if (known != null) borrowIndex(known);
                 }
                 finishIndex();
@@ -160,6 +173,12 @@ final class SeedStartupGuard<K> implements AutoCloseable {
                         (wear == null || !wear.isolatedWear(key))) {
                     if (unresolvedRoots.add(key)) reserve(48);
                     enqueueScan(key);
+                    // A finite intermediate stock may enable a conversion
+                    // once without being sufficient for a whole startup lot.
+                    var sources = producers.get(key);
+                    if (sources.size() == 1 && sources.get(0).outputs().size() == 1 &&
+                            (sources.get(0).inputs().size() == 1 || transfers.contains(key)))
+                        finite = new ClosedGain<>(key, external, k -> returned.containsKey(k) ? null : producers.get(k), budget);
                 }
             } else {
                 keys = null;
@@ -231,7 +250,7 @@ final class SeedStartupGuard<K> implements AutoCloseable {
                     if (!conversion.step()) return false;
                     boolean renewable = !conversion.certified(); conversion.close(); conversion = null;
                     if (renewable) {
-                        reserve(96); lost.put(current, minimum);
+                        reserve(96); lost.merge(current, minimum, Math::max);
                         // Propagate one finite reserve before asking for another
                         // representation of the same startup.
                         supplied.add(current);
@@ -244,6 +263,39 @@ final class SeedStartupGuard<K> implements AutoCloseable {
             }
         } else return true;
         return false;
+    }
+
+    private void inspectConversions() {
+        if (equivalents == null) {
+            if (!finite.step()) return;
+            if (finite.growth() != null && finalStock(finite.root()).compareTo(BigInteger.valueOf(finite.lot())) < 0) {
+                credit = ExactRational.ZERO;
+                equivalents = finite.weights().entrySet().iterator();
+                return;
+            }
+        } else if (equivalents.hasNext()) {
+            var entry = equivalents.next();
+            if (entry.getKey().equals(finite.anchor())) return;
+            try {
+                credit = credit.add(entry.getValue().multiply(ExactRational.of(finalStock(entry.getKey()))));
+                return;
+            } catch (ExactRational.PrecisionLimit tooWide) {
+                // Keep the ordinary closure when this check is inconclusive.
+            }
+        } else {
+            var w = finite.weights().get(finite.anchor());
+            var required = BigInteger.valueOf(finite.lot()).multiply(credit.denominator()).subtract(credit.numerator());
+            var floor = CheckedAmounts.ceilDiv(required.multiply(w.denominator()), w.numerator().multiply(credit.denominator()));
+            if (finalStock(finite.anchor()).compareTo(floor) < 0) {
+                reserve(96);
+                if (floor.bitLength() > 63) lost.merge(finite.root(), finite.lot(), Math::max);
+                else lost.merge(finite.anchor(), floor.longValueExact(), Math::max);
+            }
+        }
+        finite.close();
+        finite = null;
+        equivalents = null;
+        credit = null;
     }
 
     private BigInteger finalStock(K key) {
@@ -265,7 +317,8 @@ final class SeedStartupGuard<K> implements AutoCloseable {
     private void borrowIndex(GraphRecipeCatalog.Startup<K> index) {
         // A completed catalog index contains no stock, exclusions, pending
         // checks or decisions. A cancelled partial index is never published.
-        producers = index.growing(); returned = index.returned(); borrowedIndex = true;
+        producers = index.growing(); returned = index.returned();
+        transfers = index.transfers(); borrowedIndex = true;
         budget.release(indexMemory); memory -= indexMemory; indexMemory = 0;
     }
 
@@ -296,10 +349,11 @@ final class SeedStartupGuard<K> implements AutoCloseable {
     private void reserve(long bytes) { budget.reserve(bytes); memory += bytes; }
     Map<K, Long> lost() { return lost; }
     @Override public void close() {
+        if (finite != null) { finite.close(); finite = null; }
         if (conversion != null) { conversion.close(); conversion = null; }
         budget.release(memory); memory = 0;
         if (!borrowedIndex && producers != null) { producers.clear(); returned.clear(); }
-        producers = null; returned = null; indexMemory = 0;
+        producers = null; returned = null; transfers = null; indexMemory = 0;
         pending.clear(); supplied.clear(); enabled.clear(); waiting.clear(); actions.clear(); blocked.clear(); visited.clear(); unlimited.clear();
         scanned.clear(); scanKeys.clear(); scanPending.clear(); unresolvedRoots.clear();
         indexedOutputs = null; enabledOutputs = null; scannedInputs = null; walkedInputs = null; walkedRecipes = null;

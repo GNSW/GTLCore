@@ -11,7 +11,7 @@ import java.util.*;
  * bipartite allocation/Hall constraints. A multi-resource hyperedge is refused.
  * Infeasible cuts are translated back into independently checked Farkas weights.
  */
-final class CountNetwork implements AutoCloseable {
+final class CountNetwork implements CountContinuation {
 
     private static final class Stop extends RuntimeException {
 
@@ -47,6 +47,12 @@ final class CountNetwork implements AutoCloseable {
     private BigInteger[] counts;
     private long memory, work;
     private final long allowance;
+    private final ExactLinearProgram.Constraint resource;
+    private Pricing pricing;
+    private BigInteger[] certifiedLow, certifiedHigh;
+    private CountLcg repair;
+    private long until, augmentations;
+    private boolean paused;
     private boolean initialized, complete, infeasible;
     private BigInteger[] costs;
     private boolean optimized;
@@ -63,25 +69,79 @@ final class CountNetwork implements AutoCloseable {
     }
 
     CountNetwork(List<ExactLinearProgram.Constraint> rows, BigInteger[] lower, BigInteger[] upper, PlanningBudget budget) {
+        this(rows, lower, upper, budget, -1, 0);
+    }
+
+    CountNetwork(List<ExactLinearProgram.Constraint> rows, BigInteger[] lower, BigInteger[] upper,
+                 PlanningBudget budget, int pricedRow, long quantum) {
         original = rows;
         this.lower = lower.clone();
         this.upper = upper.clone();
         this.budget = budget;
-        allowance = Math.min(131072, budget.remainingWork() / 16);
+        resource = pricedRow < 0 ? null : rows.get(pricedRow);
+        // An ordinary network remains a one-shot call. Resource pricing is
+        // an owned portfolio search with the same quanta as the other arms.
+        allowance = resource == null ? Math.min(131072, budget.remainingWork() / 16) : budget.remainingWork();
         long terms = rows.stream().mapToLong(row -> row.terms().size()).sum();
         long bytes = 4096 + 768L * lower.length + 512L * rows.size() + 256L * terms;
-        if (lower.length > 1024 || rows.size() > 2048 || allowance < 2048 || !budget.tryReserve(bytes)) complete = true;
+        if (resource != null) {
+            bytes += 1024L + 256L * lower.length + 512L * rows.size() + 192L * terms;
+            resume(quantum);
+        }
+        boolean fits = resource == null ? lower.length <= 1024 && rows.size() <= 2048 :
+                CountModelViews.admissible(lower.length, rows.size(), terms, budget);
+        if (!fits || allowance < 2048 || !budget.tryReserve(bytes)) complete = true;
         else memory = bytes;
     }
 
-    boolean step() {
+    @Override public long work() { return work; }
+    @Override public long progress() { return augmentations; }
+    @Override public boolean paused() { return paused; }
+
+    @Override
+    public boolean matches(List<ExactLinearProgram.Constraint> model, BigInteger[] low, BigInteger[] high) {
+        return resource != null && original == model && Arrays.equals(lower, low) && Arrays.equals(upper, high);
+    }
+
+    @Override
+    public void resume(long quantum) {
+        if (resource == null) throw new IllegalStateException("One-shot network");
+        until = CountContinuation.deadline(work, quantum, budget);
+        paused = false;
+    }
+
+    @Override
+    public boolean step() {
         if (complete) return true;
+        if (repair != null) {
+            long started = budget.threadWork();
+            try {
+                if (!repair.step()) return false;
+            } finally {
+                work += budget.threadWork() - started;
+            }
+            // These domains may be a strict subset. Only export a witness.
+            counts = repair.counts();
+            return finish(counts == null ? "other_constraints" : "verified_resource_repair");
+        }
+        if (resource != null && work >= until) {
+            paused = true;
+            return true;
+        }
         try {
             charge();
             if (!initialized) {
                 initialized = true;
                 prepare();
                 return complete;
+            }
+            if (resource != null) {
+                if (!delivered.equals(required)) return pricing.augment();
+                capture();
+                if (counts != null) return finish("verified_resource_flow");
+                certifyCut(true);
+                if (repair != null) return false;
+                return finish(infeasible ? "certified_resource_bound" : "other_constraints");
             }
             if (delivered.equals(required)) {
                 if (costs != null && !optimized) {
@@ -117,12 +177,17 @@ final class CountNetwork implements AutoCloseable {
         for (int i = 0; i < variables.length; i++) if (variables[i] != null)
             candidate[i] = candidate[i].add(variables[i].initial.subtract(variables[i].residual));
         for (var row : original) {
+            if (resource != null) charge();
             BigInteger sum = BigInteger.ZERO;
             for (var term : row.terms().entrySet()) {
                 charge();
                 sum = sum.add(term.getValue().multiply(candidate[term.getKey()]));
             }
-            if (sum.compareTo(row.upper()) > 0) throw new IllegalStateException("Network witness violates original constraints");
+            if (sum.compareTo(row.upper()) > 0) {
+                // The priced graph may omit other, non-network rows.
+                if (resource != null) return;
+                throw new IllegalStateException("Network witness violates original constraints");
+            }
         }
         counts = candidate;
     }
@@ -179,8 +244,26 @@ final class CountNetwork implements AutoCloseable {
     }
 
     private void prepare() {
+        if (resource != null) {
+            costs = new BigInteger[lower.length];
+            Arrays.fill(costs, BigInteger.ZERO);
+            for (var term : resource.terms().entrySet()) {
+                charge();
+                int i = term.getKey();
+                if (lower[i].equals(upper[i])) continue;
+                if (term.getValue().signum() < 0) {
+                    finish("signed_price");
+                    return;
+                }
+                costs[i] = term.getValue();
+            }
+        }
         for (var row : original) {
             charge();
+            if (resource != null) {
+                if (row != resource && row.terms().size() >= 2) addUnitProjection(row);
+                continue;
+            }
             var normalized = CountReduction.normalize(row);
             if (normalized.terms().size() == 1) {
                 var e = normalized.terms().entrySet().iterator().next();
@@ -222,6 +305,10 @@ final class CountNetwork implements AutoCloseable {
             if (!lower[term.getKey()].equals(upper[term.getKey()])) incidence.get(term.getKey()).add(r);
         }
         for (var list : incidence) if (list.size() > 2) {
+            if (resource != null) {
+                retainIncidenceCover(incidence);
+                break;
+            }
             finish("shared_hyperedge");
             return;
         }
@@ -271,6 +358,10 @@ final class CountNetwork implements AutoCloseable {
         }
         required = BigInteger.ZERO;
         for (BigInteger demand : demands) if (demand.signum() > 0) required = required.add(demand);
+        // Keep slack and originally unbounded arcs strictly residual even if
+        // the whole shipment travels over one arc. Its price then respects
+        // the unbounded column in the independent dual calculation.
+        BigInteger bound = resource == null ? required : required.add(BigInteger.ONE);
         for (int id = 0; id < lower.length; id++) {
             charge();
             if (incidence.get(id).isEmpty()) continue;
@@ -279,7 +370,7 @@ final class CountNetwork implements AutoCloseable {
                 if (orientation[r] * rows.get(r).terms().get(id).signum() > 0) to = r;
                 else from = r;
             }
-            BigInteger capacity = upper[id] == null ? required : upper[id].subtract(lower[id]).min(required);
+            BigInteger capacity = upper[id] == null ? bound : upper[id].subtract(lower[id]).min(bound);
             variables[id] = add(from, to, capacity);
             if (costs != null) {
                 variables[id].cost = costs[id];
@@ -287,10 +378,220 @@ final class CountNetwork implements AutoCloseable {
             }
         }
         for (int r = 0; r < rows.size(); r++)
-            if (!equalities.get(r)) add(orientation[r] > 0 ? ground : r, orientation[r] > 0 ? r : ground, required);
+            if (!equalities.get(r)) add(orientation[r] > 0 ? ground : r, orientation[r] > 0 ? r : ground, bound);
         for (int r = 0; r < demands.length; r++) {
             if (demands[r].signum() > 0) add(r, sink, demands[r]);
             else if (demands[r].signum() < 0) add(source, r, demands[r].negate());
+        }
+        if (resource != null) pricing = new Pricing(demands);
+    }
+
+    /**
+     * Derived cuts and extra coupling rows can turn ordinary edges into
+     * hyperedges. Keep a maximal degree-two submatrix for pricing, preferring
+     * rows that cover unique columns and breaking ties in favor of pure
+     * supply/demand rows. Keep the unmodified rows for the witness check.
+     */
+    private void retainIncidenceCover(List<List<Integer>> incidence) {
+        var mixed = new BitSet(rows.size());
+        int[] overlap = new int[rows.size()];
+        var order = new Integer[rows.size()];
+        for (int r = 0; r < rows.size(); r++) {
+            order[r] = r;
+            int signs = 0;
+            for (var entry : rows.get(r).terms().entrySet()) {
+                charge();
+                signs |= entry.getValue().signum() > 0 ? 1 : 2;
+                if (incidence.get(entry.getKey()).size() > 2) overlap[r]++;
+            }
+            if (signs == 3) mixed.set(r);
+        }
+        Arrays.sort(order, (left, right) -> {
+            charge();
+            int compared = Integer.compare(overlap[left], overlap[right]);
+            return compared != 0 ? compared : Boolean.compare(mixed.get(left), mixed.get(right));
+        });
+        byte[] degree = new byte[lower.length];
+        var keep = new BitSet(rows.size());
+        for (int r : order) {
+            charge();
+            boolean fits = true;
+            for (int i : rows.get(r).terms().keySet()) {
+                charge();
+                if (degree[i] == 2) { fits = false; break; }
+            }
+            if (fits) {
+                for (int i : rows.get(r).terms().keySet()) degree[i]++;
+                keep.set(r);
+            }
+        }
+        for (var list : incidence) list.clear();
+        int n = 0;
+        for (int r = keep.nextSetBit(0); r >= 0; r = keep.nextSetBit(r + 1)) {
+            var row = rows.get(r);
+            rows.set(n, row);
+            equalities.set(n, equalities.get(r));
+            for (int id : row.terms().keySet()) {
+                charge();
+                incidence.get(id).add(n);
+            }
+            n++;
+        }
+        rows.subList(n, rows.size()).clear();
+    }
+
+    /** Eliminate only fixed terms. Omission of any other row is a relaxation. */
+    private void addUnitProjection(ExactLinearProgram.Constraint row) {
+        var terms = new LinkedHashMap<Integer, BigInteger>();
+        BigInteger limit = row.upper();
+        for (var entry : row.terms().entrySet()) {
+            charge();
+            int i = entry.getKey();
+            var coefficient = entry.getValue();
+            if (lower[i].equals(upper[i])) limit = limit.subtract(coefficient.multiply(lower[i]));
+            else if (coefficient.abs().equals(BigInteger.ONE)) terms.put(i, coefficient);
+            else if (coefficient.signum() != 0) return;
+        }
+        if (terms.size() >= 2) rows.add(new ExactLinearProgram.Constraint(terms, limit));
+    }
+
+    private record Label(int vertex, BigInteger value, int order) implements Comparable<Label> {
+        @Override
+        public int compareTo(Label other) {
+            int cmp = value.compareTo(other.value);
+            // Visit equally cheap alternatives in discovery order, keeping
+            // shorter exchanges ahead of long zero-cost detours.
+            return cmp != 0 ? cmp : Integer.compare(order, other.order);
+        }
+    }
+
+    /**
+     * Primal-dual transportation over the signed incidence matrix. Demand
+     * and supply balances are fixed, so shortest paths can start at one
+     * outstanding supply and end at any unsatisfied demand. Super arcs are
+     * bookkeeping only. Reduced costs on the interior stay nonnegative.
+     */
+    private final class Pricing {
+        final BigInteger[] potential = new BigInteger[ground + 1];
+        private final BigInteger[] distance = new BigInteger[ground + 1];
+        private final int[] visited = new int[ground + 1];
+        private final int[] exit = new int[ground + 1];
+        private final long[] seen = new long[ground + 1];
+        private final PriorityQueue<Label> queue = new PriorityQueue<>();
+        private int supply;
+
+        Pricing(BigInteger[] demands) {
+            Arrays.fill(potential, BigInteger.ZERO);
+            Arrays.fill(exit, -1);
+            Arrays.fill(seen, -1);
+            for (var edge : graph.get(sink)) exit[edge.to] = edge.reverse;
+            // Subtract the least incoming cost at each demand, then the
+            // least remaining outgoing cost at each supply. This exposes
+            // cheap admissible paths before the first shortest path search.
+            for (int sign : new int[] {1, -1}) for (int u = 0; u <= ground; u++) {
+                charge();
+                if (demands[u].signum() != sign) continue;
+                BigInteger min = null;
+                for (var edge : graph.get(u)) {
+                    charge();
+                    int v = edge.to;
+                    if (v > ground) continue;
+                    var arc = sign < 0 ? edge : graph.get(v).get(edge.reverse);
+                    if (arc.residual.signum() <= 0) continue;
+                    var cost = reduced(sign < 0 ? u : v, arc);
+                    if (min == null || cost.compareTo(min) < 0) min = cost;
+                }
+                if (min != null) potential[u] = sign < 0 ? potential[u].subtract(min) : potential[u].add(min);
+            }
+        }
+
+        private BigInteger reduced(int u, Edge arc) {
+            return arc.cost.add(potential[u]).subtract(potential[arc.to]);
+        }
+
+        boolean augment() {
+            var starts = graph.get(source);
+            while (starts.get(supply).residual.signum() == 0) {
+                charge();
+                supply++;
+            }
+            int start = starts.get(supply).to;
+            path[start] = source;
+            next[start] = supply;
+            distance[start] = BigInteger.ZERO;
+            seen[start] = augmentations;
+            int count = 0;
+            int order = 0;
+            queue.clear();
+            queue.add(new Label(start, BigInteger.ZERO, order++));
+            while (!queue.isEmpty()) {
+                charge();
+                var label = queue.remove();
+                int u = label.vertex;
+                if (!distance[u].equals(label.value)) continue;
+                var edges = graph.get(u);
+                if (exit[u] >= 0 && edges.get(exit[u]).residual.signum() > 0) {
+                    path[sink] = u;
+                    next[sink] = exit[u];
+                    pushPath(label.value, count);
+                    return false;
+                }
+                visited[count++] = u;
+                for (int j = 0; j < edges.size(); j++) {
+                    charge();
+                    var edge = edges.get(j);
+                    int v = edge.to;
+                    if (v > ground || edge.residual.signum() <= 0) continue;
+                    var cost = reduced(u, edge);
+                    if (cost.signum() < 0) throw new IllegalStateException("Negative residual price");
+                    var candidate = label.value.add(cost);
+                    if (seen[v] == augmentations && distance[v].compareTo(candidate) <= 0) continue;
+                    seen[v] = augmentations;
+                    distance[v] = candidate;
+                    path[v] = u;
+                    next[v] = j;
+                    // A zero-priced last edge already reaches a demand at
+                    // the current settled distance. No tie can improve it.
+                    if (cost.signum() == 0 && exit[v] >= 0 &&
+                            graph.get(v).get(exit[v]).residual.signum() > 0) {
+                        path[sink] = v;
+                        next[sink] = exit[v];
+                        pushPath(candidate, count);
+                        return false;
+                    }
+                    queue.add(new Label(v, candidate, order++));
+                }
+            }
+            for (int i = 0; i <= ground; i++) {
+                charge();
+                level[i] = seen[i] == augmentations ? 0 : -1;
+            }
+            certifyCut();
+            return finish(infeasible ? "certified_min_cut" : "uncertified_cut");
+        }
+
+        private void pushPath(BigInteger length, int count) {
+            // Add min(distance, length) - length. Unsettled vertices get
+            // zero, and newly available reverse arcs have reduced cost zero.
+            if (length.signum() > 0) for (int j = 0; j < count; j++) {
+                charge();
+                int i = visited[j];
+                potential[i] = potential[i].add(distance[i].subtract(length));
+            }
+            BigInteger sent = required.subtract(delivered);
+            for (int v = sink; v != source; v = path[v]) {
+                charge();
+                sent = sent.min(graph.get(path[v]).get(next[v]).residual);
+            }
+            for (int v = sink; v != source; v = path[v]) {
+                charge();
+                var edge = graph.get(path[v]).get(next[v]);
+                edge.residual = edge.residual.subtract(sent);
+                var reverse = graph.get(v).get(edge.reverse);
+                reverse.residual = reverse.residual.add(sent);
+            }
+            delivered = delivered.add(sent);
+            augmentations++;
         }
     }
 
@@ -313,6 +614,7 @@ final class CountNetwork implements AutoCloseable {
                 charge();
                 if (edge.residual.signum() > 0 && level[edge.to] < 0) {
                     level[edge.to] = level[node] + 1;
+                    if (edge.to == sink) return true;
                     queue.addLast(edge.to);
                 }
             }
@@ -353,33 +655,56 @@ final class CountNetwork implements AutoCloseable {
                 }
                 next[node]++;
             }
-            if (!advanced && --depth >= 0) next[path[depth]]++;
+            if (!advanced) {
+                level[node] = -1;
+                if (--depth >= 0) next[path[depth]]++;
+            }
         }
         return BigInteger.ZERO;
     }
 
     private void certifyCut() {
+        certifyCut(false);
+    }
+
+    // For cost c, each free column's reduced cost is c + y A where
+    // y[r] = orientation[r] * (potential[ground] - potential[r]).
+    // Recheck signs and the weighted sum, including bounds, independently.
+    private void certifyCut(boolean priced) {
         var axioms = new ArrayList<ExactLinearProgram.Constraint>();
         var weights = new ArrayList<ExactRational>();
+        BigInteger rhs = priced ? resource.upper() : BigInteger.ZERO;
         BigInteger[] coefficients = new BigInteger[lower.length];
         Arrays.fill(coefficients, BigInteger.ZERO);
+        if (priced) {
+            axioms.add(resource);
+            weights.add(ExactRational.of(BigInteger.ONE));
+            for (var term : resource.terms().entrySet()) {
+                charge();
+                coefficients[term.getKey()] = term.getValue();
+            }
+        }
         for (int r = 0; r < rows.size(); r++) {
-            int multiplier = orientation[r] * ((level[r] >= 0 ? 1 : 0) - (level[ground] >= 0 ? 1 : 0));
-            if (multiplier < 0 && !equalities.get(r)) return;
+            BigInteger multiplier = priced ? pricing.potential[ground].subtract(pricing.potential[r]) :
+                    BigInteger.valueOf((level[r] >= 0 ? 1 : 0) - (level[ground] >= 0 ? 1 : 0));
+            if (orientation[r] < 0) multiplier = multiplier.negate();
+            if (multiplier.signum() < 0 && !equalities.get(r)) return;
             var row = rows.get(r);
-            if (multiplier < 0) {
+            if (priced) rhs = rhs.add(multiplier.multiply(row.upper()));
+            if (multiplier.signum() < 0) {
                 // An equality may use either original inequality direction.
                 // Keep Farkas multipliers nonnegative in the exported proof.
                 Map<Integer, BigInteger> opposite = new LinkedHashMap<>();
                 row.terms().forEach((id, coefficient) -> opposite.put(id, coefficient.negate()));
                 axioms.add(new ExactLinearProgram.Constraint(opposite, row.upper().negate()));
             } else axioms.add(row);
-            weights.add(ExactRational.of(BigInteger.valueOf(Math.abs(multiplier))));
+            weights.add(ExactRational.of(multiplier.abs()));
             for (var term : rows.get(r).terms().entrySet()) {
                 charge();
-                coefficients[term.getKey()] = coefficients[term.getKey()].add(term.getValue().multiply(BigInteger.valueOf(multiplier)));
+                coefficients[term.getKey()] = coefficients[term.getKey()].add(term.getValue().multiply(multiplier));
             }
         }
+        if (priced && !overdrawn(coefficients, rhs)) return;
         for (int id = 0; id < lower.length; id++) {
             charge();
             if (coefficients[id].signum() >= 0) {
@@ -391,10 +716,91 @@ final class CountNetwork implements AutoCloseable {
                 weights.add(ExactRational.of(coefficients[id].negate()));
             }
         }
-        var proof = CountProof.certificate("network_min_cut", lower.length, axioms, List.of(), weights.toArray(ExactRational[]::new), true);
-        if (CountProof.verify(proof, 1_000_000) != CountProof.Verdict.VERIFIED) return;
+        var proof = CountProof.certificate(priced ? "network_resource" : "network_min_cut", lower.length,
+                axioms, List.of(), weights.toArray(ExactRational[]::new), true);
+        var verdict = resource == null ? CountProof.verify(proof, 1_000_000) :
+                CountProof.verify(proof, Math.min(1_000_000, budget.remainingWork()), units -> {
+                    budget.charge(units);
+                    work += units;
+                });
+        if (verdict != CountProof.Verdict.VERIFIED) return;
         infeasible = true;
         if (budget.proofJournal() != null) budget.proofJournal().add(proof);
+    }
+
+    /**
+     * The weighted sum d x <= rhs remains necessary when the omitted rows
+     * are put back. Each coordinate can spend at most the entire slack above
+     * its minimizing endpoint. A negative slack still needs the proof below.
+     */
+    private boolean overdrawn(BigInteger[] d, BigInteger rhs) {
+        BigInteger slack = rhs;
+        for (int i = 0; i < d.length; i++) {
+            charge();
+            var endpoint = d[i].signum() < 0 ? upper[i] : lower[i];
+            if (endpoint == null) return false;
+            slack = slack.subtract(d[i].multiply(endpoint));
+        }
+        if (slack.signum() < 0) return true;
+
+        var low = lower.clone();
+        var high = upper.clone();
+        var faceLow = lower.clone();
+        var faceHigh = upper.clone();
+        int changed = 0;
+        for (int i = 0; i < d.length; i++) {
+            charge();
+            if (d[i].signum() == 0 || lower[i].equals(upper[i])) continue;
+            var delta = slack.divide(d[i].abs());
+            if (d[i].signum() > 0) {
+                faceHigh[i] = lower[i];
+                var bound = lower[i].add(delta);
+                if (upper[i] == null || upper[i].compareTo(bound) > 0) {
+                    high[i] = bound;
+                    changed++;
+                }
+            } else {
+                faceLow[i] = upper[i];
+                var bound = upper[i].subtract(delta);
+                if (lower[i].compareTo(bound) < 0) {
+                    low[i] = bound;
+                    changed++;
+                }
+            }
+        }
+        if (changed != 0) {
+            certifiedLow = low;
+            certifiedHigh = high;
+        }
+        // Search the cheapest face with all original constraints, including
+        // those outside the flow graph. Tighten only this private search
+        // by complementary slackness. An affordable solution can lie on a
+        // more expensive face when slack is positive.
+        if (work < until && budget.proofJournal() == null) {
+            var restricted = new ArrayList<>(original);
+            for (int r = 0; r < rows.size(); r++) {
+                charge();
+                if (equalities.get(r) ||
+                        orientation[r] * pricing.potential[ground].compareTo(pricing.potential[r]) <= 0) continue;
+                var row = rows.get(r);
+                var opposite = new LinkedHashMap<Integer, BigInteger>();
+                for (var entry : row.terms().entrySet()) {
+                    charge();
+                    opposite.put(entry.getKey(), entry.getValue().negate());
+                }
+                restricted.add(new ExactLinearProgram.Constraint(opposite, row.upper().negate()));
+            }
+            if (until - work >= 1024)
+                repair = new CountLcg(restricted, faceLow, faceHigh, budget, until - work);
+        }
+        return false;
+    }
+
+    void publishBounds(CountModelViews models, CountModelViews.View view) {
+        if (certifiedLow != null && original == view.rows()) {
+            models.publishBounds(view, certifiedLow, certifiedHigh);
+            certifiedLow = certifiedHigh = null;
+        }
     }
 
     private void charge() {
@@ -408,7 +814,8 @@ final class CountNetwork implements AutoCloseable {
         return true;
     }
 
-    BigInteger[] counts() {
+    @Override
+    public BigInteger[] counts() {
         return counts == null ? null : counts.clone();
     }
 
@@ -418,6 +825,8 @@ final class CountNetwork implements AutoCloseable {
 
     @Override
     public void close() {
+        if (repair != null) repair.close();
+        repair = null;
         budget.release(memory);
         memory = 0;
     }

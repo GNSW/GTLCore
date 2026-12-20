@@ -31,6 +31,7 @@ final class CapturedPoolBounds<K> implements AutoCloseable {
         TreeMap<Integer, ExactRational> pivot;
         ExactRational price;
         BigInteger weight, step = BigInteger.ZERO;
+        Material next;
         boolean marked, live;
 
         Material(int id, int depth) { this.id = id; this.depth = depth; }
@@ -38,6 +39,7 @@ final class CapturedPoolBounds<K> implements AutoCloseable {
 
     private static final class Layer {
         final Map<Integer, BigInteger> delta = new LinkedHashMap<>();
+        Material head;
         BigInteger upper = BigInteger.ZERO;
     }
 
@@ -68,15 +70,14 @@ final class CapturedPoolBounds<K> implements AutoCloseable {
     private final int[] liveOutputs;
     private long left, memory, retained, incidences;
     private Phase phase = Phase.INDEX;
-    private int rule, output, slot, candidate, depth, cursor, last;
+    private int rule, output, anchor, slot, candidate, depth, cursor, last;
     private Material first;
     private BigInteger firstAmount, cheapest;
     private TreeMap<Integer, ExactRational> balance = new TreeMap<>(), equation;
     private Iterator<Map.Entry<Integer, ExactRational>> terms;
     private ExactRational factor, value;
     private BigInteger scale = BigInteger.ONE, upper = BigInteger.ZERO, residues = BigInteger.ZERO, minimum;
-    private boolean marked;
-    private int trapLast = -1;
+    private int marked, trapLast = -1;
     private Iterator<Integer> removing;
 
     CapturedPoolBounds(int size, IntFunction<CapturedRecipe<K>> recipes, IntUnaryOperator columns,
@@ -170,6 +171,13 @@ final class CapturedPoolBounds<K> implements AutoCloseable {
         }
         var r = recipes.apply(rule);
         if (r.captureBounded()) { phase = Phase.DONE; return; }
+        // Producers are discovered from requested outputs. A previously
+        // unseen co-product in position zero is not the requested output.
+        if (depth == 0 && r.outputs().size() > 1 && anchor < r.outputs().size()) {
+            var known = byKey.get(r.outputs().get(anchor++).what());
+            if (known != null) depth = known.depth + 1;
+            return;
+        }
         if (output < r.outputs().size()) {
             var out = r.outputs().get(output++);
             if (out.amount() <= 0 || !reserve(128)) { phase = Phase.DONE; return; }
@@ -205,7 +213,7 @@ final class CapturedPoolBounds<K> implements AutoCloseable {
             equation = balance;
             balance = new TreeMap<>();
             rule++;
-            depth = output = slot = 0;
+            depth = output = slot = anchor = 0;
         }
     }
 
@@ -383,7 +391,8 @@ final class CapturedPoolBounds<K> implements AutoCloseable {
             int producer = removing.next();
             if (--liveOutputs[producer] == 0) empty.addLast(producer);
         } else if (empty.isEmpty()) {
-            phase = Phase.RESIDUE;
+            if (trapLast < 0) phase = Phase.RESIDUE;
+            else shrink();
         } else {
             var inputs = recipes.apply(empty.getFirst()).inputs();
             if (slot == inputs.size()) {
@@ -393,28 +402,53 @@ final class CapturedPoolBounds<K> implements AutoCloseable {
             }
             var options = inputs.get(slot).candidates();
             var m = byKey.get(options.get(candidate++).stack().what());
-            if (m.live) {
-                m.live = false;
-                removing = m.producers.iterator();
-            }
+            if (m.live) remove(m);
             if (candidate == options.size()) { slot++; candidate = 0; }
         }
+    }
+
+    private void remove(Material m) {
+        m.live = false;
+        if (trapLast >= 0 && m.marked) marked--;
+        removing = m.producers.iterator();
     }
 
     private void residue() {
         if (cursor < materials.size()) {
             var m = materials.get(cursor++);
             if (m.live) {
-                marked |= m.marked;
-                trapLast = Math.max(trapLast, m.depth);
+                if (m.marked) marked++;
+                var layer = layers.get(m.depth);
+                m.next = layer.head;
+                layer.head = m;
                 minimum = minimum == null ? m.weight : minimum.min(m.weight);
             }
             return;
         }
         // The same final token can witness both bounds. Never add them.
-        residues = marked ? minimum.subtract(residues).max(BigInteger.ZERO) : BigInteger.ZERO;
+        residues = marked > 0 ? minimum.subtract(residues).max(BigInteger.ZERO) : BigInteger.ZERO;
         cursor = 0;
-        phase = Phase.EMIT;
+        trapLast = layers.size() - 1;
+        phase = residues.signum() > 0 ? Phase.PEEL : Phase.EMIT;
+    }
+
+    /**
+     * Find the first layer containing a marked trap. Peel the deepest
+     * remaining layer, propagating each lost return just as above. Once
+     * the last mark disappears the pre-removal prefix still guaranteed a
+     * token. Outer supplies cannot replace that token until they actually
+     * enter the inner pool. Each live material is removed at most once.
+     */
+    private void shrink() {
+        if (marked == 0 || trapLast == 0) { phase = Phase.EMIT; return; }
+        var layer = layers.get(trapLast);
+        if (layer.head == null) {
+            trapLast--;
+        } else {
+            var m = layer.head;
+            layer.head = m.next;
+            if (m.live) remove(m);
+        }
     }
 
     // A wide frontier can contain every active producer. Freeze each row

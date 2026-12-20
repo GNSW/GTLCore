@@ -100,11 +100,77 @@ final class CountMessagePaths {
     // A rounding attempt borrows one set of layers for all rows. It must
     // never change the cached domains or layers of the current DFS frame.
     int trial(int[] masks, long[] scratch, long[][] layers, PlanningBudget budget) {
+        // Rounding fixes and narrows many columns. Translate by the live
+        // minima, then reflect the sum when its upper tail is shorter.
+        // All shifts are nonnegative so a word can discard overflowing sums.
+        int n = ids.length, base = 0, span = 0;
+        budget.charge(3L * n);
+        for (int k = 0; k < n; k++) {
+            int bits = masks[ids[k]];
+            if (bits == 0) return -1;
+            int low = Integer.numberOfTrailingZeros(bits);
+            int high = 31 - Integer.numberOfLeadingZeros(bits);
+            base += shift(k, coefficients[k] > 0 ? low : high);
+            span += Math.abs(coefficients[k]) * (high - low);
+        }
+        int lo = Math.max(0, minimum - base), hi = Math.min(span, target - base);
+        if (hi < lo) return -1;
+        if (lo == 0 && hi == span) return 0;
+        if (Math.min(hi, span - lo) < Long.SIZE) {
+            if (hi <= span - lo) return singleWord(masks, layers, budget, lo, hi, 1);
+            return singleWord(masks, layers, budget, span - hi, span - lo, -1);
+        }
         budget.charge(2L * words);
         Arrays.fill(layers[0], 0, words, 0L);
         layers[0][0] = 1;
         Arrays.fill(layers[ids.length], 0, words, 0L);
         return project(masks, scratch, layers, budget);
+    }
+
+    private int singleWord(int[] masks, long[][] layers, PlanningBudget budget, int lo, int hi, int sign) {
+        long sums = 1;
+        int operations = 0;
+        for (int k = 0; k < ids.length; k++) {
+            int bits = masks[ids[k]];
+            if ((bits & (bits - 1)) == 0) continue;
+            int a = coefficients[k] * sign;
+            int origin = a > 0 ? Integer.numberOfTrailingZeros(bits) : 31 - Integer.numberOfLeadingZeros(bits);
+            layers[k][0] = sums;
+            long next = sums;
+            for (int rest = bits ^ (1 << origin); rest != 0; rest &= rest - 1) {
+                int distance = a * (Integer.numberOfTrailingZeros(rest) - origin);
+                if (distance < Long.SIZE) next |= sums << distance;
+            }
+            operations += 2 + Integer.bitCount(bits);
+            sums = next;
+        }
+        budget.charge(operations + 2L * ids.length);
+        long suffix = sums & (-1L << lo) & (-1L >>> (63 - hi));
+        if (suffix == 0) return -1;
+        int changed = 0;
+        for (int k = ids.length - 1; k >= 0; k--) {
+            int id = ids[k], bits = masks[id];
+            if ((bits & (bits - 1)) == 0) continue;
+            int a = coefficients[k] * sign;
+            int origin = a > 0 ? Integer.numberOfTrailingZeros(bits) : 31 - Integer.numberOfLeadingZeros(bits);
+            long prev = 0;
+            int supported = 0;
+            budget.charge(2L + Integer.bitCount(bits));
+            for (int rest = bits; rest != 0; rest &= rest - 1) {
+                int v = Integer.numberOfTrailingZeros(rest);
+                int distance = a * (v - origin);
+                if (distance >= Long.SIZE) continue;
+                long live = layers[k][0] & (suffix >>> distance);
+                if (live != 0) supported |= 1 << v;
+                prev |= live;
+            }
+            suffix = prev;
+            if (supported != bits) {
+                masks[id] = supported;
+                changed = 1;
+            }
+        }
+        return changed;
     }
 
     private int project(int[] masks, long[] scratch, long[][] layers, PlanningBudget budget) {

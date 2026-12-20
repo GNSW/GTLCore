@@ -80,6 +80,7 @@
     "ae2.gui.StorageLevelEmitterScreenMixin",
     "ae2.gui.WidgetContainerAccessor",
     "ae2.packets.MEInventoryUpdatePacketMixin",
+    "ae2wtlib.RestockRenderMixin",
     "avaritia.client.InfinityArmorModelMixin",
     "extendedae.ExPatternProviderScreenMixin",
     "extendedae.GuiExPatternTerminalMixin",

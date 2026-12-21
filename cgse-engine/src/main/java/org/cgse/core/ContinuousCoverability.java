@@ -40,6 +40,17 @@ final class ContinuousCoverability<K> implements AutoCloseable {
             return;
         }
         memory = 512L << 10;
+        // A work limit or cancellation can interrupt construction before
+        // QuantityAnalysis owns this continuation.
+        try {
+            initialize();
+        } catch (RuntimeException | Error failure) {
+            close();
+            throw failure;
+        }
+    }
+
+    private void initialize() {
         if (model.keys.stream().allMatch(key -> PlanningInventory.exactAmount(model.stock, key).compareTo(model.goal(key)) >= 0)) {
             finish(Result.POSSIBLE);
             return;

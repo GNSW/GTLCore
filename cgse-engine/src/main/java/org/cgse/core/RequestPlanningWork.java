@@ -383,7 +383,7 @@ public final class RequestPlanningWork<K> implements PlanningScheduler.Work<Grap
                 selectedPolicy -> {
                     var work = new GraphPlanningWork<>(compiler, target, count, available, emitable,
                             recoverySeeds, preserve,
-                            checkpoint == null && !directEmission, budget).catalysts(selectedPolicy);
+                            checkpoint == null && !directEmission, budget).requestTrial(selectedPolicy);
                     // A rejection consumes the proposal only, never an ordinary
                     // search attempt or the remainder of craft-less probes.
                     if (!reuseAttempted) {

@@ -47,7 +47,7 @@ final class BalanceTrial<K> implements AutoCloseable {
      * Long-running order recovery can yield once it has spent half as much
      * work as finding these counts. Its exact continuation stays live. */
     boolean checking() {
-        return values != null && (schedule == null || assembly != null ||
+        return values != null && (schedule == null || assembly != null || schedule.checkingOrder() ||
                 activeWork - scheduleStart < scheduleStart / 2);
     }
 
@@ -58,6 +58,8 @@ final class BalanceTrial<K> implements AutoCloseable {
     }
 
     boolean hasAlternatives() { return flow.hasAlternatives(); }
+
+    boolean stockSearchUseful() { return flow.stockSearchUseful(); }
 
     GraphPlan<K> result() { return proposal; }
 
@@ -106,7 +108,7 @@ final class BalanceTrial<K> implements AutoCloseable {
         }
         if (schedule != null) {
             if (!schedule.step()) return activeWork - scheduleStart +
-                    (budget.threadSearchWork() - before) >= allowance && finishOrder();
+                    (budget.threadSearchWork() - before) >= allowance && !schedule.checkingOrder() && finishOrder();
             if (schedule.witness() == null) return finishOrder();
             assemble(schedule.witness());
             return false;
@@ -145,7 +147,7 @@ final class BalanceTrial<K> implements AutoCloseable {
             reverse = new CountReverseSchedule<>(model, values, budget, allowance);
             return false;
         }
-        schedule = new CountSchedule<>(model, values, budget).preferComponents().lotQuotas(flow.quotas()).retainWitnessForAssembly();
+        schedule = CountSchedule.forFlow(model, values, budget, false).lotQuotas(flow.quotas()).retainWitnessForAssembly();
         return false;
     }
 

@@ -139,7 +139,7 @@ public final class GraphPlanningWork<K> implements PlanningScheduler.Work<GraphP
     private CountSupplySearch<K> supplySearch;
     private long balanceStart, supplyBytes;
     private RefillWitnessCheck.Fold<K> supplyFold;
-    private boolean supplyTried, balancePending;
+    private boolean supplyTried, balancePending, tryStockFirst;
     private TerminalPriceProof<K> prices;
     private GraphPlan<K> terminalMinimum;
     private GraphPlan<K> returnMinimum;
@@ -152,6 +152,7 @@ public final class GraphPlanningWork<K> implements PlanningScheduler.Work<GraphP
     private boolean countDemandTried, cyclicStockPending, cyclicStockTried;
     private long allocationTurnStarted, allocationTurnAllowance;
     private CatalystPolicy catalystPolicy = CatalystPolicy.STOCK;
+    private boolean requestTrial, independentSupply;
     private PlanReuseVerification<K> reuseVerification;
     private boolean startedWork;
     private final java.util.concurrent.atomic.AtomicBoolean registeredSearch = new java.util.concurrent.atomic.AtomicBoolean();
@@ -176,6 +177,15 @@ public final class GraphPlanningWork<K> implements PlanningScheduler.Work<GraphP
         catalystPolicy = graphMode == GraphMode.ACYCLIC ? CatalystPolicy.MINIMAL : policy;
         return this;
     }
+
+    /** The request coordinator varies only the catalyst policy between trials.
+     * Public custom factories may vary other inputs, so they opt out by default. */
+    GraphPlanningWork<K> requestTrial(CatalystPolicy policy) {
+        requestTrial = true;
+        return catalysts(policy);
+    }
+
+    boolean independentSupply() { return independentSupply && originalProofComplete(); }
 
     /** A restricted view owner may discard refill previews but still needs local proofs. */
     GraphPlanningWork<K> missingPreview(boolean enabled) {
@@ -757,7 +767,7 @@ public final class GraphPlanningWork<K> implements PlanningScheduler.Work<GraphP
         // also return to untried source combinations. Otherwise an
         // unlucky first batch can consume the entire order budget
         // while a cheap executable source graph is still queued.
-        if (!pending.isEmpty() && allocating.searchWork() - allocationTurnStarted >= allocationTurnAllowance) {
+        if (!pending.isEmpty() && !allocating.verifying() && allocating.searchWork() - allocationTurnStarted >= allocationTurnAllowance) {
             budget.note("allocation_handoff", "pending_sources=" + pending.size() + "; seen=" + seen.size());
             phase = 0;
             return false;
@@ -931,7 +941,10 @@ public final class GraphPlanningWork<K> implements PlanningScheduler.Work<GraphP
     }
 
     private boolean stepAllocationScout() {
-        if (frontierWork() - allocationScoutStarted < allocationScoutAllowance) {
+        // When the first region is waiting, hand back after the prefix
+        // proposals. Keep the deeper allocation DFS for its ordinary turn.
+        boolean active = solving == null || !allocating.readyForCountSearch();
+        if (allocating.verifying() || active && frontierWork() - allocationScoutStarted < allocationScoutAllowance) {
             if (!allocating.step()) return false;
             var allocated = allocating.result();
             allocating = null;
@@ -1110,6 +1123,7 @@ public final class GraphPlanningWork<K> implements PlanningScheduler.Work<GraphP
         var proposal = supplySearch.result();
         boolean blocked = supplySearch.blocked(), tight = supplySearch.tight();
         boolean finalBill = supplySearch.acceptsBill();
+        if (blocked) tryStockFirst = false;
         boolean tightTransfer = supplySearch.tightTransfer();
         if (proposal != null && (proposal.feasible() || missingPreview)) {
             supplyBytes = supplySearch.takeCharge();
@@ -1127,6 +1141,12 @@ public final class GraphPlanningWork<K> implements PlanningScheduler.Work<GraphP
                 phase = 4;
             } else {
                 quantityBlocked = true;
+                // Before the first region neither the proof nor the firing
+                // vector consulted the catalyst policy. Keep the minimal
+                // seed refinement that would otherwise run on the last trial.
+                if (requestTrial && phase == 31 && best == null && missingPreview) {
+                    independentSupply = true;
+                }
                 if (tight) terminalMinimum = proposal;
                 else if (tightTransfer) returnMinimum = proposal;
                 candidate = proposal;
@@ -1143,8 +1163,12 @@ public final class GraphPlanningWork<K> implements PlanningScheduler.Work<GraphP
     }
 
     private void resumeAfterBalance() {
-        if (phase == 31) solveRegions();
-        else afterSeries();
+        if (phase == 31) {
+            solveRegions();
+            // A selected region can consume the entire request budget
+            // while another source is already payable from stock.
+            if (tryStockFirst) scoutAllocation();
+        } else afterSeries();
     }
 
     private void stepBalance() {
@@ -1186,6 +1210,8 @@ public final class GraphPlanningWork<K> implements PlanningScheduler.Work<GraphP
         // complete split at the integer price. An unpriced alternative
         // here must not preempt the ordinary preview portfolio.
         boolean split = plan == null && !supplyTried && budget.nextEnabled() && balance.hasAlternatives();
+        tryStockFirst = plan == null && phase == 31 && budget.nextEnabled() && !allocationAttempted &&
+                balance.stockSearchUseful();
         balance.close();
         balance = null;
         if (split) startSupplySearch(true);
@@ -1857,7 +1883,7 @@ public final class GraphPlanningWork<K> implements PlanningScheduler.Work<GraphP
 
     private boolean optimizeSeeds(GraphPlan<K> plan) {
         if (graphMode != GraphMode.FULL || seedAttempted || nesting != 0 || !preserve || plan.seeds().isEmpty()) return false;
-        if (catalystPolicy.parallelism() != 1) {
+        if (!independentSupply && catalystPolicy.parallelism() != 1) {
             if (plan.feasible()) return false;
             boolean unfundedParallelSeed = false;
             for (var entry : plan.seeds().entrySet()) {
@@ -2277,6 +2303,12 @@ public final class GraphPlanningWork<K> implements PlanningScheduler.Work<GraphP
                         stockDelayStarted = frontierWork();
                         stockDelayAllowance = Math.max(1, Math.min(2_097_152,
                                 Math.min(Math.max(32_768, Math.min(1_048_576, firstGraphWork) * 2), budget.remainingWork() / 8)));
+                        // Both timers lend ordinary sources a head start.
+                        // Yield at the earlier deadline so a stock handoff
+                        // cannot interrupt the ensuing count/allocation turn.
+                        if (budget.nextEnabled() && quantityDeferred)
+                            stockDelayAllowance = Math.min(stockDelayAllowance,
+                                    Math.max(0, quickSearchAllowance - (stockDelayStarted - quickSearchStarted)));
                         budget.note("stock_view", "ordinary_source_headstart; allowance=" + stockDelayAllowance);
                         return false;
                     }

@@ -236,7 +236,7 @@ public final class GraphCompiler<K> {
             for (K output : recipe.executionOutputs().keySet()) producers.computeIfAbsent(output, key -> new ArrayList<>()).add(recipe);
         }
         producers.replaceAll((key, values) -> List.copyOf(values));
-        this.catalog.producedKeys(producers.keySet());
+        this.catalog.producerIndex(producers);
     }
 
     GraphCompiler(List<GraphRecipe<K>> catalog, Map<K, List<GraphRecipe<K>>> producers) {
@@ -255,7 +255,7 @@ public final class GraphCompiler<K> {
         this.producers = producers;
         this.mode = java.util.Objects.requireNonNull(mode);
         this.verificationCatalog = verificationCatalog == null ? this.catalog : verificationCatalog;
-        this.catalog.producedKeys(producers.keySet());
+        this.catalog.producerIndex(producers);
     }
 
     public GraphMode mode() { return mode; }

@@ -22,6 +22,7 @@ final class CountScheduleTopology<K> implements AutoCloseable {
     private int closing = -1;
     private long memory;
     private boolean done;
+    private long[] slack, peakReturn;
 
     CountScheduleTopology(CountScheduleInput<K> model, BigInteger[] counts, PlanningBudget budget) {
         this(model, counts, budget, false);
@@ -62,6 +63,26 @@ final class CountScheduleTopology<K> implements AutoCloseable {
         to = new int[next.length];
     }
 
+    /** Only the ordering heuristic can ignore fully funded dependencies.
+     * Cycle and seed analysis require the original physical graph. */
+    CountScheduleTopology<K> forOrdering() {
+        if (done || slack != null || !budget.nextEnabled() || model.graphMode != GraphMode.FULL ||
+                model.stock.isEmpty()) return this;
+        long bytes = 64L + 16L * next.length;
+        try {
+            if (budget.tryReserve(bytes)) {
+                memory += bytes;
+                slack = new long[next.length];
+                peakReturn = new long[next.length];
+            }
+        } catch (RuntimeException cancelled) {
+            // Chained construction has not handed ownership to the caller yet.
+            close();
+            throw cancelled;
+        }
+        return this;
+    }
+
     boolean step() {
         if (done) return true;
         for (int operation = 0; operation < 64; operation++) {
@@ -70,9 +91,14 @@ final class CountScheduleTopology<K> implements AutoCloseable {
                 int id = recipe++;
                 if (counts[id].signum() == 0) continue;
                 var rule = model.recipes.get(id);
-                for (K key : rule.inputs().keySet()) {
+                for (var input : rule.inputs().entrySet()) {
                     budget.check();
-                    if (!model.external.contains(key)) link(node(key), id);
+                    K key = input.getKey();
+                    if (model.external.contains(key)) continue;
+                    int resource = node(key);
+                    link(resource, id);
+                    if (slack != null) debit(resource - counts.length, counts[id],
+                            input.getValue(), rule.outputs().getOrDefault(key, 0L));
                 }
                 for (K key : rule.outputs().keySet()) {
                     budget.check();
@@ -101,8 +127,23 @@ final class CountScheduleTopology<K> implements AutoCloseable {
     private int node(K key) {
         Integer old = keys.get(key);
         if (old != null) return old;
+        // The bounded transfer view is a lower bound even on a wide inventory.
+        if (slack != null) slack[nodes - counts.length] = model.stock.getOrDefault(key, 0L);
         keys.put(key, nodes);
         return nodes++;
+    }
+
+    // In any word, every loss can precede the last debit except that
+    // debit's own loss. Initial stock therefore pays every prefix when
+    // it covers sum(count * max(in-out,0)) + max(min(in,out)).
+    private void debit(int key, BigInteger count, long input, long output) {
+        long left = slack[key];
+        if (left < 0) return;
+        long returned = Math.min(input, output);
+        peakReturn[key] = Math.max(peakReturn[key], returned);
+        long loss = input - returned;
+        if (loss > 0)
+            slack[key] = count.bitLength() > 63 || count.longValue() > left / loss ? -1 : left - count.longValue() * loss;
     }
 
     private void link(int from, int dest) {
@@ -138,6 +179,9 @@ final class CountScheduleTopology<K> implements AutoCloseable {
         if (edge != 0) {
             head[id] = next[edge];
             int child = to[edge];
+            // Drop the supply edge only. Physical actions still pay all debits.
+            if (slack != null && child >= counts.length &&
+                    slack[child - counts.length] >= peakReturn[child - counts.length]) return;
             if (index[child] == 0) visit(child);
             else if (component[child] == 0) low[id] = Math.min(low[id], index[child]);
             return;
@@ -171,6 +215,17 @@ final class CountScheduleTopology<K> implements AutoCloseable {
             }
             closing = -1;
         }
+    }
+
+    // Keep the order and component map. Tarjan work lists, links and
+    // opening-stock tests are dead after the last component closes.
+    void seal() {
+        if (head == null || !available()) return;
+        head = tail = next = to = path = pending = index = low = null;
+        slack = peakReturn = null;
+        long retained = 2048L + 64L * counts.length + 224L * keys.size();
+        budget.release(memory - retained);
+        memory = retained;
     }
 
     boolean available() { return done && component != null; }

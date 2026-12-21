@@ -173,6 +173,10 @@ final class CapturedFlowSupport<K> implements AutoCloseable {
                 gateways.getOrDefault(rule.level, -1) == index;
     }
 
+    // Input nodes remain indexed even if all alternatives using that
+    // material were filtered out of the stock-only count model.
+    Set<K> indexedInputs(Set<K> discovered) { return complete ? consumers.keySet() : discovered; }
+
     boolean supports(K key) { return !complete || reached.containsKey(key); }
     boolean supportsEntry(int index) {
         var rule = rules.get(index);

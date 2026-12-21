@@ -124,15 +124,17 @@ public final class SummaryComputation<K> implements AutoCloseable {
         if (frame.pending != null) {
             if (frame.keys.hasNext()) {
                 K key = frame.keys.next();
-                if (frame.step instanceof PlanStep.Repeat r) {
-                    foldRepetitions(frame, key, r.times(), frame.pending.required(key),
-                            frame.pending.delta(key), frame.pending.peak(key));
-                    return false;
-                }
-                BigInteger change = frame.change.getOrDefault(key, BigInteger.ZERO);
-                require(frame.need, key, frame.pending.required(key).subtract(change));
-                require(frame.peak, key, change.add(frame.pending.peak(key)));
-                frame.change.put(key, change.add(frame.pending.delta(key)));
+                long times = frame.step instanceof PlanStep.Repeat r ? r.times() : frame.copies;
+                foldRepetitions(frame, key, times, frame.pending.required(key),
+                        frame.pending.delta(key), frame.pending.peak(key));
+                return false;
+            }
+            // A direct sibling can borrow this exact pending value at no
+            // additional storage cost. Stop at the next child or opcode.
+            if (frame.step instanceof PlanStep.Sequence sequence && frame.child < sequence.children().size() &&
+                    frame.source == body(sequence.children().get(frame.child))) {
+                frame.use(sequence.children().get(frame.child++), frame.source);
+                frame.keys = frame.pending.delta().keySet().iterator();
                 return false;
             }
             frame.pending = null;
@@ -166,7 +168,10 @@ public final class SummaryComputation<K> implements AutoCloseable {
             if (frame.child < sequence.children().size()) {
                 PlanStep child = sequence.children().get(frame.child++);
                 if (startSpan(frame, child)) return false;
-                stack.push(new Frame(child));
+                // A repeated child of a sequence can be composed directly
+                // with the existing prefix. Keep the unscaled body shareable.
+                frame.use(child, body(child));
+                stack.push(new Frame(frame.source));
                 return false;
             }
         } else if (frame.child == 0) {
@@ -206,6 +211,13 @@ public final class SummaryComputation<K> implements AutoCloseable {
             if (delta.signum() < 0) need = need.add(delta).subtract(total);
             else peak = peak.equals(delta) ? total : peak.subtract(delta).add(total);
             delta = total;
+        }
+        if (frame.step instanceof PlanStep.Sequence) {
+            BigInteger change = frame.change.getOrDefault(key, BigInteger.ZERO);
+            require(frame.need, key, need.subtract(change));
+            require(frame.peak, key, change.add(peak));
+            frame.change.put(key, change.add(delta));
+            return;
         }
         if (need.signum() > 0) frame.need.put(key, need);
         frame.change.put(key, delta);
@@ -254,10 +266,32 @@ public final class SummaryComputation<K> implements AutoCloseable {
         frame.change.put(key, end);
     }
 
+    private PlanStep body(PlanStep child) {
+        if (child instanceof PlanStep.Repeat r && r.times() > 0 &&
+                (shared == null || !shared.containsKey(child)) && !known.containsKey(child)) return r.body();
+        return child;
+    }
+
     private boolean directBatch(PlanStep step) {
         if (!(step instanceof PlanStep.Batch b) || b.runs() == 0) return false;
         var recipe = recipes.get(b.recipe());
         return recipe != null;
+    }
+
+    // Composite values are handed straight to the active parent. Charge
+    // additional retention across siblings. If the table fills, prefer the
+    // enclosing fold to its old subexpressions, reusing the paid capacity.
+    private void remember(PlanStep step, SequenceSummary<K> value, long bytes) {
+        if (!budget.nextEnabled()) budget.reserve(bytes);
+        else if (!budget.tryReserve(bytes)) {
+            if (shared == null || bytes > sharedBytes && !budget.tryReserve(bytes - sharedBytes)) return;
+            if (bytes < sharedBytes) budget.release(sharedBytes - bytes);
+            shared = null;
+            sharedBytes = 0;
+        }
+        sharedBytes += bytes;
+        if (shared == null) shared = new IdentityHashMap<>();
+        shared.put(step, value);
     }
 
     private void complete(SequenceSummary<K> complete) {
@@ -270,10 +304,7 @@ public final class SummaryComputation<K> implements AutoCloseable {
         } else {
             if (!(finished.original instanceof PlanStep.Batch) && (shared == null || !shared.containsKey(finished.original))) {
                 long bytes = 128L + 128L * (complete.required().size() + complete.delta().size() + complete.peak().size());
-                budget.reserve(bytes);
-                sharedBytes += bytes;
-                if (shared == null) shared = new IdentityHashMap<>();
-                shared.put(finished.original, complete);
+                remember(finished.original, complete, bytes);
             }
             Frame parent = stack.peek();
             parent.pending = complete;
@@ -342,11 +373,18 @@ public final class SummaryComputation<K> implements AutoCloseable {
         private SequenceSummary<K> pending;
         private GraphRecipe<K> spanRecipe;
         private Iterator<Map.Entry<K, Long>> ports;
-        private int spanCost;
+        private int child, phase, spanCost;
         private boolean debiting, narrow, returns;
         private BigInteger spanRuns;
         private BigInteger repetitions;
-        private int child, phase;
+        private long copies;
+        private PlanStep source;
+
+        private void use(PlanStep child, PlanStep body) {
+            source = body;
+            repetitions = null;
+            copies = child == body ? 1 : ((PlanStep.Repeat) child).times();
+        }
 
         private Frame(PlanStep step) {
             this.original = this.step = step;

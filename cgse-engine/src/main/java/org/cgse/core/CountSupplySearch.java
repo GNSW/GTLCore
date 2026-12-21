@@ -148,14 +148,16 @@ final class CountSupplySearch<K> implements AutoCloseable {
         if (index < model.rowKeys.size()) return false;
         index = 0;
         if (supplied.size() == external.size()) return finish();
-        if ((floors.stockDominated() || floors.hasMix()) && (!blocked || required.size() > external.size())) {
-            // Start with the funded stock or a complete split for the
-            // remaining mixed deficits. A transfer cut can require a total
-            // purchase without forcing the particular suppliers in this bill.
+        boolean fullTrial = floors.stockDominated() || floors.hasMix();
+        // When only part of the raw supply needs replenishing, keep the
+        // other stock bounds while repairing the existing vector. This
+        // restricted probe cannot prove anything about other purchases.
+        boolean probe = blocked && !fullTrial && required.size() < supplied.size();
+        if ((fullTrial || probe) && (!blocked || required.size() > external.size())) {
             fundedStockTried = !blocked;
             cyclic = new CountCyclicStockSearch<>(compiler, target, amount, stock, blocked ? required : external,
                     Map.of(), Set.of(), preserve, true, budget, started);
-            cyclic.startAtFloors(model, floors);
+            cyclic.startAtFloors(model, floors, probe);
             if (blocked) cyclic.terminalBoundary(external);
             phase = Phase.PROPOSE;
             return false;

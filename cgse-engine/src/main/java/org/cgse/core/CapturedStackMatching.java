@@ -56,11 +56,19 @@ final class CapturedStackMatching<K> implements AutoCloseable {
     private final Map<K, Set<Row<K>>> owners = new HashMap<>();
     private Map<K, Row<K>> byKey;
     private final ArrayDeque<List<Row<K>>> components = new ArrayDeque<>();
-    private CapturedEdgeCounts<K> counts;
+    private CapturedEdgeCounts<K> counts, previous;
     private boolean stockUnresolved;
     private final long started, work;
+    record Offer(BigInteger price, BigInteger units, BigInteger width) {
+        boolean cheaperThan(Offer other) {
+            return other == null || price.multiply(other.units).compareTo(other.price.multiply(units)) < 0;
+        }
+    }
+
+    java.util.function.BiFunction<K, BigInteger, Offer> prices;
     private int next;
     private long allowance, memory, indexBytes;
+    private long componentLimit = -1;
     private String declined;
 
     CapturedStackMatching(Map<K, BigInteger> left, PlanningBudget budget) {
@@ -128,16 +136,24 @@ final class CapturedStackMatching<K> implements AutoCloseable {
         if (byKey != null) partition();
         if (counts == null && !components.isEmpty()) {
             long remaining = work - (budget.nodes() - started);
-            counts = new CapturedEdgeCounts<>(components.removeFirst(), left, budget, remaining / 2);
+            var group = components.removeFirst();
+            if (componentLimit < 0) componentLimit = remaining / 2;
+            // Do not geometrically shrink the slice for later components.
+            long slice = budget.nextEnabled() ? Math.min(componentLimit, remaining) : remaining / 2;
+            counts = new CapturedEdgeCounts<>(group, left, budget, slice);
         }
         if (counts != null) {
-            if (!counts.step()) return false;
+            boolean done = counts.step(previous);
+            previous = null;
+            if (!done) return false;
             declined = counts.declined();
             stockUnresolved |= counts.stockUnresolved();
             memory += counts.transferAssignments();
-            counts.close();
+            if (budget.nextEnabled() && declined == null && !components.isEmpty() && counts.settled()) {
+                previous = counts;
+            } else counts.close();
             counts = null;
-            return declined != null;
+            return declined != null || components.isEmpty() && next == rows.size();
         }
         if (next == rows.size()) return true;
         var start = rows.get(next);
@@ -172,18 +188,28 @@ final class CapturedStackMatching<K> implements AutoCloseable {
         var queue = new ArrayDeque<Row<K>>();
         queue.add(start);
         K end = null;
+        Offer cheapest = null;
         BigInteger best = BigInteger.valueOf(-1), exchange = BigInteger.ONE;
         search: while (!queue.isEmpty()) {
             var row = queue.removeFirst();
             for (K key : row.choices) {
                 if (!charge()) return;
                 if (incoming.putIfAbsent(key, row) != null) continue;
-                var available = left.get(key).max(BigInteger.ZERO);
+                var balance = left.get(key);
+                var available = balance.max(BigInteger.ZERO);
+                if (prices != null && balance.signum() <= 0) {
+                    var offer = prices.apply(key, balance.negate());
+                    if (offer.cheaperThan(cheapest)) {
+                        cheapest = offer;
+                        end = key;
+                        best = BigInteger.ZERO;
+                    }
+                }
                 if (row != start) exchange = exchange.max(available);
                 if (available.compareTo(best) > 0) {
                     best = available;
                     end = key;
-                    if (best.compareTo(start.size) >= 0) break search;
+                    if (best.compareTo(start.size) >= 0) { cheapest = null; break search; }
                 }
                 for (var owner : owners.getOrDefault(key, Set.of())) {
                     if (!charge()) return;
@@ -199,6 +225,7 @@ final class CapturedStackMatching<K> implements AutoCloseable {
         // Push a whole interval of identical choices. Only a positive
         // residue smaller than a stack has a one-stack marginal price.
         var take = best.signum() == 0 ? start.need : start.need.min(best.divide(start.size).max(BigInteger.ONE));
+        if (cheapest != null && cheapest.width() != null) take = take.min(cheapest.width());
         for (var row = incoming.get(end); row != start; row = incoming.get(previous.get(row))) {
             if (!charge()) return;
             take = take.min(row.assigned.get(previous.get(row)));
@@ -278,6 +305,7 @@ final class CapturedStackMatching<K> implements AutoCloseable {
         owners.clear();
         clearIndex();
         components.clear();
+        if (previous != null) { previous.close(); previous = null; }
         if (counts != null) { counts.close(); counts = null; }
     }
 

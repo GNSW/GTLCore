@@ -17,7 +17,7 @@ import java.util.*;
 final class CountEquationPeel implements AutoCloseable {
     private record Equation(int[] ids, BigInteger[] weights, BigInteger rhs, double norm) {}
     private record Pivot(Equation equation, int[] free) {}
-    private record Move(int x, int y, BigInteger dx, BigInteger dy, BigInteger cost) {}
+    record Move(int x, int y, BigInteger dx, BigInteger dy, BigInteger cost) {}
 
     private final PlanningBudget budget;
     private final List<ExactLinearProgram.Constraint> rows;
@@ -247,15 +247,20 @@ final class CountEquationPeel implements AutoCloseable {
     // variable intervals. Minimize squared displacement on that interval.
     private Move closest(Equation row, int i, int j, BigInteger error) {
         int x = row.ids[i], y = row.ids[j];
-        BigInteger a = row.weights[i], b = row.weights[j], g = a.gcd(b);
+        return closest(x, y, row.weights[i], row.weights[j], trial[x], trial[y], width[x], width[y], error);
+    }
+
+    static Move closest(int x, int y, BigInteger a, BigInteger b, BigInteger initialX, BigInteger initialY,
+                        BigInteger maximumX, BigInteger maximumY, BigInteger error) {
+        BigInteger g = a.gcd(b);
         if (error.mod(g).signum() != 0) return null;
         BigInteger sx = b.abs().divide(g), sy = a.divide(g).multiply(BigInteger.valueOf(-b.signum()));
         BigInteger dx = sx.equals(BigInteger.ONE) ? BigInteger.ZERO :
                 error.divide(g).multiply(a.divide(g).mod(sx).modInverse(sx)).mod(sx);
         BigInteger dy = error.subtract(a.multiply(dx)).divide(b);
-        BigInteger left = CountDiophantine.ceil(trial[x].negate().subtract(dx), sx);
-        BigInteger right = CountDiophantine.floor(width[x].subtract(trial[x]).subtract(dx), sx);
-        BigInteger bottom = trial[y].negate().subtract(dy), top = bottom.add(width[y]);
+        BigInteger left = CountDiophantine.ceil(initialX.negate().subtract(dx), sx);
+        BigInteger right = CountDiophantine.floor(maximumX.subtract(initialX).subtract(dx), sx);
+        BigInteger bottom = initialY.negate().subtract(dy), top = bottom.add(maximumY);
         left = left.max(CountDiophantine.ceil(sy.signum() > 0 ? bottom : top, sy));
         right = right.min(CountDiophantine.floor(sy.signum() > 0 ? top : bottom, sy));
         if (left.compareTo(right) > 0) return null;

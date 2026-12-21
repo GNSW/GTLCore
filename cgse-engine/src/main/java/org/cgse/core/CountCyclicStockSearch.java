@@ -47,7 +47,7 @@ final class CountCyclicStockSearch<K> implements AutoCloseable {
     private Map<K, Long> startupSeeds;
     private long startupMemory;
     private int row, phase, retainedGoals;
-    private boolean deferredReachability;
+    private boolean deferredReachability, floorProbe;
     private boolean tightened, originalTried, reverseTried, reverseCandidate, startupTried, done;
     private boolean projectionPending, projectionScheduled;
 
@@ -67,9 +67,10 @@ final class CountCyclicStockSearch<K> implements AutoCloseable {
     }
 
     /** The parent owns this immutable order and its paused lower bounds. */
-    void startAtFloors(RecipeCountModel<K> owner, CountSupplyBounds bounds) {
+    void startAtFloors(RecipeCountModel<K> owner, CountSupplyBounds bounds, boolean floorProbe) {
         startAtFloors(owner.recipes, bounds);
         parent = owner;
+        this.floorProbe = floorProbe;
     }
 
     void startAtFloors(List<GraphRecipe<K>> order, CountSupplyBounds bounds) {
@@ -107,10 +108,10 @@ final class CountCyclicStockSearch<K> implements AutoCloseable {
                 if (!budget.tryReserve(bytes)) return finish();
                 memory = bytes;
                 for (var recipe : model.recipes) { budget.check(); recipes.put(recipe.id(), recipe); }
-                // A complete split already suggests a firing vector. Test
-                // its full debits and startup before building a second
-                // reachability index. A miss still gets the original scan.
-                if (floors != null && floors.hasMix() && sourceOrder.size() == model.recipes.size()) {
+                // Try to complete the parent's firing vector before building
+                // a second reachability index. The terminal view preserves
+                // recipe positions, which beginProjection checks again.
+                if (floors != null && (floorProbe || floors.hasMix()) && sourceOrder.size() == model.recipes.size()) {
                     deferredReachability = true;
                     phase = 1;
                     return beginProjection();
@@ -174,6 +175,7 @@ final class CountCyclicStockSearch<K> implements AutoCloseable {
                 counts = proposed;
                 if (originalCounts == null) originalCounts = counts;
                 topology = new CountScheduleTopology<>(model, counts, budget, true);
+                if (fromFloors || originalComponents != null) topology.forOrdering();
                 return false;
             }
             if (topology != null && phase == 1) {
@@ -283,7 +285,7 @@ final class CountCyclicStockSearch<K> implements AutoCloseable {
     private boolean order(BigInteger[] point) {
         counts = point;
         schedulingRepair = startupTried || (tightened && !originalTried);
-        topology = new CountScheduleTopology<>(model, counts, budget, true);
+        topology = new CountScheduleTopology<>(model, counts, budget, true).forOrdering();
         return false;
     }
 
@@ -295,6 +297,9 @@ final class CountCyclicStockSearch<K> implements AutoCloseable {
         startupMemory = 0;
         startupSeeds = null;
         startupLoans = Map.of();
+        // A probe borrowed this particular split. Let the owner relax
+        // the other imports before beginning a new projection from scratch.
+        if (floorProbe) return finish();
         if (deferredReachability) {
             deferredReachability = false;
             floors = null;
@@ -307,7 +312,7 @@ final class CountCyclicStockSearch<K> implements AutoCloseable {
     }
 
     private boolean project() {
-        if (allowance - work < 32768) return finish();
+        if (floorProbe || allowance - work < 32768) return finish();
         // Abundant stock leaves optional producers free during propagation.
         // Use a bounded wider projection here so a smaller order does not lose
         // this candidate solely because its exact lower bounds fix fewer runs.

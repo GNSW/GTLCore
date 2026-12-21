@@ -37,7 +37,7 @@ final class CountSchedule<K> implements AutoCloseable {
     private boolean cannotRepeat, stalledOrder;
     private boolean hasActivationLoop;
     private int attempt, cursor, passes;
-    private boolean exact, startupChecked;
+    private boolean exact, startupChecked, batchSensitive, hasReturns;
     private int[] components;
     private int independentComponents;
     private long orderedAway;
@@ -72,6 +72,8 @@ final class CountSchedule<K> implements AutoCloseable {
     private final BitSet visited = new BitSet();
     private boolean guidedTried, guiding;
     private boolean preferredOnly;
+    private long deferred, witnessBytes;
+    private boolean declinedPause;
     private int preferredPassLimit = 8;
 
     private enum WitnessSource {
@@ -97,6 +99,16 @@ final class CountSchedule<K> implements AutoCloseable {
     }
 
     CountSchedule(CountScheduleInput<K> model, BigInteger[] counts, PlanningBudget budget, boolean balancedFirst) {
+        this(model, counts, budget, balancedFirst, false);
+    }
+
+    static <K> CountSchedule<K> forFlow(CountScheduleInput<K> model, BigInteger[] counts, PlanningBudget budget,
+                                        boolean balancedFirst) {
+        return new CountSchedule<>(model, counts, budget, balancedFirst, true).preferComponents();
+    }
+
+    private CountSchedule(CountScheduleInput<K> model, BigInteger[] counts, PlanningBudget budget,
+                          boolean balancedFirst, boolean ordered) {
         try (var costs = budget.trace(PlanningCostTrace.Stage.SCHEDULE)) {
             this.model = model;
             this.budget = budget;
@@ -108,45 +120,60 @@ final class CountSchedule<K> implements AutoCloseable {
                 if (original[i].signum() == 0) continue;
                 var rule = model.recipes.get(i);
                 incidences += rule.inputs().size() + (long) rule.outputs().size();
+                if (original[i].compareTo(BigInteger.ONE) > 0 && rule.inputs().size() == 1 &&
+                        rule.outputs().size() == 1) {
+                    var need = rule.inputs().entrySet().iterator().next();
+                    hasActivationLoop |= rule.outputs().getOrDefault(need.getKey(), 0L) > need.getValue();
+                }
             }
-            long bytes = 4096 + 512L * model.recipes.size() + 640L * incidences + 128L * model.keys.size();
+            // Ordered flow recovery may finish in the whole-period scan.
+            // Ordinary greedy summaries are not live until that scan yields.
+            deferred = 640L * incidences + 128L * model.keys.size();
+            long bytes = 4096 + 512L * model.recipes.size();
+            if (!ordered || fired == null || hasActivationLoop || original.length < 3) {
+                bytes += deferred;
+                deferred = 0;
+            }
             if (!budget.tryReserve(bytes)) {
                 result = Result.UNKNOWN;
                 return;
             }
             memory = bytes;
-            try {
-                SequenceSummary<K> inactive = SequenceSummary.empty();
-                for (GraphRecipe<K> recipe : model.recipes) {
-                    if (original[summaries.size()].signum() == 0) {
-                        summaries.add(inactive);
-                        continue;
-                    }
-                    recipes.put(recipe.id(), recipe);
-                    SequenceSummary<K> summary = SequenceSummary.recipe(recipe);
-                    int index = summaries.size();
-                    summary.delta().forEach((key, amount) -> {
-                        // A local schedule only observes recipe ports. Keeping
-                        // the whole network inventory here made every order
-                        // retry and exact-search state copy unrelated stock.
-                        // Include returned/coproduct keys even if they are not
-                        // constrained by the backward count-model closure.
-                        BigInteger available = PlanningInventory.exactAmount(model.stock, key);
-                        if (available.signum() != 0 && !initialHeld.containsKey(key))
-                            initialHeld.put(key, available);
-                        if (amount.signum() < 0 && !model.external.contains(key))
-                            consumers.computeIfAbsent(key, unused -> new ArrayList<>()).add(index);
-                    });
-                    if (original[index].compareTo(BigInteger.ONE) > 0 && summary.required().size() == 1 &&
-                            summary.delta().size() == 1 &&
-                            summary.delta(summary.required().keySet().iterator().next()).signum() > 0) hasActivationLoop = true;
-                    summaries.add(summary);
+            if (deferred == 0) prepare();
+        }
+    }
+
+    private void prepare() {
+        try {
+            SequenceSummary<K> inactive = SequenceSummary.empty();
+            for (GraphRecipe<K> recipe : model.recipes) {
+                batchSensitive |= recipe.batchSensitiveInputs();
+                if (original[summaries.size()].signum() == 0) {
+                    summaries.add(inactive);
+                    continue;
                 }
-                reset();
-            } catch (RuntimeException | Error error) {
-                close();
-                throw error;
+                hasReturns |= recipe.hasInputReturns();
+                recipes.put(recipe.id(), recipe);
+                SequenceSummary<K> summary = SequenceSummary.recipe(recipe);
+                int index = summaries.size();
+                summary.delta().forEach((key, amount) -> {
+                    // A local schedule only observes recipe ports. Keeping
+                    // the whole network inventory here made every order
+                    // retry and exact-search state copy unrelated stock.
+                    // Include returned/coproduct keys even if they are not
+                    // constrained by the backward count-model closure.
+                    BigInteger available = PlanningInventory.exactAmount(model.stock, key);
+                    if (available.signum() != 0 && !initialHeld.containsKey(key))
+                        initialHeld.put(key, available);
+                    if (amount.signum() < 0 && !model.external.contains(key))
+                        consumers.computeIfAbsent(key, unused -> new ArrayList<>()).add(index);
+                });
+                summaries.add(summary);
             }
+            reset();
+        } catch (RuntimeException | Error error) {
+            close();
+            throw error;
         }
     }
 
@@ -158,7 +185,7 @@ final class CountSchedule<K> implements AutoCloseable {
                 // One-key activation periods can be solved directly. A
                 // dependency order adds no information within such a loop.
                 if (hasActivationLoop) return this;
-                topology = new CountScheduleTopology<>(model, original, budget, true);
+                topology = new CountScheduleTopology<>(model, original, budget, true).forOrdering();
             }
             catch (RuntimeException | Error failure) { close(); throw failure; }
         }
@@ -207,7 +234,12 @@ final class CountSchedule<K> implements AutoCloseable {
 
     static <K> CountSchedule<K> componentOrdered(CountScheduleInput<K> model, BigInteger[] counts,
                                                   CountScheduleTopology<K> topology, PlanningBudget budget) {
-        return ordered(model, counts, topology.membership(), budget, 8, false, topology);
+        return componentOrdered(model, counts, topology, budget, 8);
+    }
+
+    static <K> CountSchedule<K> componentOrdered(CountScheduleInput<K> model, BigInteger[] counts,
+                                                  CountScheduleTopology<K> topology, PlanningBudget budget, int passLimit) {
+        return ordered(model, counts, topology.membership(), budget, passLimit, false, topology);
     }
 
     static <K> CountSchedule<K> componentBalanced(CountScheduleInput<K> model, BigInteger[] counts,
@@ -259,15 +291,25 @@ final class CountSchedule<K> implements AutoCloseable {
         }
     }
 
+    boolean checkingOrder() {
+        return period != null && !pausedWindow && period.checkingOrder();
+    }
+
     private boolean stepMeasured() {
         budget.check();
         if (result != null) return true;
         if (period != null && !pausedWindow) {
+            if (word != null && period.checkingOrder()) {
+                word.close();
+                word = null;
+                wordDisabled = true;
+            }
             if (!period.step()) {
                 // A forced prefix may need many copies just to start the
                 // next operation. Try the cheap batched scan before reserving
                 // and placing the larger word. Keep the existing allowance.
-                if (probing && passes == 0 && readyOrder != null && period.widening()) {
+                if (probing && passes == 0 && !declinedPause &&
+                        (readyOrder != null || deferred > 0) && period.widening()) {
                     pausedWindow = true;
                     budget.note("count_schedule_window", "deferred_expansion");
                 }
@@ -275,6 +317,10 @@ final class CountSchedule<K> implements AutoCloseable {
             }
             witness = period.witness();
             boolean fromWindow = period.windowWitness();
+            if (fromWindow && retainWitness) {
+                witnessBytes = period.takeProgram();
+                memory += witnessBytes;
+            }
             period.close(); period = null;
             if (probing) {
                 probing = false;
@@ -304,7 +350,32 @@ final class CountSchedule<K> implements AutoCloseable {
         }
         if (topology != null) {
             if (!topology.step()) return false;
-            if (topology.available()) {
+            if (deferred > 0) {
+                topology.seal();
+                if (!pausedWindow && topology.available() && topology.largestGroup() > original.length / 2 && probeWindow())
+                    return false;
+                if (!budget.tryReserve(deferred)) {
+                    // Keep the live probe if a concurrent greedy pass cannot
+                    // fit. Once it ends, a blocked order can still try the pass
+                    // after releasing the window and component maps.
+                    if (pausedWindow) {
+                        pausedWindow = false;
+                        declinedPause = true;
+                        return false;
+                    }
+                    topology.close();
+                    topology = null;
+                    if (!budget.tryReserve(deferred)) {
+                        result = Result.UNKNOWN;
+                        close();
+                        return true;
+                    }
+                }
+                memory += deferred;
+                deferred = 0;
+                prepare();
+            }
+            if (topology != null && topology.available()) {
                 readyOrder = new CountScheduleReady<>(summaries, topology, model.external, original, budget);
                 if (!readyOrder.available()) { readyOrder.close(); readyOrder = null; }
                 else readyOrder.lots(model.recipes, lotQuotas);
@@ -313,13 +384,13 @@ final class CountSchedule<K> implements AutoCloseable {
             // single feedback component accounts for most of that work.
             // Multiple smaller components retain the cheap topological scan.
             boolean coupled = readyOrder != null && topology.largestGroup() > original.length / 2;
-            topology.close();
+            if (topology != null) topology.close();
             topology = null;
-            if (coupled && probeWindow()) return false;
+            if (coupled && !pausedWindow && probeWindow()) return false;
         }
         if (!startupChecked && readyOrder == null) {
             startupChecked = true;
-            if (blockedStartup()) return finish(Result.DEAD);
+            if (blockedEndpoint(false)) return finish(Result.DEAD);
             recurrence = new CountRecurrence<>(model, original, summaries, budget);
         }
         if (recurrence != null) {
@@ -685,23 +756,34 @@ final class CountSchedule<K> implements AutoCloseable {
         return Arrays.stream(remaining).allMatch(value -> value.signum() == 0);
     }
 
-    private boolean blockedStartup() {
-        if (model.recipes.stream().anyMatch(GraphRecipe::batchSensitiveInputs)) return false;
-        // The optimistic inventory only grows. Each unmet input crosses its
-        // threshold at most once, even with several producers of the same
-        // key. Index by gross inputs (including tools returned unchanged),
-        // not by the net consumers used to balance the physical scan.
+    // In a real word each first firing needs its gross inputs. Grant every
+    // positive net gain of an enabled action for all its copies, ignoring
+    // all losses. The resulting stock dominates every reachable prefix.
+    // Reversing a word swaps its ports and starts at its exact final stock.
+    // Failure in either direction rules out just this physical multiset.
+    private boolean blockedEndpoint(boolean reverse) {
+        if (batchSensitive) return false;
         record Need(int recipe, long quantity) {}
         var byAmount = Comparator.comparingLong(Need::quantity);
         Map<K, PriorityQueue<Need>> waiting = new HashMap<>();
         int[] missing = new int[original.length];
         var ready = new ArrayDeque<Integer>();
         Map<K, BigInteger> upper = new HashMap<>(initialHeld);
+        if (reverse) {
+            for (int i = 0; i < original.length; i++) {
+                if (original[i].signum() == 0) continue;
+                for (var t : summaries.get(i).delta().entrySet()) {
+                    budget.operation(PlanningBudget.Operation.SCAN, 0);
+                    upper.merge(t.getKey(), t.getValue().multiply(original[i]), BigInteger::add);
+                }
+            }
+        }
         int pending = 0;
         for (int i = 0; i < original.length; i++) {
             budget.check();
             if (original[i].signum() == 0) continue;
-            for (var input : model.recipes.get(i).inputs().entrySet()) {
+            var recipe = model.recipes.get(i);
+            for (var input : (reverse ? recipe.outputs() : recipe.inputs()).entrySet()) {
                 budget.operation(PlanningBudget.Operation.SCAN, 0);
                 K key = input.getKey();
                 if (model.external.contains(key) ||
@@ -712,15 +794,18 @@ final class CountSchedule<K> implements AutoCloseable {
             if (missing[i] == 0) ready.addLast(i);
             else pending++;
         }
-        // Optimistically grant ALL outputs without consuming any input.
-        // Only exhaustion of this closure can rule out the fixed multiset.
+        // A returned tool can enable another firing but cannot multiply.
         while (pending > 0 && !ready.isEmpty()) {
             int i = ready.removeFirst();
-            for (var out : model.recipes.get(i).outputs().entrySet()) {
+            var recipe = model.recipes.get(i);
+            var debits = reverse ? recipe.outputs() : recipe.inputs();
+            for (var out : (reverse ? recipe.inputs() : recipe.outputs()).entrySet()) {
                 budget.operation(PlanningBudget.Operation.SCAN, 0);
                 var queue = waiting.get(out.getKey());
                 if (queue == null || queue.isEmpty()) continue;
-                var amount = upper.merge(out.getKey(), BigInteger.valueOf(out.getValue()).multiply(original[i]), BigInteger::add);
+                long gain = out.getValue() - debits.getOrDefault(out.getKey(), 0L);
+                if (gain <= 0) continue;
+                var amount = upper.merge(out.getKey(), BigInteger.valueOf(gain).multiply(original[i]), BigInteger::add);
                 while (!queue.isEmpty() && amount.compareTo(BigInteger.valueOf(queue.peek().quantity())) >= 0) {
                     budget.operation(PlanningBudget.Operation.SCAN, 0);
                     int next = queue.remove().recipe();
@@ -756,6 +841,7 @@ final class CountSchedule<K> implements AutoCloseable {
         // Preserve recurrence and the first cheap physical scan. A short-period
         // candidate precedes general order retries only when that scan stalls.
         if (!periodTried && model.graphMode == GraphMode.FULL) {
+            if (budget.nextEnabled() && hasReturns && blockedEndpoint(true)) return finish(Result.DEAD);
             periodTried = true;
             period = new CountPeriodSchedule<>(model, original, budget, placedWindow);
             return false;
@@ -793,7 +879,7 @@ final class CountSchedule<K> implements AutoCloseable {
         }
         // Only exhaustive exploration may turn a scheduling failure into a
         // counterexample. A greedy failure, depth cap, or memory cap never does.
-        if (model.recipes.stream().anyMatch(GraphRecipe::batchSensitiveInputs)) return finish(Result.UNKNOWN);
+        if (batchSensitive) return finish(Result.UNKNOWN);
         components = independentComponents();
         BitSet activeComponents = new BitSet();
         for (int i = 0; i < original.length; i++) if (original[i].signum() > 0) {
@@ -881,7 +967,7 @@ final class CountSchedule<K> implements AutoCloseable {
     }
 
     private boolean smallMultiset() {
-        if (model.recipes.stream().anyMatch(GraphRecipe::batchSensitiveInputs)) return false;
+        if (batchSensitive) return false;
         BigInteger states = BigInteger.ONE, total = BigInteger.ZERO;
         int active = 0;
         for (BigInteger count : original) if (count.signum() > 0) {
@@ -1134,6 +1220,9 @@ final class CountSchedule<K> implements AutoCloseable {
                 // The whole-period proposal preempted either a ready
                 // scan or a component search. Preserve its alternatives.
                 placedWindow = true;
+                memory -= witnessBytes;
+                budget.release(witnessBytes);
+                witnessBytes = 0;
                 if (periodTried) period = new CountPeriodSchedule<>(model, original, budget, true);
             }
             case CHAINS -> {

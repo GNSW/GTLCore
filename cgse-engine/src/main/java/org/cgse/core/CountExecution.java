@@ -19,312 +19,240 @@ final class CountExecution<K> implements AutoCloseable {
     private final PlanningBudget budget;
     private long memory;
     private boolean separated;
+    private RecipeCountModel<K> pending;
 
     CountExecution(RecipeCountModel<K> model, PlanningBudget budget) {
+        this(model, budget, false);
+    }
+
+    private CountExecution(RecipeCountModel<K> model, PlanningBudget budget, boolean deferred) {
         this.budget = budget;
+        pending = model;
+        if (!deferred) prepare();
+    }
+
+    // Shared by all branches. Only prepare the physical guards when a
+    // proposal reaches separation. The query methods hold the same lock.
+    static <K> CountExecution<K> deferred(RecipeCountModel<K> model, PlanningBudget budget) {
+        return new CountExecution<>(model, budget, true);
+    }
+
+    private void prepare() {
+        var model = pending;
+        if (model == null) return;
+        pending = null;
         // Reusable tokens are exact read arcs. Consumed configuration inputs
         // depend on push grouping and cannot use a per-firing absence proof.
         if (model.recipes.stream().anyMatch(GraphRecipe::batchSensitiveInputs)) return;
-        long incidences = model.recipes.stream().mapToLong(r -> r.inputs().size() + r.outputs().size()).sum();
-        long bytes = 256L + 192L * incidences;
+        long incidences = model.recipes.stream().mapToLong(r -> (long) r.inputs().size() + r.outputs().size()).sum();
+        // Scratch for the filtered key list and returned-key index. Compiled
+        // pools retain only their original material ids and nonzero terms.
+        long bytes = 512L + 112L * model.keys.size();
         if (!budget.tryReserve(bytes)) return;
-        memory = bytes;
         try {
-            var keys = model.keys.stream().filter(key -> !model.external.contains(key)).toList();
+            List<K> keys = model.keys.stream().filter(key -> !model.external.contains(key)).toList();
             Set<K> returned = new LinkedHashSet<>();
             for (var recipe : model.recipes) for (K key : recipe.inputs().keySet()) {
                 budget.check();
                 if (!model.external.contains(key) && recipe.outputs().containsKey(key)) returned.add(key);
             }
-            if (model.keys.size() > 192 || model.recipes.size() > 256) compileSingletonPools(model, returned, incidences);
-            else for (K key : returned) if (!compile(model, List.of(key))) return;
-            // Different forms of a catalyst can individually appear obtainable
-            // while their shared pool is too small. A nonnegative sum of places
-            // obeys the same first/last-firing argument. Keep this optional
-            // family small; omitted pools never imply infeasibility.
+            if (!returned.isEmpty()) {
+                partition(model, returned.stream().map(List::of).toList(), incidences,
+                        Math.min(262144, budget.remainingWork() / 16));
+            }
+            // Small overlapping pools, including catalyst forms outside a single component.
             if (keys.size() > 2 && keys.size() <= 16) for (K omitted : keys) {
                 if (!compile(model, keys.stream().filter(key -> !key.equals(omitted)).toList())) return;
             }
-            compileFeedbackPools(model, keys);
+            compileFeedbackPools(model, keys, incidences);
         } catch (RuntimeException | Error failure) {
             close();
             throw failure;
-        }
-    }
-
-    private static final class SinglePool {
-        final BigInteger stock;
-        final Map<Integer, BigInteger> gains = new LinkedHashMap<>();
-        final List<Use> uses = new ArrayList<>();
-        SinglePool(BigInteger stock) { this.stock = stock; }
-
-        void add(int recipe, long in, long out) {
-            BigInteger input = BigInteger.valueOf(in), output = BigInteger.valueOf(out);
-            BigInteger delta = output.subtract(input), residual = input.min(output);
-            if (delta.signum() > 0) gains.put(recipe, delta);
-            if (residual.signum() > 0 && (delta.signum() < 0 || stock.compareTo(residual) < 0))
-                uses.add(new Use(recipe, delta, residual));
-        }
-    }
-
-    /** Build all single-material pools in one full-source incidence scan. A
-     * truncated scan cannot publish a pool: an unvisited source may fund it. */
-    private void compileSingletonPools(RecipeCountModel<K> model, Set<K> returned, long incidences) {
-        if (returned.isEmpty()) return;
-        long started = budget.threadWork(), allowance = Math.min(262144, budget.remainingWork() / 16);
-        if (allowance < 4096) return;
-        long bytes = 512L + 256L * returned.size() + 160L * incidences;
-        if (!budget.tryReserve(bytes)) return;
-        try {
-            var builders = new LinkedHashMap<K, SinglePool>();
-            for (K key : returned) {
-                poolWork(started, allowance);
-                builders.put(key, new SinglePool(PlanningInventory.exactAmount(model.stock, key)));
-            }
-            for (int i = 0; i < model.recipes.size(); i++) {
-                var recipe = model.recipes.get(i);
-                for (var input : recipe.inputs().entrySet()) {
-                    poolWork(started, allowance); var builder = builders.get(input.getKey());
-                    if (builder != null) builder.add(i, input.getValue(), recipe.outputs().getOrDefault(input.getKey(), 0L));
-                }
-                for (var output : recipe.outputs().entrySet()) {
-                    poolWork(started, allowance); var builder = builders.get(output.getKey());
-                    if (builder != null && !recipe.inputs().containsKey(output.getKey())) builder.add(i, 0, output.getValue());
-                }
-            }
-            for (var entry : builders.entrySet()) {
-                poolWork(started, allowance); var builder = entry.getValue();
-                if (builder.uses.isEmpty()) continue;
-                long terms = builder.gains.size() + (long) builder.uses.size();
-                if (budget.threadWork() - started + terms >= allowance) return;
-                budget.charge(terms);
-                long retained = 272L + 128L * terms;
-                if (!budget.tryReserve(retained)) return;
-                memory += retained;
-                pools.add(new Pool<>(List.of(entry.getKey()), builder.stock,
-                        Map.copyOf(builder.gains), List.copyOf(builder.uses)));
-            }
-        } catch (PoolLimit ignored) {
-            // Fully scanned, already published pools remain sound. Before
-            // full-source completion none of the partial builders escapes.
         } finally { budget.release(bytes); }
     }
 
-    /**
-     * Intermediate catalyst forms need not fit in the former sixteen-key
-     * complement enumeration. SCCs only suggest pools; the first/last-firing
-     * inequality is then rebuilt from ALL original recipes, including exits
-     * and optional replenishment. No SCC membership is a seed requirement.
-     */
-    private void compileFeedbackPools(RecipeCountModel<K> model, List<K> keys) {
-        if (keys.size() < 3) return;
-        if (keys.size() > 192 || model.recipes.size() > 256) {
-            compileSparseFeedbackPools(model, keys);
+    private final class Builder {
+        final List<K> keys;
+        final BigInteger stock;
+        final Map<Integer, BigInteger> gains = new LinkedHashMap<>();
+        final List<Use> uses = new ArrayList<>();
+        private BigInteger input = BigInteger.ZERO, output = BigInteger.ZERO;
+        private int current = -1;
+
+        Builder(RecipeCountModel<K> model, List<K> keys) {
+            this.keys = keys;
+            BigInteger sum = BigInteger.ZERO;
+            for (K key : keys) {
+                budget.check();
+                sum = sum.add(PlanningInventory.exactAmount(model.stock, key));
+            }
+            stock = sum;
+        }
+
+        void accept(int id, long amount, boolean debit) {
+            if (id != current) {
+                flush();
+                current = id;
+            }
+            if (debit) input = input.add(BigInteger.valueOf(amount));
+            else output = output.add(BigInteger.valueOf(amount));
+        }
+
+        private void flush() {
+            if (current < 0) return;
+            BigInteger delta = output.subtract(input), residual = input.min(output);
+            if (delta.signum() > 0) gains.put(current, delta);
+            if (residual.signum() > 0 && (delta.signum() < 0 || stock.compareTo(residual) < 0))
+                uses.add(new Use(current, delta, residual));
+            input = output = BigInteger.ZERO;
+        }
+
+        // Match the normalized integer row even on a fractional relaxation.
+        // Terms and uses were appended in recipe order. Prefix and suffix GCDs
+        // exclude the current recipe's own gain. Raising the residual by
+        // (stock - residual) mod unit rounds the right side down to a multiple
+        // of the row GCD, just like CountReduction.normalize.
+        private void roundThresholds() {
+            var sources = new ArrayList<>(gains.entrySet());
+            var suffix = new BigInteger[sources.size() + 1];
+            suffix[sources.size()] = BigInteger.ZERO;
+            for (int i = sources.size() - 1; i >= 0; i--) {
+                budget.check();
+                suffix[i] = CheckedAmounts.gcd(suffix[i + 1], sources.get(i).getValue());
+            }
+            var prefix = BigInteger.ZERO;
+            int id = 0;
+            for (int i = 0; i < uses.size(); i++) {
+                budget.check();
+                var use = uses.get(i);
+                BigInteger unit;
+                if (use.delta().signum() > 0) {
+                    while (sources.get(id).getKey() < use.recipe()) {
+                        budget.check();
+                        prefix = CheckedAmounts.gcd(prefix, sources.get(id++).getValue());
+                    }
+                    unit = CheckedAmounts.gcd(prefix, suffix[id + 1]);
+                } else unit = CheckedAmounts.gcd(suffix[0], use.delta().abs());
+                if (unit.compareTo(BigInteger.ONE) <= 0) continue;
+                var offset = stock.subtract(use.residual()).mod(unit);
+                if (offset.signum() > 0)
+                    uses.set(i, new Use(use.recipe(), use.delta(), use.residual().add(offset)));
+            }
+        }
+
+        boolean publish() {
+            flush();
+            if (uses.isEmpty()) return true;
+            long bytes = 256L + 16L * keys.size() + 128L * (gains.size() + (long) uses.size());
+            if (!budget.tryReserve(bytes)) return false;
+            memory += bytes;
+            roundThresholds();
+            pools.add(new Pool<>(List.copyOf(keys), stock, Map.copyOf(gains), List.copyOf(uses)));
+            return true;
+        }
+    }
+
+    /** Project disjoint material sums. With narrow groups direct lookups
+     * cost less; otherwise all builders share one sparse incidence scan.
+     * Every recipe, including optional replenishment, precedes publication. */
+    private void partition(RecipeCountModel<K> model, Collection<List<K>> groups,
+                           long incidences, long allowance) {
+        if (groups.isEmpty()) return;
+        long width = 0;
+        for (var group : groups) width += group.size();
+        long bytes = 512L + 384L * width + 224L * incidences;
+        long sparseCost = width * 2 + incidences + groups.size();
+        if (width * (1L + model.recipes.size()) <= sparseCost ||
+                sparseCost > allowance || !budget.tryReserve(bytes)) {
+            for (var group : groups) {
+                allowance -= (long) group.size() * (1L + model.recipes.size());
+                if (allowance < 0 || !compile(model, group)) break;
+            }
             return;
         }
-        long started = budget.threadWork(), allowance = Math.min(32768, budget.remainingWork() / 32);
-        if (allowance < 2048) return;
-        long bytes = 1024 + 256L * keys.size() + 8L * keys.size() * ((keys.size() + 63) / 64);
-        if (!budget.tryReserve(bytes)) return;
         try {
-            Map<K, Integer> ids = new HashMap<>();
-            BitSet[] reachable = new BitSet[keys.size()];
-            for (int i = 0; i < keys.size(); i++) {
-                ids.put(keys.get(i), i);
-                reachable[i] = new BitSet();
-            }
-            for (var recipe : model.recipes) for (K input : recipe.inputs().keySet()) for (K output : recipe.outputs().keySet()) {
-                budget.check();
-                if (budget.threadWork() - started > allowance) return;
-                Integer a = ids.get(input), b = ids.get(output);
-                if (a != null && b != null) reachable[a].set(b);
-            }
-            for (int through = 0; through < keys.size(); through++) for (int from = 0; from < keys.size(); from++) {
-                budget.check();
-                if (budget.threadWork() - started > allowance) return;
-                if (reachable[from].get(through)) reachable[from].or(reachable[through]);
-            }
-            BitSet grouped = new BitSet();
-            int added = 0;
-            for (int first = 0; first < keys.size(); first++) if (!grouped.get(first)) {
-                List<K> members = new ArrayList<>();
-                for (int next = reachable[first].nextSetBit(0); next >= 0; next = reachable[first].nextSetBit(next + 1)) {
+            var index = new HashMap<K, Builder>();
+            var builders = new ArrayList<Builder>();
+            for (var group : groups) {
+                var builder = new Builder(model, group);
+                builders.add(builder);
+                for (K key : group) {
                     budget.check();
-                    if (reachable[next].get(first)) {
-                        members.add(keys.get(next));
-                        grouped.set(next);
-                    }
+                    if (index.put(key, builder) != null) throw new IllegalArgumentException("Overlapping material pools");
                 }
-                if (members.size() < 2 || members.size() > 64 || members.size() == keys.size()) continue;
-                if (budget.threadWork() - started + (long) members.size() * model.recipes.size() > allowance) return;
-                int before = pools.size();
-                if (!compile(model, members)) return;
-                added += pools.size() - before;
             }
-            if (added > 0) budget.note("count_startup_pools", "feedback_pools=" + added + "; all_sources_checked; work=" + (budget.threadWork() - started));
-        } finally {
-            budget.release(bytes);
-        }
+            for (int i = 0; i < model.recipes.size(); i++) {
+                var rule = model.recipes.get(i);
+                for (var term : rule.inputs().entrySet()) {
+                    budget.check();
+                    var builder = index.get(term.getKey());
+                    if (builder != null) builder.accept(i, term.getValue(), true);
+                }
+                for (var term : rule.outputs().entrySet()) {
+                    budget.check();
+                    var builder = index.get(term.getKey());
+                    if (builder != null) builder.accept(i, term.getValue(), false);
+                }
+            }
+            for (var builder : builders) {
+                budget.check();
+                if (!builder.publish()) break;
+            }
+        } finally { budget.release(bytes); }
     }
 
-    private static final class PoolLimit extends RuntimeException {
-        PoolLimit() { super(null, null, false, false); }
-    }
-
-    private void poolWork(long started, long allowance) {
-        budget.check();
-        if (budget.threadWork() - started >= allowance) throw new PoolLimit();
-    }
-
-    /** Large catalogs use incidence edges, not an input/output cross product or
-     * a dense transitive-closure matrix. Components only nominate nonnegative
-     * material sums; every resulting inequality still checks every recipe. */
-    private void compileSparseFeedbackPools(RecipeCountModel<K> model, List<K> keys) {
-        long started = budget.threadWork(), allowance = Math.min(131072, budget.remainingWork() / 32);
-        if (allowance < 4096) return;
-        int size = keys.size() + model.recipes.size();
-        long incidences = 0;
-        for (var recipe : model.recipes) {
-            budget.check();
-            incidences += recipe.inputs().size() + (long) recipe.outputs().size();
-        }
-        if (size > 16384 || incidences > 131072) return;
-        long bytes = 2048L + 256L * keys.size() + 64L * size + 16L * incidences;
+    /** A component only nominates a material sum. All places have their
+     * original physical edges here, even those fully covered by inventory. */
+    private void compileFeedbackPools(RecipeCountModel<K> model, List<K> keys, long incidences) {
+        if (keys.size() < 3 || model.graphMode != GraphMode.FULL) return;
+        long started = budget.threadWork();
+        long allowance = Math.min(131072, budget.remainingWork() / 32);
+        if (2L * model.recipes.size() + incidences + keys.size() > allowance) return;
+        long bytes = 1024L + 256L * keys.size() + 8L * model.recipes.size();
         if (!budget.tryReserve(bytes)) return;
         try {
-            var ids = new HashMap<K, Integer>();
-            for (int i = 0; i < keys.size(); i++) {
-                poolWork(started, allowance); ids.put(keys.get(i), i);
-            }
-            int[] offsets = new int[size + 1], reverseOffsets = new int[size + 1];
-            for (int i = 0; i < model.recipes.size(); i++) {
-                int node = keys.size() + i;
-                for (K key : model.recipes.get(i).inputs().keySet()) {
-                    poolWork(started, allowance); Integer id = ids.get(key);
-                    if (id != null) { offsets[id + 1]++; reverseOffsets[node + 1]++; }
-                }
-                for (K key : model.recipes.get(i).outputs().keySet()) {
-                    poolWork(started, allowance); Integer id = ids.get(key);
-                    if (id != null) { offsets[node + 1]++; reverseOffsets[id + 1]++; }
-                }
-            }
-            for (int i = 1; i <= size; i++) {
-                poolWork(started, allowance);
-                offsets[i] += offsets[i - 1]; reverseOffsets[i] += reverseOffsets[i - 1];
-            }
-            int[] edges = new int[offsets[size]], reverseEdges = new int[reverseOffsets[size]];
-            int[] next = offsets.clone(), reverseNext = reverseOffsets.clone();
-            for (int i = 0; i < model.recipes.size(); i++) {
-                int node = keys.size() + i;
-                for (K key : model.recipes.get(i).inputs().keySet()) {
-                    poolWork(started, allowance); Integer id = ids.get(key);
-                    if (id != null) { edges[next[id]++] = node; reverseEdges[reverseNext[node]++] = id; }
-                }
-                for (K key : model.recipes.get(i).outputs().keySet()) {
-                    poolWork(started, allowance); Integer id = ids.get(key);
-                    if (id != null) { edges[next[node]++] = id; reverseEdges[reverseNext[id]++] = node; }
-                }
-            }
-            // Iterative Kosaraju traversal avoids recursion on long chains.
-            var seen = new BitSet(size);
-            int[] stack = new int[size], finish = new int[size];
-            int finished = 0;
-            System.arraycopy(offsets, 0, next, 0, size);
-            for (int root = 0; root < size; root++) {
-                poolWork(started, allowance);
-                if (seen.get(root)) continue;
-                int depth = 0; stack[depth++] = root; seen.set(root);
-                while (depth > 0) {
-                    poolWork(started, allowance); int node = stack[depth - 1];
-                    if (next[node] < offsets[node + 1]) {
-                        int child = edges[next[node]++];
-                        if (!seen.get(child)) { seen.set(child); stack[depth++] = child; }
-                    } else { depth--; finish[finished++] = node; }
-                }
-            }
-            int[] component = new int[size]; Arrays.fill(component, -1);
-            int groups = 0;
-            while (finished > 0) {
-                poolWork(started, allowance); int root = finish[--finished];
-                if (component[root] >= 0) continue;
-                int depth = 0; stack[depth++] = root; component[root] = groups;
-                while (depth > 0) {
-                    poolWork(started, allowance); int node = stack[--depth];
-                    for (int i = reverseOffsets[node]; i < reverseOffsets[node + 1]; i++) {
-                        poolWork(started, allowance); int child = reverseEdges[i];
-                        if (component[child] < 0) { component[child] = groups; stack[depth++] = child; }
-                    }
-                }
-                groups++;
-            }
             var members = new LinkedHashMap<Integer, List<K>>();
-            for (int i = 0; i < keys.size(); i++) {
-                poolWork(started, allowance);
-                members.computeIfAbsent(component[i], ignored -> new ArrayList<>()).add(keys.get(i));
+            var all = new BigInteger[model.recipes.size()];
+            Arrays.fill(all, BigInteger.ONE);
+            try (var topology = new CountScheduleTopology<>(model, all, budget)) {
+                while (!topology.step()) if (budget.threadWork() - started >= allowance) return;
+                if (!topology.available() || budget.threadWork() - started + keys.size() >= allowance) return;
+                for (K key : keys) {
+                    budget.check();
+                    int group = topology.component(key);
+                    if (group >= 0) members.computeIfAbsent(group, ignored -> new ArrayList<>()).add(key);
+                }
             }
-            int added = 0;
-            for (var pool : members.values()) {
-                poolWork(started, allowance);
-                if (pool.size() < 2 || pool.size() == keys.size()) continue;
-                // Full-source evaluation is bounded too. An omitted pool is
-                // simply absent feedback, never evidence of infeasibility.
-                long cost = incidences + model.recipes.size() + 2L * pool.size();
-                if (budget.threadWork() - started + cost >= allowance) break;
-                int before = pools.size();
-                if (!compile(model, pool, true)) break;
-                added += pools.size() - before;
-            }
+            members.values().removeIf(pool -> pool.size() < 2 || pool.size() == keys.size() ||
+                    (keys.size() <= 16 && pool.size() == keys.size() - 1));
+            int before = pools.size();
+            partition(model, members.values(), incidences, allowance - (budget.threadWork() - started));
+            int added = pools.size() - before;
             if (added > 0) budget.note("count_startup_pools", "sparse_feedback_pools=" + added +
                     "; all_sources_checked; work=" + (budget.threadWork() - started));
-        } catch (PoolLimit ignored) {
-            // Preserve already checked pools; this bounded separator proves
-            // nothing about components it did not finish inspecting.
         } finally { budget.release(bytes); }
     }
 
     private boolean compile(RecipeCountModel<K> model, List<K> keys) {
-        return compile(model, keys, false);
-    }
-
-    private boolean compile(RecipeCountModel<K> model, List<K> keys, boolean sparse) {
-        BigInteger stock = BigInteger.ZERO;
-        for (K key : keys) {
-            if (sparse) budget.check();
-            stock = stock.add(PlanningInventory.exactAmount(model.stock, key));
-        }
-        // The sparse caller reserves scratch space for this membership set.
-        Set<K> members = sparse ? new HashSet<>(keys) : null;
-        Map<Integer, BigInteger> gains = new LinkedHashMap<>();
-        List<Use> uses = new ArrayList<>();
-        for (int i = 0; i < model.recipes.size(); i++) {
-            BigInteger input = BigInteger.ZERO, output = BigInteger.ZERO;
-            if (sparse) {
-                for (var entry : model.recipes.get(i).inputs().entrySet()) {
-                    budget.check();
-                    if (members.contains(entry.getKey())) input = input.add(BigInteger.valueOf(entry.getValue()));
-                }
-                for (var entry : model.recipes.get(i).outputs().entrySet()) {
-                    budget.check();
-                    if (members.contains(entry.getKey())) output = output.add(BigInteger.valueOf(entry.getValue()));
-                }
-            } else for (K key : keys) {
-                budget.check();
-                input = input.add(BigInteger.valueOf(model.recipes.get(i).inputs().getOrDefault(key, 0L)));
-                output = output.add(BigInteger.valueOf(model.recipes.get(i).outputs().getOrDefault(key, 0L)));
-            }
-            BigInteger delta = output.subtract(input), residual = input.min(output);
-            if (delta.signum() > 0) gains.put(i, delta);
-            if (residual.signum() > 0 && (delta.signum() < 0 || stock.compareTo(residual) < 0)) uses.add(new Use(i, delta, residual));
-        }
-        if (uses.isEmpty()) return true;
-        long bytes = 256L + 16L * keys.size() + 128L * (gains.size() + uses.size());
+        long bytes = 512L + 256L * model.recipes.size();
         if (!budget.tryReserve(bytes)) return false;
-        memory += bytes;
-        pools.add(new Pool<>(List.copyOf(keys), stock, Map.copyOf(gains), List.copyOf(uses)));
-        return true;
+        try {
+            var builder = new Builder(model, keys);
+            for (int i = 0; i < model.recipes.size(); i++) {
+                var rule = model.recipes.get(i);
+                for (K key : keys) {
+                    budget.check();
+                    Long input = rule.inputs().get(key), output = rule.outputs().get(key);
+                    if (input != null) builder.accept(i, input, true);
+                    if (output != null) builder.accept(i, output, false);
+                }
+            }
+            return builder.publish();
+        } finally { budget.release(bytes); }
     }
 
     private Proof<K> proof(Pool<K> pool, Use use) {
+        budget.charge(pool.gains().size());
         var guard = firingGuard(use.recipe(), use.delta(), use.residual(), pool.stock(), pool.gains());
         return new Proof<>(use.recipe(), pool.materials(), use.delta().signum() < 0, guard);
     }
@@ -343,18 +271,27 @@ final class CountExecution<K> implements AutoCloseable {
         return new CountGuard(recipe, new ExactLinearProgram.Constraint(terms, stock.subtract(residual)));
     }
 
+    // Explicit rows are available for independent inspection. Branches query
+    // the shared separator instead of retaining a use-by-source expansion.
     synchronized List<Proof<K>> proofs() {
+        prepare();
         var result = new ArrayList<Proof<K>>();
         for (var pool : pools) for (var use : pool.uses()) result.add(proof(pool, use));
         return List.copyOf(result);
     }
 
+    synchronized CountGuard refinedViolation(ExactRational[] point) {
+        return separated ? violated(point) : null;
+    }
+
     synchronized CountGuard violated(ExactRational[] point) {
+        prepare();
         for (var pool : pools) {
             ExactRational funded = ExactRational.of(pool.stock());
             for (var gain : pool.gains().entrySet()) {
                 budget.check();
-                funded = funded.add(point[gain.getKey()].multiply(ExactRational.of(gain.getValue())));
+                var runs = point[gain.getKey()];
+                if (runs.signum() != 0) funded = funded.add(runs.multiply(ExactRational.of(gain.getValue())));
             }
             for (var use : pool.uses()) {
                 budget.check();
@@ -364,7 +301,7 @@ final class CountExecution<K> implements AutoCloseable {
                     continue;
                 Proof<K> proof = proof(pool, use);
                 budget.note("count_execution", (proof.last() ? "last" : "first") + "_firing; recipe=" + proof.recipe() +
-                        "; materials=" + proof.materials() + "; condition=" + proof.guard().required());
+                        "; materials=" + proof.materials().size() + "; terms=" + proof.guard().required().terms().size());
                 return proof.guard();
             }
         }
@@ -373,16 +310,20 @@ final class CountExecution<K> implements AutoCloseable {
 
     /** Difficult scheduling can request richer place sets without charging every easy order. */
     synchronized void refine(RecipeCountModel<K> model) {
+        prepare();
         if (separated || model.recipes.stream().anyMatch(GraphRecipe::batchSensitiveInputs)) return;
         separated = true;
         for (var pool : CountPlaceSets.separate(model, budget)) {
-            if (pools.stream().anyMatch(old -> new HashSet<>(old.materials()).equals(new HashSet<>(pool)))) continue;
+            Set<K> keys = new HashSet<>(pool);
+            if (pools.stream().anyMatch(old -> old.materials().size() == keys.size() && keys.containsAll(old.materials()))) continue;
             if (!compile(model, pool)) break;
         }
     }
 
     @Override
     public synchronized void close() {
+        pending = null;
+        pools.clear();
         budget.release(memory);
         memory = 0;
     }

@@ -686,29 +686,35 @@ final class CountViewSearch implements AutoCloseable {
             // Let complementary arithmetic/source strategies run when every
             // live representation has stalled. A later resume keeps the exact
             // queues and clauses; this handoff is neither failure nor closure.
-            boolean stalled = true, sampled = true;
+            boolean stalled = true;
+            int visits = Integer.MAX_VALUE;
             for (Search search : searches) {
-                int idle = search == active && search.scheduling.selectedMode == policy.mode() ? gained > 0 ? 0 : policy.idleSlices(search.scheduling) + 1 : policy.idleSlices(search.scheduling);
-                if (!search.done && search.scheduling.eligible && idle < 2) stalled = false;
-                if (!search.done && search.scheduling.eligible && policy.selections(search.scheduling) < 2) sampled = false;
+                if (search.done || !search.scheduling.eligible) continue;
+                int idle = policy.idleSlices(search.scheduling);
+                if (search == active && search.scheduling.selectedMode == policy.mode())
+                    idle = gained > 0 ? 0 : idle + 1;
+                if (idle < 2) stalled = false;
+                visits = Math.min(visits, policy.selections(search.scheduling));
             }
-            if ((stalled || sampled) && counts == null && !infeasible) {
+            boolean sampled = stalled || visits >= 2;
+            // One representation can get several slices while others still
+            // have one. After every first visit, let sparse equation messages
+            // compete with that lead. Keep other scouts on their usual turn.
+            boolean equations = visits == 1 && policy.selections(active.scheduling) > 1 &&
+                    active.engine == Engine.LCG && policy.mode() == CountPortfolioPolicy.Mode.FIRST_WITNESS &&
+                    budget.nextEnabled() && !sampledEqualityMessage && models.reduced() != null;
+            if ((sampled || equations) && counts == null && !infeasible) {
                 long scoutStarted = budget.threadWork();
                 boolean added;
                 try {
-                    added = addIntegerLp();
-                    if (!added) added = addRelaxationNeighborhood();
-                    if (!added) added = addPackingCore();
-                    if (!added) added = addEqualitySupport(false);
-                    if (!added) added = addEqualitySupport(true);
+                    added = sampled && (addIntegerLp() || addRelaxationNeighborhood() || addPackingCore() ||
+                            addEqualitySupport(false) || addEqualitySupport(true));
                     if (!added) added = addEqualityMessage();
-                }
-                finally {
+                } finally {
                     integerScoutWork = budget.threadWork() - scoutStarted;
                     commonWork(integerScoutWork);
                 }
-                if (added) stalled = false;
-                else if (addIntegerJump()) stalled = false;
+                if (added || (sampled && addIntegerJump())) stalled = false;
             }
             // An owned allocation completion opportunity can cross a quiet
             // phase (for example, kernel search before box enumeration). The
@@ -780,8 +786,8 @@ final class CountViewSearch implements AutoCloseable {
         if (equalityMessageAttempted || !models.compiledAlternatives() ||
                 policy.mode() == CountPortfolioPolicy.Mode.PROOF || budget.proofJournal() != null) return false;
         boolean early = budget.nodes() < 16_777_216;
-        // Reached only after the original searches have all stalled or
-        // taken their initial slices. Probe a sparse coupled model once,
+        // Reached after the original searches have all stalled or
+        // taken their first slices. Probe a sparse coupled model once,
         // without waiting for the later exact domain support checkpoint.
         boolean probe = early && !earlyEqualityMessage;
         if (probe && (!budget.nextEnabled() || work == 0 || sampledEqualityMessage)) return false;

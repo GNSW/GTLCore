@@ -98,8 +98,7 @@ final class CapturedFlowWitness<K> implements AutoCloseable {
             }
             // After an unfunded or stalled projection, share scarce stock
             // on the first pass. The same rotations and replay checks apply.
-            schedule = new CountSchedule<>(model, values, budget, balancedFirst)
-                    .preferComponents().retainWitnessForAssembly();
+            schedule = CountSchedule.forFlow(model, values, budget, balancedFirst).retainWitnessForAssembly();
         } catch (RuntimeException | Error failure) { close(); throw failure; }
     }
 
@@ -116,7 +115,8 @@ final class CapturedFlowWitness<K> implements AutoCloseable {
         budget.phase(assembly == null ? PlanningBudget.Phase.SOLVE : PlanningBudget.Phase.VERIFY);
         // A scheduling slice limits discovery. Once a physical order exists,
         // finish assembly and verification under the request's own limits.
-        if (assembly == null && budget.searchWork() - searchStarted >= allowance) {
+        if (assembly == null && budget.searchWork() - searchStarted >= allowance &&
+                !schedule.checkingOrder()) {
             if (budget.nextEnabled()) budget.note("candidate_flow", "inconclusive; witness_work=" + allowance);
             finishObservation(PlanningBudget.CandidateOutcome.INCONCLUSIVE); done = true; return true;
         }

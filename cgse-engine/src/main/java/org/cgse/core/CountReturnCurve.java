@@ -70,7 +70,7 @@ final class CountReturnCurve<K> implements AutoCloseable {
         }
     }
 
-    private enum Phase { SELECT, VERIFY, SORT, IDLE, PRICE, RESET, INVERT, DRAIN }
+    private enum Phase { SELECT, VERIFY, SORT, IDLE, PRICE, RESET, INVERT, STARTUP, PAYMENT }
 
     private final List<BalancedFlow.Material<K>> materials, returned;
     private final List<Group<K>> groups = new ArrayList<>();
@@ -81,7 +81,9 @@ final class CountReturnCurve<K> implements AutoCloseable {
     private Phase phase = Phase.SELECT;
     private Tier[] tiers;
     private Iterator<Map.Entry<Integer, BigInteger>> terms;
-    private int index, cursor, candidates;
+    private int index, cursor, candidates, guard;
+    private boolean forward;
+    private boolean trapped;
     private Group<K> group;
     private Tier best;
     private BigInteger total, left, held, threshold;
@@ -198,9 +200,12 @@ final class CountReturnCurve<K> implements AutoCloseable {
         // The previous separator has been copied into the dictionary.
         budget.release(temporary);
         temporary = 0;
+        trapped = false;
         index = 0;
         phase = Phase.PRICE;
     }
+
+    boolean mayBeTrapped() { return trapped; }
 
     boolean price(CountDualTableau tableau, CountStockFolding<K> folding) {
         switch (phase) {
@@ -208,7 +213,7 @@ final class CountReturnCurve<K> implements AutoCloseable {
                 if (index == returned.size()) { phase = Phase.IDLE; break; }
                 var row = returned.get(index);
                 if (row.index <= 0 || row.raw || row.perPush || row.projected ||
-                        row.surplus < 0 || row.mostRefund.signum() == 0) index++;
+                        row.surplus < 0) index++;
                 else if (row.curve >= 0) {
                     group = groups.get(row.curve);
                     total = left = tableau.count(group.lead.column);
@@ -216,6 +221,12 @@ final class CountReturnCurve<K> implements AutoCloseable {
                     best = null;
                     cursor = 0;
                     phase = Phase.RESET;
+                } else if (row.physicalReturns()) {
+                    held = row.available(stock);
+                    threshold = row.requiredPeak.compareTo(held) > 0 ? row.requiredPeak : null;
+                    guard = -1;
+                    terms = row.terms.entrySet().iterator();
+                    phase = Phase.STARTUP;
                 } else startDrain(row, tableau);
             }
             case RESET -> {
@@ -223,7 +234,8 @@ final class CountReturnCurve<K> implements AutoCloseable {
                 else { cursor = 0; phase = Phase.INVERT; }
             }
             case INVERT -> invert(tableau);
-            case DRAIN -> drain(returned.get(index), tableau, folding);
+            case STARTUP -> startup(returned.get(index), tableau);
+            case PAYMENT -> pay(returned.get(index), tableau, folding);
             default -> throw new IllegalStateException();
         }
         return phase == Phase.IDLE;
@@ -265,43 +277,84 @@ final class CountReturnCurve<K> implements AutoCloseable {
         }
     }
 
+    // Before the first firing requiring h units only cheaper firings
+    // can add to opening stock. Ignore all intervening losses. Condition
+    // this bound on an active catalyst or gain that needs at least h.
+    private void startup(BalancedFlow.Material<K> m, CountDualTableau tableau) {
+        if (terms.hasNext()) {
+            var entry = terms.next();
+            if (entry.getValue().signum() < 0) return;
+            int j = entry.getKey();
+            var refund = m.refund(j);
+            if (refund.signum() == 0) return;
+            var need = refund.subtract(entry.getValue());
+            if (need.compareTo(held) <= 0 || threshold != null && need.compareTo(threshold) >= 0 ||
+                    tableau.count(j).signum() == 0) return;
+            threshold = need;
+            // A common prerequisite holds even if this firing disappears
+            // from the next support. Otherwise guard it by its own column.
+            guard = need.compareTo(m.requiredPeak) <= 0 ? -1 : j;
+        } else if (threshold == null || !startPayment(m, threshold.subtract(held), true)) {
+            startDrain(m, tableau);
+        }
+    }
+
     // If the actions are not interchangeable, keep all of them. After
     // the last debit returning at least h only smaller refunds can drain
     // those h units. If no such debit fires, the opening stock suffices
     // for the same inequality. Translate physical losses through folding.
     private void startDrain(BalancedFlow.Material<K> m, CountDualTableau tableau) {
+        guard = -1;
+        terms = null;
+        phase = Phase.PRICE;
+        if (m.mostRefund.signum() == 0) { index++; return; }
+        var ending = m.ending(tableau);
+        if (m.physicalReturns() && m.mostRefund.compareTo(ending) > 0) trapped = true;
         threshold = m.mostRefund.min(m.available(stock));
-        left = threshold.subtract(m.ending(tableau));
-        long bytes = 256L + 160L * m.terms.size();
-        if (left.signum() <= 0 || !budget.tryReserve(bytes)) { index++; return; }
-        temporary = bytes;
-        payments = new ArrayList<>();
-        payments.add(new CountDualTableau.Debit(m.surplus, m.stockUnit));
-        terms = m.terms.entrySet().iterator();
-        phase = Phase.DRAIN;
+        if (startPayment(m, threshold.subtract(ending), false))
+            payments.add(new CountDualTableau.Debit(m.surplus, m.stockUnit));
+        else index++;
     }
 
-    private void drain(BalancedFlow.Material<K> m, CountDualTableau tableau, CountStockFolding<K> folding) {
+    private boolean startPayment(BalancedFlow.Material<K> m, BigInteger deficit, boolean forward) {
+        long bytes = 256L + 160L * m.terms.size();
+        if (deficit.signum() <= 0 || !budget.tryReserve(bytes)) return false;
+        this.forward = forward;
+        left = deficit;
+        temporary = bytes;
+        payments = new ArrayList<>();
+        terms = m.terms.entrySet().iterator();
+        phase = Phase.PAYMENT;
+        return true;
+    }
+
+    private void pay(BalancedFlow.Material<K> m, CountDualTableau tableau, CountStockFolding<K> folding) {
         if (left.signum() > 0 && terms.hasNext()) {
             var entry = terms.next();
             int j = entry.getKey();
-            if (entry.getValue().signum() >= 0 || m.refund(j).compareTo(threshold) >= 0) return;
-            int variable = folding.column(j);
-            var loss = folding.convert(j, entry.getValue().negate());
-            left = left.subtract(loss.multiply(tableau.count(variable)));
-            payments.add(new CountDualTableau.Debit(variable, loss));
+            var delta = entry.getValue();
+            if (forward) {
+                if (delta.signum() <= 0 || m.refund(j).subtract(delta).compareTo(threshold) >= 0) return;
+            } else {
+                if (delta.signum() >= 0 || m.refund(j).compareTo(threshold) >= 0) return;
+                delta = folding.convert(j, delta.negate());
+                j = folding.column(j);
+            }
+            left = left.subtract(delta.multiply(tableau.count(j)));
+            payments.add(new CountDualTableau.Debit(j, delta));
         } else {
+            terms = null;
             if (left.signum() > 0) {
-                tableau.requirePayment(payments, left, -1, threshold);
+                tableau.requirePayment(payments, left, guard, forward ? threshold.subtract(held) : threshold);
+                payments = null;
                 phase = Phase.IDLE;
             } else {
                 budget.release(temporary);
                 temporary = 0;
-                phase = Phase.PRICE;
-                index++;
+                payments = null;
+                if (forward) startDrain(m, tableau);
+                else { index++; phase = Phase.PRICE; }
             }
-            payments = null;
-            terms = null;
         }
     }
 

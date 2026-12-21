@@ -23,6 +23,9 @@ final class CountLotMix implements AutoCloseable {
     private int entries;
     private boolean estimated;
     private int preferActive;
+    private boolean proposing;
+    private CountSlotSupply supply;
+    private BitSet avoid;
     private double[] hint;
     private CountLcg search;
     private BigInteger[] point;
@@ -51,6 +54,15 @@ final class CountLotMix implements AutoCloseable {
         terms.put(column, net.negate());
     }
 
+    boolean project(int column, BigInteger net) {
+        long extra = terms.isEmpty() ? 280L + 192L : 192L;
+        if (!CountModelViews.admissible(columns, rows.size() + 1, entries + (long) terms.size() + 1, budget)
+                || !budget.tryReserve(extra)) return false;
+        bytes += extra;
+        term(column, net);
+        return true;
+    }
+
     void end() { end(rhs); }
 
     void end(BigInteger balance) {
@@ -65,9 +77,28 @@ final class CountLotMix implements AutoCloseable {
     void preferActive(int conversions) {
         estimated = true;
         preferActive = conversions;
+        proposing = conversions == 0;
+    }
+
+    // The first box can avoid a shared supplier. A private supplier
+    // may not pay the whole slot, so this is never a material equation.
+    void avoid(int column) {
+        if (avoid == null) avoid = new BitSet(columns);
+        avoid.set(column);
     }
 
     boolean step() {
+        if (proposing) {
+            proposing = false;
+            supply = CountSlotSupply.create(rows, columns, null, budget);
+        }
+        if (supply != null) {
+            if (!supply.step()) return false;
+            point = supply.counts();
+            supply.close();
+            supply = null;
+            if (point != null) return true;
+        }
         if (!estimated) {
             estimated = true;
             fit = CountLotFit.create(rows, columns, entries, budget);
@@ -85,16 +116,20 @@ final class CountLotMix implements AutoCloseable {
             Arrays.fill(low, BigInteger.ZERO);
             // Keep learned rows local to the box that licensed them.
             if (preferActive > 0) Arrays.fill(low, 0, preferActive, BigInteger.ONE);
-            search = new CountLcg(preferActive > 0 ? new ArrayList<>(rows) : rows,
-                    low, new BigInteger[columns], budget, budget.remainingWork());
+            var high = new BigInteger[columns];
+            if (avoid != null) for (int i = avoid.nextSetBit(0); i >= 0; i = avoid.nextSetBit(i + 1))
+                high[i] = BigInteger.ZERO;
+            search = new CountLcg(preferActive > 0 || avoid != null ? new ArrayList<>(rows) : rows,
+                    low, high, budget, budget.remainingWork());
             if (hint != null) search.guide(hint);
         }
         if (!search.step()) return false;
         point = search.counts();
-        if (point == null && preferActive > 0 && search.infeasible()) {
+        if (point == null && (preferActive > 0 || avoid != null) && search.infeasible()) {
             search.close();
             search = null;
             preferActive = 0;
+            avoid = null;
             return false;
         }
         return true;
@@ -111,6 +146,7 @@ final class CountLotMix implements AutoCloseable {
     BigInteger count(int column) { return point[column]; }
 
     @Override public void close() {
+        if (supply != null) { supply.close(); supply = null; }
         if (fit != null) { fit.close(); fit = null; }
         if (search != null) { search.close(); search = null; }
         budget.release(bytes);

@@ -24,6 +24,26 @@ final class CountStockReachability<K> implements AutoCloseable {
     private static final class Column<K> {
         final List<BalancedFlow.Material<K>> outputs = new ArrayList<>();
         int missing;
+        Product product;
+    }
+
+    // If every way to increase a required product first pays at least h
+    // units of some material, that material must reach h in a real prefix.
+    // Count a column once per row, even for a returned tool with zero net.
+    private static final class Product {
+        int sources, row = -1, covered;
+        boolean required;
+        BigInteger minimum;
+
+        void observe(BalancedFlow.Material<?> input, BigInteger amount) {
+            if (amount.signum() <= 0) return;
+            if (row != input.index) {
+                row = input.index;
+                covered = 0;
+                minimum = amount;
+            } else minimum = minimum.min(amount);
+            if (++covered == sources) input.requiredPeak = input.requiredPeak.max(minimum);
+        }
     }
 
     private final PlanningBudget budget;
@@ -35,6 +55,7 @@ final class CountStockReachability<K> implements AutoCloseable {
     private Phase phase;
     private Iterator<Map.Entry<Integer, BigInteger>> arc;
     private Column<K> current;
+    private Product product;
     private int item, position;
     private long memory, incidences, widestPool, pairs;
     private BigInteger targetLot = ONE, prepaid = ZERO;
@@ -46,7 +67,7 @@ final class CountStockReachability<K> implements AutoCloseable {
         this.budget = budget;
         this.rows = rows;
         this.stock = stock;
-        if (reserve(512L + 160L * size + 16L * rows.size())) {
+        if (reserve(512L + 160L * size + (budget.nextEnabled() ? 144L : 16L) * rows.size())) {
             columns = (Column<K>[]) new Column<?>[size];
             reached = new BitSet(rows.size());
             phase = Phase.BUILD;
@@ -127,8 +148,13 @@ final class CountStockReachability<K> implements AutoCloseable {
     private void filter() {
         if (item == rows.size()) { indexed = true; phase = Phase.DONE; return; }
         var m = rows.get(item);
-        if (arc == null) arc = m.terms.entrySet().iterator();
+        if (arc == null) {
+            arc = m.terms.entrySet().iterator();
+            product = budget.nextEnabled() && !m.raw && !m.perPush ? new Product() : null;
+        }
         if (!arc.hasNext()) {
+            if (product != null) product.required = item == 0 || m.requiredPeak.signum() > 0 &&
+                    (m.key == null || m.requiredPeak.compareTo(m.available(stock)) > 0);
             arc = null;
             item++;
             incidences += m.terms.size();
@@ -144,8 +170,19 @@ final class CountStockReachability<K> implements AutoCloseable {
         var t = arc.next();
         int j = t.getKey();
         var c = columns[j];
-        if (c != null && c.missing > 0) arc.remove();
-        else if (item == 0) targetLot = targetLot.max(t.getValue());
+        if (c != null && c.missing > 0) { arc.remove(); return; }
+        // Rows are visited in demand order. Remember just one required
+        // coproduct per column. Missing an implication is safe, counting
+        // only the selected producers in its denominator would not be.
+        if (product != null) {
+            if (c != null && c.product != null && c.product.required)
+                c.product.observe(m, m.refund(j).subtract(t.getValue()));
+            if (t.getValue().signum() > 0) {
+                product.sources++;
+                if (c != null && (c.product == null || !c.product.required)) c.product = product;
+            }
+        }
+        if (item == 0) targetLot = targetLot.max(t.getValue());
         else if (!m.raw && !m.perPush && m.key != null) {
             // No column was needed if every incident material was already
             // supplied. Its positive receipts can be prepaid for many turns.

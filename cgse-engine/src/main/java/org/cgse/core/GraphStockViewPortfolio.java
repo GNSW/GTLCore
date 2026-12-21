@@ -111,44 +111,43 @@ final class GraphStockViewPortfolio<K> implements AutoCloseable {
             }
         }
         int active = selected.active;
+        var view = views.get(active);
+        boolean sampling = budget.nextEnabled() && (!quantitativeAdded || selected == quantitative) && !view.sampled();
         long before = budget.threadSearchWork();
         try {
-            boolean finished = views.get(active).step();
-            var fork = views.get(active).takeFork();
+            boolean finished = view.step();
+            var fork = view.takeFork();
             if (fork != null) {
                 views.add(fork);
                 if (fork.quantitative()) quantitative.live++;
                 else original.live++;
             }
             if (finished) {
-                result = views.get(active).result();
+                result = view.result();
                 if (result != null) {
                     proposalView = active;
                     return true;
                 }
                 done.set(active);
                 selected.live--;
-                views.get(active).close();
+                view.close();
             }
         } finally {
             long used = budget.threadSearchWork() - before;
             work += used;
             selected.work += used;
             selected.turn += used;
-            if (selected == quantitative) {
-                // The original continuation owns the granted local quota.
-                // Exploration has its own bounded share; charging it against
-                // that quota would hand control back before the old view gets
-                // its turn. Every unit still consumes the request's hard cap.
-                until = until > Long.MAX_VALUE - used ? Long.MAX_VALUE : until + used;
-            }
+            chargeExploration(selected, used);
         }
         // Newly admitted source heuristics share an exploration allowance.
         // Observed refinement may earn additional turns, bounded by charged
         // work so an established continuation keeps running. Once the original
         // views finish, the new family can use the entire remainder.
-        if (done.get(active) || selected.turn >= 32_768) {
+        // Probe both families before allowing one to spend the entire
+        // first grant on retries. Keep its cursor and partial repairs.
+        if (done.get(active) || selected.turn >= 32_768 || sampling && view.sampled()) {
             selected.next();
+            if (budget.nextEnabled() && addQuantitativeViews()) return false;
             if (original.live == 0 && quantitative.live == 0) {
                 viewsComplete = true;
                 return false;
@@ -206,8 +205,15 @@ final class GraphStockViewPortfolio<K> implements AutoCloseable {
             // successor's turn for the previous witness's final validation.
             if (result != null && proposalView == view) family.turn = add(family.turn, used);
             source.validationWork(used);
-            if (family == quantitative) until = add(until, used);
+            chargeExploration(family, used);
         }
+    }
+
+    private void chargeExploration(Family family, long used) {
+        // Initial samples share one grant. On resumption the quantitative
+        // family has its own earned share, separate from the original quota.
+        // All work, including validation, consumes the request's hard cap.
+        if (family == quantitative && (continuing || !budget.nextEnabled())) until = add(until, used);
     }
 
     private static long add(long a, long b) {

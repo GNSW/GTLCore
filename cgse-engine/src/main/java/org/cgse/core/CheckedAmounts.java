@@ -68,4 +68,15 @@ public final class CheckedAmounts {
             return BigInteger.valueOf(ceilDiv(value.longValue(), divisor.longValue()));
         return value.subtract(BigInteger.ONE).divide(divisor).add(BigInteger.ONE);
     }
+
+    /** Unit of the gross physical ports, before cancellation of simultaneous returns. */
+    static long commonUnit(long previous, long amount) {
+        if (previous == 1 || previous == amount) return previous;
+        while (amount != 0) {
+            long rest = previous % amount;
+            previous = amount;
+            amount = rest;
+        }
+        return previous;
+    }
 }

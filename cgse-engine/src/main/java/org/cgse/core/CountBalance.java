@@ -49,7 +49,7 @@ final class CountBalance implements AutoCloseable {
     private final BitSet solveFor;
     private final PlanningBudget budget;
     private final TreeSet<Row> pending = new TreeSet<>(Comparator
-            .comparingInt((Row r) -> r.optional ? 1 : 0)
+            .comparingInt((Row r) -> !r.optional ? 0 : r.allowSurplus ? 2 : 1)
             .thenComparingInt(r -> r.terms.size()).thenComparingInt(r -> r.id));
     private final List<Set<Row>> columns;
     private final List<List<Row>> incidence;

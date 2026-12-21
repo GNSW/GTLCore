@@ -88,17 +88,17 @@ final class CountReverseSchedule<K> implements AutoCloseable {
                 values = positiveCounts.toArray(BigInteger[]::new);
                 model = CountScheduleInput.fixed(recipes, Map.of(), PlanningInventory.exactSnapshot(finalStock), Set.of(SINK), budget);
                 if (model == null) return stop();
-                topology = new CountScheduleTopology<>(model, values, budget);
+                topology = new CountScheduleTopology<>(model, values, budget).forOrdering();
                 phase = 1;
                 return false;
             }
             if (phase == 1) {
                 if (!topology.step()) return false;
-                int[] components = topology.result(); topology.close(); topology = null;
-                if (components == null) return stop();
+                if (!topology.available()) return stop();
                 // This is a separately budgeted candidate, not the ordinary
                 // eight-pass preferred-order hint. No old continuation is lost.
-                schedule = CountSchedule.componentOrdered(model, values, components, budget, 512);
+                schedule = CountSchedule.componentOrdered(model, values, topology, budget, 512);
+                topology.close(); topology = null;
                 phase = 2;
                 return false;
             }

@@ -105,7 +105,10 @@ final class CapturedTerminalMatching<K> implements AutoCloseable {
 
     boolean step() {
         if (declined != null) return true;
-        if (budget.nodes() - started >= allowance) { declined = "work"; return true; }
+        // Once the integer assignment is paid, the work left is
+        // decoding and transferring it. It still owns the request's
+        // compilation, cancellation and storage checks.
+        if (!matched && budget.nodes() - started >= allowance) { declined = "work"; return true; }
         if (!initialized) {
             initialized = true;
             if (!byOutput.containsKey(target)) { declined = "output"; return true; }
@@ -137,7 +140,11 @@ final class CapturedTerminalMatching<K> implements AutoCloseable {
             }
         } else if (counted < sources.size()) {
             if (ready.isEmpty()) { declined = "non_terminal"; return true; }
-            count(ready.removeFirst());
+            var source = ready.removeFirst();
+            count(source);
+            // Discovery is over. Reuse its storage for the actual consumer-first
+            // order instead of paying a second traversal during scheduling.
+            if (budget.nextEnabled()) sources.set(counted, source);
             counted++;
         } else if (!matched) {
             if (!matching.step()) return false;
@@ -156,7 +163,10 @@ final class CapturedTerminalMatching<K> implements AutoCloseable {
             reserved -= released;
             matched = true;
         } else if (restoring < sources.size()) {
-            restore(sources.get(restoring));
+            // Every producer of an intermediate was counted after ALL of
+            // its consumers. In reverse order all inputs are already payable
+            // with the assigned stock and the explicitly requested refills.
+            restore(sources.get(budget.nextEnabled() ? sources.size() - 1 - restoring : restoring));
         } else return true;
         return false;
     }
@@ -264,16 +274,17 @@ final class CapturedTerminalMatching<K> implements AutoCloseable {
                 counts.add(row);
             }
             recovery = new CapturedAllocationRecovery<>(source.recipe, source.domain, source.firings, counts, budget);
+            if (budget.nextEnabled()) recovery.alignBatches();
         } else if (recovery.step()) {
             if (!recovery.complete()) { declined = "recovery"; return; }
             var ordinals = recovery.results();
             // A compact assignment can still require a large physical plan.
             // Check all retained bindings before resolving the first one.
-            long bytes = source.domain.resolvedBytes() + 256;
+            long bytes = recovery.resolvedBytes();
             peakScratch = Math.max(peakScratch, source.domain.resolveScratch());
             long space = budget.availableBytes() - bindingBytes - peakScratch;
-            if (space < 0 || ordinals.size() > space / bytes) { declined = "storage"; return; }
-            bindingBytes += bytes * ordinals.size();
+            if (space < bytes || ordinals.size() > (space - bytes) / 256) { declined = "storage"; return; }
+            bindingBytes += bytes + 256L * ordinals.size();
             if (!reserve(160L * ordinals.size())) return;
             var batches = recovery.batches();
             for (var ordinal : ordinals) {

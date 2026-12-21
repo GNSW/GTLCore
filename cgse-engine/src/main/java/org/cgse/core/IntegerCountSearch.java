@@ -106,7 +106,7 @@ final class IntegerCountSearch<K> implements AutoCloseable {
             long compilationStarted = budget.threadWork();
             model = RecipeCountModel.create(compiler, target, amount, this.stock, this.seeds, this.external, excluded, force, budget);
             try {
-                execution = model == null ? null : new CountExecution<>(model, budget);
+                execution = model == null ? null : CountExecution.deferred(model, budget);
                 compilationWork = budget.threadWork() - compilationStarted;
             } catch (RuntimeException | Error failure) {
                 if (model != null) model.close();

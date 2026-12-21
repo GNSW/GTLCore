@@ -42,12 +42,22 @@ final class AllocationSearch<K> {
     private final List<PlanStep> path = new ArrayList<>();
     private final Deque<Frame> stack = new ArrayDeque<>();
     private final Map<Stamp, List<BitSet>> visited = new HashMap<>();
-    private final Map<K, Integer> keyIds = new HashMap<>();
+
+    private static final class Item {
+        final int id;
+        long unit;
+
+        Item(int id) { this.id = id; }
+    }
+
+    private final Map<K, Item> items = new HashMap<>();
     private Iterator<GraphRecipe<K>> discovering;
     private K discoveringKey;
     private int phase, index;
     private long hash1, hash2, memory;
     private Candidate<K> checking;
+    private CapturedStockFrontier<K> walk;
+    private boolean lastWasWalk;
     private DemandExpansion<K> expansion;
     private LinearMacroCompilation<K> macros;
     private GraphPlan<K> result;
@@ -103,6 +113,18 @@ final class AllocationSearch<K> {
     /** Work performed by this retained frontier, excluding other strategies' turns. */
     long searchWork() { return searchWork; }
 
+    private Item item(K key) {
+        return items.computeIfAbsent(key, ignored -> new Item(items.size()));
+    }
+
+    private void indexPorts(Map<K, Long> ports) {
+        for (var port : ports.entrySet()) {
+            budget.operation(PlanningBudget.Operation.SCAN, 0);
+            var material = item(port.getKey());
+            material.unit = CheckedAmounts.commonUnit(material.unit, port.getValue());
+        }
+    }
+
     private boolean advance() {
         budget.check();
         budget.phase(PlanningBudget.Phase.SOLVE);
@@ -115,12 +137,12 @@ final class AllocationSearch<K> {
                 var recipe = recipes.get(index++);
                 summaries.add(SequenceSummary.recipe(recipe));
                 actionCounts.put(recipe.id(), macros == null ? Map.of(recipe.id(), BigInteger.ONE) : macros.counts(recipe.id()));
-                for (K key : recipe.inputs().keySet()) keyIds.computeIfAbsent(key, ignored -> keyIds.size());
-                for (K key : recipe.outputs().keySet()) keyIds.computeIfAbsent(key, ignored -> keyIds.size());
+                indexPorts(recipe.inputs());
+                indexPorts(recipe.outputs());
                 reserve(256L + 128L * (recipe.inputs().size() + recipe.outputs().size()));
             } else {
-                keyIds.computeIfAbsent(target, ignored -> keyIds.size());
-                for (K key : keyIds.keySet()) {
+                item(target);
+                for (K key : items.keySet()) {
                     BigInteger available = PlanningInventory.exactAmount(stock, key);
                     // A finite, explicitly permitted external requirement for this
                     // candidate. This is not physical stock or a MAX_VALUE sentinel.
@@ -141,6 +163,9 @@ final class AllocationSearch<K> {
                 requiredSeeds.forEach((key, count) -> required.merge(key, BigInteger.valueOf(count), BigInteger::max));
                 expansion = new DemandExpansion<>(relevant, held, required, budget).externallySupplied(external);
                 phase = 4;
+                if (budget.nextEnabled() && compiler.mode() == GraphMode.FULL && budget.proofJournal() == null)
+                    walk = CapturedStockFrontier.fixed(recipes, items.keySet(), key -> Math.max(1L, items.get(key).unit),
+                            target, amount, stock, external, requiredSeeds, force, budget);
             }
             return false;
         }
@@ -153,30 +178,18 @@ final class AllocationSearch<K> {
             return false;
         }
         if (phase == 3) return true;
-        if (phase == 4) {
-            if (!expansion.step()) return false;
-            if (expansion.result() != null) checking = candidate(expansion.result());
-            else {
-                expansion.close();
-                expansion = null;
-            }
-            phase = 2;
-            return false;
-        }
         if (checking != null) {
             if (!checking.step()) return false;
             result = checking.plan;
             checking.close();
             checking = null;
-            if (expansion != null) {
-                expansion.close();
-                expansion = null;
-            }
+            if (phase == 4) retirePrefix();
             if (result != null) {
                 finish();
                 return true;
             }
         }
+        if (phase == 4) return proposePrefix();
         if (stack.isEmpty()) {
             finish();
             return true;
@@ -332,7 +345,7 @@ final class AllocationSearch<K> {
             undo.add(new Change<>(key, old));
             reserve(96);
         }
-        long id = keyIds.get(key) + 1L;
+        long id = items.get(key).id + 1L;
         hash1 ^= mix(id * 0x9e3779b97f4a7c15L ^ old.longValue()) ^ mix(id * 0x9e3779b97f4a7c15L ^ value.longValue());
         hash2 ^= mix(id * 0xd6e8feb86659fd93L + old.hashCode()) ^ mix(id * 0xd6e8feb86659fd93L + value.hashCode());
         if (value.signum() == 0) held.remove(key);
@@ -382,25 +395,57 @@ final class AllocationSearch<K> {
         memory += bytes;
     }
 
+    // Alternate complete slices. Keep the other continuation alive through
+    // physical verification: rejecting one proposal says nothing about it.
+    private boolean proposePrefix() {
+        lastWasWalk = walk != null && (expansion == null || !lastWasWalk || walk.assembling());
+        PlanStep steps;
+        if (lastWasWalk) {
+            if (!walk.step()) return false;
+            steps = walk.steps();
+        } else {
+            if (!expansion.step()) return false;
+            steps = expansion.result();
+        }
+        if (steps == null) retirePrefix();
+        else checking = candidate(steps);
+        return false;
+    }
+
+    private void retirePrefix() {
+        if (lastWasWalk) {
+            walk.close();
+            walk = null;
+        } else {
+            expansion.close();
+            expansion = null;
+        }
+        if (walk == null && expansion == null) phase = 2;
+    }
+
     private void finish() {
         if (phase != 3 && orderedAway > 0) budget.note("allocation_partial_order", "sleep_pruned=" + orderedAway);
         phase = 3;
+        if (checking != null) checking.close();
+        checking = null;
+        if (walk != null) walk.close();
+        walk = null;
+        if (expansion != null) expansion.close();
+        expansion = null;
         if (macros != null) macros.close();
         macros = null;
         budget.release(memory);
         memory = 0;
     }
 
-    /** Retain the compiled frontier while another bounded strategy tries its counts. */
-    boolean readyForCountSearch() {
-        return phase == 2 && checking == null && expansion == null;
-    }
+    // Let an in-flight witness reach physical verification before a local
+    // handoff. The global order budget and cancellation still apply.
+    boolean verifying() { return budget.nextEnabled() && (checking != null || walk != null && walk.assembling()); }
 
-    void discard() {
-        if (expansion != null) expansion.close();
-        if (checking != null) checking.close();
-        finish();
-    }
+    /** Retain the compiled frontier while another bounded strategy tries its counts. */
+    boolean readyForCountSearch() { return phase == 2 && checking == null; }
+
+    void discard() { finish(); }
 
     GraphPlan<K> result() {
         if (phase != 3) throw new IllegalStateException("Allocation search incomplete");

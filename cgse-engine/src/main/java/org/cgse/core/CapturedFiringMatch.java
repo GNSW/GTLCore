@@ -423,6 +423,19 @@ final class CapturedFiringMatch<K> {
         return true;
     }
 
+    java.util.function.BooleanSupplier startFill(Function<K, BigInteger> available) {
+        return new Flow(available)::step;
+    }
+
+    boolean fill(BigInteger[] point) {
+        if (!uniform || !complete) return false;
+        for (var slot : slots) for (var edge : slot.edges) {
+            budget.check();
+            point[edge.column] = edge.used;
+        }
+        return true;
+    }
+
     void writeBatch(Map<Integer, Long> copies) {
         if (!uniform || !complete) return;
         for (var slot : slots) for (var edge : slot.edges) {

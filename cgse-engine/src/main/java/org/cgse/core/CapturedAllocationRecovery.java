@@ -25,7 +25,9 @@ final class CapturedAllocationRecovery<K> implements AutoCloseable {
     private BigInteger[] remaining;
     private int[] position;
     private BigInteger decomposed = BigInteger.ZERO;
-    private long memory;
+    private long memory, resolved;
+
+    long resolvedBytes() { return resolved; }
     private boolean done, sourcePairing;
 
     /** For mixed slots amounts are copies; for indivisible slots they are whole firings. */
@@ -269,23 +271,74 @@ final class CapturedAllocationRecovery<K> implements AutoCloseable {
         } finally { budget.release(bytes); }
     }
 
+    // Only terminal DAG inputs may be coupled freely. Align their largest
+    // remaining groups so small remainders do not split every other position.
+    // Heapify the parallel lists in place. Reassigning a boundary now costs
+    // log(degree), even for slots with hundreds of nonzero alternatives.
+    private boolean align;
+
+    void alignBatches() {
+        if (done || firings.equals(BigInteger.ONE)) return;
+        int split = 0;
+        for (var amounts : counts) {
+            budget.compilationCheck();
+            if (amounts.size() > 1) split++;
+        }
+        if (split < 2) return;
+        align = true;
+        for (int slot = 0; slot < counts.size(); slot++)
+            for (int i = counts.get(slot).size() / 2; i > 0; i--) sift(slot, i - 1);
+    }
+
+    private void sift(int slot, int i) {
+        var list = counts.get(slot);
+        while (i < list.size() / 2) {
+            budget.compilationCheck();
+            int j = 2 * i + 1;
+            if (j + 1 < list.size() && list.get(j).compareTo(list.get(j + 1)) < 0) j++;
+            if (list.get(i).compareTo(list.get(j)) >= 0) return;
+            Collections.swap(list, i, j);
+            Collections.swap(candidates.get(slot), i, j);
+            i = j;
+        }
+    }
+
     boolean step() {
         if (done) return true;
         budget.compilationCheck();
+        long slots = 0;
         BigInteger batch = firings.subtract(decomposed);
         for (int slot = 0; slot < recipe.inputs().size(); slot++) {
             budget.compilationCheck();
             if (remaining[slot].signum() == 0) nextGroup(slot);
+            slots += groups.get(slot).size();
             batch = batch.min(remaining[slot]);
         }
         if (batch.signum() <= 0) throw new IllegalStateException("Empty integral firing group");
         BigInteger ordinal = domain.ordinal(groups);
-        if (!variants.containsKey(ordinal) && !reserve(192L + (ordinal.bitLength() + 7L) / 8)) {
-            done = true; return true;
+        if (!variants.containsKey(ordinal)) {
+            if (!reserve(192L + (ordinal.bitLength() + 7L) / 8)) {
+                done = true; return true;
+            }
+            long bytes = domain.resolvedBytes(slots);
+            resolved += Math.min(bytes, Long.MAX_VALUE - resolved);
         }
         variants.merge(ordinal, batch, BigInteger::add);
         for (int slot = 0; slot < remaining.length; slot++) {
-            budget.compilationCheck(); remaining[slot] = remaining[slot].subtract(batch);
+            budget.compilationCheck();
+            remaining[slot] = remaining[slot].subtract(batch);
+            if (align && counts.get(slot).size() > 1) {
+                // Only a pure group can span multiple firings. Return its
+                // unused copies to the root before choosing the next batch.
+                var rest = remaining[slot];
+                if (rest.signum() > 0) {
+                    if (mixed(slot)) rest = rest.multiply(BigInteger.valueOf(recipe.inputs().get(slot).multiplier()));
+                    var list = counts.get(slot);
+                    list.set(0, list.get(0).add(rest));
+                    remaining[slot] = BigInteger.ZERO;
+                }
+                sift(slot, 0);
+            }
         }
         decomposed = decomposed.add(batch);
         return done = decomposed.equals(firings);
@@ -311,6 +364,7 @@ final class CapturedAllocationRecovery<K> implements AutoCloseable {
                 long take = amounts.get(at).min(BigInteger.valueOf(copies)).longValueExact();
                 group.put(candidates.get(slot).get(at), take);
                 amounts.set(at, amounts.get(at).subtract(BigInteger.valueOf(take))); copies -= take;
+                if (align && copies > 0) sift(slot, 0);
             }
         }
         groups.set(slot, group); remaining[slot] = runs;

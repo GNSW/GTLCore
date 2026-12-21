@@ -28,7 +28,7 @@ import static org.cgse.core.CheckedAmounts.quotient;
  * transferred to any other formulation or interpreted as infeasibility.
  */
 final class CountDualTableau implements AutoCloseable {
-    private enum Phase { BUILD, NORMALIZE, PROPAGATE, BOUNDS, SHIFT, CHOOSE, DUAL, COVER, CUT, TRAP, DEBIT, CHECK, PRIMAL, RATIO, TRANSLATE, PIVOT, NEXT, ADD, SCALE, DIVIDE, DONE }
+    private enum Phase { BUILD, NORMALIZE, PROPAGATE, BOUNDS, SHIFT, CHOOSE, DUAL, COVER, CUT, TRAP, DEBIT, CHECK, PRIMAL, RATIO, TRANSLATE, NEXT, ADD, SCALE, DIVIDE, DONE }
 
     // One sparse cell belongs to a row and a column. Only rows need a
     // key index. Column scans, removal and the common "take first
@@ -36,6 +36,7 @@ final class CountDualTableau implements AutoCloseable {
     private static final class Column {
         Cell first, last;
         int size;
+        boolean credit;
 
         void link(Cell item) {
             if (last == null) first = item;
@@ -95,8 +96,9 @@ final class CountDualTableau implements AutoCloseable {
         BigInteger fraction;
         int basic;
         int producer = -1;
-        int propagatedAt = -1, translatedAt = -1;
-        int positive;
+        int propagatedAt = -1, strengthenedAt = -1;
+        int positive, creditTerms, paidGains;
+        long rank;
 
         Row(int basic, BigInteger rhs) {
             this.basic = basic;
@@ -179,9 +181,8 @@ final class CountDualTableau implements AutoCloseable {
     private int activated;
     private long propagationCredit;
     private final Row cost = new Row(-1, ZERO);
-    // Only positive incidences can repair a negative row. Among equally
-    // sparse rows, deal with the least flexible one first. Rows are always
-    // removed from the ordered set before their coefficients change.
+    // Rows leave the ordered set before their coefficients change.
+    // Recompute the key in enqueue() when a deficit becomes active.
     private final SortedSet<Row> negative;
     private final SortedSet<Row> fractional = new TreeSet<>((a, b) -> {
         int c = Integer.compare(a.size, b.size);
@@ -194,24 +195,26 @@ final class CountDualTableau implements AutoCloseable {
     private int pivots, cuts, entering, leaving, goal = -1;
     private Row separator;
     private int unscaled;
-    private boolean deferredScale;
+    private boolean deferredScale, reversing;
     private long pricedSupport = -1;
     private int[] priceOrder;
     private long memory;
-    private boolean attained;
-    private boolean observePeriod, observeExchange, includeIntegral, relaxation;
+    private boolean attained, roundedFloor;
+    private boolean observePeriod, observeExchange, includeIntegral, relaxation, repairRequested, atRepair;
     private StockBounds bounds;
     private Row pivot, row, companion;
     private Cell terms;
     private Cell candidate;
     private Cell rival;
+    private boolean widthFirst, observeStall, stalled, ratioTied;
+    private int improvedAt, leastFractional = Integer.MAX_VALUE;
     private long width, bestWidth;
     private int leftWidth;
     private Iterator<Debit> payments;
     private BigInteger rate, activation;
     private int guard;
     private Iterator<Integer> surplus;
-    private Iterator<List<Integer>> traps;
+    private Iterator<CountStockTrap.Cut> traps;
     private BigInteger price, gain, largest, multiple, scale, common, demand, complement, threshold;
 
     CountDualTableau(int variables, PlanningBudget budget) {
@@ -227,8 +230,7 @@ final class CountDualTableau implements AutoCloseable {
 
     private CountDualTableau(int variables, PlanningBudget budget, boolean rational) {
         this.rational = rational;
-        Comparator<Row> sparse = Comparator.comparingInt((Row r) -> r.size)
-                .thenComparingInt(r -> r.positive).thenComparingInt(r -> -r.basic);
+        Comparator<Row> sparse = Comparator.comparingLong((Row r) -> r.rank).thenComparingInt(r -> -r.basic);
         // A negative basic value with no incoming gain is already a
         // separator. Don't fill the dictionary with unrelated pivots.
         negative = new TreeSet<>(rational
@@ -289,6 +291,7 @@ final class CountDualTableau implements AutoCloseable {
     }
 
     boolean purchase(int variable) {
+        incident.get(variable).credit = true;
         return minimize(variable) && term(variable, ONE);
     }
 
@@ -307,16 +310,26 @@ final class CountDualTableau implements AutoCloseable {
         r.add(item);
         column.link(item);
         if (coefficient.signum() > 0) r.positive++;
+        if (column.credit) {
+            r.creditTerms++;
+            if (coefficient.signum() > 0) r.paidGains++;
+        }
         return true;
     }
 
     private BigInteger remove(Cell t) {
-        if (t.coefficient().signum() > 0) t.row.positive--;
+        var value = t.coefficient();
+        var column = incident.get(t.variable);
+        if (value.signum() > 0) t.row.positive--;
+        if (column.credit) {
+            t.row.creditTerms--;
+            if (value.signum() > 0) t.row.paidGains--;
+        }
         t.row.remove(t);
-        incident.get(t.variable).unlink(t);
+        column.unlink(t);
         budget.release(232);
         memory -= 232;
-        return t.coefficient();
+        return value;
     }
 
     // Streamed exchange inequalities have no observed surplus variable.
@@ -359,9 +372,25 @@ final class CountDualTableau implements AutoCloseable {
         phase = Phase.DIVIDE;
     }
 
+    private static long importance(int first, int second) {
+        return ((long) first << 32) | (second & 0xffffffffL);
+    }
+
+    private void enqueue(Row r) {
+        // Snapshot the key before insertion. Reading a live cost from
+        // the comparator would invalidate the ordering after a pivot.
+        // While the dual bill is zero, count producers separately from
+        // original purchase columns. Once positive, prioritize short rows.
+        // Every coefficient still participates in the exact ratio test.
+        r.rank = cost.rhs.signum() == 0
+                ? importance(r.positive - r.paidGains, r.size)
+                : importance(r.size, r.positive);
+        negative.add(r);
+    }
+
     private void initial(Row r) {
         if (r.rhs.signum() >= 0) return;
-        negative.add(r);
+        enqueue(r);
         if (!rational && r.producer >= 0 && cost.lookup(r.producer) == null) forced.addLast(r);
     }
 
@@ -510,7 +539,7 @@ final class CountDualTableau implements AutoCloseable {
                 if (!arithmetic(Math.max(multiple.bitLength(), a.bitLength()))) return;
                 if (r.rhs.signum() < 0) negative.remove(r);
                 r.rhs = r.rhs.add(a.multiply(multiple));
-                if (r.rhs.signum() < 0) negative.add(r);
+                if (r.rhs.signum() < 0) enqueue(r);
             }
         }
     }
@@ -525,7 +554,9 @@ final class CountDualTableau implements AutoCloseable {
     // a nonbasic with positive coefficient, even with a nonzero constant.
     // Nonbasics start at zero and all are integral (including cut slacks),
     // so the union of these positive supports must sum to at least one.
-    void requireTraps(List<List<Integer>> stocks) {
+    // If conditional on a positive action count, also allow its negative
+    // support. A nonbasic action cannot decrease from its current floor.
+    void requireTraps(List<CountStockTrap.Cut> stocks) {
         if (!attained || goal >= 0 || stocks.isEmpty()) throw new IllegalStateException();
         attained = false;
         phase = Phase.TRAP;
@@ -610,17 +641,21 @@ final class CountDualTableau implements AutoCloseable {
 
     private void nextTrap() {
         if (!begin(ONE.negate())) return;
-        surplus = traps.next().iterator();
-        terms = null;
+        var cut = traps.next();
+        surplus = cut.increases().iterator();
+        guard = cut.guard();
+        var source = guard < 0 ? null : basis.get(guard);
+        terms = source == null ? null : source.first;
     }
 
     private void trap() {
         int j;
         if (terms != null) {
             var term = takeTerm();
-            if (term.coefficient().signum() <= 0) return;
+            if (term.coefficient().signum() != (guard < 0 ? 1 : -1)) return;
             j = term.variable;
         } else if (surplus.hasNext()) {
+            guard = -1;
             j = surplus.next();
             var basic = basis.get(j);
             if (basic != null) {
@@ -697,6 +732,23 @@ final class CountDualTableau implements AutoCloseable {
     boolean periodPending() { return observePeriod; }
     boolean atRelaxation() { return relaxation; }
 
+    // In a physical system a single dense stock pool can dominate
+    // elimination. Compare incident widths. For synthetic slot columns
+    // and secondary models prefer sparse integral firings directly.
+    void preferWidth(boolean watch) {
+        widthFirst = true;
+        observeStall = watch;
+    }
+
+    boolean stalled() { return stalled; }
+
+    void observeRepair() { repairRequested = true; }
+    boolean atRepair() { return atRepair; }
+    boolean fractional(int variable) {
+        var r = basis.get(variable);
+        return r != null && r.fraction != null;
+    }
+
     /**
      * A nonnegative integral basic purchase with no negative terms cannot
      * be reduced by any nonbasic move. This read-only test neither pivots
@@ -723,6 +775,14 @@ final class CountDualTableau implements AutoCloseable {
         int slack = variables + input;
         return separator.basic == slack ? separator.divisor : separator.coefficient(slack).negate();
     }
+    private int separationWindow() { return Integer.SIZE - Integer.numberOfLeadingZeros(variables); }
+
+    // The first separation window exposes the primitive-period option.
+    // A second one with no credit required is a scheduling signal only.
+    boolean stalledAtZeroCredit() {
+        return cost.rhs.signum() == 0 && cuts >= 2 * separationWindow();
+    }
+
     // These sets are disjoint. Compare outstanding repairs with the
     // original decision columns at the end of a speculative turn. A
     // single pivot can fix many rows, so this is only a scheduling hint.
@@ -763,7 +823,7 @@ final class CountDualTableau implements AutoCloseable {
 
     private void track(Row r) {
         if (r.basic < 0 || goal >= 0) return;
-        if (r.rhs.signum() < 0) negative.add(r);
+        if (r.rhs.signum() < 0) enqueue(r);
         else if (r.basic < variables && !r.divisor.equals(ONE)) {
             var residue = r.rhs.remainder(r.divisor);
             if (residue.signum() != 0) {
@@ -787,7 +847,7 @@ final class CountDualTableau implements AutoCloseable {
     }
 
     boolean step(boolean mayPivot) {
-        relaxation = false;
+        stalled = atRepair = relaxation = false;
         for (int i = 0; phase != Phase.DONE && i < 32; i++) {
             if (!mayPivot && phase != Phase.CHECK && phase != Phase.PRIMAL) {
                 phase = Phase.DONE;
@@ -800,14 +860,37 @@ final class CountDualTableau implements AutoCloseable {
                 case BOUNDS -> bounds.step();
                 case SHIFT -> bounds.shift();
                 case CHOOSE -> {
+                    if (repairRequested && companion == null && negative.isEmpty()) {
+                        repairRequested = false;
+                        // A full-vector lift is speculative. A small backlog
+                        // tends to clear with a few sparse pivots. Compare
+                        // pair interactions with the width of the pass.
+                        long pending = fractional.size();
+                        if (cost.rhs.signum() == 0 && pending * pending > variables) {
+                            atRepair = true;
+                            return false;
+                        }
+                    }
                     // Let inexpensive cuts settle before rebuilding a second
                     // matrix. Grow that head start logarithmically with width.
                     if (observePeriod && companion == null && negative.isEmpty() &&
                             (!fractional.isEmpty() || observeExchange && includeIntegral)) {
-                        if (cuts >= Integer.SIZE - Integer.numberOfLeadingZeros(variables)) observePeriod = false;
+                        if (cuts >= separationWindow()) observePeriod = false;
                         if (observeExchange || !observePeriod) {
                             observeExchange = false;
                             relaxation = true;
+                            return false;
+                        }
+                    }
+                    // Only compare feasible bases, after giving the period
+                    // model first refusal on the same separation window.
+                    if (observeStall && companion == null && negative.isEmpty() && !fractional.isEmpty()) {
+                        if (fractional.size() < leastFractional) {
+                            leastFractional = fractional.size();
+                            improvedAt = cuts;
+                        } else if (ratioTied && cuts - improvedAt >= separationWindow()) {
+                            observeStall = false;
+                            stalled = true;
                             return false;
                         }
                     }
@@ -822,7 +905,6 @@ final class CountDualTableau implements AutoCloseable {
                 case PRIMAL -> primal();
                 case RATIO -> ratio();
                 case TRANSLATE -> translate();
-                case PIVOT -> pivot();
                 case NEXT -> next();
                 case ADD -> add();
                 case SCALE -> scale();
@@ -844,6 +926,11 @@ final class CountDualTableau implements AutoCloseable {
         }
         if (!negative.isEmpty()) {
             pivot = negative.first();
+            common = pivot.divisor;
+            if (!common.equals(ONE)) {
+                if (!arithmetic(Math.max(common.bitLength(), pivot.rhs.bitLength()))) return;
+                common = gcd(common, pivot.rhs);
+            }
             entering = -1;
             largest = ZERO;
             terms = pivot.first;
@@ -899,10 +986,10 @@ final class CountDualTableau implements AutoCloseable {
      * whole column. Check the CURRENT signs too: a substitution may have
      * introduced another source even in an originally single-source row.
      */
-    private boolean translateFloor() {
+    private boolean applyFloor() {
         if (rational || goal >= 0 || entering < 0 || entering >= variables ||
-                pivot.positive != 1 || pivot.producer != entering || pivot.translatedAt == pivots)
-            return false;
+                pivot.producer != entering || pivot.strengthenedAt == pivots) return false;
+        if (pivot.positive != 1 && pivot.positive - pivot.paidGains != 1) return false;
         // Keep the existing priced relaxation for paid alternatives. A
         // deferred exchange also uses the first fractional point to
         // reconstruct pooled lots; let it see that basis before rounding.
@@ -911,8 +998,22 @@ final class CountDualTableau implements AutoCloseable {
         if (!arithmetic(Math.max(pivot.rhs.bitLength(), gain.bitLength()))) return true;
         // One translation per row per basis. Repeatedly tightening a
         // feedback loop without changing basis need not converge.
-        pivot.translatedAt = pivots;
-        multiple = CheckedAmounts.ceilDiv(pivot.rhs.negate(), gain);
+        pivot.strengthenedAt = pivots;
+        var floor = CheckedAmounts.ceilDiv(pivot.rhs.negate(), gain);
+        if (pivot.positive != 1) {
+            // A purchase competes with the producer. Translating x would
+            // remove paid solutions. For a*x + sum(c*y) >= d, a > 0,
+            // use x + sum(ceil(c/a)*y for c > 0) >= ceil(d/a).
+            // Dropping nonpositive terms and rounding up preserves every
+            // nonnegative integer point, including ones that buy stock.
+            roundedFloor = true;
+            largest = gain;
+            if (!begin(floor.negate())) return true;
+            terms = pivot.first;
+            phase = Phase.COVER;
+            return true;
+        }
+        multiple = floor;
         var base = offset[entering];
         var next = base == null ? multiple : base.add(multiple);
         if (next.bitLength() > 256 && !reserve(next.bitLength() >>> 3)) return true;
@@ -938,10 +1039,14 @@ final class CountDualTableau implements AutoCloseable {
     private void dual() {
         if (rival != null) { rank(); return; }
         if (terms == null) {
-            if (translateFloor()) return;
-            if (!rational && entering >= 0 && !gain.equals(ONE) && preferCover()) {
+            if (applyFloor()) return;
+            // The original deficit may sort ahead of its new cover.
+            // Never separate it again in the same basis.
+            if (!rational && entering >= 0 && pivot.strengthenedAt != pivots &&
+                    !gain.equals(ONE) && preferCover()) {
                 if (!arithmetic(Math.max(pivot.rhs.bitLength(), largest.bitLength()))) return;
                 if (pivot.rhs.remainder(gain).signum() != 0 && pivot.rhs.remainder(largest).signum() != 0) {
+                    pivot.strengthenedAt = pivots;
                     demand = pivot.rhs.negate().remainder(largest);
                     if (!begin(CheckedAmounts.ceilDiv(pivot.rhs.negate(), largest).multiply(demand).negate())) return;
                     terms = pivot.first;
@@ -954,6 +1059,10 @@ final class CountDualTableau implements AutoCloseable {
         }
         var e = takeTerm();
         var q = e.coefficient();
+        if (!common.equals(ONE)) {
+            if (!arithmetic(Math.max(common.bitLength(), q.bitLength()))) return;
+            common = gcd(common, q);
+        }
         if (q.signum() <= 0) return;
         largest = largest.max(q);
         int j = e.variable;
@@ -963,6 +1072,11 @@ final class CountDualTableau implements AutoCloseable {
                     Math.max(c.bitLength(), price.bitLength()))))) return;
             int cmp = compareProducts(c, gain, price, q);
             if (cmp > 0) return;
+            if (cmp == 0) ratioTied = true;
+            if (cmp == 0 && !widthFirst) {
+                if (!prefer(j, q)) return;
+                cmp = -1;
+            }
             // Prefer an integral entering value while the other basic
             // counts are still integral. The remaining rows can have
             // different divisors and must still be checked afterwards.
@@ -1027,7 +1141,9 @@ final class CountDualTableau implements AutoCloseable {
             var e = takeTerm();
             var a = e.coefficient();
             if (!arithmetic(Math.max(a.bitLength(), largest.bitLength()))) return;
-            if (a.signum() > 0) term(e.variable, a.min(demand));
+            if (roundedFloor) {
+                if (a.signum() > 0) term(e.variable, CheckedAmounts.ceilDiv(a, largest));
+            } else if (a.signum() > 0) term(e.variable, a.min(demand));
             else {
                 var residue = a.mod(largest);
                 var whole = a.subtract(residue).divide(largest);
@@ -1035,9 +1151,32 @@ final class CountDualTableau implements AutoCloseable {
             }
         } else {
             cuts++;
+            roundedFloor = false;
             track(row);
             phase = Phase.CHOOSE;
         }
+    }
+
+    // The dual price comparison already tied. An integral step on
+    // a firing or purchase variable fixes an integer count. Use the
+    // column degree to estimate work, then keep real counts ahead of
+    // slack columns. A residual tie goes to the smaller reduced denominator.
+    private boolean prefer(int variable, BigInteger coefficient) {
+        boolean left = variable < variables, right = entering < variables;
+        int a = incident.get(variable).size, b = incident.get(entering).size;
+        if (!fractional.isEmpty() && a != b) return a < b;
+        boolean l = left && pivot.rhs.remainder(coefficient).signum() == 0;
+        boolean r = right && pivot.rhs.remainder(gain).signum() == 0;
+        if (l != r) return l;
+        if (a != b) return a < b;
+        if (left != right) return left;
+        if (!l && !coefficient.equals(gain)) {
+            var x = quotient(coefficient, gcd(coefficient, pivot.rhs));
+            var y = quotient(gain, gcd(gain, pivot.rhs));
+            int cmp = x.compareTo(y);
+            if (cmp != 0) return cmp < 0;
+        }
+        return variable < entering;
     }
 
     // A pivot touching a few dense shared-resource rows can cost far
@@ -1215,39 +1354,17 @@ final class CountDualTableau implements AutoCloseable {
         if (a.signum() < 0) {
             if (insert(pivot, leaving, d.negate())) finishPivot();
         } else {
+            // The dual ratio scan saw the old divisor, RHS and every
+            // coefficient. Exchanging the divisor and entering coefficient
+            // does not change the gcd of the full equality. Reverse the
+            // remaining old terms in the next pass over this row, either
+            // during reduction or the first substitution.
             pivot.rhs = pivot.rhs.negate();
-            terms = pivot.first;
-            gain = d;
-            // This row will be substituted into every other incident
-            // row. Find its content while reversing signs. Removing
-            // only factors common to the full equality preserves both
-            // the lattice and the meaning of the leaving surplus.
-            common = ONE;
-            if (!d.equals(ONE) && !a.equals(ONE)) {
-                if (!arithmetic(Math.max(pivot.rhs.bitLength(), Math.max(d.bitLength(), a.bitLength())))) return;
-                common = gcd(gcd(d, a), pivot.rhs);
-            }
-            phase = Phase.PIVOT;
-        }
-    }
-
-    private void pivot() {
-        if (terms != null) {
-            var t = takeTerm();
-            var a = t.coefficient();
-            pivot.positive -= a.signum();
-            if (!common.equals(ONE)) {
-                if (!arithmetic(Math.max(common.bitLength(), a.bitLength()))) return;
-                common = gcd(common, a);
-            }
-            t.value = a.negate();
-            t.weight = 1;
-            // Signed bitLength increases when negating -2^k.
-            pivot.bits = Math.max(pivot.bits, t.value.bitLength());
-        } else {
-            pivot.weight = 1;
-            if (!insert(pivot, leaving, gain)) return;
-            if (common.equals(ONE)) finishPivot();
+            pivot.positive = pivot.size - pivot.positive;
+            pivot.paidGains = pivot.creditTerms - pivot.paidGains;
+            if (!insert(pivot, leaving, d)) return;
+            reversing = true;
+            if (common.equals(ONE) && incident.get(entering).size > 0) finishPivot();
             else {
                 row = pivot;
                 divideRow();
@@ -1352,6 +1469,10 @@ final class CountDualTableau implements AutoCloseable {
 
     private void add() {
         if (terms == null) {
+            if (reversing) {
+                pivot.weight = 1;
+                reversing = false;
+            }
             if (deferredScale || common.equals(ONE) && scale.equals(ONE)) { track(row); phase = Phase.NEXT; }
             else {
                 terms = row.first;
@@ -1363,6 +1484,12 @@ final class CountDualTableau implements AutoCloseable {
         int k = t.variable;
         var prior = row.lookup(k);
         var x = t.coefficient();
+        if (reversing) {
+            if (k != leaving) t.value = x = x.negate();
+            t.weight = 1;
+            if (t == pivot.first) pivot.bits = 0;
+            pivot.bits = Math.max(pivot.bits,x.bitLength());
+        }
         var old = prior == null ? null : deferredScale ? prior.value : prior.coefficient();
         if (!arithmetic(Math.max(Math.max(x.bitLength(), multiple.bitLength()),
                 Math.max(scale.bitLength(), old == null ? 0 : old.bitLength())))) return;
@@ -1386,7 +1513,10 @@ final class CountDualTableau implements AutoCloseable {
             if (!common.equals(ONE)) common = gcd(common, result);
             if (old == null) insertNew(row, k, result);
             else {
-                if (old.signum() != result.signum()) row.positive += result.signum();
+                if (old.signum() != result.signum()) {
+                    row.positive += result.signum();
+                    if (incident.get(k).credit) row.paidGains += result.signum();
+                }
                 prior.value = result;
                 row.bits = Math.max(row.bits, result.bitLength());
                 if (unscaled != 0 && (!scale.equals(ONE) || !common.equals(ONE))) row.moveToTail(prior);
@@ -1419,10 +1549,14 @@ final class CountDualTableau implements AutoCloseable {
             var t = takeTerm();
             var a = t.coefficient();
             if (!arithmetic(Math.max(common.bitLength(), a.bitLength()))) return;
-            t.value = quotient(a, common);
+            if (reversing && t.variable != leaving) a = a.negate();
+            t.value = common.equals(ONE) ? a : quotient(a, common);
             t.weight = 1;
+            if (t == row.first) row.bits = 0;
+            row.bits = Math.max(row.bits, t.value.bitLength());
         } else {
             row.weight = 1;
+            reversing = false;
             if (afterDivide == Phase.NORMALIZE) initial(row);
             else track(row);
             phase = afterDivide;

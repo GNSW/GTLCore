@@ -23,13 +23,17 @@ final class CountPeriodWindow<K> implements AutoCloseable {
     private final Map<K, Place> places = new LinkedHashMap<>();
     private final Side front, back;
     private int cursor, unfinished, span = 1;
-    private long memory;
+    private long memory, programBytes;
     private Iterator<Map.Entry<K, Place>> opening;
     private boolean scanning, shared;
     // Each restart restores the primitive counts and both inventories.
     // Only the selection of contested firings differs between passes.
-    private enum Order { BALANCED, PREFIX, ACCESS, SUFFIX }
-    private Order order = Order.BALANCED;
+    private enum Order { LATE, EARLY, BALANCED, PREFIX, ACCESS, SUFFIX }
+    // Delay transitions with late startup in a forward relaxation by
+    // placing them in the suffix. Reverse both directions on the retry.
+    private Order order = Order.LATE;
+    private Layers layers;
+    private int relaxedOpenings;
     private boolean chosePrefix, choseSuffix, contestedOpening;
     private boolean stalled, nearEnd, favorPrefix;
     private PlanStep bulk, result;
@@ -41,7 +45,7 @@ final class CountPeriodWindow<K> implements AutoCloseable {
     private static final class Place {
         long in, out, first, last;
         long baseIn, baseOut, low, head, tail;
-        long offered, threshold;
+        long offered, threshold, spare = Long.MAX_VALUE;
         int epoch;
         int consumers, suppliers, users, producers;
         Watch forward, reverse;
@@ -82,10 +86,10 @@ final class CountPeriodWindow<K> implements AutoCloseable {
 
     // An entire list is unchanged unless the stock crosses its range
     // or the last competing withdrawal disappears (or reappears on undo).
-    private record Watch(int index, long need, Watch next, long minimum, long maximum) {
+    private record Watch(int index, long need, Watch next, long minimum, long maximum, int size) {
         Watch(int index, long need, Watch next) {
             this(index, need, next, next == null ? need : Math.min(need, next.minimum),
-                    next == null ? need : Math.max(need, next.maximum));
+                    next == null ? need : Math.max(need, next.maximum), next == null ? 1 : next.size + 1);
         }
     }
 
@@ -112,12 +116,12 @@ final class CountPeriodWindow<K> implements AutoCloseable {
             sensitive = new boolean[n];
         }
 
-        void changed(Watch first, long before, long after, boolean resolved, PlanningBudget budget) {
+        void changed(Watch first, long before, long after, boolean resolved, int[] left, PlanningBudget budget) {
             if (first == null || !resolved && (before == after ||
                     Math.min(before, after) >= first.maximum || Math.max(before, after) < first.minimum)) return;
+            budget.charge(first.size);
             for (var w = first; w != null; w = w.next) {
-                budget.check();
-                if (resolved || (before >= w.need) != (after >= w.need)) dirty.set(w.index);
+                if (left[w.index] > 0 && (resolved || (before >= w.need) != (after >= w.need))) dirty.set(w.index);
             }
         }
     }
@@ -133,7 +137,7 @@ final class CountPeriodWindow<K> implements AutoCloseable {
         if (divisor.signum() == 0 || divisor.compareTo(minimumRepeat) < 0) return null;
         var period = sum.divide(divisor);
         if (period.compareTo(BigInteger.valueOf(maxLength)) > 0) return null;
-        long bytes = 1536L + 144L * counts.length + 336L * incidences + 128L * period.intValue();
+        long bytes = 1536L + 144L * counts.length + 344L * incidences + 128L * period.intValue();
         if (!budget.tryReserve(bytes)) return null;
         try {
             return new CountPeriodWindow<>(model, counts, divisor, period.intValueExact(), maxLength, budget, bytes);
@@ -152,6 +156,7 @@ final class CountPeriodWindow<K> implements AutoCloseable {
         maxSpan = repetitions.min(BigInteger.valueOf(limit / length)).intValueExact();
         this.budget = budget;
         this.memory = memory;
+        programBytes = 512L + 128L * length;
         total = new int[counts.length];
         left = new int[counts.length];
         ports = new Port[counts.length][];
@@ -168,7 +173,7 @@ final class CountPeriodWindow<K> implements AutoCloseable {
         if (expansion != null) return expansion.step();
         if (cursor < counts.length) {
             int i = cursor++;
-            if (span == 1 && order == Order.BALANCED) {
+            if (order == Order.LATE) {
                 if (counts[i].signum() > 0 && !index(i)) return true;
             } else if (total[i] > 0) {
                 unfinished++;
@@ -205,6 +210,18 @@ final class CountPeriodWindow<K> implements AutoCloseable {
         if (access != null) return access.pick();
         if (consider(back)) return false;
         if (back.ready.isEmpty()) return blocked();
+        if (order == Order.LATE || order == Order.EARLY) {
+            if (layers == null) {
+                long bytes = layerBytes();
+                if (!budget.tryReserve(bytes)) { order = Order.BALANCED; return false; }
+                memory += bytes;
+                layers = new Layers();
+            }
+            if (layers.advance()) return false;
+            var side = order == Order.LATE ? back : front;
+            fire(side, choose(side), 1);
+            return false;
+        }
         // Both ends require a choice. Branch on the sparser end and
         // prefer the most underrepresented transition in this period.
         var side = span == 1 && order == Order.PREFIX ? front :
@@ -250,20 +267,88 @@ final class CountPeriodWindow<K> implements AutoCloseable {
                 : a[0].in <= b[0].in && a[1].out >= b[1].out;
     }
 
+    private long layerBytes() { return 192L + 8L * left.length; }
+
+    /**
+     * An optimistic firing level from the opposite boundary of a period.
+     * Each recipe grants all of its positive net receipts on first ignition.
+     * Do not charge losses here. A later level is a reason to place a step
+     * nearer the other end, never permission to spend an absent input.
+     *
+     * Until activated, -level counts unsatisfied input thresholds. A port
+     * can cross its threshold only once. FIFO processing therefore assigns
+     * the first possible round of this relaxation independent of rule order.
+     */
+    private final class Layers {
+        final int[] level = new int[left.length], queue = new int[left.length];
+        int index, first, last, seen;
+
+        boolean advance() {
+            boolean reverse = order == Order.EARLY;
+            if (index < total.length) {
+                int i = index++;
+                if (total[i] == 0) return true;
+                seen++;
+                int missing = 0;
+                budget.operations(PlanningBudget.Operation.SCAN, 0, (reverse ? front : back).degree[i]);
+                for (int u = portStart(i, reverse), endPort = portEnd(i, reverse); u < endPort; u++) {
+                    var v = ports[i][u];
+                    var p = v.place;
+                    p.offered = p.low + (reverse ? p.tail : p.head);
+                    if ((reverse ? v.out : v.in) > p.offered) missing++;
+                }
+                level[i] = missing == 0 ? 1 : -missing;
+                if (missing == 0) queue[last++] = i;
+                return true;
+            }
+            if (first == last) return false;
+            int i = queue[first++];
+            budget.operations(PlanningBudget.Operation.SCAN, 0, (reverse ? back : front).degree[i]);
+            for (int u = portStart(i, !reverse), endPort = portEnd(i, !reverse); u < endPort; u++) {
+                var v = ports[i][u];
+                long gain = reverse ? v.in - v.out : v.out - v.in;
+                if (gain <= 0) continue;
+                var p = v.place;
+                var w = reverse ? p.reverse : p.forward;
+                if (w == null) continue;
+                long before = p.offered;
+                // Opening + all positive deltas fits by the check in open().
+                long after = before + gain * total[i];
+                p.offered = after;
+                if (w.maximum <= before || w.minimum > after) continue;
+                budget.operations(PlanningBudget.Operation.SCAN, 0, w.size);
+                for (; w != null; w = w.next) {
+                    int j = w.index;
+                    if (before < w.need && w.need <= after && ++level[j] == 0) {
+                        level[j] = level[i] + 1;
+                        queue[last++] = j;
+                    }
+                }
+            }
+            return true;
+        }
+    }
+
     private int choose(Side side) {
         // Each end has its own inventory. When building a primitive
         // turn, balance local placements as well as total placements.
         // After a dead end or regrouping, retry with global proportions.
         boolean local = span == 1 && (journal == null || journal.removed == 0);
         int best = side.ready.nextSetBit(0);
+        // Membership stays constant throughout this scan. Charge the
+        // same number of comparisons with a single budget update.
+        budget.charge(side.ready.cardinality() - 1);
         for (int i = side.ready.nextSetBit(best + 1); i >= 0; i = side.ready.nextSetBit(i + 1)) {
-            budget.check();
             if (dominates(side, i, best)) { best = i; continue; }
             if (dominates(side, best, i)) continue;
             // An alternative often leads straight back to the failed
             // choice. Give other ready actions a chance to release stock.
             if (i == side.postpone) continue;
             if (best == side.postpone) { best = i; continue; }
+            if (layers != null && layers.level[i] != layers.level[best]) {
+                if (layers.level[i] > layers.level[best]) best = i;
+                continue;
+            }
             long ratio = (long) left[i] * total[best] - (long) left[best] * total[i];
             if (local)
                 ratio += (long) side.placed[best] * total[i] - (long) side.placed[i] * total[best];
@@ -280,7 +365,8 @@ final class CountPeriodWindow<K> implements AutoCloseable {
 
     private boolean protectsReturns(Side side, int i) {
         if (!side.sensitive[i]) return true;
-        for (var v : ports[i]) {
+        for (int u = portStart(i, side.reverse), endPort = portEnd(i, side.reverse); u < endPort; u++) {
+            var v = ports[i][u];
             budget.check();
             var p = v.place;
             var h = p.hold;
@@ -299,7 +385,38 @@ final class CountPeriodWindow<K> implements AutoCloseable {
         return true;
     }
 
+    private void releaseLayers() {
+        layers = null;
+        order = Order.BALANCED;
+        budget.release(layerBytes());
+        memory -= layerBytes();
+    }
+
+    private boolean nextDirection() {
+        if (layers.seen > 0 && layers.last == layers.seen) relaxedOpenings++;
+        if (order == Order.LATE) {
+            order = Order.EARLY;
+            layers.seen = layers.index = layers.first = layers.last = 0;
+        } else releaseLayers();
+        return restart(1);
+    }
+
+    // Only a word paid entirely from the stalled end can be repeated
+    // against that end's opening without also guessing an opposite word.
+    private Side paidEnd() {
+        var end = front.ready.isEmpty() ? front : back;
+        return !end.steps.isEmpty() && (end.reverse ? front : back).steps.isEmpty() ? end : null;
+    }
+
     private boolean blocked() {
+        if (layers != null) {
+            if (span > 1) return true;
+            var end = paidEnd();
+            if (maxSpan == 1 || end != (order == Order.EARLY ? front : back)) return nextDirection();
+            expansion = new Expansion(end);
+            return false;
+        }
+        if (order == Order.LATE) order = Order.BALANCED;
         boolean primitive = span == 1 && order == Order.BALANCED;
         if (primitive && !stalled) {
             // Measure before rewinds change the size of the gap. If both
@@ -341,7 +458,7 @@ final class CountPeriodWindow<K> implements AutoCloseable {
             return restart(1);
         }
         if (maxSpan == 1) return true;
-        expansion = new Expansion();
+        expansion = new Expansion(journal == null && order != Order.ACCESS ? paidEnd() : null);
         return false;
     }
 
@@ -477,7 +594,8 @@ final class CountPeriodWindow<K> implements AutoCloseable {
 
         private int competitor(Side side, int i, int other) {
             int best = -1;
-            for (var port : ports[i]) {
+            for (int u = portStart(i, side.reverse), endPort = portEnd(i, side.reverse); u < endPort; u++) {
+                var port = ports[i][u];
                 budget.check();
                 var p = port.place;
                 if (side.reverse ? port.out <= port.in || p.out <= p.last : port.in <= port.out || p.in <= p.first)
@@ -496,7 +614,8 @@ final class CountPeriodWindow<K> implements AutoCloseable {
         }
 
         private boolean enabled(Side side, int i) {
-            for (var port : ports[i]) {
+            for (int u = portStart(i, side.reverse), endPort = portEnd(i, side.reverse); u < endPort; u++) {
+                var port = ports[i][u];
                 budget.check();
                 if (side.reverse ? port.out > port.place.last : port.in > port.place.first) return false;
             }
@@ -584,7 +703,8 @@ final class CountPeriodWindow<K> implements AutoCloseable {
             seen[i] = epoch;
             covered[i] = before;
             int n = left[i];
-            for (var port : ports[i]) {
+            for (int u = portStart(i, stuck.reverse), endPort = portEnd(i, stuck.reverse); u < endPort; u++) {
+                var port = ports[i][u];
                 budget.check();
                 long input = stuck.reverse ? port.out : port.in;
                 long output = stuck.reverse ? port.in : port.out;
@@ -602,7 +722,8 @@ final class CountPeriodWindow<K> implements AutoCloseable {
             if (before > 0) n = left[i];
             covered[i] = n;
             if (n == left[i] && --missing == 0) return;
-            for (var port : ports[i]) {
+            for (int u = portStart(i, !stuck.reverse), endPort = portEnd(i, !stuck.reverse); u < endPort; u++) {
+                var port = ports[i][u];
                 budget.check();
                 long gain = stuck.reverse ? port.in - port.out : port.out - port.in;
                 if (gain <= 0) continue;
@@ -707,12 +828,14 @@ final class CountPeriodWindow<K> implements AutoCloseable {
                 return;
             }
             dirty.clear(i);
-            for (var v : ports[i]) {
+            for (int u = portStart(i, false), endPort = portEnd(i, false); u < endPort; u++) {
+                var v = ports[i][u];
                 budget.check();
                 if (v.in > available(v.place)) return;
             }
             credited.set(i);
-            for (var v : ports[i]) {
+            for (int u = portStart(i, true), endPort = portEnd(i, true); u < endPort; u++) {
+                var v = ports[i][u];
                 budget.check();
                 if (v.in >= v.out) continue;
                 var p = v.place;
@@ -731,6 +854,49 @@ final class CountPeriodWindow<K> implements AutoCloseable {
                 wake(p, before);
             }
         }
+    }
+
+    /**
+     * Repeat the paid word before resuming its directional order. For a
+     * place whose opening is low + d and current balance is x, k copies
+     * start at low + kd and end at low + k(x - low). The extra balance
+     * before every withdrawal is affine in the copy number, from
+     * (k - 1)d to (k - 1)(x - low). Only the last can be negative.
+     */
+    private boolean lift(Side side, int k) {
+        for (var p : places.values()) {
+            budget.check();
+            if (Math.max(p.baseIn, p.baseOut) > (Long.MAX_VALUE - p.low) / k) return false;
+            long end = side.reverse ? p.last : p.first;
+            if (end < p.low && p.spare / (p.low - end) < k - 1L) return false;
+        }
+        long bytes = 256L + 128L * length * (k - 1L);
+        if (!budget.tryReserve(bytes)) return false;
+        memory += bytes;
+        programBytes += bytes;
+
+        for (var p : places.values()) {
+            budget.check();
+            p.first = p.low + k * (p.first - p.low);
+            p.last = p.low + k * (p.last - p.low);
+            p.in *= k;
+            p.out *= k;
+            if (p.hold != null) p.hold.peak = p.low + k * (p.hold.peak - p.low);
+        }
+        budget.charge((side.reverse ? 2 : 1) * side.steps.size());
+        if (side.reverse) Collections.reverse(side.steps);
+        var body = new PlanStep.Sequence(side.steps);
+        reset(front);
+        reset(back);
+        side.steps.add(new PlanStep.Repeat(body, k));
+        for (int i = 0; i < left.length; i++) {
+            budget.check();
+            side.placed[i] = (total[i] - left[i]) * k;
+            left[i] *= k;
+        }
+        span = k;
+        budget.note("count_schedule_window", "lifted=" + k + "; period=" + length * k);
+        return true;
     }
 
     boolean widening() {
@@ -752,31 +918,38 @@ final class CountPeriodWindow<K> implements AutoCloseable {
         private Side prefix;
         private int firstOpening = maxSpan + 1, paidSpan;
 
-        Expansion() {
-            // A forced prefix can underwrite a larger turn. Its suppliers
-            // have already spent some of their own output material.
-            if (journal == null && order != Order.ACCESS) {
-                var end = front.ready.isEmpty() ? front : back;
-                if (!end.steps.isEmpty() && (end.reverse ? front : back).steps.isEmpty()) prefix = end;
-            }
+        Expansion(Side prefix) {
+            this.prefix = prefix;
+            // The two activation passes already closed this relaxation
+            // at span one. Still try the actual paid prefix above.
+            if (relaxedOpenings == 2) side = null;
             front.ready.clear();
             back.ready.clear();
         }
 
         boolean step() {
-            if (paidSpan > 0) return restart(paidSpan);
+            if (paidSpan > 0) {
+                if (layers == null) return restart(paidSpan);
+                expansion = null;
+                if (lift(prefix, paidSpan)) return false;
+                return nextDirection();
+            }
             if (prefix != null) {
                 if (index < left.length) {
                     if (left[index] > 0) paidOpening(index);
                     index++;
                     return false;
                 }
-                prefix = null;
-                index = 0;
                 if (firstOpening > 1 && firstOpening <= maxSpan) {
                     paidSpan = firstOpening;
                     return false;
                 }
+                if (layers != null) {
+                    expansion = null;
+                    return nextDirection();
+                }
+                prefix = null;
+                index = 0;
             }
             if (side == null) {
                 if (lower > 1) return restart(lower);
@@ -830,7 +1003,8 @@ final class CountPeriodWindow<K> implements AutoCloseable {
 
         private void visit(int i) {
             int required = 1;
-            for (var port : ports[i]) {
+            for (int u = portStart(i, side.reverse), endPort = portEnd(i, side.reverse); u < endPort; u++) {
+                var port = ports[i][u];
                 budget.check();
                 var p = port.place;
                 long deficit = (side.reverse ? port.out : port.in) - p.low;
@@ -848,7 +1022,8 @@ final class CountPeriodWindow<K> implements AutoCloseable {
             side.ready.set(i);
             // Each incidence contributes once. Growth is bounded by
             // max(baseIn, baseOut), already checked at indexing time.
-            for (var port : ports[i]) {
+            for (int u = portStart(i, !side.reverse), endPort = portEnd(i, !side.reverse); u < endPort; u++) {
+                var port = ports[i][u];
                 budget.check();
                 if (side.reverse) port.place.tail += total[i] * Math.max(0L, port.in - port.out);
                 else port.place.head += total[i] * Math.max(0L, port.out - port.in);
@@ -866,6 +1041,9 @@ final class CountPeriodWindow<K> implements AutoCloseable {
         long bytes = 128L * length * (bulk == null ? size - span : size);
         if (!budget.tryReserve(bytes)) return true;
         memory += bytes;
+        programBytes += bytes;
+        // A non-divisible repeat needs a separately paid final block.
+        if (layers != null && size > 1) releaseLayers();
         span = size;
         budget.note("count_schedule_window", "span=" + span + "; period=" + length * span);
         expansion = null;
@@ -923,13 +1101,21 @@ final class CountPeriodWindow<K> implements AutoCloseable {
             p.reverse = new Watch(i, out, p.reverse);
         }
         if (p.suppliers > 0 && p.consumers > 0 && (p.suppliers > 1 || p.consumers > 1)) shared = true;
-        list.add(new Port(p, in, out));
+        // Inputs are indexed first. Partition the growing prefix into
+        // debits and returns before appending any receipt-only entries.
+        // Thus the forward inputs are a prefix and the reverse a suffix.
+        var port = new Port(p, in, out);
+        if (in > 0) back.degree[i]++;
+        if (out > 0) front.degree[i]++;
+        else if (front.degree[i] != 0) port = list.set(list.size() - front.degree[i], port);
+        list.add(port);
         return true;
     }
 
     private boolean open(Map.Entry<K, Place> e) {
         var p = e.getValue();
-        if (span > 1 || order != Order.BALANCED) {
+        if (order != Order.LATE) {
+            p.spare = Long.MAX_VALUE;
             if (Math.max(p.baseIn, p.baseOut) > (Long.MAX_VALUE - p.low) / span) return false;
             p.consumers = p.users;
             p.suppliers = p.producers;
@@ -964,37 +1150,43 @@ final class CountPeriodWindow<K> implements AutoCloseable {
         return true;
     }
 
+    private int portStart(int i, boolean reverse) { return reverse ? ports[i].length - front.degree[i] : 0; }
+    private int portEnd(int i, boolean reverse) { return reverse ? ports[i].length : back.degree[i]; }
+
     private boolean consider(Side side) {
         int i = side.dirty.nextSetBit(0);
         if (i < 0) return false;
         side.dirty.clear(i);
         if (left[i] == 0) return true;
-        int amount = left[i], conflicts = 0, degree = 0;
-        for (var port : ports[i]) {
-            budget.check();
+        int amount = left[i], conflicts = 0;
+        boolean sensitive = false;
+        int first = portStart(i, side.reverse), stop = portEnd(i, side.reverse);
+        for (int j = first; j < stop; j++) {
+            var port = ports[i][j];
             var p = port.place;
             long need = side.reverse ? port.out : port.in;
             long gain = side.reverse ? port.in : port.out;
             long stock = side.reverse ? p.last : p.first;
-            if (gain > 0) degree++;
             if (stock < need) {
+                budget.charge(j - first + 1);
                 side.ready.clear(i);
                 return true;
             }
             if (need <= gain) continue;
             long loss = need - gain;
-            if (p.hold != null && p.hold.atRisk(side.reverse, i, p.low, gain)) side.sensitive[i] = true;
+            if (p.hold != null && p.hold.atRisk(side.reverse, i, p.low, gain)) sensitive = true;
             if ((amount - 1L) * loss > stock - need) amount = 1 + (int) ((stock - need) / loss);
             // No other remaining consumer, or enough to pay *all*
             // withdrawals even without receipts: no scheduling competition.
             if (side.reverse ? p.suppliers > 1 && p.out > stock : p.consumers > 1 && p.in > stock)
                 conflicts++;
         }
+        if (stop > first) budget.charge(stop - first);
         if (conflicts == 0) fire(side, i, amount);
         else {
             side.ready.set(i);
-            side.degree[i] = degree;
             side.conflicts[i] = conflicts;
+            side.sensitive[i] = sensitive;
         }
         return true;
     }
@@ -1008,8 +1200,12 @@ final class CountPeriodWindow<K> implements AutoCloseable {
         if (left[i] == 0) {
             front.ready.clear(i);
             back.ready.clear(i);
+            front.dirty.clear(i);
+            back.dirty.clear(i);
             unfinished--;
-        } else side.dirty.set(i);
+        }
+        // A partially paid recipe stays enabled until a watched stock
+        // threshold or competition boundary changes. Undo dirties both.
         move(side, i, n, null);
         side.steps.add(new PlanStep.Batch(model.recipes.get(i).id(), n));
     }
@@ -1018,8 +1214,8 @@ final class CountPeriodWindow<K> implements AutoCloseable {
     // stock thresholds, including when a competitor reappears.
     private void move(Side side, int i, int runs, OpeningClosure restore) {
         int direction = runs > 0 ? 1 : -1;
+        budget.charge(ports[i].length);
         for (var port : ports[i]) {
-            budget.check();
             var p = port.place;
             long first = p.first, last = p.last;
             boolean forward = p.consumers > 1 && p.in > first;
@@ -1034,13 +1230,26 @@ final class CountPeriodWindow<K> implements AutoCloseable {
             if (p.hold != null && loss > 0) p.hold.peak -= runs * loss;
             if (side.reverse) p.last -= runs * loss;
             else p.first -= runs * loss;
+            // A batch pays the gross debit before each refund. The lowest
+            // post-debit stock occurs at its first or last firing.
+            if (order == Order.EARLY || order == Order.LATE)
+                p.spare = Math.min(p.spare, side.reverse ? Math.min(last - port.out, p.last - port.in)
+                        : Math.min(first - port.in, p.first - port.out));
             if (restore != null && restore.stuck == side) restore.restore(p, -runs * loss);
-            front.changed(p.forward, first, p.first, forward != (p.consumers > 1 && p.in > p.first), budget);
-            back.changed(p.reverse, last, p.last, reverse != (p.suppliers > 1 && p.out > p.last), budget);
+            front.changed(p.forward, first, p.first, forward != (p.consumers > 1 && p.in > p.first), left, budget);
+            back.changed(p.reverse, last, p.last, reverse != (p.suppliers > 1 && p.out > p.last), left, budget);
         }
     }
 
     PlanStep result() { return result; }
+
+    // The encoded word outlives the two search frontiers.
+    long takeProgram() {
+        long bytes = programBytes;
+        memory -= bytes;
+        programBytes = 0;
+        return bytes;
+    }
 
     @Override public void close() {
         budget.release(memory);

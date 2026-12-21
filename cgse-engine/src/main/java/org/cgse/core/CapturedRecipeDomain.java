@@ -80,7 +80,7 @@ public final class CapturedRecipeDomain<K> implements AutoCloseable {
         BigInteger payable(Function<K, BigInteger> capacity) {
             return CapturedRecipeDomain.this.payable(capacity);
         }
-        long resolvedBytes() { return CapturedRecipeDomain.this.resolvedBytes(); }
+        long resolvedBytes(long slots) { return CapturedRecipeDomain.this.resolvedBytes(slots); }
         long resolveScratch() { return CapturedRecipeDomain.this.resolveScratch(); }
         @Override public void close() { CapturedRecipeDomain.this.close(); }
     }
@@ -360,13 +360,17 @@ public final class CapturedRecipeDomain<K> implements AutoCloseable {
     long resolvedBytes() {
         long maxSlots = 0;
         for (var input : recipe.inputs()) maxSlots += mixed(input) ? Math.min(input.multiplier(), input.candidates().size()) : 1;
+        return resolvedBytes(maxSlots);
+    }
+
+    private long resolvedBytes(long maxSlots) {
         // Includes resolved slots/returns, GraphRecipe's aggregate maps, and index references.
         return 512L + 256L * (maxSlots + recipe.outputs().size()) + 16L * choices.length;
     }
 
     private CapturedRecipe.Resolved<K> resolveReserved(BigInteger ordinal) {
-        long bytes = resolvedBytes();
-        reserve(bytes);
+        long mark = memory;
+        reserve(resolvedBytes(choices.length));
         try {
             BigInteger[] selected = new BigInteger[choices.length];
             for (int slot = choices.length - 1; slot >= 0; slot--) {
@@ -394,9 +398,8 @@ public final class CapturedRecipeDomain<K> implements AutoCloseable {
                 }
             }
             return new CapturedRecipe.Resolved<>(slots, outputs);
-        } catch (RuntimeException failure) {
-            budget.release(bytes);
-            memory -= bytes;
+        } catch (RuntimeException | Error failure) {
+            release(memory - mark);
             throw failure;
         }
     }
@@ -405,6 +408,7 @@ public final class CapturedRecipeDomain<K> implements AutoCloseable {
                      CapturedRecipe.Candidate<K> candidate, long copies) {
         budget.compilationCheck();
         long amount = CheckedAmounts.multiply(candidate.stack().amount(), copies);
+        if (slots.size() >= choices.length) reserve(256L);
         slots.add(new GraphRecipe.Slot<>(candidate.stack().what(), amount, slot, candidate.configuration(), candidate.reusable()));
         if (candidate.reusable()) outputs.merge(candidate.stack().what(), amount, CheckedAmounts::add);
         if (candidate.remaining() != null) outputs.merge(candidate.remaining(), copies, CheckedAmounts::add);

@@ -40,7 +40,7 @@ final class CountPeriodSchedule<K> implements AutoCloseable {
     private boolean checkingPrefix;
     private UniqueRegionPeriod<K> reverse;
     private CountPeriodWindow<K> window;
-    private long incidences;
+    private long incidences, pendingPorts, programBytes;
     private String windowOnly;
     private final boolean skipWindow;
     private SummaryComputation<K> summary;
@@ -64,7 +64,11 @@ final class CountPeriodSchedule<K> implements AutoCloseable {
             if (!recipe.configurationInputs().isEmpty()) { complete = true; return; }
             ports += recipe.inputs().size() + (long) recipe.outputs().size();
         }
-        if (ports > MAX_PORTS || !reserve(4096L + 256L * counts.length + 512L * ports)) {
+        // A repeated-window probe owns a separate port index. Admit
+        // our SCC/summary workspace once the proposal releases its own.
+        pendingPorts = budget.nextEnabled() ? 512L * ports : 0;
+        long initial = 4096L + 256L * counts.length + (512L * ports - pendingPorts);
+        if (ports > MAX_PORTS || !reserve(initial)) {
             complete = true; return;
         }
         reason = "topology";
@@ -76,9 +80,23 @@ final class CountPeriodSchedule<K> implements AutoCloseable {
         stepStart = budget.threadWork();
         try {
             budget.check();
-            if (work >= allowance) return stop("local_work_limit");
+            if (work >= allowance && !checkingOrder()) return stop("local_work_limit");
             return advance();
         } finally { work += budget.threadWork() - stepStart; }
+    }
+
+    // Local slices choose which orders to discover. A full trace still
+    // pays for reconstruction and stock checks under the request limits.
+    // Neither a partial beam nor a component prefix is a complete trace.
+    boolean checkingOrder() {
+        return !complete && budget.nextEnabled() && (phase == 5 || candidate != null);
+    }
+
+    private boolean admitPorts() {
+        if (pendingPorts == 0) return true;
+        if (!reserve(pendingPorts)) return false;
+        pendingPorts = 0;
+        return true;
     }
 
     private boolean advance() {
@@ -86,6 +104,11 @@ final class CountPeriodSchedule<K> implements AutoCloseable {
             if (!window.step()) return false;
             candidate = window.result();
             if (candidate != null) {
+                programBytes = window.takeProgram();
+                memory += programBytes;
+                window.close();
+                window = null;
+                if (!admitPorts()) return stop("summary_workspace");
                 budget.note("count_schedule_window", "assembled; work=" + work);
                 summary = new SummaryComputation<>(candidate, bindings(), budget);
                 phase = 6;
@@ -96,6 +119,7 @@ final class CountPeriodSchedule<K> implements AutoCloseable {
             if (windowOnly != null) return stop(windowOnly);
         }
         if (phase == 0) {
+            if (!admitPorts()) return stop("scc_workspace");
             if (topology == null) topology = new CountScheduleTopology<>(model, counts, budget);
             if (!topology.step()) return false;
             components = topology.result();
@@ -261,7 +285,14 @@ final class CountPeriodSchedule<K> implements AutoCloseable {
 
     boolean widening() { return window != null && window.widening(); }
 
-    boolean windowWitness() { return window != null && witness != null; }
+    boolean windowWitness() { return programBytes != 0 && witness != null; }
+
+    long takeProgram() {
+        long bytes = programBytes;
+        memory -= bytes;
+        programBytes = 0;
+        return bytes;
+    }
 
     private boolean orderingOnly(String reason) {
         if (openWindow(BigInteger.ONE)) {

@@ -458,7 +458,7 @@ final class CountDemandSearch<K> implements AutoCloseable {
             if (lowerRow == model.constraints.size()) {
                 validatingLower = false; tryingLower = true;
                 budget.note("count_demand_lower", "original_rows_verified; physical_check_pending");
-                scheduleVerifiedCounts();
+                scheduleCheckedCounts();
                 return false;
             }
             var row = model.constraints.get(lowerRow);
@@ -558,8 +558,6 @@ final class CountDemandSearch<K> implements AutoCloseable {
     }
 
     private void scheduleVerifiedCounts() {
-        reverseTried = false;
-        scheduledCounts = true;
         // Independently re-evaluate every original row for every strategy.
         for (var row : model.constraints) {
             BigInteger total = BigInteger.ZERO;
@@ -568,8 +566,16 @@ final class CountDemandSearch<K> implements AutoCloseable {
             }
             if (total.compareTo(row.upper()) > 0) throw new IllegalStateException("Invalid deficit closure");
         }
-        if (allocation == null && !projectedCounts) schedule = new CountSchedule<>(model, counts, budget, true);
-        else topology = new CountScheduleTopology<>(model, counts, budget, physicalSupply != null);
+        scheduleCheckedCounts();
+    }
+
+    private void scheduleCheckedCounts() {
+        reverseTried = false;
+        scheduledCounts = true;
+        if (allocation == null && !projectedCounts) {
+            schedule = new CountSchedule<>(model, counts, budget, true);
+            if (tryingLower) schedule.preferComponents();
+        } else topology = new CountScheduleTopology<>(model, counts, budget, physicalSupply != null).forOrdering();
     }
 
     private boolean finish() {

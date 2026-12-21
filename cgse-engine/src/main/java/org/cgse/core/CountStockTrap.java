@@ -15,6 +15,12 @@ import java.util.*;
  * At least one ending balance must therefore increase. Empty balances
  * are the ordinary marked-trap case. Start there for smaller cuts.
  *
+ * For a candidate support a debit may also return material to its own
+ * place. A last such debit leaves the gross return, even on a net loss.
+ * If the seed itself need not decrease, condition the cut on one of
+ * those debits firing. A dormant debit entering the support can break
+ * closure and must also be allowed as an escape.
+ *
  * Keep just one return per outgoing arc, delete the resulting cut and
  * resume the closure to find disjoint cuts without another primal point.
  *
@@ -23,11 +29,14 @@ import java.util.*;
  * selected inputs must be used so they cannot hold it at the end.
  */
 final class CountStockTrap implements AutoCloseable {
+    record Cut(List<Integer> increases, int guard) {}
+
     private static final class Node {
         final List<Node> in = new ArrayList<>(), out = new ArrayList<>();
         final int surplus;
         final int priority;
-        int returns;
+        int returns, guard = -1;
+        List<Integer> exits;
         boolean removed, selected;
 
         Node(int surplus, int priority) {
@@ -40,10 +49,10 @@ final class CountStockTrap implements AutoCloseable {
     private final Node[] actions;
     private final Deque<Node> empty = new ArrayDeque<>(1), reduced = new ArrayDeque<>(1);
     private final Deque<Node> queue = new ArrayDeque<>();
-    private final List<List<Integer>> cuts = new ArrayList<>();
+    private final List<Cut> cuts = new ArrayList<>();
     private final Deque<Node> selected = new ArrayDeque<>();
     private List<Integer> surplus;
-    private int index, input, output, choice;
+    private int index, input, output, choice, guard;
     private Node place, action, next;
     private boolean closing, removing;
     private long memory;
@@ -68,6 +77,21 @@ final class CountStockTrap implements AutoCloseable {
         return true;
     }
 
+    boolean debit(int column, boolean active, boolean returnsHere) {
+        if (!active) {
+            if (!reserve(128)) return false;
+            if (place.exits == null) place.exits = new ArrayList<>();
+            place.exits.add(column);
+            return true;
+        }
+        if (returnsHere && (place.priority & 1) == 0 && place.guard < 0) {
+            if (!reserve(96)) return false;
+            place.guard = column;
+            reduced.addLast(place);
+        }
+        return arc(column, -1) && (!returnsHere || arc(column, 1));
+    }
+
     boolean arc(int column, int sign) {
         if (sign == 0) return true;
         if (!reserve(80)) return false;
@@ -90,7 +114,7 @@ final class CountStockTrap implements AutoCloseable {
             if (actions == null || !closing && empty.isEmpty() && reduced.isEmpty()) return true;
             if (closing) {
                 if (extend()) {
-                    cuts.add(surplus);
+                    cuts.add(new Cut(surplus, guard));
                     closing = false;
                     if (empty.isEmpty() && reduced.isEmpty()) return true;
                     removing = true;
@@ -130,6 +154,7 @@ final class CountStockTrap implements AutoCloseable {
                 var live = (empty.isEmpty() ? reduced : empty).removeFirst();
                 if (live.removed) continue;
                 surplus = new ArrayList<>();
+                guard = live.guard;
                 select(live);
                 closing = true;
                 output = 0;
@@ -159,22 +184,24 @@ final class CountStockTrap implements AutoCloseable {
         } else {
             if (queue.isEmpty()) return true;
             var current = queue.getFirst();
-            if (output == current.out.size()) {
-                queue.removeFirst();
-                output = 0;
-            } else {
+            if (output < current.out.size()) {
                 var a = current.out.get(output++);
                 if (!a.selected) {
                     action = a;
                     action.selected = true;
                     choice = 0;
                 }
+            } else if (current.exits != null && output - current.out.size() < current.exits.size()) {
+                surplus.add(current.exits.get(output++ - current.out.size()));
+            } else {
+                queue.removeFirst();
+                output = 0;
             }
         }
         return false;
     }
 
-    List<List<Integer>> cuts() { return cuts; }
+    List<Cut> cuts() { return cuts; }
 
     @Override public void close() {
         budget.release(memory);

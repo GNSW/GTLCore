@@ -11,7 +11,7 @@ final class GraphRecipeCatalog<K> extends AbstractList<GraphRecipe<K>> implement
     private final List<GraphRecipe<K>> recipes;
     // Borrow the owning compiler's immutable physical-output index. No second
     // per-key hash table or unbudgeted recipe scan is needed for boundaries.
-    private Set<K> producedKeys;
+    private Map<K, List<GraphRecipe<K>>> producers;
     record Startup<K>(Map<K, List<GraphRecipe<K>>> growing, Map<K, List<GraphRecipe<K>>> returned,
                       Set<K> transfers) {}
     private volatile Startup<K> startup;
@@ -22,13 +22,17 @@ final class GraphRecipeCatalog<K> extends AbstractList<GraphRecipe<K>> implement
     @Override public int size() { return recipes.size(); }
 
     /** Attach exactly once, before the owning compiler is published. */
-    void producedKeys(Set<K> keys) {
-        if (producedKeys != null) throw new IllegalStateException("Producer keys already attached");
-        producedKeys = Collections.unmodifiableSet(keys);
+    void producerIndex(Map<K, List<GraphRecipe<K>>> index) {
+        if (producers != null) throw new IllegalStateException("Producer index already attached");
+        producers = Collections.unmodifiableMap(index);
     }
 
-    boolean producerIndexAvailable() { return producedKeys != null; }
-    boolean hasProducer(Object key) { return producedKeys != null && producedKeys.contains(key); }
+    boolean producerIndexAvailable() { return producers != null; }
+    boolean hasProducer(Object key) {
+        // Explicit orderings may include keys with zero physical producers.
+        var recipes = producers == null ? null : producers.get(key);
+        return recipes != null && !recipes.isEmpty();
+    }
 
     Startup<K> startup() { return startup; }
 

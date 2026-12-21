@@ -44,17 +44,19 @@ final class CountLotExchange<K> implements AutoCloseable {
     private int[] index;
     private int at, size, routes, distinct;
     private long memory;
-    private boolean diversify, changed;
+    private boolean diversify, changed, sparse;
+    private BitSet previousSupport;
     private Phase phase = Phase.SCAN;
     private CountDualTableau tableau;
     private final boolean restorePools;
     private CountLotMix mix;
-    private long entries;
     private Iterator<Map.Entry<Integer, BigInteger>> arc;
     private Iterator<Map.Entry<Set<Integer>, Ends>> groups;
     private Iterator<Integer> members;
     private Set<Integer> inner;
     private BigInteger copies, balance;
+    private final BitSet optional = new BitSet();
+    private int choices;
     private boolean competing, privateChoice, touched, reverse;
 
     CountLotExchange(List<BalancedFlow.Material<K>> rows, List<BalancedFlow.Material<K>> slots,
@@ -88,8 +90,15 @@ final class CountLotExchange<K> implements AutoCloseable {
 
     // Only a suspended pricing point may realign boundaries. A proposal
     // made after a scheduling rejection must retain its bindings.
-    void alignPeriod() {
+    void alignPeriod() { alignPeriod(false); }
+
+    void alignPeriod(boolean separated) {
+        sparse = separated;
         if (phase == Phase.SCAN && amount.compareTo(ONE) > 0) phase = Phase.PERIOD;
+    }
+
+    void previousSupport(BitSet support) {
+        previousSupport = support;
     }
 
     private BigInteger count(int i) {
@@ -192,7 +201,6 @@ final class CountLotExchange<K> implements AutoCloseable {
         var m = rows.get(at);
         int boundary = m.source >= 0 ? m.source : m.drain;
         if (arc == null) {
-            entries += m.terms.size();
             if (m.key == null || m.index == 0 || m.raw || m.perPush) { at++; return; }
             if (boundary >= 0 && m.terms.size() >= 3 && count(boundary).signum() > 0 &&
                     m.available(stock).signum() == 0) {
@@ -230,7 +238,7 @@ final class CountLotExchange<K> implements AutoCloseable {
         var m = slots.get(at);
         if (arc == null) {
             arc = m.terms.entrySet().iterator();
-            entries += m.terms.size(); // mirrored slot equality
+            choices = 0;
             competing = privateChoice = false;
         }
         if (arc.hasNext()) {
@@ -238,14 +246,18 @@ final class CountLotExchange<K> implements AutoCloseable {
             int i = t.getKey();
             locked.set(i);
             if (t.getValue().signum() > 0) {
+                choices++;
                 if (!shared.get(i)) privateChoice = true;
                 else if (count(i).signum() > 0) competing = true;
             }
-        } else if (competing && privateChoice) {
+        } else if (competing && (privateChoice || restorePools && choices > 1)) {
             if (members == null) members = m.terms.keySet().iterator();
             if (members.hasNext()) {
                 int i = members.next();
-                if (m.terms.get(i).signum() > 0) flexible.set(i);
+                if (m.terms.get(i).signum() > 0) {
+                    flexible.set(i);
+                    if (privateChoice) optional.set(i);
+                }
                 return;
             }
             members = null;
@@ -277,13 +289,19 @@ final class CountLotExchange<K> implements AutoCloseable {
 
     private void index() {
         if (at == point.length) {
+            // A previous mix has already exercised every conversion. Use
+            // the remaining exchange to reduce extra lots on this support.
+            if (previousSupport != null) diversify = false;
             routes = size;
             at = flexible.nextSetBit(0);
             phase = Phase.BINDINGS;
         } else {
             if (factor[at] != null) {
                 index[at] = ++size;
-                diversify |= count(at).signum() == 0;
+                var quantity = count(at);
+                if (quantity.signum() == 0) diversify = true;
+                else if (!restorePools && quantity.compareTo(factor[at]) < 0) sparse = true;
+                if (previousSupport != null && !previousSupport.get(at)) previousSupport = null;
             }
             at++;
         }
@@ -296,16 +314,17 @@ final class CountLotExchange<K> implements AutoCloseable {
             at = flexible.nextSetBit(at + 1);
             return;
         }
+        sparse &= diversify;
         int penalties = diversify ? routes : 0;
         if (size == 0 || size > Integer.MAX_VALUE - penalties) { phase = Phase.DONE; return; }
         budget.note("lot_exchange", "groups=" + distinct + "; columns=" + size);
         if (restorePools) {
             // The outer solve omitted shared stock rows. Restore every
             // balance together, on the smaller integer lot coordinates.
-            // Include room for both sides of slots and private preferences.
-            long n = (long) rows.size() + slots.size() + (size - routes);
-            if (n > Integer.MAX_VALUE || budget.proofJournal() != null) { phase = Phase.DONE; return; }
-            mix = CountLotMix.create(size, (int) n, entries + size - routes, budget);
+            // Fixed columns become constants. Charge only the surviving
+            // incidences, including both signs of each slot equation.
+            if (budget.proofJournal() != null) { phase = Phase.DONE; return; }
+            mix = CountLotMix.create(size, 0, 0, budget);
             if (mix == null) { phase = Phase.DONE; return; }
             mix.preferActive(routes);
         } else {
@@ -316,7 +335,7 @@ final class CountLotExchange<K> implements AutoCloseable {
         phase = Phase.BALANCE;
     }
 
-    private boolean shifted(int i) { return !restorePools && !diversify && index[i] <= routes; }
+    private boolean shifted(int i) { return !restorePools && !sparse && index[i] <= routes; }
 
     // Accumulate constants and install variable coefficients on the
     // same pass. In particular, a shifted lot contributes the very same
@@ -346,7 +365,13 @@ final class CountLotExchange<K> implements AutoCloseable {
             }
             if (reverse) a = a.negate();
             else if (shifted(i)) balance = balance.add(a);
-            if (mix != null) mix.term(index[i] - 1, a);
+            if (diversify && shifted(i) && !tableau.term(size + index[i] - 1, a.negate())) {
+                phase = Phase.DONE;
+                return;
+            }
+            if (mix != null) {
+                if (!mix.project(index[i] - 1, a)) phase = Phase.DONE;
+            }
             else if (!tableau.term(index[i] - 1, a)) phase = Phase.DONE;
             return;
         }
@@ -365,13 +390,18 @@ final class CountLotExchange<K> implements AutoCloseable {
         at++;
     }
 
-    // If all conversions were used, keep one lot of each and minimize
-    // additional lots. Otherwise give each unused route a unit penalty
-    // via y + penalty >= 1. The penalty never buys physical inventory.
+    // On an unfilled lot or after separation, avoid copying its penalty
+    // column into every balance. For integer x >= 0, minimizing d with
+    // x + d >= 1 and d >= 0 charges exactly one for x == 0. The dense
+    // basis uses x = 1 + y - d, y >= 0 and 0 <= d <= 1 at the same cost.
     private void goal() {
         if (at == routes) { at = flexible.nextSetBit(0); phase = Phase.PREFER; return; }
         if (diversify) {
-            if (!tableau.begin(ONE.negate()) || !tableau.term(at, ONE) || !tableau.purchase(size + at)) {
+            int penalty = size + at;
+            boolean added = sparse
+                    ? tableau.begin(ONE.negate()) && tableau.term(at, ONE) && tableau.purchase(penalty)
+                    : tableau.begin(ONE) && tableau.term(penalty, ONE.negate()) && tableau.minimize(penalty);
+            if (!added) {
                 phase = Phase.DONE;
                 return;
             }
@@ -384,12 +414,9 @@ final class CountLotExchange<K> implements AutoCloseable {
         if (at < 0) { phase = Phase.SOLVE; return; }
         if (shared.get(at)) {
             if (mix != null) {
-                // Prefer the private alternative, preserving the shared
-                // supplier. If it cannot pay, retry with all original rows.
-                mix.begin(ZERO);
-                mix.term(index[at] - 1, ONE.negate());
-                mix.end();
-            } else if (!tableau.minimize(index[at] - 1)) phase = Phase.DONE;
+                if (optional.get(at)) mix.avoid(index[at] - 1);
+            }
+            else if (!tableau.minimize(index[at] - 1)) phase = Phase.DONE;
         }
         at = flexible.nextSetBit(at + 1);
     }
@@ -399,7 +426,11 @@ final class CountLotExchange<K> implements AutoCloseable {
         if (index[i] == 0) lifted[i] = count(i);
         else {
             var y = mix == null ? tableau.count(index[i] - 1) : mix.count(index[i] - 1);
-            lifted[i] = (shifted(i) ? y.add(ONE) : y).multiply(factor[i]);
+            if (shifted(i)) {
+                y = y.add(ONE);
+                if (diversify) y = y.subtract(tableau.count(size + index[i] - 1));
+            }
+            lifted[i] = y.multiply(factor[i]);
         }
         if (!restorePools && !changed) changed = !lifted[i].equals(point[i] == null ? ZERO : point[i]);
         if (at == point.length) {

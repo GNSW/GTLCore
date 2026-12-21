@@ -88,6 +88,10 @@ public final class CatalystPlanningWork<K> implements PlanningScheduler.Work<Gra
         if (first) {
             first = false;
             if (candidate.feasible() || policy.parallelism() == 1) return finish(candidate);
+            if (completedPreview(candidate) && current.independentSupply()) {
+                budget.note("catalysts", "policy_independent_supply");
+                return finish(candidate);
+            }
             high = extra - 1;
             if (extra > 0) {
                 baseline = true;

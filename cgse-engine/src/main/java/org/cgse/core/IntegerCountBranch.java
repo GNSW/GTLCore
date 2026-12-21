@@ -393,7 +393,6 @@ final class IntegerCountBranch<K> implements AutoCloseable {
             scheduling = null;
             if (status == CountSchedule.Result.DEAD) {
                 execution.refine(model);
-                for (var proof : execution.proofs()) if (!supportConflicts.contains(proof.guard())) supportConflicts.add(proof.guard());
                 needsRepair = true;
                 supportSearch = new CountSupportSearch<>(model, counts, budget);
             } else if (status == CountSchedule.Result.UNKNOWN) unresolved();
@@ -1190,6 +1189,15 @@ final class IntegerCountBranch<K> implements AutoCloseable {
         }
         for (CountGuard conflict : supportConflicts) if (conflict.violated(point, budget)) {
             branch(conflict);
+            state = State.SPLIT;
+            return;
+        }
+        // All branches share the same inventory and original recipe indices.
+        // Separate one violated condition directly instead of copying every
+        // use x source row into each branch after a dead schedule.
+        CountGuard bound = execution.refinedViolation(point);
+        if (bound != null) {
+            branch(bound);
             state = State.SPLIT;
             return;
         }

@@ -53,6 +53,8 @@ public final class RegionSelection<K> implements AutoCloseable {
     private int workingCopies = 1;
     private RegionOrder<K> ordering;
     private List<GraphRecipe<K>> preferredOrder;
+    private boolean blockedSupport;
+    private long permutationBytes;
     private long work, stepStarted;
     private RegionCounts<K> counts;
     private UniqueRegionPeriod<K> period;
@@ -185,7 +187,6 @@ public final class RegionSelection<K> implements AutoCloseable {
                         phase = 10;
                         return false;
                     }
-                    if (recipes.size() > 2 && recipes.size() <= 6) permutations(new ArrayList<>(recipes), 0);
                     if (region.cyclic() && recipes.size() > 2) {
                         ordering = new RegionOrder<>(recipes, produced, stock, external, budget);
                         phase = 9;
@@ -376,6 +377,8 @@ public final class RegionSelection<K> implements AutoCloseable {
             case 9 -> {
                 if (ordering.step()) {
                     preferredOrder = ordering.result();
+                    if (budget.nextEnabled() && preferredOrder == null && recipes.size() <= 6)
+                        blockedSupport = ordering.blockedSupport();
                     ordering.close();
                     ordering = null;
                     phase = 1;
@@ -612,12 +615,33 @@ public final class RegionSelection<K> implements AutoCloseable {
     }
 
     private void nextTrial() {
-        if (++order == region.recipes().size() + permutations.size() + (preferredOrder == null ? 0 : 1)) {
+        int size = region.recipes().size();
+        int rotations = size + (preferredOrder == null ? 0 : 1);
+        // Only materialize the extra orders if the preferred order and rotations failed.
+        if (++order == rotations && variant == 0 && size > 2 && size <= 6)
+            permutations(new ArrayList<>(region.recipes()), 0);
+        if (order == rotations + permutations.size()) {
             order = 0;
+            // Finish comparing startup bills at this ratio. Changing positive
+            // coefficients cannot activate a blocked support. complete() still
+            // tries single recipes, exact subsets and startup replenishment.
+            if (blockedSupport && best != null) {
+                phase = 8;
+                return;
+            }
             variant++;
         }
-        int ratioChoices = region.cyclic() && region.recipes().size() <= 6 ? 1 << (2 * region.recipes().size()) : 1;
+        int ratioChoices = region.cyclic() && size <= 6 ? 1 << (2 * size) : 1;
         phase = variant == ratioChoices ? 8 : 1;
+    }
+
+    private boolean triedOrder(List<GraphRecipe<K>> values) {
+        if (values.equals(preferredOrder)) return true;
+        var recipes = region.recipes();
+        int start = recipes.indexOf(values.get(0));
+        for (int i = 1; i < values.size(); i++)
+            if (values.get(i) != recipes.get((start + i) % recipes.size())) return false;
+        return true;
     }
 
     private void permutations(List<GraphRecipe<K>> values, int at) {
@@ -625,6 +649,10 @@ public final class RegionSelection<K> implements AutoCloseable {
         budget.check();
         if (permutations.size() + region.recipes().size() >= 128) return;
         if (at == values.size()) {
+            if (budget.nextEnabled() && triedOrder(values)) return;
+            long bytes = 64L + 8L * values.size();
+            budget.reserve(bytes);
+            permutationBytes += bytes;
             permutations.add(List.copyOf(values));
             return;
         }
@@ -642,6 +670,9 @@ public final class RegionSelection<K> implements AutoCloseable {
 
     @Override
     public void close() {
+        budget.release(permutationBytes);
+        permutationBytes = 0;
+        permutations.clear();
         if (computation != null) computation.close();
         computation = null;
         if (ordering != null) ordering.close();

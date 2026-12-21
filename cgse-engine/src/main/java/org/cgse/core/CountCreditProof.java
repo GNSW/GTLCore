@@ -129,9 +129,11 @@ final class CountCreditProof<K> implements AutoCloseable {
             }
             return;
         }
-        // Keep exchanges in whole lots out of the price support when
-        // there is no unique supplier. All their constraints still apply.
-        if (m.key != null && index != raw && index != 0 && (producers == 0 || producers > 1 && bulk)) {
+        // A dormant route can carry the same marginal cost as the chosen
+        // one. With R -> T and R -> X -> T, fixing X to zero makes the
+        // unused X -> T look free. Only suppress competing active bulk
+        // exchanges in this sparse trial. Every column is still checked.
+        if (m.key != null && index != raw && index != 0 && producers > 1 && bulk) {
             fee[index++] = ZERO;
             terms = null;
         } else {

@@ -749,6 +749,8 @@ public final class CapturedCatalog<K> {
                     return;
                 }
                 if (counts == null) counts = allocationModel().symbolic(graphMode, false);
+                if (canSupply() && canProbeStartup() && captureComplete && active.size() == entries.size())
+                    counts.openFrontier(discovered);
                 stage = Stage.FLOW;
             }
 
@@ -779,7 +781,7 @@ public final class CapturedCatalog<K> {
 
             private void openCredit() {
                 advancing = false;
-                counts = allocationModel().symbolicSupply(graphMode, relaxFirst);
+                counts = allocationModel().symbolicSupply(graphMode, relaxFirst, stockUnresolved);
                 stage = Stage.FLOW;
             }
 
@@ -918,7 +920,8 @@ public final class CapturedCatalog<K> {
                 selected = variants;
                 loans = bill;
                 trial = new CapturedBindingTrial<>(budget);
-                if (demand != null || counts != null && counts.hasPhysicalOrder()) trial.retainOrder();
+                if (demand != null || counts != null && counts.hasPhysicalOrder() ||
+                        terminal != null && budget.nextEnabled()) trial.retainOrder();
                 trials++;
                 at = 0;
                 stage = Stage.RESTORE;
@@ -1150,7 +1153,8 @@ public final class CapturedCatalog<K> {
                 // In either case keep the validated bill through work limits,
                 // and give the ordinary stock-only path its remaining chance.
                 if (!limitedHandoff && savedPreview == null && stage == Stage.VERIFY && !plan.feasible() &&
-                        (terminal != null ? terminal.stockUnresolved() : stockUnresolved)) {
+                        (terminal != null ? terminal.stockUnresolved() : stockUnresolved) &&
+                        !(captureComplete && counts != null && counts.coveredStock())) {
                     savedPreview = plan;
                     savedBindings = trial;
                     trial = null;

@@ -111,6 +111,43 @@ final class RegionOrder<K> {
         return ordered.size() == recipes.size() ? List.copyOf(ordered) : null;
     }
 
+    /**
+     * Called after a stalled small-region trial. Ignore all losses and let any
+     * reachable positive gain pay an arbitrary later debit. Induction on first
+     * uses then rules out firing *all* these recipes if one remains unreachable.
+     * This says nothing about subsets, extra feed or alternative purchases.
+     */
+    boolean blockedSupport() {
+        for (var recipe : recipes) if (recipe.batchSensitiveInputs()) return false;
+        // The successful prefix is already reachable. Reuse the drained queue's flags.
+        System.arraycopy(done, 0, queued, 0, done.length);
+        int reached = ordered.size(), before;
+        do {
+            before = reached;
+            for (int i = 0; i < recipes.size(); i++) {
+                if (queued[i] || !canActivate(recipes.get(i))) continue;
+                queued[i] = true;
+                reached++;
+            }
+        } while (reached != before);
+        return reached < recipes.size();
+    }
+
+    private boolean canActivate(GraphRecipe<K> recipe) {
+        debit: for (var input : recipe.inputs().entrySet()) {
+            budget.operation(PlanningBudget.Operation.SCAN, 0);
+            K key = input.getKey();
+            if (external.contains(key) || !internal.contains(key) ||
+                    PlanningInventory.exactAmount(stock, key).compareTo(BigInteger.valueOf(input.getValue())) >= 0) continue;
+            for (int j = 0; j < queued.length; j++) if (queued[j]) {
+                budget.operation(PlanningBudget.Operation.SCAN, 0);
+                if (RecipeCountModel.change(recipes.get(j), key) > 0) continue debit;
+            }
+            return false;
+        }
+        return true;
+    }
+
     private void reserve(long bytes) {
         budget.reserve(bytes);
         memory += bytes;

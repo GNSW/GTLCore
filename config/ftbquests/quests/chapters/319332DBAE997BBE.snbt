@@ -929,6 +929,8 @@
 				"{gtlcore.quest.gtl.quest.688861674cac5315.description.0016}"
 				""
 				"{gtlcore.quest.gtl.quest.688861674cac5315.description.0018}"
+				"{@pagebreak}"
+				"{gtlcore.quest.gtl.quest.688861674cac5315.description.0019}"
 			]
 			icon: "gtceu:me_mini_pattern_buffer"
 			icon_scale: 1.5d
@@ -1051,8 +1053,6 @@
 			dependencies: ["688861674CAC5315"]
 			description: [
 				"{gtlcore.quest.gtl.quest.3f92e771528dfe50.description.0000}"
-				""
-				"{gtlcore.quest.gtl.quest.3f92e771528dfe50.description.0002}"
 				""
 				"{gtlcore.quest.gtl.quest.3f92e771528dfe50.description.0004}"
 			]

@@ -744,6 +744,7 @@
   "gtlcore.gui.get_pattern": "获取样板",
   "gtlcore.gui.pattern_debug": "样板调试",
   "gtlcore.gui.start_analysis": "开始分析",
+  "gtlcore.gui.machine_mode.tooltip": "切换当前机器模式",
   "gtlcore.item.mining_crystal.tooltip": "辛苦劳动换来的是 一颗颗璀璨的结晶",
   "gtlcore.item.miracle_crystal.tooltip": "无人看见的角落里 奇迹正在酝酿发生",
   "gtlcore.item.super_glue.tooltip1": "宛如神迹般的连结",

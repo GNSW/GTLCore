@@ -744,6 +744,7 @@
   "gtlcore.gui.get_pattern": "Get Pattern",
   "gtlcore.gui.pattern_debug": "Pattern Debug",
   "gtlcore.gui.start_analysis": "Start Analysis",
+  "gtlcore.gui.machine_mode.tooltip": "Change active Machine Mode",
   "gtlcore.item.mining_crystal.tooltip": "Hard work pays off in brilliant crystals",
   "gtlcore.item.miracle_crystal.tooltip": "In unseen corners, miracles are brewing",
   "gtlcore.item.super_glue.tooltip1": "Connection like a divine miracle",

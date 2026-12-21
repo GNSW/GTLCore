@@ -11,7 +11,11 @@ import com.lowdragmc.lowdraglib.gui.editor.ColorPattern;
 import com.lowdragmc.lowdraglib.gui.texture.*;
 import com.lowdragmc.lowdraglib.gui.widget.*;
 
+import net.minecraft.network.chat.Component;
+
 import org.spongepowered.asm.mixin.*;
+
+import java.util.List;
 
 @Mixin(MachineModeFancyConfigurator.class)
 public abstract class MachineModeFancyConfiguratorMixin {
@@ -34,6 +38,15 @@ public abstract class MachineModeFancyConfiguratorMixin {
             group.addWidget(widgetGroup);
         } else addWidgets(group, length);
         return group;
+    }
+
+    /**
+     * @author 大肥鱼
+     * @reason 本地化机器模式配置页签提示
+     */
+    @Overwrite(remap = false)
+    public List<Component> getTabTooltips() {
+        return List.of(Component.translatable("gtlcore.gui.machine_mode.tooltip"));
     }
 
     private void addWidgets(WidgetGroup group, int length) {

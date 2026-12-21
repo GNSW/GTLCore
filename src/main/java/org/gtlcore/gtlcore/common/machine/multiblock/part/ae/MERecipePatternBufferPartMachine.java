@@ -286,7 +286,7 @@ public class MERecipePatternBufferPartMachine extends MEPatternBufferPartMachine
             Set<AEItemKey> tokens = new LinkedHashSet<>();
             for (List<AEKey> alternatives : recipePattern.nonConsumedInputs()) {
                 for (AEKey material : alternatives) {
-                    AEItemKey token = supplies.get(material);
+                    AEItemKey token = lookupSupplyToken(supplies, material);
                     if (token != null) {
                         tokens.add(token);
                         break;
@@ -299,6 +299,20 @@ public class MERecipePatternBufferPartMachine extends MEPatternBufferPartMachine
             virtualInputKeys = inputs;
             if (republish) configurationChanged();
         }
+    }
+
+    /**
+     * Resolves a recipe material to an already-sealed virtual wrapper key. Sealed fluid wrappers are always keyed by
+     * the tagless base fluid, so a recipe fluid catalyst carrying NBT falls back to its tagless key.
+     */
+    @Nullable
+    private static AEItemKey lookupSupplyToken(Map<AEKey, AEItemKey> supplies, AEKey material) {
+        AEItemKey direct = supplies.get(material);
+        if (direct != null) return direct;
+        if (material instanceof AEFluidKey fluidKey && fluidKey.getTag() != null) {
+            return supplies.get(AEFluidKey.of(fluidKey.getFluid()));
+        }
+        return null;
     }
 
     private void rebuildRuleMatches() {

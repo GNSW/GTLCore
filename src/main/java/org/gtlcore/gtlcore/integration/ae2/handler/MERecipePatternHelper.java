@@ -20,6 +20,7 @@ import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.crafting.Ingredient;
 import net.minecraft.world.item.crafting.RecipeManager;
 import net.minecraft.world.level.Level;
+import net.minecraft.world.level.material.Fluid;
 import net.minecraftforge.event.OnDatapackSyncEvent;
 import net.minecraftforge.eventbus.api.SubscribeEvent;
 import net.minecraftforge.fml.common.Mod;
@@ -179,22 +180,27 @@ public final class MERecipePatternHelper {
         items.addAll(recipe.getTickInputContents(ItemRecipeCapability.CAP));
         List<Content> fluids = new ArrayList<>(recipe.getInputContents(FluidRecipeCapability.CAP));
         fluids.addAll(recipe.getTickInputContents(FluidRecipeCapability.CAP));
-        Set<AEKey> consumed = new HashSet<>();
+        Set<AEKey> consumedItems = new HashSet<>();
         for (Content content : items) {
-            if (content.chance > 0) consumed.addAll(itemKeys(content));
+            if (content.chance > 0) consumedItems.addAll(itemKeys(content));
         }
+        Set<Fluid> consumedFluids = new HashSet<>();
         for (Content content : fluids) {
-            if (content.chance > 0) consumed.addAll(fluidKeys(content));
+            if (content.chance > 0) {
+                for (AEKey key : fluidKeys(content)) {
+                    if (key instanceof AEFluidKey fluidKey) consumedFluids.add(fluidKey.getFluid());
+                }
+            }
         }
         List<List<AEKey>> catalysts = new ArrayList<>();
         for (Content content : items) {
             if (content.chance != 0) continue;
-            List<AEKey> keys = itemKeys(content).stream().filter(key -> !consumed.contains(key)).toList();
+            List<AEKey> keys = itemKeys(content).stream().filter(key -> !consumedItems.contains(key)).toList();
             if (!keys.isEmpty()) catalysts.add(keys);
         }
         for (Content content : fluids) {
             if (content.chance != 0) continue;
-            List<AEKey> keys = fluidKeys(content).stream().filter(key -> !consumed.contains(key)).toList();
+            List<AEKey> keys = fluidKeys(content).stream().filter(key -> key instanceof AEFluidKey fluidKey && !consumedFluids.contains(fluidKey.getFluid())).toList();
             if (!keys.isEmpty()) catalysts.add(keys);
         }
         return List.copyOf(catalysts);
@@ -204,7 +210,9 @@ public final class MERecipePatternHelper {
         Ingredient ingredient = unwrapIngredient(ItemRecipeCapability.CAP.of(content.content));
         // Count is irrelevant to a virtual supply. Do not sample the recipe's random-count cache.
         if (ingredient instanceof IntProviderIngredient provider) ingredient = unwrapIngredient(provider.getInner());
-        return Arrays.stream(ingredient.getItems()).filter(stack -> !stack.isEmpty() && !VirtualIngredientEncoding.isAlwaysDropped(stack))
+        return Arrays.stream(ingredient.getItems())
+                .filter(stack -> !stack.isEmpty() && !VirtualIngredientEncoding.isAlwaysDropped(stack) &&
+                        !IntCircuitBehaviour.isIntegratedCircuit(stack))
                 .map(AEItemKey::of).distinct().map(key -> (AEKey) key).toList();
     }
 

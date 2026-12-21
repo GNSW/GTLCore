@@ -7,11 +7,10 @@ import org.gtlcore.gtlcore.api.machine.trait.MEStock.ExportOnlyAEConfigureFluidS
 import org.gtlcore.gtlcore.api.machine.trait.MEStock.ExportOnlyAEConfigureItemSlot;
 import org.gtlcore.gtlcore.api.machine.trait.MEStock.IMESlot;
 import org.gtlcore.gtlcore.client.gui.widget.AEDualConfigWidget;
+import org.gtlcore.gtlcore.common.machine.multiblock.part.PaginationUIManager;
 import org.gtlcore.gtlcore.integration.ae2.AEUtils;
-import org.gtlcore.gtlcore.integration.ae2.widget.AEPatternViewExtendSlotWidget;
 
 import com.gregtechceu.gtceu.api.capability.recipe.IO;
-import com.gregtechceu.gtceu.api.gui.GuiTextures;
 import com.gregtechceu.gtceu.api.gui.fancy.ConfiguratorPanel;
 import com.gregtechceu.gtceu.api.machine.IMachineBlockEntity;
 import com.gregtechceu.gtceu.api.machine.MetaMachine;
@@ -39,7 +38,6 @@ import appeng.api.networking.IGrid;
 import appeng.api.networking.storage.IStorageService;
 import appeng.api.stacks.*;
 import appeng.api.storage.MEStorage;
-import appeng.crafting.pattern.EncodedPatternItem;
 import it.unimi.dsi.fastutil.ints.IntArrayList;
 import it.unimi.dsi.fastutil.objects.*;
 import lombok.Getter;
@@ -57,6 +55,8 @@ public class MEStockingPatternBufferPartMachine extends MEPatternBufferPartMachi
             MEStockingPatternBufferPartMachine.class, MEPatternBufferPartMachine.MANAGED_FIELD_HOLDER);
 
     protected static final int CONFIG_SIZE = 32;
+    // 下方还有库存输入配置区，样板区固定每页 36 格，避免整页过高。
+    private static final int PATTERNS_PER_PAGE = 36;
 
     @Persisted
     protected final ExportOnlyAEStockingItemList stockItemHandler;
@@ -72,8 +72,8 @@ public class MEStockingPatternBufferPartMachine extends MEPatternBufferPartMachi
     @Setter
     protected int page = 1;
 
-    public MEStockingPatternBufferPartMachine(IMachineBlockEntity holder, int maxPatternCount, IO io) {
-        super(holder, maxPatternCount, io);
+    public MEStockingPatternBufferPartMachine(IMachineBlockEntity holder, int basePatternCount, IO io) {
+        super(holder, basePatternCount, io, true);
         this.stockItemHandler = new ExportOnlyAEStockingItemList(this, CONFIG_SIZE);
         this.stockFluidHandler = new ExportOnlyAEStockingFluidList(this, CONFIG_SIZE);
     }
@@ -118,9 +118,11 @@ public class MEStockingPatternBufferPartMachine extends MEPatternBufferPartMachi
     @Override
     public @NotNull Widget createUIWidget() {
         int rowSize = 9;
-        int colSize = maxPatternCount / rowSize;
         int width = 18 * rowSize + 16;
-        int patternBottom = 18 * colSize + 16;
+        int slotsPerPage = PATTERNS_PER_PAGE;
+        int rowsPerPage = Math.min(maxPatternCount, slotsPerPage) / rowSize;
+        boolean multiplePages = maxPatternCount > slotsPerPage;
+        int patternBottom = 16 + rowsPerPage * 18 + (multiplePages ? 16 : 0);
         int stockLabelY = patternBottom + 6;
         int stockWidgetY = stockLabelY + 12;
         var group = new WidgetGroup(0, 0, width, stockWidgetY + 95);
@@ -136,31 +138,9 @@ public class MEStockingPatternBufferPartMachine extends MEPatternBufferPartMachi
         final var catalystUIManager = new MEPatternCatalystUIManager(group.getSizeWidth() + 4, catalystItems, catalystFluids, cacheRecipeCount, this::removeSlotFromGTRecipeCache);
         group.waitToAdded(catalystUIManager);
 
-        int index = 0;
-        for (int y = 0; y < colSize; ++y) {
-            for (int x = 0; x < rowSize; ++x) {
-                int finalI = index;
-
-                var slot = new AEPatternViewExtendSlotWidget(getPatternInventory(), index++, x * 18 + 8, y * 18 + 14)
-                        .setOnMiddleClick(() -> catalystUIManager.toggleFor(finalI))
-                        .setOnPatternSlotChanged(() -> this.onPatternChange(finalI))
-                        .setOccupiedTexture(GuiTextures.SLOT)
-                        .setItemHook(stack -> {
-                            if (!stack.isEmpty() && stack.getItem() instanceof EncodedPatternItem iep) {
-                                final ItemStack out = iep.getOutput(stack);
-                                if (!out.isEmpty()) return out;
-                            }
-                            return stack;
-                        })
-                        .setOnAddedTooltips((s, l) -> {
-                            if (cacheRecipe[finalI]) {
-                                l.add(Component.translatable("gtceu.machine.pattern.recipe.cache"));
-                            }
-                        })
-                        .setBackground(GuiTextures.SLOT, GuiTextures.PATTERN_OVERLAY);
-                group.addWidget(slot);
-            }
-        }
+        final var paginationUIManager = new PaginationUIManager(rowSize, rowsPerPage, maxPatternCount, width, patternBottom,
+                this::onPatternChange, i -> cacheRecipe[i], getPatternInventory(), true);
+        group.addWidget(paginationUIManager.createPaginationUI(catalystUIManager::toggleFor));
 
         group.addWidget(new LabelWidget(8, stockLabelY, () -> Component.translatable("gui.gtlcore.stock_input_config").getString()));
         group.addWidget(new LabelWidget(width - 30, stockLabelY,

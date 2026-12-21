@@ -185,6 +185,7 @@
     "mc.ClimateTreeMixin",
     "mc.RecipeGsonAccessor",
     "mc.RecipeScanMixin",
+    "mc.BlockEntityPatternBufferMigrationMixin",
     "mc.ServerRecipePreparationMixin",
     "mc.ResourcePathMixin",
     "mc.ResourceLocationPatternMixin",

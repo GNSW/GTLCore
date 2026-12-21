@@ -277,7 +277,7 @@ public class SealedVirtualIngredientListWidget extends WidgetGroup {
                     GuiTextures.FLUID_SLOT.draw(graphics, mouseX, mouseY, sx, sy, SLOT_SIZE, SLOT_SIZE);
                     FluidStack fs = FluidStack.create(fluidKey.getFluid(), 1000L);
                     DrawerHelper.drawFluidForGui(graphics, fs, 1000L, sx + 1, sy + 1, 16, 16);
-                    DrawerHelper.drawStringFixedCorner(graphics, "1B", sx + 17, sy + 17, 0xFFBEF4FF, true, 0.5f);
+                    DrawerHelper.drawStringFixedCorner(graphics, "∞", sx + 17, sy + 17, 0xFFBEF4FF, true, 0.5f);
                 } else if (key instanceof AEItemKey itemKey) {
                     GuiTextures.SLOT.draw(graphics, mouseX, mouseY, sx, sy, SLOT_SIZE, SLOT_SIZE);
                     DrawerHelper.drawItemStack(graphics, itemKey.toStack(1), sx + 1, sy + 1, -1, null);

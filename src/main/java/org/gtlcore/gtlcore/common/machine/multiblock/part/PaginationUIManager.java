@@ -41,6 +41,7 @@ public class PaginationUIManager {
     private final int maxPages;
     @Getter
     private final int maxPatternCount;
+    private final boolean hidePagingControlsWhenSinglePage;
 
     private final IItemTransfer patternInventory;
 
@@ -69,12 +70,22 @@ public class PaginationUIManager {
         this.onPatternChange = onPatternChange;
         this.isCached = isCached;
         this.patternInventory = patternInventory;
+        this.hidePagingControlsWhenSinglePage = false;
     }
 
     public PaginationUIManager(int patternsPerRow, int rowsPerPage, int totalCount,
                                int uiWidth, int uiHeight,
                                IntConsumer onPatternChange,
                                IItemTransfer patternInventory) {
+        this(patternsPerRow, rowsPerPage, totalCount, uiWidth, uiHeight, onPatternChange, null, patternInventory, false);
+    }
+
+    public PaginationUIManager(int patternsPerRow, int rowsPerPage, int totalCount,
+                               int uiWidth, int uiHeight,
+                               IntConsumer onPatternChange,
+                               @Nullable Function<Integer, Boolean> isCached,
+                               IItemTransfer patternInventory,
+                               boolean hidePagingControlsWhenSinglePage) {
         this.patternsPerRow = patternsPerRow;
         this.rowsPerPage = rowsPerPage;
         this.maxPatternCount = totalCount;
@@ -83,8 +94,9 @@ public class PaginationUIManager {
         this.uiHeight = uiHeight;
 
         this.onPatternChange = onPatternChange;
-        isCached = null;
+        this.isCached = isCached;
         this.patternInventory = patternInventory;
+        this.hidePagingControlsWhenSinglePage = hidePagingControlsWhenSinglePage;
     }
 
     /**
@@ -98,7 +110,7 @@ public class PaginationUIManager {
         this.paginationUI = rebuildPatternSlots(currentPageIndex);
         basePage.addWidget(this.paginationUI);
         // 重建翻页控制按钮
-        createPageControls(basePage);
+        if (!hidePagingControlsWhenSinglePage || maxPages > 1) createPageControls(basePage);
 
         return basePage;
     }

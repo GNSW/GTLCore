@@ -7,8 +7,9 @@ import org.gtlcore.gtlcore.api.machine.trait.MEPart.IMEPatternTrait;
 import org.gtlcore.gtlcore.common.data.GTLItems;
 import org.gtlcore.gtlcore.common.data.GTLMachines;
 import org.gtlcore.gtlcore.common.item.VirtualIngredientBehavior;
+import org.gtlcore.gtlcore.common.machine.multiblock.part.PaginationUIManager;
+import org.gtlcore.gtlcore.config.ConfigHolder;
 import org.gtlcore.gtlcore.integration.ae2.AEUtils;
-import org.gtlcore.gtlcore.integration.ae2.widget.AEPatternViewExtendSlotWidget;
 import org.gtlcore.gtlcore.utils.GTLUtil;
 import org.gtlcore.gtlcore.utils.Registries;
 
@@ -52,7 +53,6 @@ import appeng.api.networking.IGridNode;
 import appeng.api.networking.ticking.*;
 import appeng.api.stacks.*;
 import appeng.core.definitions.AEItems;
-import appeng.crafting.pattern.EncodedPatternItem;
 import appeng.crafting.pattern.ProcessingPatternItem;
 import com.google.common.collect.BiMap;
 import com.google.common.collect.HashBiMap;
@@ -113,6 +113,9 @@ public class MEPatternBufferPartMachine extends MEPatternBufferPartMachineBase {
     // ========================================
 
     protected final int maxPatternCount;
+    /** 实际分配并持久化的最大槽位数；配置倍率只放行其中的前缀，降低倍率不会删除已存内容。 */
+    protected final int patternStorageCapacity;
+    private final boolean configurablePatternCapacity;
     private final boolean[] hasPatternArray;
     // Track the encoded circuit separately: the runtime cache may instead hold a pushed virtual circuit.
     private final int[] patternCircuitConfigs;
@@ -163,24 +166,38 @@ public class MEPatternBufferPartMachine extends MEPatternBufferPartMachineBase {
     protected IntConsumer removeSlotFromMap = i -> {};
 
     public MEPatternBufferPartMachine(IMachineBlockEntity holder, int maxPatternCount, IO io) {
+        this(holder, maxPatternCount, io, false);
+    }
+
+    public MEPatternBufferPartMachine(IMachineBlockEntity holder, int basePatternCount, IO io, boolean configurablePatternCapacity) {
         super(holder, io);
 
-        this.maxPatternCount = maxPatternCount;
+        this.configurablePatternCapacity = configurablePatternCapacity;
+        if (configurablePatternCapacity) {
+            int maxMultiplier = ConfigHolder.MAX_PATTERN_BUFFER_CAPACITY_MULTIPLIER;
+            int multiplier = Math.max(1, Math.min(maxMultiplier, ConfigHolder.INSTANCE.machines.patternBufferCapacityMultiplier));
+            this.maxPatternCount = basePatternCount * multiplier;
+            this.patternStorageCapacity = basePatternCount * maxMultiplier;
+        } else {
+            this.maxPatternCount = basePatternCount;
+            this.patternStorageCapacity = basePatternCount;
+        }
+        final int storageCapacity = this.patternStorageCapacity;
 
-        this.hasPatternArray = new boolean[maxPatternCount];
-        this.patternCircuitConfigs = new int[maxPatternCount];
+        this.hasPatternArray = new boolean[storageCapacity];
+        this.patternCircuitConfigs = new int[storageCapacity];
         Arrays.fill(patternCircuitConfigs, -1);
-        this.cacheRecipe = new boolean[maxPatternCount];
-        this.internalInventory = new InternalSlot[maxPatternCount];
-        this.catalystItems = new ItemStackTransfer[maxPatternCount];
-        this.catalystFluids = new FluidTransferList[maxPatternCount];
-        this.cacheRecipeCount = new byte[maxPatternCount];
+        this.cacheRecipe = new boolean[storageCapacity];
+        this.internalInventory = new InternalSlot[storageCapacity];
+        this.catalystItems = new ItemStackTransfer[storageCapacity];
+        this.catalystFluids = new FluidTransferList[storageCapacity];
+        this.cacheRecipeCount = new byte[storageCapacity];
 
         this.patternSlotMap = HashBiMap.create();
         this.slot2PatternMap = new Int2ObjectOpenHashMap<>();
         this.recipeMultipleCacheMap = new Int2ReferenceOpenHashMap<>();
 
-        this.patternInventory = new ItemStackTransfer(maxPatternCount);
+        this.patternInventory = new ItemStackTransfer(storageCapacity);
         this.patternInventory.setFilter(AEUtils.PROCESS_FILTER);
         Arrays.setAll(internalInventory, this::createInternalSlot);
         Arrays.setAll(catalystItems, i -> {
@@ -224,7 +241,7 @@ public class MEPatternBufferPartMachine extends MEPatternBufferPartMachineBase {
         super.onLoad();
         if (getLevel() instanceof ServerLevel serverLevel) {
             serverLevel.getServer().execute(() -> {
-                for (int i = 0; i < patternInventory.getSlots(); i++) {
+                for (int i = 0; i < maxPatternCount; i++) {
                     var pattern = patternInventory.getStackInSlot(i);
                     var realPattern = getRealPattern(i, pattern);
                     if (realPattern != null) {
@@ -235,7 +252,7 @@ public class MEPatternBufferPartMachine extends MEPatternBufferPartMachineBase {
                 reCalculatePatternSlotMap();
                 needPatternSync = true;
             });
-            for (int i = 0; i < maxPatternCount; i++) {
+            for (int i = 0; i < patternStorageCapacity; i++) {
                 final int index = i;
                 internalInventory[index].setOnContentsChanged(() -> {
                     recipeHandler.getMeFluidHandler().notifyListeners();
@@ -358,7 +375,7 @@ public class MEPatternBufferPartMachine extends MEPatternBufferPartMachineBase {
 
     protected void refreshAllByProduct() {
         this.slot2PatternMap.clear();
-        for (int i = 0; i < patternInventory.getSlots(); i++) {
+        for (int i = 0; i < maxPatternCount; i++) {
             var pattern = patternInventory.getStackInSlot(i);
             var realPattern = getRealPattern(i, pattern);
             if (realPattern != null) {
@@ -381,7 +398,7 @@ public class MEPatternBufferPartMachine extends MEPatternBufferPartMachineBase {
 
     @Override
     protected int getInternalSlotCount() {
-        return internalInventory.length;
+        return maxPatternCount;
     }
 
     @Override
@@ -396,12 +413,54 @@ public class MEPatternBufferPartMachine extends MEPatternBufferPartMachineBase {
 
     @Override
     protected boolean hasPatternInSlot(int slotIndex) {
-        return slotIndex >= 0 && slotIndex < hasPatternArray.length && hasPatternArray[slotIndex];
+        return slotIndex >= 0 && slotIndex < maxPatternCount && hasPatternArray[slotIndex];
     }
 
     // ========================================
     // Persistence
     // ========================================
+
+    /**
+     * 在 LDLib 按字段长度反序列化之前，把旧存档按旧容量保存的样板与槽位数组补齐到物理上限。
+     */
+    public void gtlcore$migratePatternBufferStorageCapacity(CompoundTag tag) {
+        if (!configurablePatternCapacity || !(tag.get("patternInventory") instanceof CompoundTag patternTag) ||
+                !patternTag.contains("Size", Tag.TAG_INT)) {
+            return;
+        }
+        int savedCapacity = patternTag.getInt("Size");
+        if (savedCapacity <= 0 || savedCapacity >= patternStorageCapacity) return;
+
+        if (!hasCompatibleLegacyCapacityList(tag, "catalystItems", savedCapacity) ||
+                !hasCompatibleLegacyCapacityList(tag, "catalystFluids", savedCapacity) ||
+                !hasCompatibleLegacyCapacityList(tag, "internalInventory", savedCapacity)) {
+            return;
+        }
+
+        patternTag.putInt("Size", patternStorageCapacity);
+        padLegacyCapacityArray(tag, "catalystItems", patternStorageCapacity);
+        padLegacyCapacityArray(tag, "catalystFluids", patternStorageCapacity);
+        padLegacyCapacityArray(tag, "internalInventory", patternStorageCapacity);
+    }
+
+    private static boolean hasCompatibleLegacyCapacityList(CompoundTag tag, String key, int savedCapacity) {
+        Tag value = tag.get(key);
+        if (value == null) return true;
+        if (!(value instanceof ListTag list) || list.size() != savedCapacity) return false;
+        return list.get(0) instanceof CompoundTag template && template.get("p") instanceof CompoundTag;
+    }
+
+    private static void padLegacyCapacityArray(CompoundTag tag, String key, int targetSize) {
+        if (!(tag.get(key) instanceof ListTag list) || list.size() >= targetSize) return;
+        CompoundTag template = (CompoundTag) list.get(0);
+        byte payloadType = template.getByte("t");
+        for (int i = list.size(); i < targetSize; i++) {
+            CompoundTag entry = new CompoundTag();
+            entry.putByte("t", payloadType);
+            entry.put("p", new CompoundTag());
+            list.add(entry);
+        }
+    }
 
     @Override
     public void saveCustomPersistedData(@NotNull CompoundTag tag, boolean forDrop) {
@@ -525,7 +584,7 @@ public class MEPatternBufferPartMachine extends MEPatternBufferPartMachineBase {
     public CompoundTag captureManipulatorContents(java.util.Map<AEKey, Long> cost) {
         CompoundTag tag = new CompoundTag();
         ListTag slots = new ListTag();
-        for (int slot = 0; slot < internalInventory.length; slot++) {
+        for (int slot = 0; slot < maxPatternCount; slot++) {
             CompoundTag entry = internalInventory[slot].serializeNBT();
             entry.remove("virtualItemSupply");
             entry.remove("virtualFluidSupply");
@@ -771,45 +830,28 @@ public class MEPatternBufferPartMachine extends MEPatternBufferPartMachineBase {
 
     @Override
     public @NotNull Widget createUIWidget() {
-        int rowSize = 9;
-        int colSize = maxPatternCount / rowSize;
-        var group = new WidgetGroup(0, 0, 18 * rowSize + 16, 18 * colSize + 16);
+        final int rowSize = 9;
+        final int slotsPerPage = 72;
+        final int width = 18 * rowSize + 16;
+        final int rowsPerPage = Math.min(maxPatternCount, slotsPerPage) / rowSize;
+        final boolean multiplePages = maxPatternCount > slotsPerPage;
+        final int height = 16 + rowsPerPage * 18 + (multiplePages ? 16 : 0);
+        var group = new WidgetGroup(0, 0, width, height);
 
         group.addWidget(new LabelWidget(8, 2,
                 () -> this.isOnline ? "gtceu.gui.me_network.online" : "gtceu.gui.me_network.offline"));
 
-        group.addWidget(new AETextInputButtonWidget(18 * rowSize + 8 - 70, 2, 70, 10)
+        group.addWidget(new AETextInputButtonWidget(width - 8 - 70, 2, 70, 10)
                 .setText(customName)
                 .setOnConfirm(this::setCustomName)
                 .setButtonTooltips(Component.translatable("gui.gtceu.rename.desc")));
 
-        final var catalystUIManager = new MEPatternCatalystUIManager(group.getSizeWidth() + 4, catalystItems, catalystFluids, cacheRecipeCount, this::removeSlotFromGTRecipeCache);
+        final var catalystUIManager = new MEPatternCatalystUIManager(width + 4, catalystItems, catalystFluids, cacheRecipeCount, this::removeSlotFromGTRecipeCache);
         group.waitToAdded(catalystUIManager);
 
-        int index = 0;
-        for (int y = 0; y < colSize; ++y) {
-            for (int x = 0; x < rowSize; ++x) {
-                int finalI = index;
-
-                var slot = new AEPatternViewExtendSlotWidget(patternInventory, index++, x * 18 + 8, y * 18 + 14)
-                        .setOnMiddleClick(() -> catalystUIManager.toggleFor(finalI))
-                        .setOnPatternSlotChanged(() -> this.onPatternChange(finalI))
-                        .setOccupiedTexture(GuiTextures.SLOT)
-                        .setItemHook(stack -> {
-                            if (!stack.isEmpty() && stack.getItem() instanceof EncodedPatternItem iep) {
-                                final ItemStack out = iep.getOutput(stack);
-                                if (!out.isEmpty()) return out;
-                            }
-                            return stack;
-                        })
-                        .setOnAddedTooltips((s, l) -> {
-                            if (cacheRecipe[finalI])
-                                l.add(Component.translatable("gtceu.machine.pattern.recipe.cache"));
-                        })
-                        .setBackground(GuiTextures.SLOT, GuiTextures.PATTERN_OVERLAY);
-                group.addWidget(slot);
-            }
-        }
+        final var paginationUIManager = new PaginationUIManager(rowSize, rowsPerPage, maxPatternCount, width, height,
+                this::onPatternChange, i -> cacheRecipe[i], patternInventory, true);
+        group.addWidget(paginationUIManager.createPaginationUI(catalystUIManager::toggleFor));
         return group;
     }
 
@@ -886,7 +928,7 @@ public class MEPatternBufferPartMachine extends MEPatternBufferPartMachineBase {
                             working.getRecipeLogic().getStatus() : "connected");
         }).toList().toString();
         String inputs = "";
-        if (slot != null && slot >= 0 && slot < internalInventory.length) {
+        if (slot != null && slot >= 0 && slot < maxPatternCount) {
             InternalSlot buffer = internalInventory[slot];
             inputs = "; items=" + buffer.getItemInventory().object2LongEntrySet().stream().limit(4).toList() +
                     "; fluids=" + buffer.getFluidInventory().object2LongEntrySet().stream().limit(4).toList();

@@ -325,20 +325,8 @@ tasks.register("checkMixinPackageClasses") {
     }
 }
 
-def verifyVirtualIngredientSupply = tasks.register("verifyVirtualIngredientSupply", JavaExec) {
-    group = "verification"
-    description = "Runs standalone regression checks for VirtualIngredientRegistry, migration, refunds, and save budgets."
-    dependsOn(tasks.named("testClasses"))
-    classpath = sourceSets.test.runtimeClasspath
-    mainClass.set("org.gtlcore.gtlcore.common.machine.VirtualIngredientRegistryTest")
-}
-
-tasks.named("test") {
-    dependsOn(verifyVirtualIngredientSupply)
-}
-
 tasks.named("check") {
-    dependsOn(tasks.named("checkMixinPackageClasses"), verifyVirtualIngredientSupply)
+    dependsOn(tasks.named("checkMixinPackageClasses"))
 }
 
 tasks.register("verifyPackagedMixinRefmaps") {

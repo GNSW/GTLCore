@@ -27,6 +27,10 @@ public class InfinityCellDataStorage {
         this.isFastCell = isFastCell;
     }
 
+    public InfinityCellDataStorage copy() {
+        return new InfinityCellDataStorage(stackKeys.copy(), amounts.copy(), totalAmount, isFastCell);
+    }
+
     public CompoundTag toNbt() {
         CompoundTag nbt = new CompoundTag();
         nbt.putBoolean("isFastCell", isFastCell);

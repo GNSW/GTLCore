@@ -1,6 +1,7 @@
 package org.gtlcore.gtlcore.integration.ae2.storage;
 
 import appeng.api.stacks.AEKey;
+import appeng.api.stacks.KeyCounter;
 import it.unimi.dsi.fastutil.objects.Object2IntOpenHashMap;
 
 import java.math.BigInteger;
@@ -9,6 +10,7 @@ import java.util.HashMap;
 import java.util.Map;
 import java.util.Objects;
 import java.util.function.IntConsumer;
+import java.util.function.Predicate;
 
 /** Maintained at cell mutation time. Readers have independent cursors; the journal is bounded. */
 public final class TerminalSourceIndex {
@@ -50,6 +52,26 @@ public final class TerminalSourceIndex {
         else exact.put(id, overflow);
         journal[(int) (revision++ % JOURNAL_SIZE)] = id;
         if (size > 1024 && live * 2 < size) compact();
+    }
+
+    /** Use the same maintained amounts for native reads and incremental terminal reads. */
+    void appendTo(KeyCounter out, Predicate<AEKey> visible) {
+        if (live == 0) return;
+        boolean tracked = TerminalDisplayRead.tracks(out);
+        if (tracked && visible == null) {
+            TerminalDenseCounter dense = TerminalDisplayRead.dense(out);
+            if (dense != null) {
+                dense.defer(this);
+                return;
+            }
+        }
+        for (int i = 0; i < size; i++) {
+            long amount = amounts[i];
+            if (amount == 0 || (visible != null && !visible.test(keys[i]))) continue;
+            BigInteger precise = tracked && !exact.isEmpty() ? exact.get(i) : null;
+            if (precise != null) TerminalDisplayRead.addExact(out, keys[i], precise);
+            else out.add(keys[i], amount);
+        }
     }
 
     private void compact() {

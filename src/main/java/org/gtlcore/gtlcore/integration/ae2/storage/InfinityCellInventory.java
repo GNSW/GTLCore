@@ -19,51 +19,35 @@ import appeng.core.AELog;
 import it.unimi.dsi.fastutil.objects.*;
 
 import java.math.BigInteger;
-import java.util.HashMap;
-import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
+import java.util.function.Predicate;
 
 public class InfinityCellInventory implements StorageCell, PreciseStorageAmount {
 
     private final ISaveProvider container;
     private final AEKeyType keyType;
-    private double storedItemCount;
     private Object2ObjectOpenHashMap<AEKey, BigInteger> storedMap;
     private final ItemStack stack;
     private boolean isPersisted = true;
-    private final KeyCounter lists = new KeyCounter();
     private final TerminalSourceIndex displayIndex = new TerminalSourceIndex();
-    private final Map<AEKey, BigInteger> displayOverflow = new HashMap<>();
 
     public InfinityCellInventory(AEKeyType keyType, ItemStack stack, ISaveProvider saveProvider) {
         this.stack = stack;
         this.container = saveProvider;
         this.keyType = keyType;
-        this.storedMap = null;
-        initData();
     }
 
     private InfinityCellDataStorage getDiskStorage() {
-        if (getDiskUUID() != null)
-            return getStorageInstance().getOrCreateDisk(getDiskUUID(), false);
-        else
-            return InfinityCellDataStorage.EMPTY;
-    }
-
-    private void initData() {
-        if (hasDiskUUID()) {
-            this.storedItemCount = getDiskStorage().totalAmount;
-        } else {
-            this.storedItemCount = 0;
-            getCellItems();
-        }
+        UUID id = getDiskUUID();
+        return id == null ? InfinityCellDataStorage.EMPTY : getStorageInstance().getOrCreateDisk(id, false);
     }
 
     @Override
     public CellState getStatus() {
-        if (this.storedItemCount == 0) return CellState.EMPTY;
-        return CellState.NOT_EMPTY;
+        // The double in the tooltip cannot distinguish adjacent quantities above 2^53.
+        boolean empty = storedMap == null ? getDiskStorage().amounts.isEmpty() : storedMap.isEmpty();
+        return empty ? CellState.EMPTY : CellState.NOT_EMPTY;
     }
 
     @Override
@@ -77,17 +61,6 @@ public class InfinityCellInventory implements StorageCell, PreciseStorageAmount 
             return;
         }
 
-        if (storedItemCount == 0) {
-            if (hasDiskUUID()) {
-                getStorageInstance().removeDisk(getDiskUUID());
-                if (stack.getTag() != null) {
-                    stack.getTag().remove("diskuuid");
-                    stack.getTag().remove("count");
-                }
-                initData();
-            }
-            return;
-        }
         var keys = new ListTag();
         var amount = new ListTag();
         var count = BigInteger.ZERO;
@@ -103,14 +76,14 @@ public class InfinityCellInventory implements StorageCell, PreciseStorageAmount 
         }
 
         if (keys.isEmpty()) {
-            getStorageInstance().updateDisk(getDiskUUID(), new InfinityCellDataStorage(false));
+            getStorageInstance().removeDisk(getDiskUUID());
+            stack.removeTagKey("diskuuid");
+            stack.removeTagKey("count");
         } else {
-            getStorageInstance().modifyDisk(getDiskUUID(), keys, amount, count.doubleValue(), false);
+            double total = count.doubleValue();
+            getStorageInstance().modifyDisk(getDiskUUID(), keys, amount, total, false);
+            stack.getOrCreateTag().putDouble("count", total);
         }
-
-        this.storedItemCount = count.doubleValue();
-        stack.getOrCreateTag().putDouble("count", this.storedItemCount);
-
         this.isPersisted = true;
     }
 
@@ -182,16 +155,16 @@ public class InfinityCellInventory implements StorageCell, PreciseStorageAmount 
 
     @Override
     public void getAvailableStacks(KeyCounter out) {
+        getAvailableStacks(out, null);
+    }
+
+    public void getAvailableStacks(KeyCounter out, Predicate<AEKey> visible) {
         this.getCellItems();
-        if (TerminalDisplayRead.tracks(out)) TerminalDisplayRead.append(out, lists, displayOverflow, displayIndex);
-        else out.addAll(lists);
+        displayIndex.appendTo(out, visible);
     }
 
     private void updateDisplayAmount(AEKey key, BigInteger amount) {
-        lists.set(key, NumberUtils.getLongValue(amount));
-        if (amount.compareTo(BigInteger.valueOf(Long.MAX_VALUE)) > 0 || amount.compareTo(BigInteger.valueOf(Long.MIN_VALUE)) < 0) displayOverflow.put(key, amount);
-        else displayOverflow.remove(key);
-        displayIndex.set(key, lists.get(key), displayOverflow.get(key));
+        displayIndex.set(key, NumberUtils.getLongValue(amount), amount.bitLength() >= 64 ? amount : null);
     }
 
     private void loadCellItems() {
@@ -201,8 +174,9 @@ public class InfinityCellInventory implements StorageCell, PreciseStorageAmount 
             return;
         }
 
-        var amounts = getDiskStorage().amounts;
-        var stackKeys = getDiskStorage().stackKeys;
+        var disk = getDiskStorage();
+        var amounts = disk.amounts;
+        var stackKeys = disk.stackKeys;
         if (amounts.size() != stackKeys.size()) {
             AELog.warn("Loading storage cell with mismatched amounts/tags: %d != %d", amounts.size(), stackKeys.size());
         }
@@ -219,18 +193,15 @@ public class InfinityCellInventory implements StorageCell, PreciseStorageAmount 
                 }
                 storedMap.put(key, total);
                 updateDisplayAmount(key, total);
-                this.storedItemCount += count.doubleValue();
             }
         }
 
         if (corruptedTag) {
-            this.saveChanges(0);
+            this.saveChanges();
         }
     }
 
-    protected void saveChanges(double incur) {
-        this.storedItemCount += incur;
-
+    private void saveChanges() {
         this.isPersisted = false;
         if (this.container != null) this.container.saveChanges();
         else this.persist();
@@ -253,17 +224,14 @@ public class InfinityCellInventory implements StorageCell, PreciseStorageAmount 
             }
         }
 
-        if (!hasDiskUUID()) {
-            stack.getOrCreateTag().putUUID("diskuuid", UUID.randomUUID());
-            getStorageInstance().getOrCreateDisk(getDiskUUID(), false);
-            loadCellItems();
-        }
-
         if (mode == Actionable.MODULATE) {
+            if (!hasDiskUUID()) {
+                stack.getOrCreateTag().putUUID("diskuuid", UUID.randomUUID());
+            }
             BigInteger finalAmount = BigInteger.valueOf(amount);
             BigInteger updated = getCellItems().compute(what, (k, v) -> v == null ? finalAmount : v.add(finalAmount));
             updateDisplayAmount(what, updated);
-            this.saveChanges(amount);
+            this.saveChanges();
         }
 
         return amount;
@@ -279,10 +247,8 @@ public class InfinityCellInventory implements StorageCell, PreciseStorageAmount 
             if (currentAmount.compareTo(extractAmount) < 1) {
                 if (mode == Actionable.MODULATE) {
                     this.storedMap.remove(what);
-                    lists.remove(what);
-                    displayOverflow.remove(what);
                     displayIndex.set(what, 0, null);
-                    this.saveChanges(-amount);
+                    this.saveChanges();
                 }
                 return currentAmount.longValue();
             } else {
@@ -290,7 +256,7 @@ public class InfinityCellInventory implements StorageCell, PreciseStorageAmount 
                     var sub = currentAmount.subtract(extractAmount);
                     this.storedMap.put(what, sub);
                     updateDisplayAmount(what, sub);
-                    this.saveChanges(-amount);
+                    this.saveChanges();
                 }
                 return amount;
             }

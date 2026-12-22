@@ -29,8 +29,9 @@ public abstract class DriveWatcherMixin {
 
     private static long gtlcore$ledger(MEStorage storage, AEKey what, long amount, Actionable mode,
                                        IActionSource source, Operation<Long> original, boolean insert) {
+        if (mode != Actionable.SIMULATE) return original.call(what, amount, mode, source);
         StorageOperationContext context = StorageOperationContext.current();
-        if (mode != Actionable.SIMULATE || context == null) {
+        if (context == null) {
             return original.call(what, amount, mode, source);
         }
         context.markCanonicalVisit(insert);

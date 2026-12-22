@@ -109,6 +109,14 @@ public final class SourceRegistry {
 
     private static long delegateHash(MEStorage node) {
         if (node instanceof ThroughputStorageView view) {
+            var priorities = view.gtlcore$getPriorityStorages();
+            if (priorities != null) {
+                // NetworkStorage exposes these same lists in order. Avoid copying every mount to read the first.
+                for (var mounts : priorities.values()) {
+                    if (!mounts.isEmpty()) return ExternalIdentityKeyRegistry.internWeak(mounts.get(0));
+                }
+                return 0L;
+            }
             Collection<MEStorage> children = view.gtlcore$getChildStorages();
             if (children != null && !children.isEmpty()) {
                 return ExternalIdentityKeyRegistry.internWeak(children.iterator().next());

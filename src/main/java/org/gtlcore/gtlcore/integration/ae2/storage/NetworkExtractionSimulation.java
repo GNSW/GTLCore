@@ -29,7 +29,9 @@ public final class NetworkExtractionSimulation {
         return network(() -> {
             long result = extraction.getAsLong();
             if (result > 0) {
-                var amounts = ACTIVE.get().networks.computeIfAbsent(storage, ignored -> new HashMap<>());
+                Context context = ACTIVE.get();
+                if (context.networks == null) context.networks = new IdentityHashMap<>();
+                var amounts = context.networks.computeIfAbsent(storage, ignored -> new HashMap<>());
                 long previous = amounts.getOrDefault(key, 0L);
                 amounts.put(key, result > Long.MAX_VALUE - previous ? Long.MAX_VALUE : result + previous);
             }
@@ -40,7 +42,7 @@ public final class NetworkExtractionSimulation {
     /** Already simulated through this network, for its own crafting-reservation limit. */
     public static long extractedFromNetwork(Object storage, Object key) {
         Context context = ACTIVE.get();
-        if (context == null) {
+        if (context == null || context.networks == null) {
             return 0;
         }
         var amounts = context.networks.get(storage);
@@ -63,7 +65,7 @@ public final class NetworkExtractionSimulation {
             return extraction.getAsLong();
         } finally {
             if (root) {
-                ACTIVE.remove();
+                ACTIVE.set(null);
             }
         }
     }
@@ -95,7 +97,7 @@ public final class NetworkExtractionSimulation {
         long terminalVisits = insert ? context.insertTerminalVisits : context.extractTerminalVisits;
         long canonicalVisits = ledger == null ? 0L : ledger.canonicalVisits(insert);
         Map<Object, Map<Object, Long>> terminals = insert ? context.inserted : context.extracted;
-        Map<Object, Long> amounts = terminals.get(storage);
+        Map<Object, Long> amounts = terminals == null ? null : terminals.get(storage);
         long used = amounts == null ? 0 : amounts.getOrDefault(key, 0L);
         long probe = requested > Long.MAX_VALUE - used ? Long.MAX_VALUE : requested + used;
         long visits = context.networkVisits;
@@ -112,6 +114,11 @@ public final class NetworkExtractionSimulation {
         }
         long extracted = available <= used ? 0 : Math.min(requested, available - used);
         if (extracted > 0) {
+            if (terminals == null) {
+                terminals = new IdentityHashMap<>();
+                if (insert) context.inserted = terminals;
+                else context.extracted = terminals;
+            }
             if (amounts == null) {
                 amounts = new HashMap<>();
                 terminals.put(storage, amounts);
@@ -124,13 +131,11 @@ public final class NetworkExtractionSimulation {
     /** A reservation availability probe must neither consume nor inherit the caller's budget. */
     public static long isolated(LongSupplier query) {
         Context previous = ACTIVE.get();
-        ACTIVE.remove();
+        ACTIVE.set(null);
         try {
             return query.getAsLong();
         } finally {
-            if (previous != null) {
-                ACTIVE.set(previous);
-            }
+            ACTIVE.set(previous);
         }
     }
 
@@ -175,9 +180,9 @@ public final class NetworkExtractionSimulation {
 
     private static final class Context {
 
-        private final Map<Object, Map<Object, Long>> extracted = new IdentityHashMap<>();
-        private final Map<Object, Map<Object, Long>> inserted = new IdentityHashMap<>();
-        private final Map<Object, Map<Object, Long>> networks = new IdentityHashMap<>();
+        private Map<Object, Map<Object, Long>> extracted;
+        private Map<Object, Map<Object, Long>> inserted;
+        private Map<Object, Map<Object, Long>> networks;
         private long networkVisits;
         private long extractTerminalVisits;
         private long insertTerminalVisits;

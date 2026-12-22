@@ -22,6 +22,9 @@ public final class ExternalContainerIdentityResolver {
         } catch (LinkageError ignored) {
             // GTCEu is a required dependency, but keep the optional-adapter isolation explicit.
         }
+        if (Ae2SkyStoneTankIdentity.register(level, pos, handler, facade)) {
+            return;
+        }
         try {
             SophisticatedStorageIdentity.register(level, pos, handler, facade);
         } catch (LinkageError ignored) {

@@ -6,15 +6,20 @@ import org.gtlcore.gtlcore.integration.ae2.async.AEAccumulator;
 import org.gtlcore.gtlcore.integration.ae2.async.AEWriteService;
 import org.gtlcore.gtlcore.utils.NumberUtils;
 
+import com.gregtechceu.gtceu.api.gui.fancy.ConfiguratorPanel;
+import com.gregtechceu.gtceu.api.gui.fancy.IFancyConfigurator;
 import com.gregtechceu.gtceu.api.gui.widget.IntInputWidget;
 import com.gregtechceu.gtceu.api.machine.IMachineBlockEntity;
 import com.gregtechceu.gtceu.api.recipe.ingredient.FluidIngredient;
 
 import com.lowdragmc.lowdraglib.gui.modular.ModularUI;
+import com.lowdragmc.lowdraglib.gui.texture.IGuiTexture;
+import com.lowdragmc.lowdraglib.gui.texture.ItemStackTexture;
 import com.lowdragmc.lowdraglib.gui.widget.Widget;
 import com.lowdragmc.lowdraglib.gui.widget.WidgetGroup;
 import com.lowdragmc.lowdraglib.side.fluid.FluidStack;
 
+import net.minecraft.network.chat.Component;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.crafting.Ingredient;
@@ -85,10 +90,27 @@ public class MEExtendedAsyncOutputPartMachine extends MEExtendedOutputPartMachin
     }
 
     @Override
-    public @NotNull Widget createUIWidget() {
-        WidgetGroup group = (WidgetGroup) super.createUIWidget();
-        group.addWidget(new IntInputWidget(90, 0, 80, 10, this::getPriority, this::setPriority).setMin(10).setMax(100000));
-        return group;
+    public void attachConfigurators(ConfiguratorPanel configuratorPanel) {
+        super.attachConfigurators(configuratorPanel);
+        configuratorPanel.attachConfigurators(new IFancyConfigurator() {
+
+            @Override
+            public Component getTitle() {
+                return Component.translatable("gui.gtlcore.me_output.priority");
+            }
+
+            @Override
+            public IGuiTexture getIcon() {
+                return new ItemStackTexture(getDefinition().asStack());
+            }
+
+            @Override
+            public Widget createConfigurator() {
+                var machine = MEExtendedAsyncOutputPartMachine.this;
+                return new WidgetGroup(0, 0, 128, 28).addWidget(
+                        new IntInputWidget(4, 4, 120, 20, machine::getPriority, machine::setPriority).setMin(10).setMax(100000));
+            }
+        });
     }
 
     // ========================================
@@ -157,6 +179,7 @@ public class MEExtendedAsyncOutputPartMachine extends MEExtendedOutputPartMachin
 
         @Override
         public TickRateModulation tickingRequest(IGridNode node, int ticksSinceLastCall) {
+            outputBlocked = false;
             final boolean isActive = getMainNode().isActive();
             final boolean dataMerged = mergeFromPendingData();
             if (dataMerged) markDirty();
@@ -187,6 +210,7 @@ public class MEExtendedAsyncOutputPartMachine extends MEExtendedOutputPartMachin
                 } else return TickRateModulation.SLOWER;
             } else {
                 boolean inserted = AEUtils.reFunds(buffer, getMainNode().getGrid(), actionSource);
+                outputBlocked = !inserted && !buffer.isEmpty();
                 if (inserted) markDirty();
                 if (inserted || dataMerged) {
                     return TickRateModulation.URGENT;

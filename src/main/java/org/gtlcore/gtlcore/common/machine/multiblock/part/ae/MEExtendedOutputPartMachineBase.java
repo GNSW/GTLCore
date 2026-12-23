@@ -7,6 +7,7 @@ import org.gtlcore.gtlcore.api.machine.trait.MEPart.IMEFilterIOTrait;
 import org.gtlcore.gtlcore.client.gui.widget.MEOutListGridWidget;
 import org.gtlcore.gtlcore.config.ConfigHolder;
 import org.gtlcore.gtlcore.integration.ae2.AEUtils;
+import org.gtlcore.gtlcore.utils.datastructure.Int128;
 
 import com.gregtechceu.gtceu.api.capability.recipe.FluidRecipeCapability;
 import com.gregtechceu.gtceu.api.capability.recipe.IO;
@@ -17,13 +18,11 @@ import com.gregtechceu.gtceu.api.machine.feature.IDataStickInteractable;
 import com.gregtechceu.gtceu.api.recipe.GTRecipe;
 import com.gregtechceu.gtceu.api.recipe.ingredient.FluidIngredient;
 
-import com.lowdragmc.lowdraglib.gui.widget.LabelWidget;
 import com.lowdragmc.lowdraglib.gui.widget.Widget;
 import com.lowdragmc.lowdraglib.gui.widget.WidgetGroup;
 import com.lowdragmc.lowdraglib.side.fluid.FluidStack;
 import com.lowdragmc.lowdraglib.syncdata.annotation.Persisted;
 import com.lowdragmc.lowdraglib.syncdata.field.ManagedFieldHolder;
-import com.lowdragmc.lowdraglib.utils.Position;
 
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.nbt.ListTag;
@@ -47,6 +46,7 @@ import lombok.Setter;
 import org.jetbrains.annotations.NotNull;
 
 import java.util.List;
+import java.util.function.BiConsumer;
 
 import static org.gtlcore.gtlcore.integration.ae2.AEUtils.loadInventory;
 
@@ -65,6 +65,9 @@ public abstract class MEExtendedOutputPartMachineBase extends MEIOPartMachine im
 
     @Getter
     protected final Object2LongOpenHashMap<AEKey> buffer = new Object2LongOpenHashMap<>();
+
+    @Getter
+    protected boolean outputBlocked;
 
     @Getter
     protected final NotifiableMERecipeHandlerTrait<Ingredient, ItemStack> itemOutputHandler;
@@ -86,14 +89,15 @@ public abstract class MEExtendedOutputPartMachineBase extends MEIOPartMachine im
 
     @Override
     public @NotNull Widget createUIWidget() {
-        WidgetGroup group = new WidgetGroup(new Position(0, 0));
-        // ME Network status
-        group.addWidget(new LabelWidget(0, 0, () -> this.isOnline ?
-                "gtceu.gui.me_network.online" :
-                "gtceu.gui.me_network.offline"));
+        return new WidgetGroup(0, 0, 168, 146).addWidget(new MEOutListGridWidget(0, 0, 7, this));
+    }
 
-        group.addWidget(new MEOutListGridWidget(5, 20, 7, this.buffer));
-        return group;
+    public void forEachPending(BiConsumer<AEKey, Int128> consumer) {
+        var scratch = new Int128();
+        buffer.object2LongEntrySet().fastForEach(entry -> {
+            long amount = entry.getLongValue();
+            if (amount > 0L) consumer.accept(entry.getKey(), scratch.set(0L, amount));
+        });
     }
 
     // ========================================

@@ -202,6 +202,7 @@ public class MEExtendedOutputPartMachine extends MEExtendedOutputPartMachineBase
 
         @Override
         public TickRateModulation tickingRequest(IGridNode node, int ticksSinceLastCall) {
+            outputBlocked = false;
             if (!getMainNode().isActive()) {
                 isSleeping = true;
                 return TickRateModulation.SLEEP;
@@ -212,7 +213,11 @@ public class MEExtendedOutputPartMachine extends MEExtendedOutputPartMachineBase
                     isSleeping = true;
                     return TickRateModulation.SLEEP;
                 } else return TickRateModulation.SLOWER;
-            } else return reFunds(buffer, getMainNode().getGrid(), actionSource) ? TickRateModulation.URGENT : TickRateModulation.SLOWER;
+            }
+
+            boolean inserted = reFunds(buffer, getMainNode().getGrid(), actionSource);
+            outputBlocked = !inserted && !buffer.isEmpty();
+            return inserted ? TickRateModulation.URGENT : TickRateModulation.SLOWER;
         }
     }
 

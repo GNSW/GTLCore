@@ -27,6 +27,7 @@ final class StorageGraphRead {
     private final StorageGraphSnapshot snapshot;
     final StorageTopology.Visibility visibility;
     private IdentityHashMap<MEStorage, KeyCounter> tables;
+    private KeyCounter scratch;
     private boolean allVisible;
 
     StorageGraphRead(StorageGraphSnapshot snapshot) {
@@ -86,7 +87,7 @@ final class StorageGraphRead {
                     for (MEStorage view : source.views()) best = Math.max(best, lookup(source, view, key));
                     if (best == 0) continue;
                     PreciseStorageAmount precise = tracked ? preciseOf(source) : null;
-                    if (precise == null) out.add(key, best);
+                    if (precise == null) addSaturated(out, key, best);
                     else addPrecise(out, precise, key, best);
                 }
             }
@@ -131,29 +132,32 @@ final class StorageGraphRead {
             var slots = slotted.get(source.id());
             if (slots != null) {
                 slots.forEach((key, value) -> {
-                    if (wanted == null || wanted.contains(key)) target.add(key, value);
+                    if (wanted == null || wanted.contains(key)) addSaturated(target, key, value);
                 });
                 continue;
             }
             if (wanted == null && source.physical() instanceof DriveWatcher watcher &&
                     (source.views().size() == 1 || allVisible) &&
-                    appendDrive(target, watcher, tracksPrecise)) continue;
+                    appendDrive(target, watcher, tracksPrecise))
+                continue;
             PreciseStorageAmount precise = tracksPrecise ? preciseOf(source) : null;
-            if (precise == null) forEachAmount(source, wanted, target::add);
+            if (precise == null) forEachAmount(source, wanted, (key, value) -> addSaturated(target, key, value));
             else forEachAmount(source, wanted, (key, value) -> addPrecise(target, precise, key, value));
         }
         if (poll != null) {
             poll.opaque = uncertain;
             poll.observed = !visibility.hasExcluded() && snapshot.complete();
             if (polling) return true;
-            known.addAll(poll.known);
+            for (var entry : poll.known) addSaturated(known, entry.getKey(), entry.getLongValue());
         }
         if (uncertain != null) {
             for (var entry : uncertain) {
                 long difference = entry.getLongValue() - known.get(entry.getKey());
-                if (difference > 0) known.add(entry.getKey(), difference);
+                if (difference > 0) addSaturated(known, entry.getKey(), difference);
             }
-            if (known != out) out.addAll(known);
+            if (known != out) {
+                for (var entry : known) addSaturated(out, entry.getKey(), entry.getLongValue());
+            }
         }
         return true;
     }
@@ -168,7 +172,8 @@ final class StorageGraphRead {
     private boolean anyVisible(Source source, AEKey key) {
         for (MEStorage view : source.views()) {
             if (visibility.visible(view, key) &&
-                    (view.getClass() != DriveWatcher.class || ((MEInventoryPolicyView) view).gtlcore$isAvailable(key))) return true;
+                    (view.getClass() != DriveWatcher.class || ((MEInventoryPolicyView) view).gtlcore$isAvailable(key)))
+                return true;
         }
         return false;
     }
@@ -252,22 +257,33 @@ final class StorageGraphRead {
     }
 
     private boolean appendDrive(KeyCounter out, DriveWatcher watcher, boolean tracksPrecise) {
+        KeyCounter target;
+        if (TerminalDisplayRead.tracks(out) || TerminalDisplayRead.dense(out) != null) {
+            target = out;
+        } else {
+            if (scratch == null) scratch = new KeyCounter();
+            else scratch.clear();
+            target = scratch;
+        }
         if (allVisible || visibility.unfiltered(watcher)) {
             if (tracksPrecise && !(watcher.getCell() instanceof InfinityCellInventory) &&
                     !(watcher.getCell() instanceof FastInfinityCellInventory))
                 return false;
-            watcher.getAvailableStacks(out);
-            return true;
+            watcher.getAvailableStacks(target);
+        } else {
+            // Filter at the cell's index only for a native drive without its own display filter.
+            if (watcher.getClass() != DriveWatcher.class ||
+                    ((MEInventoryHandlerDisplayAccessor) watcher).gtlcore$filtersDisplayContents())
+                return false;
+            if (watcher.getCell() instanceof FastInfinityCellInventory cell) {
+                cell.getAvailableStacks(target, key -> visibility.visible(watcher, key));
+            } else if (watcher.getCell() instanceof InfinityCellInventory cell) {
+                cell.getAvailableStacks(target, key -> visibility.visible(watcher, key));
+            } else return false;
         }
-        // Filter at the cell's index only for a native drive without its own display filter.
-        if (watcher.getClass() != DriveWatcher.class ||
-                ((MEInventoryHandlerDisplayAccessor) watcher).gtlcore$filtersDisplayContents())
-            return false;
-        if (watcher.getCell() instanceof FastInfinityCellInventory cell) {
-            cell.getAvailableStacks(out, key -> visibility.visible(watcher, key));
-        } else if (watcher.getCell() instanceof InfinityCellInventory cell) {
-            cell.getAvailableStacks(out, key -> visibility.visible(watcher, key));
-        } else return false;
+        if (target != out) {
+            for (var entry : target) addSaturated(out, entry.getKey(), entry.getLongValue());
+        }
         return true;
     }
 
@@ -275,15 +291,26 @@ final class StorageGraphRead {
         return kind == SourceKind.FINITE || kind == SourceKind.INFINITE || kind == SourceKind.INFINITE_EXACT;
     }
 
+    private static void addSaturated(KeyCounter out, AEKey key, long value) {
+        if (value <= 0) return;
+        if (TerminalDisplayRead.tracks(out) || TerminalDisplayRead.dense(out) != null) {
+            out.add(key, value);
+            return;
+        }
+        long previous = out.get(key);
+        if (previous > Long.MAX_VALUE - value) out.set(key, Long.MAX_VALUE);
+        else out.add(key, value);
+    }
+
     private static void addPrecise(KeyCounter out, PreciseStorageAmount precise, AEKey key, long value) {
         if (value == Long.MAX_VALUE) {
             BigInteger exact = precise.getExactStoredAmount(key);
-            if (exact.signum() > 0) {
+            if (exact.signum() > 0 && TerminalDisplayRead.tracks(out)) {
                 TerminalDisplayRead.addExact(out, key, exact);
                 return;
             }
         }
-        out.add(key, value);
+        addSaturated(out, key, value);
     }
 
     private static PreciseStorageAmount preciseOf(Source source) {

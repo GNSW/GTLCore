@@ -1176,7 +1176,8 @@ public final class GtlPatternCatalog {
             IStorageService storage = grid.getStorageService();
             if (!(storage instanceof InventorySnapshotVersion versions)) return true;
             if (refreshStock && (readSet.reserved() || versions.gtlcore$physicalCheck().any() ||
-                    ManualCraftingInventoryLock.hasReservations(storage.getInventory()) || !impreciseStock.isEmpty())) return true;
+                    ManualCraftingInventoryLock.hasReservations(storage.getInventory()) || !impreciseStock.isEmpty()))
+                return true;
             return versions.gtlcore$inventorySnapshot().mayHaveChangesSince(readSet.inventory(),
                     key -> (refreshStock && structure.resources().contains(key)) ||
                             (readSet.families().contains(key.getPrimaryKey()) && !structure.fuzzyKeys().contains(key)));

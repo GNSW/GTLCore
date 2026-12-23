@@ -44,7 +44,8 @@ public final class StorageTopology {
             MEStorage node = nodes.get(i);
             StorageGraphAdapter adapter = StorageGraphAdapterRegistry.find(node);
             if (node instanceof StorageReadGuard guard &&
-                    adapter.recognize(node) == StorageGraphAdapter.Recognition.NETWORK_ROOT) networks.add(guard);
+                    adapter.recognize(node) == StorageGraphAdapter.Recognition.NETWORK_ROOT)
+                networks.add(guard);
             if (node instanceof MEInventoryPolicyView policy) policies.add(policy);
             var children = adapter.children(node);
             for (var child : children) {
@@ -173,8 +174,10 @@ public final class StorageTopology {
         return true;
     }
 
-    /** A single path with no display filter suffices to expose an entire physical cell.
-     * Include filters on the drive itself, which are outside the edges of the graph. */
+    /**
+     * A single path with no display filter suffices to expose an entire physical cell.
+     * Include filters on the drive itself, which are outside the edges of the graph.
+     */
     public Set<MEStorage> unfilteredViews() {
         Set<MEStorage> open = Collections.newSetFromMap(new IdentityHashMap<>());
         int[] queue = new int[nodes.size()];

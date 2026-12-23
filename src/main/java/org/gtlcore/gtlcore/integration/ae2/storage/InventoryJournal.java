@@ -70,7 +70,8 @@ public final class InventoryJournal {
     public StorageReadCheck refresh(StorageGraphSnapshot current, KeyCounter stacks, Object2LongMap<AEKey> amounts,
                                     InventorySnapshot.Changes changes) {
         if (current == null || graph.get() != current || !current.topology().filtersMatch(filters) ||
-                ((TerminalDenseAccess) (Object) stacks).gtlcore$takeCounterMutation()) return null;
+                ((TerminalDenseAccess) (Object) stacks).gtlcore$takeCounterMutation())
+            return null;
         StoragePoll next = null;
         if (poll != null) {
             if (!poll.observed()) return null;
@@ -80,7 +81,8 @@ public final class InventoryJournal {
             // across topologies, and inspect cell revisions only AFTER the callbacks.
             if (!next.observed() || epoch != StorageGraphManager.topologyEpoch() ||
                     !current.topology().filtersMatch(filters) ||
-                    ((TerminalDenseAccess) (Object) stacks).gtlcore$takeCounterMutation()) return null;
+                    ((TerminalDenseAccess) (Object) stacks).gtlcore$takeCounterMutation())
+                return null;
         }
         Set<AEKey> dirty = null;
         long entries = 0;
@@ -110,7 +112,8 @@ public final class InventoryJournal {
             // Polling many distinct external keys should not multiply work by every
             // disk in the grid. Walk the smaller side of each intersection instead.
             indexed = new KeyCounter();
-            for (Cursor cursor : drives) cursor.index.forEachRequested(dirty, indexed::add);
+            KeyCounter sums = indexed;
+            for (Cursor cursor : drives) cursor.index.forEachRequested(dirty, (key, value) -> addSaturated(sums, key, value));
         }
 
         // A saturated total cannot be updated by subtraction. Recompute touched keys
@@ -119,7 +122,7 @@ public final class InventoryJournal {
             long sum = indexed == null ? indexedTotal(key) : indexed.get(key);
             if (next != null) {
                 long known = next.known(key);
-                sum = known >= Long.MAX_VALUE - sum ? Long.MAX_VALUE : sum + known;
+                sum = saturatedAdd(sum, known);
                 sum = Math.max(sum, next.opaque(key));
             }
             if (amounts.getLong(key) != sum) changes.add(key, sum);
@@ -141,10 +144,20 @@ public final class InventoryJournal {
         long sum = 0;
         for (Cursor cursor : drives) {
             long value = cursor.index.amountOf(key);
-            if (value >= Long.MAX_VALUE - sum) return Long.MAX_VALUE;
-            sum += value;
+            sum = saturatedAdd(sum, value);
+            if (sum == Long.MAX_VALUE) return sum;
         }
         return sum;
+    }
+
+    private static void addSaturated(KeyCounter out, AEKey key, long value) {
+        long previous = out.get(key);
+        if (previous > Long.MAX_VALUE - value) out.set(key, Long.MAX_VALUE);
+        else out.add(key, value);
+    }
+
+    private static long saturatedAdd(long left, long right) {
+        return left >= Long.MAX_VALUE - right ? Long.MAX_VALUE : left + right;
     }
 
     private static final class Cursor {

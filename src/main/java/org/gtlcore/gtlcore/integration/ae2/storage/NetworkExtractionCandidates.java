@@ -46,7 +46,8 @@ public final class NetworkExtractionCandidates {
     public long mounted(MEStorage mount, AEKey what, long amount, IActionSource source, Operation<Long> original) {
         if (suspended) return call(mount, what, amount, source, original);
         if (what != key || source != operation.actionSource() || operation.graphEpoch() != StorageGraphManager.topologyEpoch() ||
-                ThroughputMonitorStorageTracker.isTrackingActive()) return nativeCall(mount, what, amount, source, original);
+                ThroughputMonitorStorageTracker.isTrackingActive())
+            return nativeCall(mount, what, amount, source, original);
 
         MEStorage target = mount;
         Class<?> type = mount.getClass();
@@ -76,7 +77,8 @@ public final class NetworkExtractionCandidates {
         }
         // An unloaded cell can run a repair/save callback even on a miss. Never load one to prune it.
         if (DriveWatcherAdapter.finiteCell(type) && target instanceof IndexedStorageCell cell &&
-                cell.gtlcore$loadedAmountOf(what) == 0) return 0;
+                cell.gtlcore$loadedAmountOf(what) == 0)
+            return 0;
         if (OpaqueStorageAdapter.craftingSink(type)) return 0;
         return nativeCall(mount, what, amount, source, original);
     }

@@ -114,7 +114,7 @@ public abstract class BasicCellInventoryMixin implements IndexedStorageCell {
     public long gtlcore$loadedAmountOf(AEKey key) {
         return ((Object) this).getClass() == BasicCellInventory.class && storedAmounts != null &&
                 gtlcore$mapBorrows == 0 && storedAmounts.getClass() == Object2LongOpenHashMap.class ?
-                storedAmounts.getLong(key) : -1L;
+                        storedAmounts.getLong(key) : -1L;
     }
 
     @Override
@@ -137,13 +137,15 @@ public abstract class BasicCellInventoryMixin implements IndexedStorageCell {
 
     // Observe the actual stored value after AE2's capacity, voiding and removal decisions,
     // before its save provider can re-enter the storage service.
-    @Inject(method = "innerInsert", remap = false,
+    @Inject(method = "innerInsert",
+            remap = false,
             at = @At(value = "INVOKE", target = "Lappeng/me/cells/BasicCellInventory;saveChanges()V"))
     private void gtlcore$indexInsert(AEKey key, long amount, Actionable mode, CallbackInfoReturnable<Long> cir) {
         if (gtlcore$index != null) gtlcore$index.set(key, storedAmounts.getLong(key), null);
     }
 
-    @Inject(method = "extract", remap = false,
+    @Inject(method = "extract",
+            remap = false,
             at = @At(value = "INVOKE", target = "Lappeng/me/cells/BasicCellInventory;saveChanges()V"))
     private void gtlcore$indexExtract(AEKey key, long amount, Actionable mode, IActionSource source, CallbackInfoReturnable<Long> cir) {
         if (gtlcore$index != null) gtlcore$index.set(key, storedAmounts.getLong(key), null);

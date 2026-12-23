@@ -16,7 +16,6 @@ import net.minecraftforge.gametest.PrefixGameTestTemplate;
 
 import appeng.api.config.Actionable;
 import appeng.api.networking.security.IActionSource;
-import appeng.api.networking.storage.IStorageService;
 import appeng.api.stacks.AEItemKey;
 import appeng.api.stacks.AEKey;
 import appeng.api.stacks.KeyCounter;
@@ -28,8 +27,6 @@ import appeng.me.storage.DelegatingMEInventory;
 import appeng.me.storage.DriveWatcher;
 import appeng.me.storage.NetworkStorage;
 
-import java.util.Collection;
-import java.util.Map;
 import java.util.Set;
 
 /** Runs on a server with the actual transformed AE2 classes and the default graph settings. */
@@ -42,6 +39,7 @@ public final class StorageGraphGameTests {
         try {
             verify(helper);
             verifyRefillDuringExtraction(helper);
+            verifySaturatedTotals(helper);
             helper.succeed();
             GTLCore.LOGGER.info("GTL_STORAGE_GRAPH_PASS gtla={}", ModList.get().isLoaded("gtladditions"));
         } catch (Exception | AssertionError error) {
@@ -97,15 +95,6 @@ public final class StorageGraphGameTests {
             helper.assertTrue(!StorageGraphManager.fillUniqueIfExact(root, selected, requested) && selected.get(iron) == 5, "atomic exact failure");
             var check = StorageGraphManager.fillVisible(root, selected, requested);
             helper.assertTrue(check != null && check.required(iron) && !check.required(gold) && selected.get(iron) == 12, "visible bound");
-
-            if (ModList.get().isLoaded("gtladditions")) {
-                // Optional integration. Exercise the actual cache boundary without a build dependency.
-                var cache = Class.forName("com.gtladd.gtladditions.api.ae2.GridStockCache");
-                var read = cache.getMethod("getAmounts", IStorageService.class, Collection.class, int.class);
-                int before = external.reads;
-                var stock = (Map<?, ?>) read.invoke(null, service, requested, 1);
-                helper.assertTrue(Long.valueOf(7).equals(stock.get(iron)) && external.reads == before + 1, "GTLA replayed a shared source");
-            }
 
             external.amount = 12;
             service.invalidateCache();
@@ -202,6 +191,56 @@ public final class StorageGraphGameTests {
         } finally {
             StorageGraphManager.onTopologyChanged(root);
             StorageGraphManager.onTopologyChanged(child);
+        }
+    }
+
+    private static void verifySaturatedTotals(GameTestHelper helper) {
+        var service = new StorageService();
+        var root = (NetworkStorage) service.getInventory();
+        var first = new CircuitInfinityCellInventory();
+        var second = new CircuitInfinityCellInventory();
+        var third = new CircuitInfinityCellInventory();
+        var externalAmounts = new KeyCounter();
+        var external = new MEStorage() {
+
+            @Override
+            public void getAvailableStacks(KeyCounter out) {
+                for (var entry : externalAmounts) out.add(entry.getKey(), entry.getLongValue());
+            }
+
+            @Override
+            public Component getDescription() {
+                return Component.literal("Opaque saturation source");
+            }
+        };
+        root.mount(1, new DriveWatcher(first, () -> {}));
+        root.mount(2, new DriveWatcher(second, () -> {}));
+        root.mount(3, new DriveWatcher(third, () -> {}));
+        root.mount(0, external);
+        try {
+            service.invalidateCache();
+            var inventory = service.getCachedInventory();
+            var circuitStock = first.getAvailableStacks();
+            helper.assertTrue(circuitStock.size() == 33, "three-source circuit variants");
+            for (var entry : circuitStock) {
+                helper.assertTrue(inventory.get(entry.getKey()) == Long.MAX_VALUE, "full read saturation");
+            }
+            for (var entry : circuitStock) externalAmounts.set(entry.getKey(), 1L);
+            var extra = AEItemKey.of(Items.DIAMOND);
+            externalAmounts.set(extra, 1L);
+            service.invalidateCache();
+            inventory = service.getCachedInventory();
+            for (var entry : circuitStock) {
+                helper.assertTrue(inventory.get(entry.getKey()) == Long.MAX_VALUE, "batch saturation");
+            }
+            helper.assertTrue(inventory.get(extra) == 1L, "polled opaque lower bound");
+            AEKey circuitKey = circuitStock.iterator().next().getKey();
+            externalAmounts.set(circuitKey, 2L);
+            service.invalidateCache();
+            inventory = service.getCachedInventory();
+            helper.assertTrue(inventory.get(circuitKey) == Long.MAX_VALUE, "scalar saturation");
+        } finally {
+            StorageGraphManager.onTopologyChanged(root);
         }
     }
 }

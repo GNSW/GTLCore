@@ -1,7 +1,6 @@
 package org.gtlcore.gtlcore.integration.ae2.crafting;
 
 import org.gtlcore.gtlcore.integration.ae2.storage.NetworkExtractionSimulation;
-import org.gtlcore.gtlcore.integration.ae2.storagegraph.SourceRegistry;
 import org.gtlcore.gtlcore.integration.ae2.storagegraph.StorageOperationContext;
 
 import appeng.api.config.Actionable;
@@ -25,7 +24,6 @@ public final class ManualCraftingInventoryLock {
     private static final ThreadLocal<Reservation> ACTIVE_SUBMISSION = new ThreadLocal<>();
     // Availability simulation can re-enter the same network through a mounted inventory.
     private static final ThreadLocal<IdentityHashMap<MEStorage, Boolean>> AVAILABILITY_QUERIES = new ThreadLocal<>();
-    private static final ThreadLocal<Integer> PROBE_DEPTH = new ThreadLocal<>();
     private static final AtomicLong NEXT_RESERVATION_ID = new AtomicLong();
 
     private ManualCraftingInventoryLock() {}
@@ -186,8 +184,9 @@ public final class ManualCraftingInventoryLock {
         if (requested <= 0) {
             return requested;
         }
-        Integer probeDepth = PROBE_DEPTH.get();
-        if (probeDepth != null && probeDepth > 0) {
+        // The probe owns only its root. Child networks still need their own reservation checks.
+        var queries = AVAILABILITY_QUERIES.get();
+        if (queries != null && queries.containsKey(storage)) {
             return requested;
         }
 
@@ -196,15 +195,11 @@ public final class ManualCraftingInventoryLock {
             return requested;
         }
 
-        long available = getPhysicalAvailableAmount(storage, what, source);
+        NetworkExtractionSimulation.invalidateExhaustion();
+        long available = simulatePhysical(storage, what, source);
         long extractable = subtractClamped(available, reservedForOthers);
-        StorageOperationContext context = StorageOperationContext.current();
-        if (context != null) {
-            extractable = subtractClamped(extractable,
-                    context.usedNetworkExtract(SourceRegistry.idFor(storage).runtimeId(), what));
-        } else {
-            extractable = subtractClamped(extractable, NetworkExtractionSimulation.extractedFromNetwork(storage, what));
-        }
+        // Network-level reservations use the same identity ledger with and without graph mode.
+        extractable = subtractClamped(extractable, NetworkExtractionSimulation.extractedFromNetwork(storage, what));
         long allowed = Math.min(requested, extractable);
         if (allowed < requested) {
             ManualCraftingInventoryLockLogger.extractionLimited(
@@ -240,8 +235,6 @@ public final class ManualCraftingInventoryLock {
             AVAILABILITY_QUERIES.set(queries);
         }
         Boolean previous = queries.put(storage, Boolean.TRUE);
-        Integer previousDepth = PROBE_DEPTH.get();
-        PROBE_DEPTH.set(previousDepth == null ? 1 : previousDepth + 1);
         try {
             return StorageOperationContext.isolated(() -> {
                 StorageOperationContext probe = StorageOperationContext.begin(Actionable.SIMULATE, source, 0L);
@@ -256,51 +249,11 @@ public final class ManualCraftingInventoryLock {
             if (previous == null) queries.remove(storage);
             else queries.put(storage, previous);
             if (queries.isEmpty()) AVAILABILITY_QUERIES.remove();
-            if (previousDepth == null) PROBE_DEPTH.remove();
-            else PROBE_DEPTH.set(previousDepth);
-        }
-    }
-
-    private static long getPhysicalAvailableAmount(MEStorage storage, AEKey what, IActionSource source) {
-        var availabilityQueries = AVAILABILITY_QUERIES.get();
-        if (availabilityQueries == null) {
-            availabilityQueries = new IdentityHashMap<>();
-            AVAILABILITY_QUERIES.set(availabilityQueries);
-        }
-        availabilityQueries.put(storage, Boolean.TRUE);
-        Integer previousDepth = PROBE_DEPTH.get();
-        PROBE_DEPTH.set(previousDepth == null ? 1 : previousDepth + 1);
-        try {
-            return StorageOperationContext.isolated(() -> {
-                StorageOperationContext probe = StorageOperationContext.begin(Actionable.SIMULATE, source, 0L);
-                try {
-                    if (storage instanceof AvailabilityView view) {
-                        return NetworkExtractionSimulation.isolated(
-                                () -> view.gtlcore$getAvailableAmount(what, source));
-                    }
-                    return NetworkExtractionSimulation.isolated(
-                            () -> storage.extract(what, Long.MAX_VALUE, Actionable.SIMULATE, source));
-                } finally {
-                    StorageOperationContext.end(probe);
-                }
-            });
-        } finally {
-            availabilityQueries.remove(storage);
-            if (availabilityQueries.isEmpty()) {
-                AVAILABILITY_QUERIES.remove();
-            }
-            if (previousDepth == null) PROBE_DEPTH.remove();
-            else PROBE_DEPTH.set(previousDepth);
         }
     }
 
     private static long subtractClamped(long value, long deduction) {
         return value <= deduction ? 0 : value - deduction;
-    }
-
-    public interface AvailabilityView {
-
-        long gtlcore$getAvailableAmount(AEKey what, IActionSource source);
     }
 
     public static final class Reservation implements AutoCloseable {

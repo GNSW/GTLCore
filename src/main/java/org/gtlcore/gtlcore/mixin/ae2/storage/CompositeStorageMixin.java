@@ -34,7 +34,7 @@ public abstract class CompositeStorageMixin implements ThroughputStorageView {
     private void gtlcore$invalidateThroughputTopology(Map<AEKeyType, MEStorage> storages, CallbackInfo ci) {
         ThroughputMonitorStorageTracker.onTopologyChanged((MEStorage) (Object) this);
         SourceRegistry.onDelegateChanged((MEStorage) (Object) this);
-        StorageGraphManager.onTopologyChanged();
+        StorageGraphManager.onTopologyChanged((MEStorage) (Object) this);
     }
 
     @WrapOperation(method = "extract",

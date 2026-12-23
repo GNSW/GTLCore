@@ -28,8 +28,6 @@ public final class StorageOperationContext {
     private Map<SourceId, Long> inserted;
     private Map<Long, Map<AEKey, Long>> simulatedCanonicalExtract;
     private Map<Long, Map<AEKey, Long>> simulatedCanonicalInsert;
-    private Map<Long, Map<AEKey, Long>> networkExtract;
-    private Map<Long, Map<AEKey, Long>> networkInsert;
     private long canonicalExtractVisits;
     private long canonicalInsertVisits;
     private int depth;
@@ -144,22 +142,6 @@ public final class StorageOperationContext {
 
     public void recordUsedCanonicalInsert(long canonical, AEKey key, long amount) {
         simulatedCanonicalInsert = recordSimulated(simulatedCanonicalInsert, canonical, key, amount);
-    }
-
-    public long usedNetworkExtract(long network, AEKey key) {
-        return used(networkExtract, network, key);
-    }
-
-    public void recordNetworkExtract(long network, AEKey key, long amount) {
-        networkExtract = recordSimulated(networkExtract, network, key, amount);
-    }
-
-    public long usedNetworkInsert(long network, AEKey key) {
-        return used(networkInsert, network, key);
-    }
-
-    public void recordNetworkInsert(long network, AEKey key, long amount) {
-        networkInsert = recordSimulated(networkInsert, network, key, amount);
     }
 
     public long canonicalVisits(boolean insert) {

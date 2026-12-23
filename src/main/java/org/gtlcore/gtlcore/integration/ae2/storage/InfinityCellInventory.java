@@ -3,6 +3,7 @@ package org.gtlcore.gtlcore.integration.ae2.storage;
 import org.gtlcore.gtlcore.GTLCore;
 import org.gtlcore.gtlcore.integration.ae2.InfinityCell;
 import org.gtlcore.gtlcore.integration.ae2.InfinityWaterCellData;
+import org.gtlcore.gtlcore.integration.ae2.storagegraph.StorageKeyAmount;
 import org.gtlcore.gtlcore.utils.NumberUtils;
 import org.gtlcore.gtlcore.utils.StorageManager;
 
@@ -23,7 +24,7 @@ import java.util.Objects;
 import java.util.UUID;
 import java.util.function.Predicate;
 
-public class InfinityCellInventory implements StorageCell, PreciseStorageAmount {
+public class InfinityCellInventory implements StorageCell, PreciseStorageAmount, StorageKeyAmount {
 
     private final ISaveProvider container;
     private final AEKeyType keyType;
@@ -146,6 +147,16 @@ public class InfinityCellInventory implements StorageCell, PreciseStorageAmount 
             this.loadCellItems();
         }
         return this.storedMap;
+    }
+
+    TerminalSourceIndex sourceIndex() {
+        getCellItems();
+        return displayIndex;
+    }
+
+    @Override
+    public long gtlcore$amountOf(AEKey key) {
+        return sourceIndex().amountOf(key);
     }
 
     @Override

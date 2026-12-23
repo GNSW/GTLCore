@@ -7,6 +7,7 @@ import org.gtlcore.gtlcore.integration.ae2.storagegraph.SourceRegistry;
 import org.gtlcore.gtlcore.integration.ae2.storagegraph.StorageGraphManager;
 import org.gtlcore.gtlcore.integration.ae2.storagegraph.StorageGraphSnapshot;
 import org.gtlcore.gtlcore.integration.ae2.storagegraph.StorageOperationContext;
+import org.gtlcore.gtlcore.integration.ae2.storagegraph.StorageReadGuard;
 import org.gtlcore.gtlcore.integration.ae2.throughput.ThroughputMonitorStorageTracker;
 import org.gtlcore.gtlcore.integration.ae2.throughput.ThroughputStorageView;
 
@@ -34,7 +35,15 @@ import java.util.List;
 import java.util.NavigableMap;
 
 @Mixin(NetworkStorage.class)
-public abstract class NetworkStorageMixin implements ThroughputStorageView, ManualCraftingInventoryLock.AvailabilityView {
+public abstract class NetworkStorageMixin implements ThroughputStorageView, StorageReadGuard {
+
+    @Shadow(remap = false)
+    private boolean mountsInUse;
+
+    @Shadow(remap = false)
+    private void flushQueuedOperations() {
+        throw new AssertionError();
+    }
 
     @Shadow(remap = false)
     @Final
@@ -42,6 +51,24 @@ public abstract class NetworkStorageMixin implements ThroughputStorageView, Manu
 
     @Unique
     private long gtlcore$throughputTopologyVersion;
+
+    @Override
+    public boolean gtlcore$mountsBusy() {
+        return mountsInUse;
+    }
+
+    @Override
+    public boolean gtlcore$beginRead() {
+        if (mountsInUse) return false;
+        mountsInUse = true;
+        return true;
+    }
+
+    @Override
+    public void gtlcore$endRead() {
+        mountsInUse = false;
+        flushQueuedOperations();
+    }
 
     @Inject(method = "mount", at = @At("RETURN"), remap = false)
     private void gtlcore$bumpThroughputTopologyOnMount(int priority, MEStorage storage, CallbackInfo ci) {
@@ -62,19 +89,11 @@ public abstract class NetworkStorageMixin implements ThroughputStorageView, Manu
     private void gtlcore$wrapAvailableStacks(KeyCounter out, Operation<Void> original) {
         StorageGraphMode mode = StorageGraphManager.mode();
         if (mode == StorageGraphMode.ON) {
-            if (StorageGraphManager.isInNativeFallback()) {
+            if (((Object) this).getClass() != NetworkStorage.class) {
                 original.call(out);
                 return;
             }
-            if (StorageGraphManager.fillUniqueIfExact((MEStorage) (Object) this, out)) {
-                return;
-            }
-            StorageGraphManager.enterNativeFallback();
-            try {
-                original.call(out);
-            } finally {
-                StorageGraphManager.exitNativeFallback();
-            }
+            StorageGraphManager.uniqueAvailableStacks((MEStorage) (Object) this, out);
             return;
         }
         StorageGraphSnapshot sample = mode == StorageGraphMode.SHADOW ?
@@ -104,9 +123,7 @@ public abstract class NetworkStorageMixin implements ThroughputStorageView, Manu
             StorageOperationContext context = StorageOperationContext.current();
             boolean ownContext = false;
             if (context == null && graphMode == StorageGraphMode.ON) {
-                StorageGraphSnapshot snapshot = StorageGraphManager.snapshot((MEStorage) (Object) this);
-                context = StorageOperationContext.begin(mode, source,
-                        snapshot == null ? 0L : snapshot.topologyEpoch());
+                context = StorageOperationContext.begin(mode, source, StorageGraphManager.topologyEpoch());
                 ownContext = true;
             }
             try {
@@ -128,9 +145,7 @@ public abstract class NetworkStorageMixin implements ThroughputStorageView, Manu
             }
         }
         if (mode == Actionable.MODULATE && StorageGraphManager.mode() == StorageGraphMode.ON && StorageOperationContext.current() == null) {
-            StorageGraphSnapshot snapshot = StorageGraphManager.snapshot((MEStorage) (Object) this);
-            StorageOperationContext context = StorageOperationContext.begin(mode, source,
-                    snapshot == null ? 0L : snapshot.topologyEpoch());
+            StorageOperationContext context = StorageOperationContext.begin(mode, source, StorageGraphManager.topologyEpoch());
             try {
                 long inserted = original.call(what, amount, mode, source);
                 if (inserted > 0L && ThroughputMonitorStorageTracker.isTrackingActive()) {
@@ -168,12 +183,13 @@ public abstract class NetworkStorageMixin implements ThroughputStorageView, Manu
             StorageOperationContext context = StorageOperationContext.current();
             boolean ownContext = false;
             if (context == null && graphMode == StorageGraphMode.ON) {
-                StorageGraphSnapshot snapshot = StorageGraphManager.snapshot((MEStorage) (Object) this);
-                context = StorageOperationContext.begin(mode, source,
-                        snapshot == null ? 0L : snapshot.topologyEpoch());
+                context = StorageOperationContext.begin(mode, source, StorageGraphManager.topologyEpoch());
                 ownContext = true;
             }
             try {
+                if (mountsInUse || context != null && context.actionSource() != source) {
+                    NetworkExtractionSimulation.invalidateExhaustion();
+                }
                 boolean shadow = graphMode == StorageGraphMode.SHADOW;
                 if (shadow) StorageGraphManager.enterNested();
                 long legacy;
@@ -184,9 +200,6 @@ public abstract class NetworkStorageMixin implements ThroughputStorageView, Manu
                 } finally {
                     if (shadow) StorageGraphManager.exitNested();
                 }
-                if (!ownContext && context != null && legacy > 0L) {
-                    context.recordNetworkExtract(SourceRegistry.idFor((MEStorage) (Object) this).runtimeId(), what, legacy);
-                }
                 if (shadow) StorageGraphManager.shadowSimulate((MEStorage) (Object) this, what, amount, source, legacy);
                 return legacy;
             } finally {
@@ -196,12 +209,9 @@ public abstract class NetworkStorageMixin implements ThroughputStorageView, Manu
             }
         }
         if (mode == Actionable.MODULATE && StorageGraphManager.mode() == StorageGraphMode.ON && StorageOperationContext.current() == null) {
-            StorageGraphSnapshot snapshot = StorageGraphManager.snapshot((MEStorage) (Object) this);
-            StorageOperationContext context = StorageOperationContext.begin(mode, source,
-                    snapshot == null ? 0L : snapshot.topologyEpoch());
+            StorageOperationContext context = StorageOperationContext.begin(mode, source, StorageGraphManager.topologyEpoch());
             try {
-                long limitedAmount = ManualCraftingInventoryLock.limitExtraction((MEStorage) (Object) this, what, amount, source);
-                long extracted = original.call(what, limitedAmount, mode, source);
+                long extracted = original.call(what, amount, mode, source);
                 if (extracted > 0L && ThroughputMonitorStorageTracker.isTrackingActive()) {
                     ThroughputMonitorStorageTracker.beginExtraction((MEStorage) (Object) this, source);
                     ThroughputMonitorStorageTracker.endExtraction((MEStorage) (Object) this, what, extracted, source);
@@ -238,6 +248,19 @@ public abstract class NetworkStorageMixin implements ThroughputStorageView, Manu
                 requested -> original.call(storage, what, requested, mode, source));
     }
 
+    // AE2 may simulate an extraction to choose its preferred destination. Each preference
+    // question starts at the real stock, not at the previous candidate's virtual balance.
+    @WrapOperation(method = "insert",
+                   remap = false,
+                   at = @At(value = "INVOKE", target = "Lappeng/api/storage/MEStorage;isPreferredStorageFor(Lappeng/api/stacks/AEKey;Lappeng/api/networking/security/IActionSource;)Z"))
+    private boolean gtlcore$preferred(MEStorage storage, AEKey what, IActionSource source, Operation<Boolean> original) {
+        if (StorageOperationContext.current() == null && !NetworkExtractionSimulation.isActive()) {
+            return original.call(storage, what, source);
+        }
+        return StorageOperationContext.isolated(() -> NetworkExtractionSimulation.isolated(
+                () -> original.call(storage, what, source) ? 1L : 0L)) != 0;
+    }
+
     @WrapOperation(method = "insert",
                    remap = false,
                    at = @At(value = "INVOKE", target = "Lappeng/api/storage/MEStorage;insert(Lappeng/api/stacks/AEKey;JLappeng/api/config/Actionable;Lappeng/api/networking/security/IActionSource;)J"))
@@ -253,6 +276,7 @@ public abstract class NetworkStorageMixin implements ThroughputStorageView, Manu
     @ModifyVariable(method = "extract", at = @At("HEAD"), argsOnly = true, ordinal = 0, remap = false)
     private long gtlcore$limitExtractionToUnlockedInventory(long amount, AEKey what, long requested,
                                                             Actionable mode, IActionSource source) {
+        if (mountsInUse) return 0;
         return ManualCraftingInventoryLock.limitExtraction((MEStorage) (Object) this, what, amount, source);
     }
 
@@ -268,29 +292,6 @@ public abstract class NetworkStorageMixin implements ThroughputStorageView, Manu
     @Override
     public NavigableMap<Integer, List<MEStorage>> gtlcore$getPriorityStorages() {
         return priorityInventory;
-    }
-
-    @Override
-    public long gtlcore$getAvailableAmount(AEKey what, IActionSource source) {
-        return NetworkExtractionSimulation.isolated(() -> NetworkExtractionSimulation.network(
-                () -> gtlcore$simulateAvailableAmount(what, source)));
-    }
-
-    @Unique
-    private long gtlcore$simulateAvailableAmount(AEKey what, IActionSource source) {
-        long available = 0;
-        for (List<MEStorage> priorityStorages : priorityInventory.values()) {
-            for (MEStorage storage : priorityStorages) {
-                long remaining = Long.MAX_VALUE - available;
-                long stored = NetworkExtractionSimulation.mounted(storage, what, remaining,
-                        requested -> storage.extract(what, requested, Actionable.SIMULATE, source));
-                if (stored >= remaining) {
-                    return Long.MAX_VALUE;
-                }
-                available += stored;
-            }
-        }
-        return available;
     }
 
     @Override

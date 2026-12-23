@@ -123,38 +123,23 @@ public final class VanillaFurnaceSlotViews {
 
     /** Null means the slot-aware read cannot be proven. Do not publish partial results. */
     public static Map<SourceId, Map<AEKey, Long>> prepare(StorageGraphSnapshot snapshot,
-                                                          BiPredicate<SourceRoute, AEKey> visible) {
-        if (VIEWS.size() == 0) return Map.of();
+                                                          BiPredicate<MEStorage, AEKey> visible) {
+        if (snapshot.topology().slotted().isEmpty()) return Map.of();
         Map<SourceId, Map<AEKey, Long>> result = new HashMap<>();
-        for (Source source : snapshot.sources()) {
-            boolean slotted = viewOf(source.physical()) != null;
-            for (MEStorage leaf : source.views()) slotted |= viewOf(leaf) != null;
-            for (SourceRoute route : source.routes()) slotted |= viewOf(leaf(source, route)) != null;
-            if (!slotted) continue;
-            if (source.kind() != SourceKind.FINITE || source.routes().isEmpty()) return null;
+        for (Source source : snapshot.topology().slotted()) {
+            if (source.kind() != SourceKind.FINITE) return null;
             long domain = 0;
-            for (MEStorage storage : source.views()) {
-                View view = viewOf(storage);
-                if (view == null || !view.valid()) return null;
-                if (domain != 0 && domain != view.domain) return null;
-                domain = view.domain;
-            }
             PhysicalItemSlotAccounting.Union<AEKey> union = new PhysicalItemSlotAccounting.Union<>();
-            for (SourceRoute route : source.routes()) {
-                MEStorage storage = leaf(source, route);
+            for (MEStorage storage : source.views()) {
                 View view = viewOf(storage);
                 if (view == null || !view.valid() || !(storage instanceof FacadeVisibility visibility)) return null;
                 if (domain != 0 && domain != view.domain) return null;
                 domain = view.domain;
-                if (!view.observe(union, route, visibility.gtlcore$isExtractableOnly(), visible)) return null;
+                if (!view.observe(union, storage, visibility.gtlcore$isExtractableOnly(), visible)) return null;
             }
             result.put(source.id(), union.amounts());
         }
         return result;
-    }
-
-    private static MEStorage leaf(Source source, SourceRoute route) {
-        return route.leafView() == null ? source.physical() : route.leafView();
     }
 
     public static final class View {
@@ -184,14 +169,14 @@ public final class VanillaFurnaceSlotViews {
         }
 
         /** Match AE2 ItemHandlerFacade display policy; do not use the operation ledger for read probes. */
-        private boolean observe(PhysicalItemSlotAccounting.Union<AEKey> union, SourceRoute route,
-                                boolean extractableOnly, BiPredicate<SourceRoute, AEKey> visible) {
+        private boolean observe(PhysicalItemSlotAccounting.Union<AEKey> union, MEStorage storage,
+                                boolean extractableOnly, BiPredicate<MEStorage, AEKey> visible) {
             for (int i = 0; i < physicalSlots.length; i++) {
                 ItemStack stack = handler.getStackInSlot(i);
                 if (stack.isEmpty()) continue;
                 AEItemKey key = AEItemKey.of(stack);
                 int count = stack.getCount();
-                if (key == null || count <= 0 || !visible.test(route, key)) continue;
+                if (key == null || count <= 0 || !visible.test(storage, key)) continue;
                 if (extractableOnly && handler.extractItem(i, 1, true).isEmpty() && handler.extractItem(i, count, true).isEmpty()) continue;
                 if (!union.observe(slotId(i), key, count)) return false;
             }

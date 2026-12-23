@@ -18,7 +18,7 @@ public final class NetworkStorageAdapter implements StorageGraphAdapter {
 
     @Override
     public Recognition recognize(MEStorage storage) {
-        return storage instanceof NetworkStorage ? Recognition.NETWORK_ROOT : Recognition.OPAQUE;
+        return storage.getClass() == NetworkStorage.class ? Recognition.NETWORK_ROOT : Recognition.OPAQUE;
     }
 
     @Override

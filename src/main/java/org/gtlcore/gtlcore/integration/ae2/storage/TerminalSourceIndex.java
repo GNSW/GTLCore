@@ -102,6 +102,11 @@ public final class TerminalSourceIndex {
         return keys[id];
     }
 
+    long amountOf(AEKey key) {
+        int id = positions.getInt(key);
+        return id < 0 ? 0L : amounts[id];
+    }
+
     long amount(int id) {
         return amounts[id];
     }

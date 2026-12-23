@@ -22,6 +22,16 @@ public abstract class TerminalDisplayCounterMixin implements TerminalDenseAccess
     @org.spongepowered.asm.mixin.Unique
     private TerminalDenseCounter gtlcore$dense;
 
+    @org.spongepowered.asm.mixin.Unique
+    private boolean gtlcore$mutated;
+
+    @Override
+    public boolean gtlcore$takeCounterMutation() {
+        boolean changed = gtlcore$mutated;
+        gtlcore$mutated = false;
+        return changed;
+    }
+
     @Override
     public TerminalDenseCounter gtlcore$dense() {
         return gtlcore$dense;
@@ -52,6 +62,7 @@ public abstract class TerminalDisplayCounterMixin implements TerminalDenseAccess
 
     @Inject(method = "add", at = @At("HEAD"), remap = false, cancellable = true)
     private void gtlcore$addDisplay(AEKey key, long amount, CallbackInfo ci) {
+        gtlcore$mutated = true;
         KeyCounter counter = (KeyCounter) (Object) this;
         if (!TerminalDisplayRead.tracks(counter)) {
             TerminalDisplayRead.materialize(counter);
@@ -63,6 +74,7 @@ public abstract class TerminalDisplayCounterMixin implements TerminalDenseAccess
 
     @Inject(method = "addAll", at = @At("HEAD"), remap = false, cancellable = true)
     private void gtlcore$mergeDisplay(KeyCounter other, CallbackInfo ci) {
+        gtlcore$mutated = true;
         KeyCounter counter = (KeyCounter) (Object) this;
         if (!TerminalDisplayRead.tracks(counter)) {
             TerminalDisplayRead.materialize(counter);
@@ -75,6 +87,7 @@ public abstract class TerminalDisplayCounterMixin implements TerminalDenseAccess
 
     @Inject(method = "set", at = @At("HEAD"), remap = false)
     private void gtlcore$setDisplay(AEKey key, long amount, CallbackInfo ci) {
+        gtlcore$mutated = true;
         KeyCounter counter = (KeyCounter) (Object) this;
         TerminalDisplayRead.materialize(counter);
         if (TerminalDisplayRead.tracks(counter)) TerminalDisplayRead.forget(counter, key);
@@ -82,6 +95,7 @@ public abstract class TerminalDisplayCounterMixin implements TerminalDenseAccess
 
     @Inject(method = { "clear", "reset" }, at = @At("HEAD"), remap = false)
     private void gtlcore$clearDisplay(CallbackInfo ci) {
+        gtlcore$mutated = true;
         KeyCounter counter = (KeyCounter) (Object) this;
         TerminalDisplayRead.materialize(counter);
         if (TerminalDisplayRead.tracks(counter)) TerminalDisplayRead.clear(counter);
@@ -89,6 +103,7 @@ public abstract class TerminalDisplayCounterMixin implements TerminalDenseAccess
 
     @Inject(method = "remove(Lappeng/api/stacks/AEKey;)J", at = @At("HEAD"), remap = false)
     private void gtlcore$removeDisplay(AEKey key, CallbackInfoReturnable<Long> cir) {
+        gtlcore$mutated = true;
         KeyCounter counter = (KeyCounter) (Object) this;
         TerminalDisplayRead.materialize(counter);
         if (TerminalDisplayRead.tracks(counter)) TerminalDisplayRead.forget(counter, key);
@@ -96,6 +111,7 @@ public abstract class TerminalDisplayCounterMixin implements TerminalDenseAccess
 
     @Inject(method = "removeAll", at = @At("HEAD"), remap = false, cancellable = true)
     private void gtlcore$subtractDisplay(KeyCounter other, CallbackInfo ci) {
+        gtlcore$mutated = true;
         KeyCounter counter = (KeyCounter) (Object) this;
         if (!TerminalDisplayRead.tracks(counter)) {
             TerminalDisplayRead.materialize(counter);
@@ -132,6 +148,7 @@ public abstract class TerminalDisplayCounterMixin implements TerminalDenseAccess
             at = @At("HEAD"),
             remap = false)
     private void gtlcore$nativeMutation(CallbackInfo ci) {
+        gtlcore$mutated = true;
         TerminalDisplayRead.materialize((KeyCounter) (Object) this);
     }
 }

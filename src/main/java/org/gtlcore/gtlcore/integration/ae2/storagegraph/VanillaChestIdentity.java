@@ -45,10 +45,10 @@ public final class VanillaChestIdentity {
         }
     }
 
-    /**
-     * Re-resolves the chest on every graph collection so a facade kept across a block replacement cannot keep a stale
-     * id.
-     */
+    static boolean registered(MEStorage storage) {
+        return LOCATIONS.containsKey(storage);
+    }
+
     public static long currentIdentity(MEStorage storage) {
         Location location = LOCATIONS.get(storage);
         if (location == null) {

@@ -32,7 +32,7 @@ public abstract class DelegatingMEInventoryMixin implements ThroughputStorageVie
     private void gtlcore$invalidateThroughputTopology(MEStorage delegate, CallbackInfo ci) {
         ThroughputMonitorStorageTracker.onTopologyChanged((MEStorage) (Object) this);
         SourceRegistry.onDelegateChanged((MEStorage) (Object) this);
-        StorageGraphManager.onTopologyChanged();
+        StorageGraphManager.onTopologyChanged((MEStorage) (Object) this);
     }
 
     @WrapOperation(method = "extract",

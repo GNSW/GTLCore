@@ -492,8 +492,12 @@ public final class GtlPatternCatalog {
                             // AE may defer a just-inserted stack's cache update to
                             // its end-tick event. Query an empty cached key before
                             // diagnosing absence; this never transfers material.
-                            if (simulate || count == 0) count = storage.getInventory().extract(resource,
-                                    refreshInventory || count == 0 ? Long.MAX_VALUE : count, Actionable.SIMULATE, source);
+                            // An opaque facade may duplicate a known disk or expose independent stock.
+                            // Its display lower bound is neither a proof of supply nor an extraction cap.
+                            boolean uncertain = storage instanceof InventorySnapshotVersion version &&
+                                    version.gtlcore$physicalCheck().required(resource);
+                            if (simulate || count == 0 || uncertain) count = storage.getInventory().extract(resource,
+                                    refreshInventory || count == 0 || uncertain ? Long.MAX_VALUE : count, Actionable.SIMULATE, source);
                             // ORIGINAL orders publish ownership in the same
                             // server slice as the read. No captured finite stock
                             // can be consumed while the solver is using it.
@@ -1171,7 +1175,8 @@ public final class GtlPatternCatalog {
             if (!readSet.physical() || (!refreshStock && readSet.families().isEmpty())) return false;
             IStorageService storage = grid.getStorageService();
             if (!(storage instanceof InventorySnapshotVersion versions)) return true;
-            if (refreshStock && (readSet.reserved() || ManualCraftingInventoryLock.hasReservations(storage.getInventory()) || !impreciseStock.isEmpty())) return true;
+            if (refreshStock && (readSet.reserved() || versions.gtlcore$physicalCheck().any() ||
+                    ManualCraftingInventoryLock.hasReservations(storage.getInventory()) || !impreciseStock.isEmpty())) return true;
             return versions.gtlcore$inventorySnapshot().mayHaveChangesSince(readSet.inventory(),
                     key -> (refreshStock && structure.resources().contains(key)) ||
                             (readSet.families().contains(key.getPrimaryKey()) && !structure.fuzzyKeys().contains(key)));

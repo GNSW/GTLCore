@@ -13,10 +13,12 @@ public final class StorageBusAdapter implements StorageGraphAdapter {
 
     @Override
     public Recognition recognize(MEStorage storage) {
-        if (!(storage instanceof MEInventoryHandler)) {
-            return Recognition.OPAQUE;
-        }
-        return storage.getClass().getName().contains("StorageBusInventory") ? Recognition.FILTER_WRAPPER : Recognition.OPAQUE;
+        return nativeHandler(storage.getClass()) ? Recognition.FILTER_WRAPPER : Recognition.OPAQUE;
+    }
+
+    public static boolean nativeHandler(Class<?> type) {
+        return type == MEInventoryHandler.class ||
+                type.getName().equals("appeng.parts.storagebus.StorageBusPart$StorageBusInventory");
     }
 
     @Override

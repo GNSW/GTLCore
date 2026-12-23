@@ -105,13 +105,6 @@ public final class TerminalDisplayRead {
         if (read != null && read.counters.containsKey(counter)) read.counters.put(counter, dense.precision());
     }
 
-    public static void append(KeyCounter counter, KeyCounter nativeSource, Map<AEKey, BigInteger> exact,
-                              TerminalSourceIndex source) {
-        TerminalDenseCounter dense = dense(counter);
-        if (dense != null) dense.defer(source);
-        else append(counter, nativeSource, exact);
-    }
-
     public static boolean tracks(KeyCounter counter) {
         Read read = ACTIVE.get();
         return read != null && !read.writing && read.counters.containsKey(counter);

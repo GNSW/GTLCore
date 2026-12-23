@@ -76,9 +76,9 @@ public abstract class ExternalStorageFacadeMixin implements VanillaFurnaceSlotVi
     @WrapMethod(method = "extract", remap = false)
     private long gtlcore$simulateExtract(AEKey what, long amount, Actionable mode, IActionSource source,
                                          Operation<Long> original) {
-        long canonical = ExternalInventoryIdentity.get((MEStorage) (Object) this);
+        if (mode != Actionable.SIMULATE) return original.call(what, amount, mode, source);
         StorageOperationContext context = StorageOperationContext.current();
-        if (mode != Actionable.SIMULATE || context == null) {
+        if (context == null) {
             return original.call(what, amount, mode, source);
         }
         VanillaFurnaceSlotViews.View slotView = VanillaFurnaceSlotViews.viewOf((MEStorage) (Object) this);
@@ -87,6 +87,7 @@ public abstract class ExternalStorageFacadeMixin implements VanillaFurnaceSlotVi
             return slotView.simulate(context.itemSlotLedger(), what, amount, false);
         }
         context.markCanonicalVisit(false);
+        long canonical = ExternalInventoryIdentity.get((MEStorage) (Object) this);
         long ledger = SourceRegistry.idFor((MEStorage) (Object) this, canonical).runtimeId();
         long used = context.usedCanonicalExtract(ledger, what);
         long probe = amount > Long.MAX_VALUE - used ? Long.MAX_VALUE : amount + used;
@@ -101,9 +102,9 @@ public abstract class ExternalStorageFacadeMixin implements VanillaFurnaceSlotVi
     @WrapMethod(method = "insert", remap = false)
     private long gtlcore$simulateInsert(AEKey what, long amount, Actionable mode, IActionSource source,
                                         Operation<Long> original) {
-        long canonical = ExternalInventoryIdentity.get((MEStorage) (Object) this);
+        if (mode != Actionable.SIMULATE) return original.call(what, amount, mode, source);
         StorageOperationContext context = StorageOperationContext.current();
-        if (mode != Actionable.SIMULATE || context == null) {
+        if (context == null) {
             return original.call(what, amount, mode, source);
         }
         VanillaFurnaceSlotViews.View slotView = VanillaFurnaceSlotViews.viewOf((MEStorage) (Object) this);
@@ -112,6 +113,7 @@ public abstract class ExternalStorageFacadeMixin implements VanillaFurnaceSlotVi
             return slotView.simulate(context.itemSlotLedger(), what, amount, true);
         }
         context.markCanonicalVisit(true);
+        long canonical = ExternalInventoryIdentity.get((MEStorage) (Object) this);
         long ledger = SourceRegistry.idFor((MEStorage) (Object) this, canonical).runtimeId();
         long used = context.usedCanonicalInsert(ledger, what);
         long probe = amount > Long.MAX_VALUE - used ? Long.MAX_VALUE : amount + used;

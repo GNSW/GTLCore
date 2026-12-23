@@ -2,8 +2,11 @@ package org.gtlcore.gtlcore.integration.ae2.storagegraph;
 
 import org.gtlcore.gtlcore.config.ConfigHolder;
 import org.gtlcore.gtlcore.config.StorageGraphMode;
+import org.gtlcore.gtlcore.integration.ae2.storage.FastInfinityCellInventory;
+import org.gtlcore.gtlcore.integration.ae2.storage.InfinityCellInventory;
 import org.gtlcore.gtlcore.integration.ae2.storage.PreciseStorageAmount;
 import org.gtlcore.gtlcore.integration.ae2.storage.TerminalDisplayRead;
+import org.gtlcore.gtlcore.mixin.ae2.storage.MEInventoryHandlerDisplayAccessor;
 
 import appeng.api.config.Actionable;
 import appeng.api.networking.security.IActionSource;
@@ -11,7 +14,7 @@ import appeng.api.stacks.AEKey;
 import appeng.api.stacks.KeyCounter;
 import appeng.api.storage.MEStorage;
 import appeng.me.storage.DriveWatcher;
-import it.unimi.dsi.fastutil.objects.Reference2LongOpenHashMap;
+import it.unimi.dsi.fastutil.objects.Object2LongOpenHashMap;
 import it.unimi.dsi.fastutil.objects.Reference2ObjectOpenHashMap;
 
 import java.math.BigInteger;
@@ -20,6 +23,8 @@ import java.util.ArrayList;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.function.ObjLongConsumer;
 
 public final class StorageGraphManager {
 
@@ -31,11 +36,8 @@ public final class StorageGraphManager {
     private static final IdentityHashMap<MEStorage, StorageGraphSnapshot> CACHE = new IdentityHashMap<>();
     private static final IdentityHashMap<MEStorage, java.util.Set<MEStorage>> DEPENDENTS = new IdentityHashMap<>();
     private static final ThreadLocal<Integer> SHADOW_DEPTH = ThreadLocal.withInitial(() -> 0);
-    private static final ThreadLocal<IdentityHashMap<MEStorage, StorageGraphSnapshot>> ACCESS_SNAPSHOTS = ThreadLocal
-            .withInitial(IdentityHashMap::new);
     private static final ThreadLocal<Boolean> IN_NATIVE_FALLBACK = new ThreadLocal<>();
     private static final long SHADOW_COMPARE_INTERVAL_NANOS = 1_000_000_000L;
-    private static long lastShadowCompareNanos;
     private static long topologyEpoch;
     private static long policyEpoch;
 
@@ -131,11 +133,25 @@ public final class StorageGraphManager {
         IN_NATIVE_FALLBACK.remove();
     }
 
-    public static void onAccess(MEStorage root) {
-        if (root == null || mode() != StorageGraphMode.SHADOW) {
-            return;
+    private enum ShadowSample {
+
+        AVAILABLE,
+        INSERT,
+        EXTRACT;
+
+        private long lastNanos;
+
+        StorageGraphSnapshot take(MEStorage root) {
+            if (SHADOW_DEPTH.get() != 0) return null;
+            long now = System.nanoTime();
+            if (now - lastNanos < SHADOW_COMPARE_INTERVAL_NANOS) return null;
+            lastNanos = now;
+            return collect(root);
         }
-        ACCESS_SNAPSHOTS.get().put(root, collect(root));
+    }
+
+    public static StorageGraphSnapshot shadowSnapshot(MEStorage root) {
+        return ShadowSample.AVAILABLE.take(root);
     }
 
     public static StorageGraphSnapshot snapshot(MEStorage root) {
@@ -188,23 +204,11 @@ public final class StorageGraphManager {
             }
             Map<AEKey, Long> slottedAmounts = slotted.get(source.id());
             if (slottedAmounts == null) {
-                for (var entry : gtlcore$viewAmounts(source).reference2LongEntrySet()) {
-                    addSaturated(out, entry.getKey(), entry.getLongValue());
-                }
+                forEachAmount(source, null, out::add);
             } else {
-                for (var entry : slottedAmounts.entrySet()) {
-                    addSaturated(out, entry.getKey(), entry.getValue());
-                }
+                slottedAmounts.forEach(out::add);
             }
         }
-    }
-
-    private static Reference2LongOpenHashMap<AEKey> gtlcore$viewAmounts(Source source) {
-        return gtlcore$viewAmounts(source, null);
-    }
-
-    private static boolean infinite(SourceKind kind) {
-        return kind == SourceKind.INFINITE || kind == SourceKind.INFINITE_EXACT;
     }
 
     /** A plain infinity cell is reported at AE2's own cap; INFINITE_EXACT keeps whatever the source said. */
@@ -212,57 +216,65 @@ public final class StorageGraphManager {
         return kind == SourceKind.INFINITE ? Integer.MAX_VALUE : amount;
     }
 
-    private static Reference2LongOpenHashMap<AEKey> gtlcore$viewAmounts(Source source, java.util.Set<AEKey> wanted) {
-        Reference2LongOpenHashMap<AEKey> best = new Reference2LongOpenHashMap<>();
+    private static void forEachAmount(Source source, Set<AEKey> wanted, ObjLongConsumer<AEKey> sink) {
+        if (source.routes().size() == 1) {
+            readRoute(source, source.routes().get(0), wanted, null, sink);
+            return;
+        }
+
+        // Facades can construct different, equal keys for the same item. Only the storage views use identity.
+        Object2LongOpenHashMap<AEKey> best = new Object2LongOpenHashMap<>();
         Reference2ObjectOpenHashMap<MEStorage, KeyCounter> cache = new Reference2ObjectOpenHashMap<>();
+        ObjLongConsumer<AEKey> merge = (key, value) -> {
+            if (value > best.getLong(key) || !best.containsKey(key)) best.put(key, value);
+        };
         for (SourceRoute route : source.routes()) {
-            MEStorage leaf = route.leafView() != null ? route.leafView() : source.physical();
-            if (leaf == null) {
-                continue;
+            readRoute(source, route, wanted, cache, merge);
+        }
+        for (var it = best.object2LongEntrySet().fastIterator(); it.hasNext();) {
+            var entry = it.next();
+            sink.accept(entry.getKey(), entry.getLongValue());
+        }
+    }
+
+    private static void readRoute(Source source, SourceRoute route, Set<AEKey> wanted,
+                                  Reference2ObjectOpenHashMap<MEStorage, KeyCounter> cache,
+                                  ObjLongConsumer<AEKey> sink) {
+        MEStorage leaf = route.leafView() != null ? route.leafView() : source.physical();
+        KeyCounter view = cache == null ? null : cache.get(leaf);
+        if (wanted != null && leaf instanceof StorageKeyAmount amounts) {
+            for (AEKey key : wanted) {
+                if (!isVisibleOnRoute(route, key)) continue;
+                long amount = amounts.gtlcore$amountOf(key);
+                if (amount < 0L) {
+                    // A negative result means this key cannot be looked up directly.
+                    if (view == null) view = readView(leaf, cache);
+                    amount = view.get(key);
+                }
+                if (amount > 0L) sink.accept(key, viewValue(source.kind(), amount));
             }
-            if (wanted != null && leaf instanceof StorageKeyAmount amounts) {
-                boolean exact = true;
-                for (AEKey key : wanted) {
-                    long amount = amounts.gtlcore$amountOf(key);
-                    if (amount < 0L) {
-                        exact = false;
-                        break;
-                    }
-                    if (amount == 0L || !isVisibleOnRoute(route, key)) {
-                        continue;
-                    }
-                    long value = viewValue(source.kind(), amount);
-                    long current = best.getLong(key);
-                    if (value > current || !best.containsKey(key)) {
-                        best.put(key, value);
-                    }
-                }
-                if (exact) {
-                    continue;
-                }
-            }
-            KeyCounter viewKeys = cache.get(leaf);
-            if (viewKeys == null) {
-                viewKeys = new KeyCounter();
-                leaf.getAvailableStacks(viewKeys);
-                cache.put(leaf, viewKeys);
-            }
-            for (var entry : viewKeys) {
-                if (!isVisibleOnRoute(route, entry.getKey())) {
-                    continue;
-                }
-                long value = viewValue(source.kind(), entry.getLongValue());
-                long current = best.getLong(entry.getKey());
-                if (value > current || !best.containsKey(entry.getKey())) {
-                    best.put(entry.getKey(), value);
-                }
+            return;
+        }
+        if (view == null) view = readView(leaf, cache);
+        for (var entry : view) {
+            AEKey key = entry.getKey();
+            if ((wanted == null || wanted.contains(key)) && isVisibleOnRoute(route, key)) {
+                sink.accept(key, viewValue(source.kind(), entry.getLongValue()));
             }
         }
-        return best;
+    }
+
+    private static KeyCounter readView(MEStorage leaf, Reference2ObjectOpenHashMap<MEStorage, KeyCounter> cache) {
+        KeyCounter view = new KeyCounter();
+        leaf.getAvailableStacks(view);
+        if (cache != null) cache.put(leaf, view);
+        return view;
     }
 
     private static boolean isVisibleOnRoute(SourceRoute route, AEKey key) {
-        for (MEStorage wrapper : route.path()) {
+        List<MEStorage> path = route.path();
+        for (int i = 0; i < path.size(); i++) {
+            MEStorage wrapper = path.get(i);
             if (wrapper instanceof MEInventoryPolicyView view && !view.gtlcore$isAvailable(key)) {
                 return false;
             }
@@ -274,7 +286,7 @@ public final class StorageGraphManager {
         return fillUniqueIfExact(root, out, null);
     }
 
-    public static boolean fillUniqueIfExact(MEStorage root, KeyCounter out, java.util.Set<AEKey> wanted) {
+    public static boolean fillUniqueIfExact(MEStorage root, KeyCounter out, Set<AEKey> wanted) {
         if (root == null || out == null || mode() != StorageGraphMode.ON) {
             return false;
         }
@@ -291,82 +303,84 @@ public final class StorageGraphManager {
         if (slotted == null) {
             return false;
         }
-        KeyCounter unique = new KeyCounter();
-        KeyCounter opaque = new KeyCounter();
-        boolean tracksPrecise = TerminalDisplayRead.tracks(out);
-        for (Source source : snapshot.sources()) {
-            if (source.physical() == null) {
-                continue;
-            }
-            Map<AEKey, Long> slottedAmounts = slotted.get(source.id());
-            PreciseStorageAmount precise = slottedAmounts != null ? null : preciseOf(source);
-            if (slottedAmounts == null) {
-                for (var entry : gtlcore$viewAmounts(source, wanted).reference2LongEntrySet()) {
-                    accumulateAmount(source, precise, unique, opaque, wanted, entry.getKey(), entry.getLongValue(),
-                            tracksPrecise);
-                }
-            } else {
-                for (var entry : slottedAmounts.entrySet()) {
-                    accumulateAmount(source, precise, unique, opaque, wanted, entry.getKey(), entry.getValue(),
-                            tracksPrecise);
-                }
-            }
-        }
-        if (!opaque.isEmpty()) {
+        // A native retry must see the original output. Resolve every fallback before adding any known source.
+        if (snapshot.opaqueSourceCount() != 0 && hasVisibleOpaque(snapshot, wanted)) {
             if (compatFallback()) {
                 StorageGraphDiagnostics.logCompatFallback(snapshot.uniqueSourceCount(), snapshot.opaqueSourceCount());
                 return false;
             }
             StorageGraphDiagnostics.logCompatStrictIgnored(snapshot.uniqueSourceCount(), snapshot.opaqueSourceCount());
         }
-        if (TerminalDisplayRead.tracks(out)) {
-            if (!unique.isEmpty()) out.addAll(unique);
-        } else {
-            for (var entry : unique) addSaturated(out, entry.getKey(), entry.getLongValue());
+
+        boolean tracksPrecise = TerminalDisplayRead.tracks(out);
+        for (Source source : snapshot.sources()) {
+            if (source.physical() == null || !supported(source.kind())) continue;
+            Map<AEKey, Long> slottedAmounts = slotted.get(source.id());
+            if (slottedAmounts != null) {
+                slottedAmounts.forEach((key, value) -> {
+                    if (wanted == null || wanted.contains(key)) out.add(key, value);
+                });
+                continue;
+            }
+            if (wanted == null && source.physical() instanceof DriveWatcher watcher &&
+                    source.routes().size() == 1 && appendDrive(out, watcher, source.routes().get(0), tracksPrecise)) {
+                continue;
+            }
+            PreciseStorageAmount precise = tracksPrecise ? preciseOf(source) : null;
+            if (precise == null) {
+                forEachAmount(source, wanted, out::add);
+            } else {
+                forEachAmount(source, wanted, (key, value) -> addPrecise(out, precise, key, value));
+            }
         }
         return true;
     }
 
-    private static void accumulateAmount(Source source, PreciseStorageAmount precise, KeyCounter unique,
-                                         KeyCounter opaque, java.util.Set<AEKey> wanted,
-                                         AEKey key, long value, boolean tracksPrecise) {
-        if (wanted != null && !wanted.contains(key)) {
-            return;
+    private static boolean appendDrive(KeyCounter out, DriveWatcher watcher, SourceRoute route, boolean tracksPrecise) {
+        if (route.path().isEmpty()) {
+            if (tracksPrecise && !(watcher.getCell() instanceof InfinityCellInventory) &&
+                    !(watcher.getCell() instanceof FastInfinityCellInventory))
+                return false;
+            watcher.getAvailableStacks(out);
+            return true;
         }
-        SourceKind kind = source.kind();
-        if (kind == SourceKind.VIRTUAL) {
-            return;
-        }
-        boolean supported = infinite(kind) || kind == SourceKind.FINITE;
-        // OPAQUE only needs to record whether it has a visible entry; its amount is never submitted in strict mode.
-        if (!supported && value <= 0L) {
-            return;
-        }
-        KeyCounter target = supported ? unique : opaque;
-        if (tracksPrecise && precise != null && value == Long.MAX_VALUE) {
-            BigInteger exact = precise.getExactStoredAmount(key);
-            if (exact.signum() > 0) {
-                TerminalDisplayRead.addExact(target, key, exact);
-                return;
-            }
-        }
-        addSaturated(target, key, value);
+        // Filter at the cell's index only for a native drive without its own display filter.
+        if (watcher.getClass() != DriveWatcher.class ||
+                ((MEInventoryHandlerDisplayAccessor) watcher).gtlcore$filtersDisplayContents())
+            return false;
+        if (watcher.getCell() instanceof FastInfinityCellInventory cell) {
+            cell.getAvailableStacks(out, key -> isVisibleOnRoute(route, key));
+        } else if (watcher.getCell() instanceof InfinityCellInventory cell) {
+            cell.getAvailableStacks(out, key -> isVisibleOnRoute(route, key));
+        } else return false;
+        return true;
     }
 
-    private static void addSaturated(KeyCounter target, AEKey key, long amount) {
-        // Terminal reads already carry arbitrary-precision totals; saturation belongs to ordinary long counters.
-        if (TerminalDisplayRead.tracks(target)) {
-            target.add(key, amount);
-            return;
+    private static boolean supported(SourceKind kind) {
+        return kind == SourceKind.FINITE || kind == SourceKind.INFINITE || kind == SourceKind.INFINITE_EXACT;
+    }
+
+    private static boolean hasVisibleOpaque(StorageGraphSnapshot snapshot, Set<AEKey> wanted) {
+        KeyCounter visible = new KeyCounter();
+        for (Source source : snapshot.sources()) {
+            if (source.physical() == null || source.kind() != SourceKind.OPAQUE) continue;
+            forEachAmount(source, wanted, (key, amount) -> {
+                if (amount > 0L) visible.add(key, amount);
+            });
+            if (!visible.isEmpty()) return true;
         }
-        if (amount > 0L) {
-            long current = target.get(key);
-            if (current >= 0L && amount > Long.MAX_VALUE - current) {
-                target.set(key, Long.MAX_VALUE);
+        return false;
+    }
+
+    private static void addPrecise(KeyCounter out, PreciseStorageAmount precise, AEKey key, long value) {
+        if (value == Long.MAX_VALUE) {
+            BigInteger exact = precise.getExactStoredAmount(key);
+            if (exact.signum() > 0) {
+                TerminalDisplayRead.addExact(out, key, exact);
                 return;
             }
         }
-        target.add(key, amount);
+        out.add(key, value);
     }
 
     private static PreciseStorageAmount preciseOf(Source source) {
@@ -410,20 +424,48 @@ public final class StorageGraphManager {
         if (root == null || what == null || mode() != StorageGraphMode.SHADOW) {
             return null;
         }
-        StorageGraphSnapshot snapshot = collect(root);
+        StorageGraphSnapshot sample = ShadowSample.INSERT.take(root);
+        if (sample == null) return null;
+        enterNested();
+        try {
+            return probeUnique(sample, what, amount, source, true);
+        } finally {
+            exitNested();
+        }
+    }
+
+    private static InsertProbe probeUnique(StorageGraphSnapshot snapshot, AEKey what, long amount,
+                                           IActionSource source, boolean insert) {
         long unique = 0L;
         int finite = 0;
         for (Source graphSource : snapshot.sources()) {
-            if (graphSource.kind() != SourceKind.FINITE || graphSource.physical() == null) {
-                continue;
+            if (unique >= amount) break;
+            if (graphSource.kind() != SourceKind.FINITE || graphSource.physical() == null) continue;
+            long remaining = amount - unique;
+            long best = 0L;
+            for (SourceRoute route : graphSource.routes()) {
+                if (!allowsOperation(route, what, insert)) continue;
+                MEStorage leaf = route.leafView() != null ? route.leafView() : graphSource.physical();
+                long got = insert ? leaf.insert(what, remaining, Actionable.SIMULATE, source) :
+                        leaf.extract(what, remaining, Actionable.SIMULATE, source);
+                best = Math.max(best, Math.min(remaining, got));
+                if (best == remaining) break;
             }
-            long got = graphSource.physical().insert(what, amount, Actionable.SIMULATE, source);
-            if (got > 0) {
-                unique = saturatingAdd(unique, got);
+            if (best > 0L) {
+                unique += best;
                 finite++;
             }
         }
         return new InsertProbe(unique, finite, snapshot.sources().size());
+    }
+
+    private static boolean allowsOperation(SourceRoute route, AEKey key, boolean insert) {
+        for (MEStorage wrapper : route.path()) {
+            if (wrapper instanceof MEInventoryPolicyView view &&
+                    !(insert ? view.gtlcore$allowsInsert(key) : view.gtlcore$allowsExtract(key)))
+                return false;
+        }
+        return true;
     }
 
     public static void logInsert(long legacy, InsertProbe probe, AEKey what, long amount) {
@@ -442,135 +484,60 @@ public final class StorageGraphManager {
         logInsert(legacy, probeInsertUnique(root, what, amount, source), what, amount);
     }
 
-    public static void shadowAvailableStacks(MEStorage root, KeyCounter legacyOut, long legacyBefore, long legacyAfter) {
-        if (root == null || legacyOut == null || mode() != StorageGraphMode.SHADOW || SHADOW_DEPTH.get() != 0) {
-            return;
+    public static void shadowAvailableStacks(StorageGraphSnapshot snapshot, KeyCounter legacyOut, KeyCounter unique,
+                                             long legacyBefore) {
+        Map<SourceId, Map<AEKey, Long>> slotted = VanillaFurnaceSlotViews.prepare(snapshot,
+                StorageGraphManager::isVisibleOnRoute);
+        if (slotted == null) return;
+        StringBuilder perSource = new StringBuilder();
+        perSource.append("snap=").append(snapshot.topologyEpoch()).append('/')
+                .append(snapshot.sources().size()).append("; ");
+        int shown = 0;
+        for (Source source : snapshot.sources()) {
+            MEStorage physical = source.physical();
+            if (physical == null) continue;
+            KeyCounter one = new KeyCounter();
+            Map<AEKey, Long> amounts = slotted.get(source.id());
+            if (amounts == null) forEachAmount(source, null, one::add);
+            else amounts.forEach(one::add);
+            unique.addAll(one);
+            if (shown < 8) {
+                perSource.append(source.kind()).append(':')
+                        .append(physical.getClass().getName()).append('@')
+                        .append(Integer.toHexString((int) source.identityHash()))
+                        .append('=').append(one.size()).append('/').append(keyCounterTotal(one)).append("; ");
+                shown++;
+            }
         }
-        long now = System.nanoTime();
-        if (now - lastShadowCompareNanos < SHADOW_COMPARE_INTERVAL_NANOS) {
-            return;
+        int mismatched = 0;
+        for (AEKey key : unique.keySet()) {
+            if (legacyOut.get(key) != unique.get(key)) mismatched++;
         }
-        lastShadowCompareNanos = now;
-        SHADOW_DEPTH.set(1);
-        try {
-            IdentityHashMap<MEStorage, StorageGraphSnapshot> snapshots = ACCESS_SNAPSHOTS.get();
-            StorageGraphSnapshot snapshot = snapshots.remove(root);
-            if (snapshot == null) {
-                snapshot = collect(root);
-            }
-            if (snapshots.isEmpty()) {
-                ACCESS_SNAPSHOTS.remove();
-            }
-            KeyCounter unique = new KeyCounter();
-            StringBuilder perSource = new StringBuilder();
-            int shown = 0;
-            if (snapshot != null) {
-                perSource.append("snap=").append(snapshot.topologyEpoch()).append('/')
-                        .append(snapshot.sources().size()).append("; ");
-                for (Source source : snapshot.sources()) {
-                    MEStorage physical = source.physical();
-                    if (physical == null) {
-                        continue;
-                    }
-                    KeyCounter one = new KeyCounter();
-                    physical.getAvailableStacks(one);
-                    long oneTotal = 0L;
-                    for (var entry : one) {
-                        oneTotal += entry.getLongValue();
-                    }
-                    unique.addAll(one);
-                    if (shown < 8) {
-                        perSource.append(source.kind()).append(':')
-                                .append(physical.getClass().getName()).append('@')
-                                .append(Integer.toHexString((int) source.identityHash()))
-                                .append('=').append(one.size()).append('/').append(oneTotal).append("; ");
-                        shown++;
-                    }
-                }
-            }
-            long legacyTotal = 0L;
-            long uniqueTotal = 0L;
-            for (var entry : legacyOut) {
-                legacyTotal += entry.getLongValue();
-            }
-            for (var entry : unique) {
-                uniqueTotal += entry.getLongValue();
-            }
-            int mismatched = 0;
-            for (AEKey key : unique.keySet()) {
-                if (legacyOut.get(key) != unique.get(key)) {
-                    mismatched++;
-                }
-            }
-            for (AEKey key : legacyOut.keySet()) {
-                if (unique.get(key) == 0L) {
-                    mismatched++;
-                }
-            }
-            StorageGraphDiagnostics.logAvailableStacks(legacyOut.size(), unique.size(), legacyTotal, uniqueTotal,
-                    mismatched, legacyBefore, legacyAfter, perSource.toString());
-        } finally {
-            SHADOW_DEPTH.set(0);
+        for (AEKey key : legacyOut.keySet()) {
+            if (legacyOut.get(key) != 0L && unique.get(key) == 0L) mismatched++;
         }
+        long legacyTotal = keyCounterTotal(legacyOut);
+        StorageGraphDiagnostics.logAvailableStacks(legacyOut.size(), unique.size(), legacyTotal, keyCounterTotal(unique),
+                mismatched, legacyBefore, legacyTotal, perSource.toString());
     }
 
     public static void shadowSimulate(MEStorage root, AEKey what, long amount, IActionSource source, long legacy) {
-        if (root == null || what == null || mode() != StorageGraphMode.SHADOW || SHADOW_DEPTH.get() != 0) {
-            return;
-        }
-        long now = System.nanoTime();
-        if (now - lastShadowCompareNanos < SHADOW_COMPARE_INTERVAL_NANOS) {
-            return;
-        }
-        lastShadowCompareNanos = now;
-        SHADOW_DEPTH.set(1);
+        if (root == null || what == null || mode() != StorageGraphMode.SHADOW) return;
+        StorageGraphSnapshot sample = ShadowSample.EXTRACT.take(root);
+        if (sample == null) return;
+        enterNested();
         try {
-            StorageGraphSnapshot snapshot = collect(root);
-            long unique = 0L;
-            int finite = 0;
-            for (Source graphSource : snapshot.sources()) {
-                if (graphSource.kind() != SourceKind.FINITE) {
-                    continue;
-                }
-                MEStorage physical = graphSource.physical();
-                if (physical == null) {
-                    continue;
-                }
-                long got = physical.extract(what, amount, Actionable.SIMULATE, source);
-                if (got > 0) {
-                    unique = saturatingAdd(unique, got);
-                    finite++;
-                }
-            }
-            StorageGraphDiagnostics.logSimulate(legacy, unique, snapshot.sources().size(), finite,
+            InsertProbe probe = probeUnique(sample, what, amount, source, false);
+            StorageGraphDiagnostics.logSimulate(legacy, probe.unique(), probe.sources(), probe.finite(),
                     String.valueOf(what), amount);
         } finally {
-            SHADOW_DEPTH.set(0);
+            exitNested();
         }
     }
 
     static long saturatingAdd(long a, long b) {
         long sum = a + b;
         return sum < 0 ? Long.MAX_VALUE : sum;
-    }
-
-    private static boolean isVisibleOnAnyRoute(Source source, AEKey key) {
-        if (source.routes().isEmpty()) {
-            return true;
-        }
-        for (SourceRoute route : source.routes()) {
-            boolean visible = true;
-            for (MEStorage wrapper : route.path()) {
-                if (wrapper instanceof MEInventoryPolicyView view && !view.gtlcore$isAvailable(key)) {
-                    visible = false;
-                    break;
-                }
-            }
-            if (visible) {
-                return true;
-            }
-        }
-        return false;
     }
 
     public static void logMounts(Map<Integer, List<MEStorage>> priorityInventory) {
@@ -595,7 +562,8 @@ public final class StorageGraphManager {
     public static long keyCounterTotal(KeyCounter counter) {
         long total = 0L;
         for (var entry : counter) {
-            total += entry.getLongValue();
+            total = saturatingAdd(total, entry.getLongValue());
+            if (total == Long.MAX_VALUE) break;
         }
         return total;
     }

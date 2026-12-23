@@ -22,13 +22,14 @@ public final class StorageOperationContext {
     private final long graphEpoch;
     private final Actionable mode;
     private final IActionSource actionSource;
-    private final Map<SourceId, Boolean> touched = new HashMap<>();
-    private final Map<SourceId, Long> consumed = new HashMap<>();
-    private final Map<SourceId, Long> inserted = new HashMap<>();
-    private final Map<Long, Map<AEKey, Long>> simulatedCanonicalExtract = new HashMap<>();
-    private final Map<Long, Map<AEKey, Long>> simulatedCanonicalInsert = new HashMap<>();
-    private final Map<Long, Map<AEKey, Long>> networkExtract = new HashMap<>();
-    private final Map<Long, Map<AEKey, Long>> networkInsert = new HashMap<>();
+    // Allocate only the ledgers written by this operation.
+    private Map<SourceId, Boolean> touched;
+    private Map<SourceId, Long> consumed;
+    private Map<SourceId, Long> inserted;
+    private Map<Long, Map<AEKey, Long>> simulatedCanonicalExtract;
+    private Map<Long, Map<AEKey, Long>> simulatedCanonicalInsert;
+    private Map<Long, Map<AEKey, Long>> networkExtract;
+    private Map<Long, Map<AEKey, Long>> networkInsert;
     private long canonicalExtractVisits;
     private long canonicalInsertVisits;
     private int depth;
@@ -55,15 +56,11 @@ public final class StorageOperationContext {
 
     public static long isolated(java.util.function.LongSupplier probe) {
         StorageOperationContext previous = CURRENT.get();
-        CURRENT.remove();
+        CURRENT.set(null);
         try {
             return probe.getAsLong();
         } finally {
-            if (previous == null) {
-                CURRENT.remove();
-            } else {
-                CURRENT.set(previous);
-            }
+            CURRENT.set(previous);
         }
     }
 
@@ -85,7 +82,8 @@ public final class StorageOperationContext {
             return;
         }
         if (--context.depth <= 0 && CURRENT.get() == context) {
-            CURRENT.remove();
+            // Release all operation state, keeping only the empty ThreadLocal slot for the next call.
+            CURRENT.set(null);
         }
     }
 
@@ -106,27 +104,30 @@ public final class StorageOperationContext {
     }
 
     public boolean touch(SourceId id) {
+        if (touched == null) touched = new HashMap<>();
         return touched.putIfAbsent(id, Boolean.TRUE) == null;
     }
 
     public boolean visited(SourceId id) {
-        return touched.containsKey(id);
+        return touched != null && touched.containsKey(id);
     }
 
     public void addConsumed(SourceId id, long amount) {
+        if (consumed == null) consumed = new HashMap<>();
         consumed.merge(id, amount, Long::sum);
     }
 
     public void addInserted(SourceId id, long amount) {
+        if (inserted == null) inserted = new HashMap<>();
         inserted.merge(id, amount, Long::sum);
     }
 
     public long consumed(SourceId id) {
-        return consumed.getOrDefault(id, 0L);
+        return consumed == null ? 0L : consumed.getOrDefault(id, 0L);
     }
 
     public long inserted(SourceId id) {
-        return inserted.getOrDefault(id, 0L);
+        return inserted == null ? 0L : inserted.getOrDefault(id, 0L);
     }
 
     public long usedCanonicalExtract(long canonical, AEKey key) {
@@ -134,7 +135,7 @@ public final class StorageOperationContext {
     }
 
     public void recordUsedCanonicalExtract(long canonical, AEKey key, long amount) {
-        recordSimulated(simulatedCanonicalExtract, canonical, key, amount);
+        simulatedCanonicalExtract = recordSimulated(simulatedCanonicalExtract, canonical, key, amount);
     }
 
     public long usedCanonicalInsert(long canonical, AEKey key) {
@@ -142,7 +143,7 @@ public final class StorageOperationContext {
     }
 
     public void recordUsedCanonicalInsert(long canonical, AEKey key, long amount) {
-        recordSimulated(simulatedCanonicalInsert, canonical, key, amount);
+        simulatedCanonicalInsert = recordSimulated(simulatedCanonicalInsert, canonical, key, amount);
     }
 
     public long usedNetworkExtract(long network, AEKey key) {
@@ -150,7 +151,7 @@ public final class StorageOperationContext {
     }
 
     public void recordNetworkExtract(long network, AEKey key, long amount) {
-        recordSimulated(networkExtract, network, key, amount);
+        networkExtract = recordSimulated(networkExtract, network, key, amount);
     }
 
     public long usedNetworkInsert(long network, AEKey key) {
@@ -158,7 +159,7 @@ public final class StorageOperationContext {
     }
 
     public void recordNetworkInsert(long network, AEKey key, long amount) {
-        recordSimulated(networkInsert, network, key, amount);
+        networkInsert = recordSimulated(networkInsert, network, key, amount);
     }
 
     public long canonicalVisits(boolean insert) {
@@ -173,19 +174,22 @@ public final class StorageOperationContext {
         }
     }
 
-    private static <K> long used(Map<K, Map<AEKey, Long>> used, K source, AEKey key) {
+    private static long used(Map<Long, Map<AEKey, Long>> used, long source, AEKey key) {
+        if (used == null) return 0L;
         Map<AEKey, Long> byKey = used.get(source);
         return byKey == null ? 0L : byKey.getOrDefault(key, 0L);
     }
 
-    private static <K> void recordSimulated(Map<K, Map<AEKey, Long>> simulated,
-                                            K source, AEKey key, long amount) {
-        if (amount > 0L) {
-            simulated.computeIfAbsent(source, ignored -> new HashMap<>()).merge(key, amount, Long::sum);
-        }
+    private static Map<Long, Map<AEKey, Long>> recordSimulated(Map<Long, Map<AEKey, Long>> simulated,
+                                                               long source, AEKey key, long amount) {
+        if (amount <= 0L) return simulated;
+        if (simulated == null) simulated = new HashMap<>();
+        simulated.computeIfAbsent(source, ignored -> new HashMap<>()).merge(key, amount, Long::sum);
+        return simulated;
     }
 
     public long totalConsumed() {
+        if (consumed == null) return 0L;
         long total = 0L;
         for (long value : consumed.values()) {
             total = StorageGraphManager.saturatingAdd(total, value);
@@ -194,6 +198,7 @@ public final class StorageOperationContext {
     }
 
     public long totalInserted() {
+        if (inserted == null) return 0L;
         long total = 0L;
         for (long value : inserted.values()) {
             total = StorageGraphManager.saturatingAdd(total, value);

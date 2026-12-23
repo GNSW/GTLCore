@@ -2,6 +2,7 @@ package org.gtlcore.gtlcore.integration.ae2.storagegraph;
 
 import org.gtlcore.gtlcore.config.ConfigHolder;
 import org.gtlcore.gtlcore.integration.ae2.storage.FastInfinityCellInventory;
+import org.gtlcore.gtlcore.integration.ae2.storage.IndexedStorageCell;
 import org.gtlcore.gtlcore.integration.ae2.storage.InfinityCellInventory;
 import org.gtlcore.gtlcore.integration.ae2.storage.PreciseStorageAmount;
 import org.gtlcore.gtlcore.integration.ae2.storage.TerminalDisplayRead;
@@ -71,7 +72,11 @@ final class StorageGraphRead {
         // In a shared, unfiltered network the graph is already a proof of visibility for every
         // key. Check live handler flags once, before walking large cell tables.
         allVisible = !incomplete && !snapshot.requiresPhysicalCheck() && !snapshot.topology().hasDisplayFilter();
-        if (!allVisible && wanted != null && snapshot.sources().size() > 1 && snapshot.opaqueSourceCount() == 0 && slotted.isEmpty()) {
+        // Shared filtered fan-out benefits from one reachability pass per requested key.
+        // On indexed cells, intersect with the smaller key set first and filter only hits.
+        if (!allVisible && wanted != null && snapshot.sources().size() > 1 && snapshot.opaqueSourceCount() == 0 &&
+                slotted.isEmpty() && (wanted.size() == 1 || snapshot.sources().stream().noneMatch(s -> indexedCell(s) != null))) {
+            if (!exact) StorageReadCheck.record(out, incomplete, null);
             boolean tracked = TerminalDisplayRead.tracks(out);
             for (AEKey key : wanted) {
                 visibility.select(key);
@@ -87,11 +92,17 @@ final class StorageGraphRead {
             }
             return true;
         }
+        StoragePoll poll = !exact && wanted == null ? StorageReadCheck.pollFor(out) : null;
+        if (poll != null && !poll.matches(snapshot)) poll = null;
+        boolean polling = poll != null && poll.known == out;
+        var sources = snapshot.sources();
+        int first = polling ? poll.indexed.nextClearBit(0) : 0;
         KeyCounter uncertain = null;
         if (snapshot.opaqueSourceCount() > 0) {
             if (compatFallback() || exact) {
                 KeyCounter amounts = new KeyCounter();
-                for (Source source : snapshot.sources()) {
+                for (int i = first; i < sources.size(); i = polling ? poll.indexed.nextClearBit(i + 1) : i + 1) {
+                    Source source = sources.get(i);
                     if (source.kind() != SourceKind.OPAQUE) continue;
                     forEachAmount(source, wanted, (key, value) -> {
                         long previous = amounts.get(key);
@@ -104,29 +115,38 @@ final class StorageGraphRead {
                     uncertain = amounts;
                 }
             } else {
+                incomplete = true;
                 StorageGraphDiagnostics.logCompatStrictIgnored(snapshot.uniqueSourceCount(), snapshot.opaqueSourceCount());
             }
         }
-        if (!exact && snapshot.requiresPhysicalCheck()) StorageReadCheck.record(out, incomplete, uncertain);
+        if (!exact) StorageReadCheck.record(out, incomplete, uncertain);
         // Opaque views can alias any known source. Merge by lower bound per key, never replay the entire network.
         // Keep a separate accumulator only when this call must preserve pre-existing contributions.
         KeyCounter known = uncertain == null || out.isEmpty() ? out : new KeyCounter();
         boolean tracksPrecise = TerminalDisplayRead.tracks(known);
-        for (Source source : snapshot.sources()) {
+        for (int i = first; i < sources.size(); i = polling ? poll.indexed.nextClearBit(i + 1) : i + 1) {
+            Source source = sources.get(i);
             if (!supported(source.kind())) continue;
+            KeyCounter target = poll != null && !poll.indexed.get(i) ? poll.known : known;
             var slots = slotted.get(source.id());
             if (slots != null) {
                 slots.forEach((key, value) -> {
-                    if (wanted == null || wanted.contains(key)) known.add(key, value);
+                    if (wanted == null || wanted.contains(key)) target.add(key, value);
                 });
                 continue;
             }
             if (wanted == null && source.physical() instanceof DriveWatcher watcher &&
                     (source.views().size() == 1 || allVisible) &&
-                    appendDrive(known, watcher, tracksPrecise)) continue;
+                    appendDrive(target, watcher, tracksPrecise)) continue;
             PreciseStorageAmount precise = tracksPrecise ? preciseOf(source) : null;
-            if (precise == null) forEachAmount(source, wanted, known::add);
-            else forEachAmount(source, wanted, (key, value) -> addPrecise(known, precise, key, value));
+            if (precise == null) forEachAmount(source, wanted, target::add);
+            else forEachAmount(source, wanted, (key, value) -> addPrecise(target, precise, key, value));
+        }
+        if (poll != null) {
+            poll.opaque = uncertain;
+            poll.observed = !visibility.hasExcluded() && snapshot.complete();
+            if (polling) return true;
+            known.addAll(poll.known);
         }
         if (uncertain != null) {
             for (var entry : uncertain) {
@@ -138,7 +158,28 @@ final class StorageGraphRead {
         return true;
     }
 
+    private static IndexedStorageCell indexedCell(Source source) {
+        if (!supported(source.kind())) return null;
+        MEStorage leaf = source.physical();
+        var cell = leaf.getClass() == DriveWatcher.class ? ((DriveWatcher) leaf).getCell() : leaf;
+        return cell instanceof IndexedStorageCell indexed ? indexed : null;
+    }
+
+    private boolean anyVisible(Source source, AEKey key) {
+        for (MEStorage view : source.views()) {
+            if (visibility.visible(view, key) &&
+                    (view.getClass() != DriveWatcher.class || ((MEInventoryPolicyView) view).gtlcore$isAvailable(key))) return true;
+        }
+        return false;
+    }
+
     void forEachAmount(Source source, Set<AEKey> wanted, ObjLongConsumer<AEKey> sink) {
+        if (wanted != null && wanted.size() > 1) {
+            IndexedStorageCell cell = indexedCell(source);
+            if (cell != null && cell.gtlcore$forEachRequested(wanted, allVisible ? sink : (key, value) -> {
+                if (anyVisible(source, key)) sink.accept(key, value);
+            })) return;
+        }
         if (source.views().size() == 1) {
             readView(source, source.physical(), wanted, sink);
             return;
@@ -156,12 +197,21 @@ final class StorageGraphRead {
     }
 
     private void readView(Source source, MEStorage leaf, Set<AEKey> wanted, ObjLongConsumer<AEKey> sink) {
-        if (wanted == null) {
+        if (wanted == null || allVisible && wanted.size() > 1 && !(leaf instanceof StorageKeyAmount) &&
+                !(leaf instanceof DriveWatcher drive && drive.getCell() instanceof StorageKeyAmount)) {
             KeyCounter view = new KeyCounter();
             leaf.getAvailableStacks(view);
+            if (wanted != null && wanted.size() <= view.size()) {
+                for (AEKey key : wanted) {
+                    long value = view.get(key);
+                    if (value > 0) sink.accept(key, viewValue(source.kind(), value));
+                }
+                return;
+            }
             for (var entry : view) {
                 AEKey key = entry.getKey();
-                if (entry.getLongValue() > 0 && (allVisible || visibility.visible(leaf, key))) {
+                if (entry.getLongValue() > 0 && (wanted == null || wanted.contains(key)) &&
+                        (allVisible || visibility.visible(leaf, key))) {
                     sink.accept(key, viewValue(source.kind(), entry.getLongValue()));
                 }
             }

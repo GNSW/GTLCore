@@ -3,7 +3,6 @@ package org.gtlcore.gtlcore.integration.ae2.storage;
 import org.gtlcore.gtlcore.GTLCore;
 import org.gtlcore.gtlcore.integration.ae2.FastInfinityCell;
 import org.gtlcore.gtlcore.integration.ae2.InfinityWaterCellData;
-import org.gtlcore.gtlcore.integration.ae2.storagegraph.StorageKeyAmount;
 import org.gtlcore.gtlcore.utils.StorageManager;
 import org.gtlcore.gtlcore.utils.datastructure.Int128;
 
@@ -28,13 +27,14 @@ import java.util.Objects;
 import java.util.UUID;
 import java.util.function.Predicate;
 
-public class FastInfinityCellInventory implements StorageCell, PreciseStorageAmount, StorageKeyAmount {
+public class FastInfinityCellInventory implements StorageCell, PreciseStorageAmount, IndexedStorageCell {
 
     private final ISaveProvider container;
     private Object2ObjectOpenHashMap<AEKey, Int128> storedMap;
     private final ItemStack stack;
     private boolean isPersisted = true;
-    private final TerminalSourceIndex displayIndex = new TerminalSourceIndex();
+    private final InfinityCellDisplay display = new InfinityCellDisplay();
+    private boolean loaded;
 
     // Pool
     private final Int128 tempInt128 = Int128.ZERO();
@@ -149,27 +149,49 @@ public class FastInfinityCellInventory implements StorageCell, PreciseStorageAmo
     }
 
     protected Object2ObjectOpenHashMap<AEKey, Int128> getCellItems() {
+        display.exposeMap();
+        return loadContents();
+    }
+
+    private Object2ObjectOpenHashMap<AEKey, Int128> contents() {
+        if (getClass() == FastInfinityCellInventory.class) return loadContents();
+        display.exposeMap();
+        return getCellItems();
+    }
+
+    private Object2ObjectOpenHashMap<AEKey, Int128> loadContents() {
         if (this.storedMap == null) {
             this.storedMap = new Object2ObjectOpenHashMap<>();
             this.loadCellItems();
+            loaded = true;
         }
         return this.storedMap;
     }
 
     /** A snapshot for terminal display; never expose the mutable storage counter. */
     public Int128 getDisplayAmount(AEKey key) {
-        Int128 amount = getCellItems().get(key);
+        Int128 amount = contents().getOrDefault(key, null);
         return amount == null ? Int128.ZERO() : amount.copy();
     }
 
     TerminalSourceIndex sourceIndex() {
-        getCellItems();
-        return displayIndex;
+        contents();
+        return loaded ? display.index() : null;
+    }
+
+    @Override
+    public TerminalSourceIndex gtlcore$sourceIndex() {
+        return getClass() == FastInfinityCellInventory.class ? sourceIndex() : null;
+    }
+
+    @Override
+    public long gtlcore$loadedAmountOf(AEKey key) {
+        return getClass() == FastInfinityCellInventory.class && loaded && display.index() != null ? display.index().amountOf(key) : -1L;
     }
 
     @Override
     public long gtlcore$amountOf(AEKey key) {
-        return sourceIndex().amountOf(key);
+        return getClass() == FastInfinityCellInventory.class ? display.amountOf(contents(), key) : -1L;
     }
 
     @Override
@@ -183,18 +205,7 @@ public class FastInfinityCellInventory implements StorageCell, PreciseStorageAmo
     }
 
     public void getAvailableStacks(KeyCounter out, Predicate<AEKey> visible) {
-        this.getCellItems();
-        displayIndex.appendTo(out, visible);
-    }
-
-    private void updateDisplayAmount(AEKey key, Int128 amount) {
-        long nativeAmount = amount.longValue();
-        BigInteger overflow = null;
-        if (nativeAmount == Long.MAX_VALUE || nativeAmount == Long.MIN_VALUE) {
-            BigInteger exact = amount.toBigInteger();
-            if (exact.bitLength() >= 64) overflow = exact;
-        }
-        displayIndex.set(key, nativeAmount, overflow);
+        display.append(contents(), out, visible);
     }
 
     private void loadCellItems() {
@@ -223,7 +234,7 @@ public class FastInfinityCellInventory implements StorageCell, PreciseStorageAmo
                     total = storedMap.get(key).copy().add(count);
                 }
                 storedMap.put(key, total);
-                updateDisplayAmount(key, total);
+                display.update(key, total);
             }
         }
 
@@ -260,7 +271,7 @@ public class FastInfinityCellInventory implements StorageCell, PreciseStorageAmo
                 stack.getOrCreateTag().putUUID("diskuuid", UUID.randomUUID());
             }
             tempInt128.set(0, amount); // 复用临时对象
-            Int128 newValue = getCellItems().compute(what, (k, v) -> {
+            Int128 newValue = contents().compute(what, (k, v) -> {
                 if (v == null) {
                     return new Int128(0, amount);
                 } else {
@@ -268,7 +279,7 @@ public class FastInfinityCellInventory implements StorageCell, PreciseStorageAmo
                 }
             });
             // 直接设置为Int128转换后的long值，而不是累加
-            updateDisplayAmount(what, newValue);
+            display.update(what, newValue);
             this.saveChanges();
         }
 
@@ -277,7 +288,7 @@ public class FastInfinityCellInventory implements StorageCell, PreciseStorageAmo
 
     @Override
     public long extract(AEKey what, long amount, Actionable mode, IActionSource source) {
-        var currentAmount = getCellItems().get(what);
+        var currentAmount = contents().getOrDefault(what, null);
         if (currentAmount == null) {
             return 0L;
         } else if (currentAmount.isPositive()) {
@@ -285,7 +296,7 @@ public class FastInfinityCellInventory implements StorageCell, PreciseStorageAmo
             if (currentAmount.compareTo(tempInt128) <= 0) {
                 if (mode == Actionable.MODULATE) {
                     this.storedMap.remove(what);
-                    displayIndex.set(what, 0, null);
+                    display.update(what, null);
                     this.saveChanges();
                 }
                 return currentAmount.longValue();
@@ -294,7 +305,7 @@ public class FastInfinityCellInventory implements StorageCell, PreciseStorageAmo
                     // 直接修改现有对象以减少对象创建
                     currentAmount.subtract(tempInt128);
                     // 直接设置为Int128转换后的long值
-                    updateDisplayAmount(what, currentAmount);
+                    display.update(what, currentAmount);
                     this.saveChanges();
                 }
                 return amount;

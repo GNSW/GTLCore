@@ -116,6 +116,7 @@ if (project.hasProperty('vreVerification')) {
         archiveClassifier = 'dev'
         from(sourceSets.main.output) {
             include 'org/gtlcore/voxelregion/verification/**'
+            include 'org/gtlcore/gtlcore/verification/**'
             include 'data/gtlcore/structures/vre_empty.nbt'
         }
         from('src/verification/packaging')

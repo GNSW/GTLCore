@@ -9,9 +9,10 @@ import appeng.api.stacks.AEKey;
 import appeng.api.stacks.KeyCounter;
 import appeng.api.storage.MEStorage;
 import appeng.me.storage.NetworkStorage;
+import it.unimi.dsi.fastutil.objects.Reference2ObjectLinkedOpenHashMap;
 
+import java.util.Collections;
 import java.util.IdentityHashMap;
-import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -24,8 +25,8 @@ public final class StorageGraphManager {
     private static final int MAX_CACHE_WEIGHT = 65536;
     private static int cacheWeight;
     private static int collections;
-    private static final Set<StorageTopology> ORDER = new LinkedHashSet<>();
-    private static final IdentityHashMap<MEStorage, StorageGraphSnapshot> CACHE = new IdentityHashMap<>();
+    // Keys use reference equality. A hit moves the root to the tail without allocation.
+    private static final Reference2ObjectLinkedOpenHashMap<MEStorage, StorageGraphSnapshot> CACHE = new Reference2ObjectLinkedOpenHashMap<>();
     private static final IdentityHashMap<MEStorage, Set<MEStorage>> DEPENDENTS = new IdentityHashMap<>();
     private static final ThreadLocal<IdentityHashMap<MEStorage, Boolean>> CUSTOM_READS = new ThreadLocal<>();
     private static final ThreadLocal<Integer> SHADOW_DEPTH = ThreadLocal.withInitial(() -> 0);
@@ -62,12 +63,18 @@ public final class StorageGraphManager {
         synchronized (StorageGraphManager.class) {
             topologyEpoch++;
             Set<MEStorage> roots = DEPENDENTS.get(changed);
-            if (roots != null) {
-                for (MEStorage root : List.copyOf(roots)) unlink(root);
-            }
+            if (roots != null && roots.size() == 1) unlink(roots.iterator().next());
+            else if (roots != null) for (MEStorage root : List.copyOf(roots)) unlink(root);
             epoch = topologyEpoch;
         }
         StorageGraphDiagnostics.logTopologyChange(epoch);
+    }
+
+    /** A removed network may still receive calls until AE2 drains its pending grid changes. */
+    public static void setNetworkDetached(MEStorage network, boolean detached) {
+        if (!(network instanceof StorageReadGuard guard) || guard.gtlcore$isDetached() == detached) return;
+        guard.gtlcore$setDetached(detached);
+        if (detached) onTopologyChanged(network);
     }
 
     public static void onPolicyChanged() {
@@ -105,7 +112,6 @@ public final class StorageGraphManager {
     private static void clearCache() {
         CACHE.clear();
         DEPENDENTS.clear();
-        ORDER.clear();
         cacheWeight = 0;
     }
 
@@ -113,15 +119,33 @@ public final class StorageGraphManager {
         return graph.nodes().size() + graph.edges().size();
     }
 
+    private static void link(MEStorage root, StorageGraphSnapshot graph) {
+        CACHE.put(root, graph);
+        cacheWeight += weight(graph);
+        // Most nodes belong to one graph. Share one immutable owner across them and
+        // allocate an identity set only where distinct roots actually meet.
+        Set<MEStorage> owner = Set.of(root);
+        for (MEStorage node : graph.nodes()) {
+            Set<MEStorage> roots = DEPENDENTS.putIfAbsent(node, owner);
+            if (roots == null) continue;
+            if (roots.size() == 1) {
+                Set<MEStorage> shared = Collections.newSetFromMap(new IdentityHashMap<>(2));
+                shared.add(roots.iterator().next());
+                DEPENDENTS.put(node, shared);
+                roots = shared;
+            }
+            roots.add(root);
+        }
+    }
+
     private static void unlink(MEStorage root) {
         StorageGraphSnapshot old = CACHE.remove(root);
         if (old == null) return;
         cacheWeight -= weight(old);
-        ORDER.remove(old.topology());
         for (MEStorage node : old.nodes()) {
             Set<MEStorage> roots = DEPENDENTS.get(node);
-            roots.remove(root);
-            if (roots.isEmpty()) DEPENDENTS.remove(node);
+            if (roots.size() == 1) DEPENDENTS.remove(node);
+            else roots.remove(root);
         }
     }
 
@@ -157,7 +181,7 @@ public final class StorageGraphManager {
         if (root == null || mode() == StorageGraphMode.OFF) return null;
         StorageGraphSnapshot cached;
         synchronized (StorageGraphManager.class) {
-            cached = CACHE.get(root);
+            cached = CACHE.getAndMoveToLast(root);
         }
         if (cached != null) {
             if (cached.topology().identitiesCurrent()) return cached;
@@ -165,19 +189,23 @@ public final class StorageGraphManager {
         }
         // Adapters may call into the world. Never hold the cache lock across collection.
         StorageGraphSnapshot graph = collect(root);
+        // The caller may still use a transient snapshot, but neither the root nor any
+        // parent reaching a detached child may keep that grid alive through this cache.
+        boolean detached = false;
+        for (StorageReadGuard network : graph.topology().networks()) {
+            if (network.gtlcore$isDetached()) {
+                detached = true;
+                break;
+            }
+        }
         boolean cleanup;
         synchronized (StorageGraphManager.class) {
             if (graph.topologyEpoch() != topologyEpoch || graph.policyEpoch() != policyEpoch) return null;
-            if (!graph.complete() || weight(graph) > MAX_CACHE_WEIGHT) return graph;
-            if (CACHE.containsKey(root)) return CACHE.get(root);
-            while (cacheWeight + weight(graph) > MAX_CACHE_WEIGHT) unlink(ORDER.iterator().next().root());
-            ORDER.add(graph.topology());
-            CACHE.put(root, graph);
-            cacheWeight += weight(graph);
-            for (MEStorage node : graph.nodes()) {
-                DEPENDENTS.computeIfAbsent(node,
-                        ignored -> java.util.Collections.newSetFromMap(new IdentityHashMap<>())).add(root);
-            }
+            if (detached || !graph.complete() || weight(graph) > MAX_CACHE_WEIGHT) return graph;
+            cached = CACHE.getAndMoveToLast(root);
+            if (cached != null) return cached;
+            while (cacheWeight + weight(graph) > MAX_CACHE_WEIGHT) unlink(CACHE.firstKey());
+            link(root, graph);
             cleanup = (++collections & 63) == 0;
         }
         if (cleanup) {
@@ -202,6 +230,16 @@ public final class StorageGraphManager {
     public static boolean fillUniqueIfExact(MEStorage root, KeyCounter out, Set<AEKey> wanted) {
         if (root == null || out == null || mode() != StorageGraphMode.ON) return false;
         return read(root, out, wanted, true);
+    }
+
+    /**
+     * Add the visible lower bound once, including on incomplete graphs. Only the keys flagged
+     * by the result require a physical check. Never add a second native listing on top.
+     * Returns null without touching out when graph mode is disabled or shadowing.
+     */
+    public static StorageReadCheck fillVisible(MEStorage root, KeyCounter out, Set<AEKey> wanted) {
+        if (root == null || out == null || mode() != StorageGraphMode.ON) return null;
+        return StorageReadCheck.capture(out, () -> read(root, out, wanted, false));
     }
 
     private static boolean read(MEStorage root, KeyCounter out, Set<AEKey> wanted, boolean exact) {

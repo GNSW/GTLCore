@@ -16,6 +16,7 @@ import appeng.api.networking.security.IActionSource;
 import appeng.api.stacks.AEKey;
 import appeng.api.stacks.KeyCounter;
 import appeng.api.storage.MEStorage;
+import appeng.me.storage.DriveWatcher;
 import appeng.me.storage.NetworkStorage;
 import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
@@ -51,6 +52,24 @@ public abstract class NetworkStorageMixin implements ThroughputStorageView, Stor
 
     @Unique
     private long gtlcore$throughputTopologyVersion;
+
+    @Unique
+    private boolean gtlcore$detached;
+
+    // AE2 serializes the native priority walk with mountsInUse. Before this root
+    // first visits a forwarding mount there can be no prior subnet proof to invalidate.
+    @Unique
+    private boolean gtlcore$drivePrefix;
+
+    @Override
+    public boolean gtlcore$isDetached() {
+        return gtlcore$detached;
+    }
+
+    @Override
+    public void gtlcore$setDetached(boolean detached) {
+        gtlcore$detached = detached;
+    }
 
     @Override
     public boolean gtlcore$mountsBusy() {
@@ -211,6 +230,11 @@ public abstract class NetworkStorageMixin implements ThroughputStorageView, Stor
         if (mode == Actionable.MODULATE && StorageGraphManager.mode() == StorageGraphMode.ON && StorageOperationContext.current() == null) {
             StorageOperationContext context = StorageOperationContext.begin(mode, source, StorageGraphManager.topologyEpoch());
             try {
+                if (what != null && source != null && ((Object) this).getClass() == NetworkStorage.class &&
+                        !ThroughputMonitorStorageTracker.isTrackingActive()) {
+                    context.beginRealExtraction((MEStorage) (Object) this);
+                    gtlcore$drivePrefix = true;
+                }
                 long extracted = original.call(what, amount, mode, source);
                 if (extracted > 0L && ThroughputMonitorStorageTracker.isTrackingActive()) {
                     ThroughputMonitorStorageTracker.beginExtraction((MEStorage) (Object) this, source);
@@ -218,6 +242,7 @@ public abstract class NetworkStorageMixin implements ThroughputStorageView, Stor
                 }
                 return extracted;
             } finally {
+                gtlcore$drivePrefix = false;
                 StorageOperationContext.end(context);
             }
         }
@@ -242,6 +267,17 @@ public abstract class NetworkStorageMixin implements ThroughputStorageView, Stor
     private long gtlcore$simulateMountedExtraction(MEStorage storage, AEKey what, long amount, Actionable mode,
                                                    IActionSource source, Operation<Long> original) {
         if (mode != Actionable.SIMULATE) {
+            if (gtlcore$drivePrefix) {
+                if (storage.getClass() == DriveWatcher.class) return original.call(storage, what, amount, mode, source);
+                gtlcore$drivePrefix = false;
+            }
+            var context = StorageOperationContext.current();
+            if (mode == Actionable.MODULATE && context != null) {
+                var candidates = context.extractionCandidates((MEStorage) (Object) this, storage, what);
+                if (candidates != null) {
+                    return candidates.mounted(storage, what, amount, source, original);
+                }
+            }
             return original.call(storage, what, amount, mode, source);
         }
         return NetworkExtractionSimulation.mounted(storage, what, amount,

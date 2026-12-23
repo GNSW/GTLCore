@@ -8,6 +8,11 @@ import java.util.NavigableMap;
 
 public interface ThroughputStorageView {
 
+    /** Direct delegate of a native one-child wrapper, if present. */
+    default MEStorage gtlcore$getDelegateStorage() {
+        return null;
+    }
+
     default Collection<MEStorage> gtlcore$getChildStorages() {
         return List.of();
     }

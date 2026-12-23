@@ -1,5 +1,6 @@
 package org.gtlcore.gtlcore.integration.ae2.storagegraph.adapters;
 
+import org.gtlcore.gtlcore.integration.ae2.storage.CircuitInfinityCellInventory;
 import org.gtlcore.gtlcore.integration.ae2.storage.FastInfinityCellInventory;
 import org.gtlcore.gtlcore.integration.ae2.storage.InfinityCellInventory;
 import org.gtlcore.gtlcore.integration.ae2.storagegraph.SourceKind;
@@ -20,7 +21,9 @@ public final class DriveWatcherAdapter implements StorageGraphAdapter {
 
     @Override
     public Recognition recognize(MEStorage storage) {
-        return storage.getClass() == DriveWatcher.class || finiteCell(storage.getClass()) ? Recognition.FINITE_LEAF : Recognition.OPAQUE;
+        if (storage.getClass() == CircuitInfinityCellInventory.class) return Recognition.INFINITE;
+        return storage.getClass() == DriveWatcher.class || finiteCell(storage.getClass()) ?
+                Recognition.FINITE_LEAF : Recognition.OPAQUE;
     }
 
     @Override
@@ -30,6 +33,7 @@ public final class DriveWatcherAdapter implements StorageGraphAdapter {
 
     @Override
     public SourceKind sourceKind(MEStorage storage) {
-        return SourceKind.FINITE;
+        var cell = storage.getClass() == DriveWatcher.class ? ((DriveWatcher) storage).getCell() : storage;
+        return cell.getClass() == CircuitInfinityCellInventory.class ? SourceKind.INFINITE_EXACT : SourceKind.FINITE;
     }
 }

@@ -1,5 +1,7 @@
 package org.gtlcore.gtlcore.mixin.ae2.ticking;
 
+import org.gtlcore.gtlcore.integration.ae2.storagegraph.StorageGraphManager;
+
 import net.minecraft.CrashReport;
 import net.minecraft.ReportedException;
 import net.minecraft.server.level.ServerLevel;
@@ -11,6 +13,9 @@ import appeng.hooks.ticking.TickHandler;
 import appeng.me.Grid;
 import com.google.common.collect.Multimap;
 import org.spongepowered.asm.mixin.*;
+import org.spongepowered.asm.mixin.injection.At;
+import org.spongepowered.asm.mixin.injection.Inject;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 @Mixin(TickHandler.class)
 public abstract class TickHandlerMixin {
@@ -27,6 +32,18 @@ public abstract class TickHandlerMixin {
     @Shadow(remap = false)
     private void readyBlockEntities(ServerLevel level) {
         throw new AssertionError();
+    }
+
+    @Inject(method = "addNetwork", at = @At("RETURN"), remap = false)
+    private void gtlcore$attachStorageGraph(Grid grid, CallbackInfo ci) {
+        StorageGraphManager.setNetworkDetached(grid.getStorageService().getInventory(), false);
+    }
+
+    // Grid.remove notifies service providers before removing the node. AE2 removes
+    // the network here only after its final node has left, including merges and unloads.
+    @Inject(method = "removeNetwork", at = @At("RETURN"), remap = false)
+    private void gtlcore$detachStorageGraph(Grid grid, CallbackInfo ci) {
+        StorageGraphManager.setNetworkDetached(grid.getStorageService().getInventory(), true);
     }
 
     /**

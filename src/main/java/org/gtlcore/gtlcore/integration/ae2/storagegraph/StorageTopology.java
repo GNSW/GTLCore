@@ -7,6 +7,7 @@ import appeng.api.storage.MEStorage;
 
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.BitSet;
 import java.util.Collections;
 import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
@@ -147,10 +148,47 @@ public final class StorageTopology {
     /** The handler can change its display policy without replacing the delegate. */
     public boolean hasDisplayFilter() {
         for (var policy : policies) {
-            if (!(policy instanceof MEInventoryHandlerDisplayAccessor handler) || handler.gtlcore$filtersDisplayContents())
-                return true;
+            if (filtered(policy)) return true;
         }
         return false;
+    }
+
+    /** Capture the enabled flags only. Filtered views are polled with their live rules every time. */
+    public BitSet displayFilters() {
+        BitSet filters = new BitSet();
+        for (int i = 0; i < policies.size(); i++) {
+            if (filtered(policies.get(i))) filters.set(i);
+        }
+        return filters;
+    }
+
+    private static boolean filtered(MEInventoryPolicyView policy) {
+        return !(policy instanceof MEInventoryHandlerDisplayAccessor handler) || handler.gtlcore$filtersDisplayContents();
+    }
+
+    public boolean filtersMatch(BitSet captured) {
+        for (int i = 0; i < policies.size(); i++) {
+            if (captured.get(i) != filtered(policies.get(i))) return false;
+        }
+        return true;
+    }
+
+    /** A single path with no display filter suffices to expose an entire physical cell.
+     * Include filters on the drive itself, which are outside the edges of the graph. */
+    public Set<MEStorage> unfilteredViews() {
+        Set<MEStorage> open = Collections.newSetFromMap(new IdentityHashMap<>());
+        int[] queue = new int[nodes.size()];
+        int end = 1;
+        open.add(root());
+        for (int head = 0; head < end; head++) {
+            int node = queue[head];
+            for (int i = firstEdge[node]; i < firstEdge[node + 1]; i++) {
+                MEStorage child = nodes.get(targets[i]);
+                if (child instanceof MEInventoryPolicyView policy && filtered(policy)) continue;
+                if (open.add(child)) queue[end++] = targets[i];
+            }
+        }
+        return open;
     }
 
     List<Source> slotted() {

@@ -1,9 +1,12 @@
 package org.gtlcore.gtlcore.integration.ae2.storagegraph;
 
+import org.gtlcore.gtlcore.integration.ae2.storage.NetworkExtractionCandidates;
+
 import appeng.api.config.Actionable;
 import appeng.api.networking.security.IActionSource;
 import appeng.api.stacks.AEItemKey;
 import appeng.api.stacks.AEKey;
+import appeng.api.storage.MEStorage;
 
 import java.util.HashMap;
 import java.util.Map;
@@ -31,8 +34,21 @@ public final class StorageOperationContext {
     private long canonicalExtractVisits;
     private long canonicalInsertVisits;
     private int depth;
-
+    private MEStorage extractionRoot;
+    private NetworkExtractionCandidates extractionCandidates;
     private PhysicalItemSlotAccounting.Ledger<AEItemKey> itemSlotLedger;
+
+    public void beginRealExtraction(MEStorage network) {
+        extractionRoot = network;
+    }
+
+    public NetworkExtractionCandidates extractionCandidates(MEStorage network, MEStorage mount, AEKey key) {
+        // A flat array of drives cannot revisit another network. Avoid a second cell lookup on that path.
+        if (extractionCandidates == null && network == extractionRoot && NetworkExtractionCandidates.canForward(mount)) {
+            extractionCandidates = new NetworkExtractionCandidates(this, key);
+        }
+        return extractionCandidates;
+    }
 
     public PhysicalItemSlotAccounting.Ledger<AEItemKey> itemSlotLedger() {
         if (itemSlotLedger == null) {

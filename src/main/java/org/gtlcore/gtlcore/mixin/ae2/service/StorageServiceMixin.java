@@ -99,16 +99,20 @@ public abstract class StorageServiceMixin implements InventorySnapshotVersion {
                 cachedStacksNeedUpdate = true;
                 return;
             }
-            StorageReadCheck check = StorageReadCheck.NONE;
-            if (gtlcore$journal != null && gtlcore$journal.refresh(graph, cachedAvailableStacks, cachedAvailableAmounts, changes)) {
+            StorageReadCheck check = gtlcore$journal == null ? null :
+                    gtlcore$journal.refresh(graph, cachedAvailableStacks, cachedAvailableAmounts, changes);
+            if (check != null) {
                 cachedStacksNeedUpdate = false;
             } else {
-                if (graph != null && graph.requiresPhysicalCheck()) {
-                    check = StorageReadCheck.capture(cachedAvailableStacks, () -> original.call());
+                // Start cursors before enumeration. The same scan seeds the polled subtotal.
+                gtlcore$journal = InventoryJournal.capture(graph);
+                var poll = gtlcore$journal == null ? null : gtlcore$journal.initialPoll();
+                if (poll != null || graph != null && graph.requiresPhysicalCheck()) {
+                    check = StorageReadCheck.capture(cachedAvailableStacks, poll, () -> original.call());
                 } else {
                     original.call();
+                    check = StorageReadCheck.NONE;
                 }
-                gtlcore$journal = InventoryJournal.capture(graph);
             }
             if (gtlcore$journal != null) ((TerminalDenseAccess) (Object) cachedAvailableStacks).gtlcore$takeCounterMutation();
             gtlcore$snapshots.publish(changes);

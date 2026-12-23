@@ -3,8 +3,6 @@ package org.gtlcore.gtlcore.integration.ae2.storage;
 import org.gtlcore.gtlcore.GTLCore;
 import org.gtlcore.gtlcore.integration.ae2.InfinityCell;
 import org.gtlcore.gtlcore.integration.ae2.InfinityWaterCellData;
-import org.gtlcore.gtlcore.integration.ae2.storagegraph.StorageKeyAmount;
-import org.gtlcore.gtlcore.utils.NumberUtils;
 import org.gtlcore.gtlcore.utils.StorageManager;
 
 import net.minecraft.nbt.ListTag;
@@ -24,14 +22,15 @@ import java.util.Objects;
 import java.util.UUID;
 import java.util.function.Predicate;
 
-public class InfinityCellInventory implements StorageCell, PreciseStorageAmount, StorageKeyAmount {
+public class InfinityCellInventory implements StorageCell, PreciseStorageAmount, IndexedStorageCell {
 
     private final ISaveProvider container;
     private final AEKeyType keyType;
     private Object2ObjectOpenHashMap<AEKey, BigInteger> storedMap;
     private final ItemStack stack;
     private boolean isPersisted = true;
-    private final TerminalSourceIndex displayIndex = new TerminalSourceIndex();
+    private final InfinityCellDisplay display = new InfinityCellDisplay();
+    private boolean loaded;
 
     public InfinityCellInventory(AEKeyType keyType, ItemStack stack, ISaveProvider saveProvider) {
         this.stack = stack;
@@ -142,26 +141,48 @@ public class InfinityCellInventory implements StorageCell, PreciseStorageAmount,
     }
 
     protected Object2ObjectOpenHashMap<AEKey, BigInteger> getCellItems() {
+        display.exposeMap();
+        return loadContents();
+    }
+
+    private Object2ObjectOpenHashMap<AEKey, BigInteger> contents() {
+        if (getClass() == InfinityCellInventory.class) return loadContents();
+        display.exposeMap();
+        return getCellItems();
+    }
+
+    private Object2ObjectOpenHashMap<AEKey, BigInteger> loadContents() {
         if (this.storedMap == null) {
             this.storedMap = new Object2ObjectOpenHashMap<>();
             this.loadCellItems();
+            loaded = true;
         }
         return this.storedMap;
     }
 
     TerminalSourceIndex sourceIndex() {
-        getCellItems();
-        return displayIndex;
+        contents();
+        return loaded ? display.index() : null;
+    }
+
+    @Override
+    public TerminalSourceIndex gtlcore$sourceIndex() {
+        return getClass() == InfinityCellInventory.class ? sourceIndex() : null;
+    }
+
+    @Override
+    public long gtlcore$loadedAmountOf(AEKey key) {
+        return getClass() == InfinityCellInventory.class && loaded && display.index() != null ? display.index().amountOf(key) : -1L;
     }
 
     @Override
     public long gtlcore$amountOf(AEKey key) {
-        return sourceIndex().amountOf(key);
+        return getClass() == InfinityCellInventory.class ? display.amountOf(contents(), key) : -1L;
     }
 
     @Override
     public BigInteger getExactStoredAmount(AEKey key) {
-        return getCellItems().getOrDefault(key, BigInteger.ZERO);
+        return contents().getOrDefault(key, BigInteger.ZERO);
     }
 
     @Override
@@ -170,12 +191,7 @@ public class InfinityCellInventory implements StorageCell, PreciseStorageAmount,
     }
 
     public void getAvailableStacks(KeyCounter out, Predicate<AEKey> visible) {
-        this.getCellItems();
-        displayIndex.appendTo(out, visible);
-    }
-
-    private void updateDisplayAmount(AEKey key, BigInteger amount) {
-        displayIndex.set(key, NumberUtils.getLongValue(amount), amount.bitLength() >= 64 ? amount : null);
+        display.append(contents(), out, visible);
     }
 
     private void loadCellItems() {
@@ -203,7 +219,7 @@ public class InfinityCellInventory implements StorageCell, PreciseStorageAmount,
                     total = storedMap.getOrDefault(key, BigInteger.ZERO).add(count);
                 }
                 storedMap.put(key, total);
-                updateDisplayAmount(key, total);
+                display.update(key, total);
             }
         }
 
@@ -240,8 +256,8 @@ public class InfinityCellInventory implements StorageCell, PreciseStorageAmount,
                 stack.getOrCreateTag().putUUID("diskuuid", UUID.randomUUID());
             }
             BigInteger finalAmount = BigInteger.valueOf(amount);
-            BigInteger updated = getCellItems().compute(what, (k, v) -> v == null ? finalAmount : v.add(finalAmount));
-            updateDisplayAmount(what, updated);
+            BigInteger updated = contents().compute(what, (k, v) -> v == null ? finalAmount : v.add(finalAmount));
+            display.update(what, updated);
             this.saveChanges();
         }
 
@@ -250,7 +266,7 @@ public class InfinityCellInventory implements StorageCell, PreciseStorageAmount,
 
     @Override
     public long extract(AEKey what, long amount, Actionable mode, IActionSource source) {
-        var currentAmount = getCellItems().get(what);
+        var currentAmount = contents().getOrDefault(what, null);
         if (currentAmount == null) {
             return 0L;
         } else if (currentAmount.signum() > 0) {
@@ -258,7 +274,7 @@ public class InfinityCellInventory implements StorageCell, PreciseStorageAmount,
             if (currentAmount.compareTo(extractAmount) < 1) {
                 if (mode == Actionable.MODULATE) {
                     this.storedMap.remove(what);
-                    displayIndex.set(what, 0, null);
+                    display.update(what, null);
                     this.saveChanges();
                 }
                 return currentAmount.longValue();
@@ -266,7 +282,7 @@ public class InfinityCellInventory implements StorageCell, PreciseStorageAmount,
                 if (mode == Actionable.MODULATE) {
                     var sub = currentAmount.subtract(extractAmount);
                     this.storedMap.put(what, sub);
-                    updateDisplayAmount(what, sub);
+                    display.update(what, sub);
                     this.saveChanges();
                 }
                 return amount;

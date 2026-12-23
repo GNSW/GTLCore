@@ -1,5 +1,7 @@
 package org.gtlcore.voxelregion.verification;
 
+import org.gtlcore.gtlcore.verification.StorageGraphGameTests;
+
 import net.minecraftforge.fml.common.Mod;
 import net.minecraftforge.common.MinecraftForge;
 import net.minecraftforge.event.RegisterCommandsEvent;
@@ -27,6 +29,8 @@ public final class CoreVreVerificationMod {
             GameTestRegistry.register(SurfaceIndicatorPlacementGameTests.class);
         if (GameTestRegistry.findTestFunction("preservesnativeoregrouporder").isEmpty())
             GameTestRegistry.register(OrderedOreGroupingGameTests.class);
+        if (GameTestRegistry.findTestFunction("mixedstoragekeepsuniqueinventory").isEmpty())
+            GameTestRegistry.register(StorageGraphGameTests.class);
         TestCommand.register(event.getDispatcher());
     }
 

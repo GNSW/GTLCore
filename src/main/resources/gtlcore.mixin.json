@@ -261,6 +261,7 @@
     "ae2.gui.PatternProviderMenuMixin",
     "ae2.gui.RestrictedInputSlotMixin",
     "ae2.integration.EncodingHelperMixin",
+    "ae2.integration.GtlAdditionsStorageTreeReaderMixin",
     "ae2.logic.CraftingCpuLogicMixin",
     "ae2.logic.GraphCraftingCpuMixin",
     "ae2.logic.ElapsedTimeTrackerAccessor",

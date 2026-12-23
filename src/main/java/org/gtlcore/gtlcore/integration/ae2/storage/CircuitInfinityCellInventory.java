@@ -21,15 +21,18 @@ import appeng.api.storage.cells.StorageCell;
 import java.util.LinkedHashSet;
 import java.util.Set;
 
-public class CircuitInfinityCellInventory implements StorageCell {
+public class CircuitInfinityCellInventory implements StorageCell, IndexedStorageCell {
 
     private static final int CIRCUIT_VARIANTS = 33;
     private static final long AMOUNT = Long.MAX_VALUE;
     private static final Set<AEKey> CONFIGURED = new LinkedHashSet<>();
+    private static final TerminalSourceIndex INDEX = new TerminalSourceIndex();
 
     static {
         for (int i = 0; i < CIRCUIT_VARIANTS; i++) {
-            CONFIGURED.add(AEItemKey.of(IntCircuitBehaviour.stack(i)));
+            AEKey key = AEItemKey.of(IntCircuitBehaviour.stack(i));
+            CONFIGURED.add(key);
+            INDEX.set(key, AMOUNT, null);
         }
     }
 
@@ -53,9 +56,12 @@ public class CircuitInfinityCellInventory implements StorageCell {
 
     @Override
     public void getAvailableStacks(KeyCounter out) {
-        for (AEKey key : CONFIGURED) {
-            out.add(key, AMOUNT);
-        }
+        INDEX.appendTo(out, null);
+    }
+
+    @Override
+    public TerminalSourceIndex gtlcore$sourceIndex() {
+        return getClass() == CircuitInfinityCellInventory.class ? INDEX : null;
     }
 
     @Override

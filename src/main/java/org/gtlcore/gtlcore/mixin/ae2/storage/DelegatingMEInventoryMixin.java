@@ -60,6 +60,11 @@ public abstract class DelegatingMEInventoryMixin implements ThroughputStorageVie
     }
 
     @Override
+    public MEStorage gtlcore$getDelegateStorage() {
+        return getDelegate();
+    }
+
+    @Override
     public Collection<MEStorage> gtlcore$getChildStorages() {
         MEStorage delegate = getDelegate();
         return delegate == null ? List.of() : List.of(delegate);

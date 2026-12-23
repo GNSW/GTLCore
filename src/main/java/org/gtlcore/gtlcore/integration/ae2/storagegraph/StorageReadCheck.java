@@ -27,17 +27,28 @@ public record StorageReadCheck(boolean incomplete, Set<AEKey> keys) {
     private static final class Sample {
 
         final KeyCounter target;
+        final StoragePoll poll;
         StorageReadCheck check = ALL;
 
-        Sample(KeyCounter target) {
+        Sample(KeyCounter target, StoragePoll poll) {
             this.target = target;
+            this.poll = poll;
         }
     }
 
     /** Scope metadata to AE2's actual output, not to unrelated reads performed by callbacks. */
     public static StorageReadCheck capture(KeyCounter target, Runnable refresh) {
+        return capture(target, null, refresh);
+    }
+
+    static StoragePoll pollFor(KeyCounter out) {
+        Sample sample = ACTIVE.get();
+        return sample == null || sample.target != out ? null : sample.poll;
+    }
+
+    public static StorageReadCheck capture(KeyCounter target, StoragePoll poll, Runnable refresh) {
         Sample outer = ACTIVE.get();
-        Sample sample = new Sample(target);
+        Sample sample = new Sample(target, poll);
         ACTIVE.set(sample);
         try {
             refresh.run();

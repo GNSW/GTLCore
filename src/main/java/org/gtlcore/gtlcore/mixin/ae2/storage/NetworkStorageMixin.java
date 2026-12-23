@@ -58,11 +58,6 @@ public abstract class NetworkStorageMixin implements ThroughputStorageView, Manu
         SourceRegistry.onRemoved(storage);
     }
 
-    @Inject(method = "getAvailableStacks", at = @At("HEAD"), remap = false)
-    private void gtlcore$observeStorageGraph(KeyCounter out, CallbackInfo ci) {
-        StorageGraphManager.onAccess((MEStorage) (Object) this);
-    }
-
     @WrapMethod(method = "getAvailableStacks", remap = false)
     private void gtlcore$wrapAvailableStacks(KeyCounter out, Operation<Void> original) {
         StorageGraphMode mode = StorageGraphManager.mode();
@@ -82,38 +77,49 @@ public abstract class NetworkStorageMixin implements ThroughputStorageView, Manu
             }
             return;
         }
-        if (mode == StorageGraphMode.OFF) {
+        StorageGraphSnapshot sample = mode == StorageGraphMode.SHADOW ?
+                StorageGraphManager.shadowSnapshot((MEStorage) (Object) this) : null;
+        if (sample == null) {
             original.call(out);
             return;
         }
         long legacyBefore = StorageGraphManager.keyCounterTotal(out);
+        KeyCounter unique = new KeyCounter();
+        unique.addAll(out);
         StorageGraphManager.logMounts(priorityInventory);
         StorageGraphManager.enterNested();
         try {
             original.call(out);
+            StorageGraphManager.shadowAvailableStacks(sample, out, unique, legacyBefore);
         } finally {
             StorageGraphManager.exitNested();
         }
-        long legacyAfter = StorageGraphManager.keyCounterTotal(out);
-        StorageGraphManager.shadowAvailableStacks((MEStorage) (Object) this, out, legacyBefore, legacyAfter);
     }
 
     @WrapMethod(method = "insert", remap = false)
     private long gtlcore$trackInsert(AEKey what, long amount, Actionable mode, IActionSource source,
                                      Operation<Long> original) {
         if (mode == Actionable.SIMULATE) {
+            StorageGraphMode graphMode = StorageGraphManager.mode();
             StorageOperationContext context = StorageOperationContext.current();
             boolean ownContext = false;
-            if (context == null && StorageGraphManager.mode() == StorageGraphMode.ON) {
+            if (context == null && graphMode == StorageGraphMode.ON) {
                 StorageGraphSnapshot snapshot = StorageGraphManager.snapshot((MEStorage) (Object) this);
                 context = StorageOperationContext.begin(mode, source,
                         snapshot == null ? 0L : snapshot.topologyEpoch());
                 ownContext = true;
             }
             try {
-                long legacy = StorageOperationContext.current() == null ? original.call(what, amount, mode, source) :
-                        NetworkExtractionSimulation.network(() -> original.call(what, amount, mode, source));
-                StorageGraphManager.shadowInsert((MEStorage) (Object) this, what, amount, mode, source, legacy);
+                boolean shadow = graphMode == StorageGraphMode.SHADOW;
+                if (shadow) StorageGraphManager.enterNested();
+                long legacy;
+                try {
+                    legacy = context == null ? original.call(what, amount, mode, source) :
+                            NetworkExtractionSimulation.network(() -> original.call(what, amount, mode, source));
+                } finally {
+                    if (shadow) StorageGraphManager.exitNested();
+                }
+                if (shadow) StorageGraphManager.shadowInsert((MEStorage) (Object) this, what, amount, mode, source, legacy);
                 return legacy;
             } finally {
                 if (ownContext) {
@@ -158,27 +164,30 @@ public abstract class NetworkStorageMixin implements ThroughputStorageView, Manu
     private long gtlcore$trackExtraction(AEKey what, long amount, Actionable mode, IActionSource source,
                                          Operation<Long> original) {
         if (mode == Actionable.SIMULATE) {
+            StorageGraphMode graphMode = StorageGraphManager.mode();
             StorageOperationContext context = StorageOperationContext.current();
             boolean ownContext = false;
-            if (context == null && StorageGraphManager.mode() == StorageGraphMode.ON) {
+            if (context == null && graphMode == StorageGraphMode.ON) {
                 StorageGraphSnapshot snapshot = StorageGraphManager.snapshot((MEStorage) (Object) this);
                 context = StorageOperationContext.begin(mode, source,
                         snapshot == null ? 0L : snapshot.topologyEpoch());
                 ownContext = true;
             }
             try {
-                StorageGraphManager.enterNested();
+                boolean shadow = graphMode == StorageGraphMode.SHADOW;
+                if (shadow) StorageGraphManager.enterNested();
                 long legacy;
                 try {
-                    legacy = NetworkExtractionSimulation.network(this, what,
-                            () -> original.call(what, amount, mode, source));
+                    // A root probe discards its ledger on return. Only nested probes can affect a sibling route.
+                    legacy = ownContext ? NetworkExtractionSimulation.network(() -> original.call(what, amount, mode, source)) :
+                            NetworkExtractionSimulation.network(this, what, () -> original.call(what, amount, mode, source));
                 } finally {
-                    StorageGraphManager.exitNested();
+                    if (shadow) StorageGraphManager.exitNested();
                 }
-                if (context != null && legacy > 0L) {
+                if (!ownContext && context != null && legacy > 0L) {
                     context.recordNetworkExtract(SourceRegistry.idFor((MEStorage) (Object) this).runtimeId(), what, legacy);
                 }
-                StorageGraphManager.shadowSimulate((MEStorage) (Object) this, what, amount, source, legacy);
+                if (shadow) StorageGraphManager.shadowSimulate((MEStorage) (Object) this, what, amount, source, legacy);
                 return legacy;
             } finally {
                 if (ownContext) {

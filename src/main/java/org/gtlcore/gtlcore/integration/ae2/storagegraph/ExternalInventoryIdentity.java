@@ -32,6 +32,10 @@ public final class ExternalInventoryIdentity {
     }
 
     public static long get(MEStorage storage) {
-        return storage == null ? 0L : IDENTITIES.getOrDefault(storage, 0L);
+        if (storage == null) {
+            return 0L;
+        }
+        long currentChest = VanillaChestIdentity.currentIdentity(storage);
+        return currentChest != 0L ? currentChest : IDENTITIES.getOrDefault(storage, 0L);
     }
 }

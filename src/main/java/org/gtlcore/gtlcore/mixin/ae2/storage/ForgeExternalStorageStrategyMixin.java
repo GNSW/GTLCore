@@ -1,7 +1,7 @@
 package org.gtlcore.gtlcore.mixin.ae2.storage;
 
 import org.gtlcore.gtlcore.integration.ae2.storagegraph.ExternalContainerIdentityResolver;
-import org.gtlcore.gtlcore.integration.ae2.storagegraph.VanillaDoubleChestIdentity;
+import org.gtlcore.gtlcore.integration.ae2.storagegraph.VanillaChestIdentity;
 
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
@@ -45,7 +45,7 @@ public abstract class ForgeExternalStorageStrategyMixin {
                                                               Object handler,
                                                               Operation<ExternalStorageFacade> original) {
         ExternalStorageFacade facade = original.call(conversion, handler);
-        VanillaDoubleChestIdentity.register(gtlcore$targetLevel, gtlcore$targetPos, handler, facade);
+        VanillaChestIdentity.register(gtlcore$targetLevel, gtlcore$targetPos, handler, facade);
         ExternalContainerIdentityResolver.resolve(gtlcore$targetLevel, gtlcore$targetPos, gtlcore$targetSide, handler, facade);
         return facade;
     }

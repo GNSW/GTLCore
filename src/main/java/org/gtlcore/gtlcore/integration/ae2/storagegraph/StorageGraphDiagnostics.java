@@ -148,7 +148,7 @@ public final class StorageGraphDiagnostics {
             return;
         }
         lastFallbackLogNanos = now;
-        GTLCore.LOGGER.info("[StorageGraph] compat fallback uniqueSources={} opaqueSources={}",
+        GTLCore.LOGGER.info("[StorageGraph] compat lower bound uniqueSources={} opaqueSources={}",
                 uniqueSources, opaqueSources);
     }
 
@@ -175,7 +175,7 @@ public final class StorageGraphDiagnostics {
         }
         lastIncompleteLogNanos = now;
         GTLCore.LOGGER.info(
-                "[StorageGraph] incomplete graph status={} sources={} edges={} rawMounts={}; falling back to native AE2",
+                "[StorageGraph] incomplete graph status={} sources={} edges={} rawMounts={} exact=false",
                 snapshot.status(), snapshot.sources().size(), snapshot.edges().size(), snapshot.rawMountCount());
     }
 

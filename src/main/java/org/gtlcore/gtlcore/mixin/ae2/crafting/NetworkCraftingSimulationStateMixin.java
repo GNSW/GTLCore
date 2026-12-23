@@ -5,6 +5,7 @@ import org.gtlcore.gtlcore.integration.ae2.InventorySnapshotVersion;
 import org.gtlcore.gtlcore.integration.ae2.crafting.IMaxFastNetworkInventoryFingerprint;
 import org.gtlcore.gtlcore.integration.ae2.crafting.InventorySimulationAccess;
 import org.gtlcore.gtlcore.integration.ae2.crafting.compiled.MaxFastFingerprint;
+import org.gtlcore.gtlcore.integration.ae2.storagegraph.StorageReadCheck;
 
 import appeng.api.config.FuzzyMode;
 import appeng.api.networking.security.IActionSource;
@@ -48,7 +49,10 @@ public abstract class NetworkCraftingSimulationStateMixin implements IMaxFastNet
 
     @Inject(method = "<init>", at = @At("RETURN"), remap = false)
     private void gtlcore$captureSource(IStorageService storage, IActionSource source, CallbackInfo ci) {
-        if (source != null) gtlcore$access = new InventorySimulationAccess(storage.getInventory(), source);
+        if (source != null) {
+            var check = storage instanceof InventorySnapshotVersion version ? version.gtlcore$physicalCheck() : StorageReadCheck.NONE;
+            gtlcore$access = new InventorySimulationAccess(storage.getInventory(), source, check);
+        }
     }
 
     @Redirect(method = "<init>",

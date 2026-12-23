@@ -3,6 +3,7 @@ package org.gtlcore.gtlcore.integration.ae2.storage;
 import org.gtlcore.gtlcore.GTLCore;
 import org.gtlcore.gtlcore.integration.ae2.FastInfinityCell;
 import org.gtlcore.gtlcore.integration.ae2.InfinityWaterCellData;
+import org.gtlcore.gtlcore.integration.ae2.storagegraph.StorageKeyAmount;
 import org.gtlcore.gtlcore.utils.StorageManager;
 import org.gtlcore.gtlcore.utils.datastructure.Int128;
 
@@ -27,7 +28,7 @@ import java.util.Objects;
 import java.util.UUID;
 import java.util.function.Predicate;
 
-public class FastInfinityCellInventory implements StorageCell, PreciseStorageAmount {
+public class FastInfinityCellInventory implements StorageCell, PreciseStorageAmount, StorageKeyAmount {
 
     private final ISaveProvider container;
     private Object2ObjectOpenHashMap<AEKey, Int128> storedMap;
@@ -159,6 +160,16 @@ public class FastInfinityCellInventory implements StorageCell, PreciseStorageAmo
     public Int128 getDisplayAmount(AEKey key) {
         Int128 amount = getCellItems().get(key);
         return amount == null ? Int128.ZERO() : amount.copy();
+    }
+
+    TerminalSourceIndex sourceIndex() {
+        getCellItems();
+        return displayIndex;
+    }
+
+    @Override
+    public long gtlcore$amountOf(AEKey key) {
+        return sourceIndex().amountOf(key);
     }
 
     @Override

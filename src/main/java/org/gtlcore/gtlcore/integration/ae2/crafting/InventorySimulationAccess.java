@@ -1,6 +1,7 @@
 package org.gtlcore.gtlcore.integration.ae2.crafting;
 
 import org.gtlcore.gtlcore.GTLCore;
+import org.gtlcore.gtlcore.integration.ae2.storagegraph.StorageReadCheck;
 
 import net.minecraft.server.MinecraftServer;
 import net.minecraftforge.event.TickEvent;
@@ -33,34 +34,42 @@ public final class InventorySimulationAccess {
     private final IActionSource source;
     private final ManualCraftingInventoryLock.AvailabilityContext context;
     private final boolean simulation;
+    private final StorageReadCheck check;
     // Owned by one calculation worker, never by the server query callback.
     private final Object2LongOpenHashMap<AEKey> checked;
 
     public InventorySimulationAccess(MEStorage storage, IActionSource source) {
+        this(storage, source, StorageReadCheck.NONE);
+    }
+
+    public InventorySimulationAccess(MEStorage storage, IActionSource source, StorageReadCheck check) {
+        this.check = check;
         this.storage = storage;
         this.source = source;
         this.simulation = AEConfig.instance().isCraftingSimulatedExtraction() ||
                 ManualCraftingInventoryLock.hasReservations(storage);
-        this.server = simulation ? ServerLifecycleHooks.getCurrentServer() : null;
-        this.context = simulation ? ManualCraftingInventoryLock.captureAvailabilityContext() : null;
-        this.checked = simulation ? new Object2LongOpenHashMap<>() : null;
+        this.server = requiresSimulation() ? ServerLifecycleHooks.getCurrentServer() : null;
+        this.context = requiresSimulation() ? ManualCraftingInventoryLock.captureAvailabilityContext() : null;
+        this.checked = requiresSimulation() ? new Object2LongOpenHashMap<>() : null;
     }
 
     public boolean requiresSimulation() {
-        return simulation;
+        return simulation || check.any();
     }
 
     public long available(AEKey key, long capturedAmount) {
-        if (capturedAmount <= 0) return 0;
-        if (!simulation) return capturedAmount;
+        boolean uncertain = check.required(key);
+        if (capturedAmount <= 0 && !uncertain) return 0;
+        if (!simulation && !uncertain) return capturedAmount;
         if (checked.containsKey(key)) return checked.getLong(key);
         if (server == null) throw new IllegalStateException("Crafting extraction requires a running server");
+        long requested = uncertain ? Long.MAX_VALUE : capturedAmount;
         long amount;
         if (server.isSameThread()) {
-            amount = simulate(key, capturedAmount);
+            amount = simulate(key, requested);
         } else {
             var future = new CompletableFuture<Long>();
-            var query = new Query(server, () -> simulate(key, capturedAmount), future);
+            var query = new Query(server, () -> simulate(key, requested), future);
             try {
                 // Backpressure is paid by the worker, never by the server.
                 ensureRunning();

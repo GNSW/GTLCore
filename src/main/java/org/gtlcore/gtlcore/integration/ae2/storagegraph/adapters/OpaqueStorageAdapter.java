@@ -10,6 +10,10 @@ import java.util.List;
 
 public final class OpaqueStorageAdapter implements StorageGraphAdapter {
 
+    public static boolean craftingSink(Class<?> type) {
+        return type.getName().equals("appeng.me.service.helpers.CraftingServiceStorage$1");
+    }
+
     @Override
     public Recognition recognize(MEStorage storage) {
         return Recognition.OPAQUE;
@@ -28,7 +32,7 @@ public final class OpaqueStorageAdapter implements StorageGraphAdapter {
         if (ExternalInventoryIdentity.get(storage) != 0L) {
             return SourceKind.FINITE;
         }
-        if (storage.getClass().getName().contains("CraftingServiceStorage")) {
+        if (craftingSink(storage.getClass())) {
             return SourceKind.VIRTUAL;
         }
         return SourceKind.OPAQUE;

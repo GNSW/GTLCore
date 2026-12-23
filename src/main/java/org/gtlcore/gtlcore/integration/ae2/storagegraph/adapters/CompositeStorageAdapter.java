@@ -13,7 +13,7 @@ public final class CompositeStorageAdapter implements StorageGraphAdapter {
 
     @Override
     public Recognition recognize(MEStorage storage) {
-        return storage instanceof CompositeStorage ? Recognition.TYPED_COMPOSITE : Recognition.OPAQUE;
+        return storage.getClass() == CompositeStorage.class ? Recognition.TYPED_COMPOSITE : Recognition.OPAQUE;
     }
 
     @Override

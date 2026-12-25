@@ -4,6 +4,7 @@ import org.gtlcore.gtlcore.GTLCore;
 import org.gtlcore.gtlcore.client.ae2.graph.CraftingRingScreen;
 import org.gtlcore.gtlcore.client.ae2.graph.GraphViewSettingsScreen;
 import org.gtlcore.gtlcore.client.ae2.wireless.MEChamberManagerTerminalScreen;
+import org.gtlcore.gtlcore.client.ae2.wireless.TagViewCellScreen;
 import org.gtlcore.gtlcore.common.data.GTLItems;
 import org.gtlcore.gtlcore.common.data.machines.MultiBlockMachineA;
 import org.gtlcore.gtlcore.common.recipe.PrankFishRecipe;
@@ -133,6 +134,16 @@ public class GTLJEIPlugin implements IModPlugin {
                     }
                 });
         registration.addGhostIngredientHandler(MEChamberManagerTerminalScreen.class, CHAMBER_GHOST_HANDLER);
+        registration.addGhostIngredientHandler(TagViewCellScreen.class, new IGhostIngredientHandler<TagViewCellScreen>() {
+
+            @Override
+            public <I> List<Target<I>> getTargetsTyped(TagViewCellScreen screen, ITypedIngredient<I> ingredient, boolean doStart) {
+                return screen.tagTargets(ingredient.getIngredient());
+            }
+
+            @Override
+            public void onComplete() {}
+        });
     }
 
     @Override

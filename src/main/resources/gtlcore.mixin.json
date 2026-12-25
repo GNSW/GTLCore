@@ -6,6 +6,7 @@
   "refmap": "gtlcore-refmap.json",
   "plugin": "org.gtlcore.gtlcore.client.bloom.BridgeMixinPlugin",
   "client": [
+    "gtm.cover.TagFilterGuiMixin",
     "mc.client.C2FirstClickMixin",
     "mc.client.MultiLineEditBoxAccessor",
     "mc.client.IndexCompoundTagAccessor",

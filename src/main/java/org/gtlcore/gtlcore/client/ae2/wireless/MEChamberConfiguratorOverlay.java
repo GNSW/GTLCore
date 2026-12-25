@@ -1,5 +1,6 @@
 package org.gtlcore.gtlcore.client.ae2.wireless;
 
+import org.gtlcore.gtlcore.api.gui.TagDropField;
 import org.gtlcore.gtlcore.integration.ae2.chamber.MEChamberConfigurator;
 import org.gtlcore.gtlcore.integration.ae2.chamber.MEChamberManagerTerminalMenu;
 import org.gtlcore.gtlcore.integration.ae2.wireless.WirelessAePackets;
@@ -14,13 +15,17 @@ import com.lowdragmc.lowdraglib.gui.widget.WidgetGroup;
 
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.GuiGraphics;
+import net.minecraft.client.renderer.Rect2i;
 import net.minecraft.network.FriendlyByteBuf;
 import net.minecraft.network.chat.Component;
 import net.minecraft.world.item.ItemStack;
 
 import io.netty.buffer.Unpooled;
+import mezz.jei.api.gui.handlers.IGhostIngredientHandler;
+import mezz.jei.api.ingredients.ITypedIngredient;
 import org.jetbrains.annotations.Nullable;
 
+import java.util.List;
 import java.util.function.Consumer;
 
 /** Hosts GTCEu/LDLib configurators as a modal layer without replacing the terminal menu. */
@@ -73,6 +78,23 @@ final class MEChamberConfiguratorOverlay {
 
     boolean isOpen() {
         return view != null && widgetHost != null;
+    }
+
+    <I> List<IGhostIngredientHandler.Target<I>> tagTargets(ITypedIngredient<I> ingredient) {
+        if (kind != MEChamberConfigurator.Kind.TAG_FILTER) return List.of();
+        var current = view;
+        return current.root().getPhantomTargets(ingredient).stream().<IGhostIngredientHandler.Target<I>>map(target -> new IGhostIngredientHandler.Target<>() {
+
+            @Override
+            public Rect2i getArea() {
+                return target.getArea();
+            }
+
+            @Override
+            public void accept(I value) {
+                if (view == current && address.equals(menu.getSelectedAddress())) target.accept(value);
+            }
+        }).toList();
     }
 
     void tick() {
@@ -216,6 +238,7 @@ final class MEChamberConfiguratorOverlay {
     private static void initializeTextFields(WidgetGroup root) {
         for (Widget widget : root.getContainedWidgets(false)) {
             if (widget instanceof TextFieldWidget) {
+                if (widget instanceof TagDropField field) field.setMaxStringLength(MEChamberConfigurator.MAX_TAG_LENGTH);
                 widget.detectAndSendChanges();
             }
         }
@@ -243,6 +266,8 @@ final class MEChamberConfiguratorOverlay {
                 payload.getBytes(payload.readerIndex(), actionData);
                 WirelessAePackets.CHANNEL.sendToServer(new WirelessAePackets.MEChamberConfiguratorActionPacket(
                         menu.containerId, address, kind, actionId, actionData));
+                // TextFieldWidget already applied the edit. Re-reading the opening snapshot would undo it.
+                if (kind == MEChamberConfigurator.Kind.TAG_FILTER) return;
                 FriendlyByteBuf localAction = new FriendlyByteBuf(Unpooled.wrappedBuffer(actionData));
                 try {
                     view.root().handleClientAction(actionId, localAction);

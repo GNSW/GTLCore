@@ -1,6 +1,7 @@
 package org.gtlcore.gtlcore.client.ae2.wireless;
 
 import org.gtlcore.gtlcore.api.gui.AdvancedMEConfigurator;
+import org.gtlcore.gtlcore.api.gui.TagDropField;
 import org.gtlcore.gtlcore.api.gui.TagFilterConfigurator;
 import org.gtlcore.gtlcore.client.ae2.JeiTerminalSearchTarget;
 import org.gtlcore.gtlcore.client.ae2.TerminalSearch;
@@ -1196,7 +1197,8 @@ public final class MEChamberManagerTerminalScreen extends AEBaseScreen<MEChamber
         String[] blacklist = { details.tagBlack() };
         return new TagFilterConfigurator(
                 () -> whitelist[0], value -> whitelist[0] = value,
-                () -> blacklist[0], value -> blacklist[0] = value);
+                () -> blacklist[0], value -> blacklist[0] = value,
+                details.itemStorage() ? TagDropField.Mode.ITEM : TagDropField.Mode.FLUID);
     }
 
     private void openCircuitConfigurator() {
@@ -1333,7 +1335,8 @@ public final class MEChamberManagerTerminalScreen extends AEBaseScreen<MEChamber
     public <I> List<IGhostIngredientHandler.Target<I>> getJeiGhostIngredientTargets(
                                                                                     ITypedIngredient<I> ingredient) {
         var address = menu.getSelectedAddress();
-        if (address == null || configuratorOverlay.isOpen()) return List.of();
+        if (address == null) return List.of();
+        if (configuratorOverlay.isOpen()) return configuratorOverlay.tagTargets(ingredient);
         Object value = ingredient.getIngredient();
         boolean item = value instanceof ItemStack;
         boolean fluid = value instanceof FluidStack;

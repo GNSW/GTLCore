@@ -22,8 +22,8 @@
 				title: "{gtlcore.quest.gtl.task.0c01b0feaade8281.title}"
 				type: "checkmark"
 			}]
-			x: -1.0d
-			y: -3.0d
+			x: 0.0d
+			y: 1.0d
 		}
 		{
 			description: [
@@ -44,7 +44,7 @@
 				title: "{gtlcore.quest.gtl.task.777cfbc4f54fbce9.title}"
 				type: "checkmark"
 			}]
-			x: -3.0d
+			x: -2.0d
 			y: -3.0d
 		}
 		{
@@ -61,8 +61,8 @@
 				title: "{gtlcore.quest.gtl.task.2cf437fd2caa4a4c.title}"
 				type: "checkmark"
 			}]
-			x: 1.0d
-			y: -3.0d
+			x: -1.0d
+			y: 1.0d
 		}
 		{
 			description: [
@@ -85,7 +85,7 @@
 				type: "checkmark"
 			}]
 			x: -1.0d
-			y: -1.5d
+			y: -3.0d
 		}
 		{
 			description: [
@@ -107,8 +107,8 @@
 				title: "{gtlcore.quest.gtl.task.2b2777f734bd4f5c.title}"
 				type: "checkmark"
 			}]
-			x: 1.0d
-			y: -1.5d
+			x: -3.0d
+			y: 0.0d
 		}
 		{
 			description: [
@@ -132,8 +132,8 @@
 				title: "{gtlcore.quest.gtl.task.550042261d7cdfd8.title}"
 				type: "checkmark"
 			}]
-			x: 1.0d
-			y: 1.5d
+			x: -3.0d
+			y: -1.0d
 		}
 		{
 			description: ["{gtlcore.quest.gtl.quest.6b5fd34433f96957.description.0000}"]
@@ -149,8 +149,8 @@
 				title: "{gtlcore.quest.gtl.task.5e27d16f8cfdacb4.title}"
 				type: "checkmark"
 			}]
-			x: -1.0d
-			y: 1.5d
+			x: 1.0d
+			y: 0.0d
 		}
 		{
 			description: ["{gtlcore.quest.gtl.quest.3d2e392fd1c7a858.description.0000}"]
@@ -166,8 +166,8 @@
 				title: "{gtlcore.quest.gtl.task.042a7d3db05154b7.title}"
 				type: "checkmark"
 			}]
-			x: -3.0d
-			y: 0.0d
+			x: -2.0d
+			y: 1.0d
 		}
 		{
 			description: [
@@ -191,16 +191,14 @@
 				type: "checkmark"
 			}]
 			title: "{gtlcore.quest.gtl.quest.5bf2ff86a30ef30c.title}"
-			x: -3.0d
-			y: 1.5d
+			x: 1.0d
+			y: -2.0d
 		}
 		{
 			description: [
 				"{gtlcore.quest.gtl.quest.60d25fee107a7a63.description.0000}"
 				""
 				"{gtlcore.quest.gtl.quest.60d25fee107a7a63.description.0002}"
-				""
-				"{gtlcore.quest.gtl.quest.60d25fee107a7a63.description.0004}"
 				""
 				"{gtlcore.quest.gtl.quest.60d25fee107a7a63.description.0006}"
 				""
@@ -223,7 +221,7 @@
 			}]
 			title: "{gtlcore.quest.gtl.quest.60d25fee107a7a63.title}"
 			x: 1.0d
-			y: 0.0d
+			y: -1.0d
 		}
 		{
 			description: ["{gtlcore.quest.gtl.quest.1c946343173c3305.description.0000}"]
@@ -244,7 +242,7 @@
 			}]
 			title: "{gtlcore.quest.gtl.quest.1c946343173c3305.title}"
 			x: -3.0d
-			y: -1.5d
+			y: -2.0d
 		}
 		{
 			description: [
@@ -405,8 +403,39 @@
 				title: "{gtlcore.quest.gtl.task.3af0650b2bda3b30.title}"
 				type: "checkmark"
 			}]
+			x: 0.0d
+			y: -3.0d
+		}
+		{
+			description: [
+				"CGSE · 编译图求解引擎"
+				""
+				"CGSE（Compiled Graph Solving Engine）是 GTLCore 为 AE2 开发的新一代自动合成引擎。它将网络中的样板及物料依赖关系编译为生产图，结合库存、配方产量与物料消耗，统一规划整个合成任务。"
+				""
+				"相比传统的树形递归计算，CGSE 支持&a循环配方&r、&a增殖反应&r、&a多路径混合生产&r、&a副产物利用&r及&a催化剂复用&r，并能够合理规划循环所需的启动物料。配合 JIT-Graph 动态执行器，根据实际物料回流及剩余任务&b调整生产调度&r，减少复杂自动化产线对人工维护的依赖。"
+				""
+				"图存储 · Storage Graph"
+				""
+				"图存储是 GTLCore 为 AE2 开发的全新库存管理机制。通过构建存储网络的拓扑图，识别不同访问路径背后共享的实际库存，解决多存储总线、嵌套子网及多面挂载等场景下的&d库存重复统计问题&r。"
+				""
+				"例如，一个装有 64 个铁锭的箱子，即使通过两条存储总线接入网络，也只会统计为 64 个铁锭。"
+				""
+				"图存储同时支持&e跨网络库存去重&r、&e访问优先级&r、&e过滤规则&r及&e增量缓存更新&r，减少大型网络中的重复扫描，使终端显示、合成计算与实际物料存取更加一致。"
+			]
+			icon: "gtlcore:advanced_wheelchair"
+			id: "0A4C8BD571D35AE3"
+			rewards: [{
+				id: "477DE06EEB52AF47"
+				item: "gtceu:cupronickel_credit"
+				type: "item"
+			}]
+			tasks: [{
+				id: "6A1671FE4E3EC06B"
+				type: "checkmark"
+			}]
+			title: "特有内容"
 			x: -1.0d
-			y: 0.0d
+			y: -1.0d
 		}
 	]
 	title: "{gtlcore.quest.gtl.chapter.6980669c5265da02.title}"

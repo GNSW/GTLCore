@@ -1047,6 +1047,7 @@
   "gtceu.recipe.fail.processing.plant.no.input": "No machine inserted",
   "gtceu.recipe.fail.processing.plant.wrong.input": "Inserted machine voltage or recipe type mismatch",
   "gtceu.recipe.fail.reason": "Recipe failure reason: %s",
+  "gtceu.recipe.fail.rock_breaker.missing_fluid": "Missing required fluids in input hatches",
   "gtceu.recipe.fail.rotor.different": "Rotor shaft input abnormal",
   "gtceu.recipe.fail.rotor.isEmpty": "Missing turbine rotor",
   "gtceu.recipe.fail.rotor_holder.tier": "The Rotor Holder tier is too low",

@@ -4,6 +4,7 @@
 package org.cgse.core;
 
 import java.util.LinkedHashSet;
+import java.util.Objects;
 import java.util.Set;
 import java.util.function.Function;
 
@@ -59,9 +60,17 @@ public final class ReplanCoordinator<K, P> {
     public boolean begin(GraphJobRuntime<K> runtime,
                          Function<GraphJobRuntime.ReplanCheckpoint<K>, ? extends PlanningRequest<K, P>> planner) {
         if (runtime.remainingDelivery() <= 0) return false;
+        if (checkpoint != null) throw new IllegalStateException("Replan already active");
+        dependencyChanged = false;
         checkpoint = runtime.beginReplan();
-        request = planner.apply(checkpoint);
-        return true;
+        try {
+            request = Objects.requireNonNull(planner.apply(checkpoint));
+            return true;
+        } catch (RuntimeException | Error failure) {
+            runtime.abortReplan(checkpoint.epoch(), "REPLAN_START_FAILED");
+            clear(false);
+            throw failure;
+        }
     }
 
     public void clear(boolean resetFailures) {
@@ -90,27 +99,32 @@ public final class ReplanCoordinator<K, P> {
                 diagnostic = "REPLAN_" + cause.getClass().getSimpleName() + ": " + cause.getMessage();
             }
             Set<K> dependencies = new LinkedHashSet<>(completed.dependencies());
-            // A completed snapshot includes the new suffix and recovery roots.
-            // Old committed recipes must not keep waking it. Failed snapshot
-            // collection still needs a conservative fallback.
-            if (dependencies.isEmpty()) for (String id : runtime.pendingRuns().keySet()) {
+            // A missing provider can cut its entire branch out of a nonempty
+            // snapshot. Watch its product so registration can reconnect it.
+            // Retired inputs are irrelevant once a suffix was captured.
+            boolean incomplete = dependencies.isEmpty();
+            for (String id : runtime.pendingRuns().keySet()) {
                 var recipe = runtime.plan().recipes().get(id);
-                dependencies.addAll(recipe.inputs().keySet());
+                if (incomplete) dependencies.addAll(recipe.inputs().keySet());
                 dependencies.addAll(recipe.outputs().keySet());
             }
             dependencies.add(runtime.plan().target());
             dependencies.addAll(checkpoint.recoverySeeds().keySet());
-            dependencyChanged = false;
-            host.watch(dependencies, this::dependencyChanged);
+            // Keep events observed during capture. A delayed callback from
+            // a closed subscription cannot wake the next request.
+            var watched = checkpoint;
+            host.watch(dependencies, () -> {
+                if (checkpoint == watched) dependencyChanged();
+            });
             runtime.waitForReplanDependency(checkpoint.epoch(), diagnostic);
             int delay = retry.failed(tick);
             host.failed(diagnostic, new Failure(retry.failures(), delay, retry.shouldLog(tick, diagnostic)));
             return Update.FAILED;
         }
         if (checkpoint != null) {
-            // Keep one event latched across cooldown and suspension. A busy
-            // network cannot force one solve per tick.
-            if (runtime.suspended() || !dependencyChanged || !retry.ready(tick)) return Update.WAITING;
+            // Events respect the full cooldown. Lost callbacks (e.g. a
+            // replaced network) still get a probe at the longest interval.
+            if (runtime.suspended() || !retry.ready(tick, dependencyChanged)) return Update.WAITING;
             runtime.abortReplan(checkpoint.epoch(), "");
             clear(false);
             return Update.RETRY;

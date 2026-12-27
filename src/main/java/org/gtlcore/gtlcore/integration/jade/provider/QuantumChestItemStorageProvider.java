@@ -5,6 +5,7 @@ import org.gtlcore.gtlcore.common.machine.trait.QuantumChestLongStorage;
 import org.gtlcore.gtlcore.utils.NumberUtils;
 
 import com.gregtechceu.gtceu.api.blockentity.MetaMachineBlockEntity;
+import com.gregtechceu.gtceu.common.machine.storage.CreativeChestMachine;
 
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.nbt.Tag;
@@ -29,12 +30,14 @@ public enum QuantumChestItemStorageProvider implements IServerExtensionProvider<
 
     private static final ResourceLocation UID = GTLCore.id("quantum_chest_item_storage");
     private static final String LONG_AMOUNT_TAG = "GTLCoreQuantumChestLongAmount";
+    private static final String INFINITE_TAG = "GTLJadeInfinite";
     private static final int PRIORITY = 10;
 
     @Override
     public List<ViewGroup<ItemStack>> getGroups(ServerPlayer player, ServerLevel level,
                                                 MetaMachineBlockEntity blockEntity, boolean showDetails) {
-        if (!(blockEntity.getMetaMachine() instanceof QuantumChestLongStorage storage)) return null;
+        var machine = blockEntity.getMetaMachine();
+        if (!(machine instanceof QuantumChestLongStorage storage)) return null;
 
         ItemStack stack = storage.gtlcore$getStoredStack();
         long amount = storage.gtlcore$getStoredAmount();
@@ -43,6 +46,7 @@ public enum QuantumChestItemStorageProvider implements IServerExtensionProvider<
         stack = stack.copy();
         stack.setCount(1);
         stack.getOrCreateTag().putLong(LONG_AMOUNT_TAG, amount);
+        if (machine instanceof CreativeChestMachine) stack.getOrCreateTag().putBoolean(INFINITE_TAG, true);
         return List.of(new ViewGroup<>(List.of(stack)));
     }
 
@@ -54,13 +58,15 @@ public enum QuantumChestItemStorageProvider implements IServerExtensionProvider<
     private static ItemView createItemView(ItemStack stack) {
         CompoundTag tag = stack.getTag();
         long amount = tag != null && tag.contains(LONG_AMOUNT_TAG, Tag.TAG_LONG) ? tag.getLong(LONG_AMOUNT_TAG) : 0L;
+        boolean infinite = tag != null && tag.getBoolean(INFINITE_TAG);
         ItemStack displayStack = stack.copy();
         CompoundTag displayTag = displayStack.getTag();
         if (displayTag != null) {
             displayTag.remove(LONG_AMOUNT_TAG);
+            displayTag.remove(INFINITE_TAG);
             if (displayTag.isEmpty()) displayStack.setTag(null);
         }
-        return new ItemView(displayStack, amount == Long.MAX_VALUE ? "∞" : NumberUtils.formatLong(amount));
+        return new ItemView(displayStack, infinite ? "∞" : NumberUtils.formatLong(amount));
     }
 
     @Override

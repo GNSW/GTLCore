@@ -24,16 +24,15 @@ import appeng.api.stacks.GenericStack;
 import it.unimi.dsi.fastutil.ints.Int2ObjectMap;
 import it.unimi.dsi.fastutil.ints.Int2ObjectOpenHashMap;
 import it.unimi.dsi.fastutil.ints.Int2ReferenceMap;
-import it.unimi.dsi.fastutil.objects.Object2IntMap;
-import it.unimi.dsi.fastutil.objects.Object2IntOpenHashMap;
 import it.unimi.dsi.fastutil.objects.Object2LongMap;
 import it.unimi.dsi.fastutil.objects.Object2LongOpenHashMap;
-import it.unimi.dsi.fastutil.objects.Object2ObjectMap;
-import it.unimi.dsi.fastutil.objects.Object2ObjectOpenHashMap;
 import org.jetbrains.annotations.Nullable;
 
 import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 import java.util.function.IntFunction;
@@ -43,51 +42,40 @@ final class MEWildcardPatternBufferPersistenceHelper {
 
     private static final String DYNAMIC_SLOTS_KEY = "wildcardDynamicSlots";
     private static final String RECIPE_ID_KEY = "recipeId";
+    private static final String PATTERN_INPUTS_KEY = "patternInputs";
     private static final String PATTERN_OUTPUTS_KEY = "patternOutputs";
     private static final String SLOT_DATA_KEY = "slot";
 
-    private final Object2ObjectMap<Object2LongMap<AEKey>, PendingSlotData> pendingSlotsByPatternOutput = new Object2ObjectOpenHashMap<>();
-    private final Object2IntMap<Object2LongMap<AEKey>> outputSlots = new Object2IntOpenHashMap<>();
     private final Int2ObjectMap<PatternSignature> slotSignatures = new Int2ObjectOpenHashMap<>();
-
-    MEWildcardPatternBufferPersistenceHelper() {
-        outputSlots.defaultReturnValue(-1);
-    }
+    // Expansion can be deferred until the world is available. Preserve every
+    // entry, including patterns with identical products, across another save.
+    private ListTag pending = new ListTag();
 
     void clearPatternIndex() {
-        outputSlots.clear();
         slotSignatures.clear();
     }
 
-    void clearPendingRestoreData() {
-        pendingSlotsByPatternOutput.clear();
+    void refundPending(Consumer<List<CompoundTag>> refundSlots) {
+        if (pending.isEmpty()) return;
+        List<CompoundTag> discarded = new ArrayList<>();
+        for (int i = 0; i < pending.size(); i++) {
+            var entry = pending.getCompound(i);
+            if (entry.contains(SLOT_DATA_KEY, Tag.TAG_COMPOUND)) discarded.add(entry.getCompound(SLOT_DATA_KEY));
+        }
+        pending.clear();
+        if (!discarded.isEmpty()) refundSlots.accept(discarded);
     }
 
     void indexPattern(IPatternDetails pattern, int slot) {
-        PatternSignature signature = PatternSignature.of(pattern);
-        outputSlots.putIfAbsent(signature.outputs(), slot);
-        slotSignatures.put(slot, signature);
+        slotSignatures.put(slot, PatternSignature.of(pattern));
     }
 
     void save(CompoundTag tag, int slotCount, IntPredicate isSlotActive, IntFunction<CompoundTag> serializeSlot,
               IntPredicate hasRecipeCache, Int2ReferenceMap<GTRecipe> recipeCacheMap) {
-        saveDynamicSlots(tag, slotCount, isSlotActive, serializeSlot, hasRecipeCache, recipeCacheMap);
-    }
-
-    void load(CompoundTag tag) {
-        loadPendingSlotData(tag);
-    }
-
-    void restore(Int2ReferenceMap<GTRecipe> recipeCacheMap,
-                 BiConsumer<Integer, CompoundTag> deserializeSlot,
-                 Consumer<List<CompoundTag>> refundSlots) {
-        restorePersistedSlots(recipeCacheMap, deserializeSlot, refundSlots);
-    }
-
-    private void saveDynamicSlots(CompoundTag tag, int slotCount, IntPredicate isSlotActive,
-                                  IntFunction<CompoundTag> serializeSlot,
-                                  IntPredicate hasRecipeCache,
-                                  Int2ReferenceMap<GTRecipe> recipeCacheMap) {
+        if (!pending.isEmpty()) {
+            tag.put(DYNAMIC_SLOTS_KEY, pending.copy());
+            return;
+        }
         ListTag slotEntries = new ListTag();
         for (int slot = 0; slot < slotCount; slot++) {
             boolean saveSlotData = isSlotActive.test(slot);
@@ -105,6 +93,7 @@ final class MEWildcardPatternBufferPersistenceHelper {
             if (!hasSlotData && !hasRecipeId) continue;
 
             CompoundTag slotEntry = new CompoundTag();
+            slotEntry.put(PATTERN_INPUTS_KEY, AEUtils.createListTag(AEKey::toTagGeneric, signature.inputs()));
             slotEntry.put(PATTERN_OUTPUTS_KEY, AEUtils.createListTag(AEKey::toTagGeneric, signature.outputs()));
             if (hasSlotData) slotEntry.put(SLOT_DATA_KEY, slotData);
             if (hasRecipeId) slotEntry.putString(RECIPE_ID_KEY, cachedRecipe.id.toString());
@@ -113,68 +102,63 @@ final class MEWildcardPatternBufferPersistenceHelper {
         if (!slotEntries.isEmpty()) tag.put(DYNAMIC_SLOTS_KEY, slotEntries);
     }
 
-    private void loadPendingSlotData(CompoundTag tag) {
-        pendingSlotsByPatternOutput.clear();
-
-        ListTag slotEntries = tag.getList(DYNAMIC_SLOTS_KEY, Tag.TAG_COMPOUND);
-        for (int i = 0; i < slotEntries.size(); i++) {
-            CompoundTag slotEntry = slotEntries.getCompound(i);
-            Object2LongMap<AEKey> patternOutputs = readStackMap(slotEntry);
-            if (patternOutputs.isEmpty()) continue;
-
-            CompoundTag slotData = slotEntry.contains(SLOT_DATA_KEY, Tag.TAG_COMPOUND) ?
-                    slotEntry.getCompound(SLOT_DATA_KEY) : null;
-            ResourceLocation recipeId = readRecipeId(slotEntry);
-            if (slotData == null && recipeId == null) continue;
-
-            pendingSlotsByPatternOutput.put(patternOutputs, new PendingSlotData(slotData, recipeId));
-        }
+    void load(CompoundTag tag) {
+        pending = tag.getList(DYNAMIC_SLOTS_KEY, Tag.TAG_COMPOUND).copy();
     }
 
-    private void restorePersistedSlots(Int2ReferenceMap<GTRecipe> recipeCacheMap,
-                                       BiConsumer<Integer, CompoundTag> deserializeSlot,
-                                       Consumer<List<CompoundTag>> refundSlots) {
-        if (pendingSlotsByPatternOutput.isEmpty()) return;
+    void restore(Int2ReferenceMap<GTRecipe> recipeCacheMap,
+                 BiConsumer<Integer, CompoundTag> deserializeSlot,
+                 Consumer<List<CompoundTag>> refundSlots) {
+        if (pending.isEmpty()) return;
 
-        var recipeManager = Registries.getRecipeManager();
-        List<CompoundTag> discardedSlotData = null;
-        for (var pendingEntry : pendingSlotsByPatternOutput.object2ObjectEntrySet()) {
-            int slot = outputSlots.getInt(pendingEntry.getKey());
-            PendingSlotData pendingSlotData = pendingEntry.getValue();
-            if (slot < 0) {
-                if (pendingSlotData.slotData() != null) {
-                    if (discardedSlotData == null) {
-                        discardedSlotData = new ArrayList<>();
-                    }
-                    discardedSlotData.add(pendingSlotData.slotData());
+        // Slot order can change when a material is added or blacklisted.
+        // Old tags only identify products. Accept those only if unambiguous.
+        Map<PatternSignature, Integer> exact = new HashMap<>();
+        Map<Object2LongMap<AEKey>, Integer> legacy = new HashMap<>();
+        for (var indexed : slotSignatures.int2ObjectEntrySet()) {
+            var signature = indexed.getValue();
+            int slot = indexed.getIntKey();
+            exact.merge(signature, slot, (a, b) -> -1);
+            legacy.merge(signature.outputs(), slot, (a, b) -> -1);
+        }
+        var claimed = new HashSet<Integer>();
+        List<CompoundTag> discarded = new ArrayList<>();
+        for (int i = 0; i < pending.size(); i++) {
+            var entry = pending.getCompound(i);
+            var outputs = readStackMap(entry, PATTERN_OUTPUTS_KEY);
+            int slot = -1;
+            if (outputs != null && !outputs.isEmpty()) {
+                if (entry.contains(PATTERN_INPUTS_KEY)) {
+                    var inputs = readStackMap(entry, PATTERN_INPUTS_KEY);
+                    if (inputs != null) slot = exact.getOrDefault(new PatternSignature(inputs, outputs), -1);
+                } else {
+                    slot = legacy.getOrDefault(outputs, -1);
                 }
+            }
+            boolean hasData = entry.contains(SLOT_DATA_KEY, Tag.TAG_COMPOUND);
+            if (slot < 0 || !claimed.add(slot)) {
+                if (hasData) discarded.add(entry.getCompound(SLOT_DATA_KEY));
                 continue;
             }
 
-            if (pendingSlotData.slotData() != null) {
-                deserializeSlot.accept(slot, pendingSlotData.slotData());
-            }
-
-            ResourceLocation recipeId = pendingSlotData.recipeId();
-            if (recipeId == null) continue;
-
-            PatternSignature signature = slotSignatures.get(slot);
-            if (signature == null) continue;
-
-            if (recipeManager.byKey(recipeId).orElse(null) instanceof GTRecipe recipe && signature.matches(recipe)) {
+            if (hasData) deserializeSlot.accept(slot, entry.getCompound(SLOT_DATA_KEY));
+            ResourceLocation id = readRecipeId(entry);
+            if (id != null && Registries.getRecipeManager().byKey(id).orElse(null) instanceof GTRecipe recipe &&
+                    slotSignatures.get(slot).matches(recipe)) {
                 recipeCacheMap.put(slot, recipe);
             }
         }
-        if (discardedSlotData != null) {
-            refundSlots.accept(discardedSlotData);
-        }
-        pendingSlotsByPatternOutput.clear();
+        pending.clear();
+        if (!discarded.isEmpty()) refundSlots.accept(discarded);
     }
 
-    private static Object2LongMap<AEKey> readStackMap(CompoundTag tag) {
+    @Nullable
+    private static Object2LongMap<AEKey> readStackMap(CompoundTag tag, String name) {
+        if (!tag.contains(name, Tag.TAG_LIST)) return null;
+        ListTag entries = tag.getList(name, Tag.TAG_COMPOUND);
         Object2LongOpenHashMap<AEKey> map = new Object2LongOpenHashMap<>();
-        AEUtils.loadInventory(tag.getList(PATTERN_OUTPUTS_KEY, Tag.TAG_COMPOUND), AEKey::fromTagGeneric, map);
-        return map;
+        AEUtils.loadInventory(entries, AEKey::fromTagGeneric, map);
+        return map.size() == entries.size() ? map : null;
     }
 
     private static Object2LongMap<AEKey> toPatternInputMap(IPatternDetails pattern) {
@@ -248,6 +232,4 @@ final class MEWildcardPatternBufferPersistenceHelper {
             return inputs.equals(toRecipeInputMap(recipe)) && outputs.equals(toRecipeOutputMap(recipe));
         }
     }
-
-    private record PendingSlotData(@Nullable CompoundTag slotData, @Nullable ResourceLocation recipeId) {}
 }

@@ -10,6 +10,8 @@ import net.minecraft.core.Direction;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.BlockGetter;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.phys.BlockHitResult;
+import net.minecraft.world.phys.Vec3;
 
 import java.util.IdentityHashMap;
 import java.util.Map;
@@ -52,15 +54,21 @@ public final class PreviewMachineIndex {
     public static ItemStack pick(BlockGetter level, BlockPos pos, BlockState state) {
         var index = CURRENT.get();
         var block = state.getBlock();
-        if (index == null || block.getClass() != MetaMachineBlock.class) return block.getCloneItemStack(level, pos, state);
+        if (index == null || block.getClass() != MetaMachineBlock.class) return cloneItem(level, pos, state);
         var cached = index.picks.get(state);
         if (cached != null) return cached.copy();
-        var pick = block.getCloneItemStack(level, pos, state);
+        var pick = cloneItem(level, pos, state);
         // GT asks IDropSaveMachine to supply per-entity pick data. Always re-evaluate those.
         if (!pick.isEmpty() && !pick.hasTag() && level.getBlockEntity(pos) instanceof IMachineBlockEntity holder &&
                 !(holder.getMetaMachine() instanceof IDropSaveMachine)) {
             index.picks.put(state, pick.copy());
         }
         return pick;
+    }
+
+    // 有些方块（如 GT 的灯）只在 Forge 的 5 参数 pick 方法里把状态写进物品 NBT，旧的三参数重载拿不到。
+    public static ItemStack cloneItem(BlockGetter level, BlockPos pos, BlockState state) {
+        return state.getBlock().getCloneItemStack(state,
+                new BlockHitResult(Vec3.atCenterOf(pos), Direction.UP, pos, false), level, pos, null);
     }
 }

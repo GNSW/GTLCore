@@ -26,9 +26,7 @@ import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.state.BlockState;
-import net.minecraftforge.common.ForgeHooks;
 import net.minecraftforge.common.util.BlockSnapshot;
-import net.minecraftforge.event.ForgeEventFactory;
 
 import appeng.api.features.IPlayerRegistry;
 import appeng.api.networking.IGrid;
@@ -245,7 +243,7 @@ public final class ManipulatorUndo {
             Cell original = edit.before.cells.get(pos);
             eu = Math.addExact(eu, task.energy(level, player, pos, current.state, original.state));
             if (current.state != original.state) {
-                if (!current.state.isAir() && ForgeHooks.onBlockBreakEvent(level, player.gameMode.getGameModeForPlayer(), player, pos) < 0) return stop(task, "mm.error.permission");
+                if (!current.state.isAir() && !task.canBreak(player, pos)) return stop(task, "mm.error.permission");
                 events.put(pos, BlockSnapshot.create(level.dimension(), level, pos));
             }
         }
@@ -258,7 +256,7 @@ public final class ManipulatorUndo {
         try {
             edit.before.restore(level, restoredEntities);
             for (var entry : events.entrySet()) {
-                if (!edit.before.cells.get(entry.getKey()).state.isAir() && ForgeEventFactory.onBlockPlace(player, entry.getValue(), Direction.UP)) return stop(task, "mm.error.permission");
+                if (!edit.before.cells.get(entry.getKey()).state.isAir() && !task.canPlace(player, entry.getValue())) return stop(task, "mm.error.permission");
             }
             success = true;
         } finally {

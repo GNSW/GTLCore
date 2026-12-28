@@ -7,6 +7,7 @@ import org.gtlcore.gtlcore.config.ConfigHolder;
 import org.gtlcore.gtlcore.integration.ae2.manipulator.ManipulatorConnections;
 import org.gtlcore.gtlcore.integration.ae2.manipulator.ManipulatorNetwork;
 import org.gtlcore.gtlcore.integration.ae2.manipulator.ManipulatorPlanService;
+import org.gtlcore.gtlcore.integration.ae2.wireless.WirelessAeNetworkRuntime;
 
 import com.gregtechceu.gtceu.api.machine.MetaMachine;
 import com.gregtechceu.gtceu.api.machine.feature.multiblock.IMultiController;
@@ -15,6 +16,8 @@ import com.gregtechceu.gtceu.api.pattern.MultiblockWorldSavedData;
 
 import net.minecraft.SharedConstants;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.Direction;
+import net.minecraft.core.GlobalPos;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.nbt.ListTag;
@@ -30,6 +33,7 @@ import net.minecraft.world.level.block.state.BlockState;
 import net.minecraftforge.common.ForgeHooks;
 import net.minecraftforge.common.util.BlockSnapshot;
 import net.minecraftforge.event.ForgeEventFactory;
+import net.minecraftforge.event.level.BlockEvent;
 
 import appeng.api.networking.IGrid;
 import appeng.api.stacks.AEKey;
@@ -41,8 +45,12 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.function.BooleanSupplier;
 
 public final class ManipulatorTask {
+
+    private static GlobalPos permissionCheck;
+    private static GlobalPos copyPlacement;
 
     public final UUID id;
     public final UUID owner;
@@ -512,6 +520,42 @@ public final class ManipulatorTask {
         return true;
     }
 
+    // MOVE and undo manage wireless membership from snapshots. Their synchronous Forge permission
+    // events must still reach protection mods, but must not change bindings or enqueue auto-binding.
+    public static boolean isCheckingPermission(BlockEvent event) {
+        return matchesEvent(permissionCheck, event);
+    }
+
+    public static boolean suppressesAutoBinding(BlockEvent.EntityPlaceEvent event) {
+        // COPY still needs normal cleanup of old bindings at the destination.
+        return isCheckingPermission(event) || matchesEvent(copyPlacement, event);
+    }
+
+    private static boolean matchesEvent(GlobalPos target, BlockEvent event) {
+        return target != null && event.getLevel() instanceof ServerLevel level &&
+                target.dimension().equals(level.dimension()) && target.pos().equals(event.getPos());
+    }
+
+    private boolean checkPermission(ServerLevel level, BlockPos pos, BooleanSupplier check) {
+        if (settings.mode != ManipulatorSettings.Mode.MOVE && !undo.active) return check.getAsBoolean();
+        GlobalPos previous = permissionCheck;
+        permissionCheck = GlobalPos.of(level.dimension(), pos);
+        try {
+            return check.getAsBoolean();
+        } finally {
+            permissionCheck = previous;
+        }
+    }
+
+    boolean canBreak(ServerPlayer player, BlockPos pos) {
+        ServerLevel level = player.serverLevel();
+        return checkPermission(level, pos, () -> ForgeHooks.onBlockBreakEvent(level, player.gameMode.getGameModeForPlayer(), player, pos) >= 0);
+    }
+
+    boolean canPlace(ServerPlayer player, BlockSnapshot before) {
+        return checkPermission(player.serverLevel(), before.getPos(), () -> !ForgeEventFactory.onBlockPlace(player, before, Direction.UP));
+    }
+
     private boolean commit(ServerLevel level, ServerPlayer player, ItemStack tool, IGrid grid, Operation op) {
         if (!loaded(level, op.target)) return false;
         if (!allowed(level, player, op.target)) {
@@ -571,7 +615,7 @@ public final class ManipulatorTask {
                     return skipUnsupported(op);
                 }
             }
-            if (ForgeHooks.onBlockBreakEvent(level, player.gameMode.getGameModeForPlayer(), player, op.source) < 0) {
+            if (!canBreak(player, op.source)) {
                 paused = true;
                 status("mm.error.permission");
                 return false;
@@ -611,14 +655,7 @@ public final class ManipulatorTask {
                 status("mm.error.permission");
                 return false;
             }
-            if (!place(level, player, current, moving)) {
-                status("mm.error.placement");
-                return false;
-            }
-            if (!current.state().isAir() && ForgeEventFactory.onBlockPlace(player, before, net.minecraft.core.Direction.UP)) {
-                status("mm.error.permission");
-                return false;
-            }
+            if (!placeAndCheck(level, player, current, moving, before)) return false;
             current.snapshot().restore(level, current.target(), player, settings);
             if (moving) {
                 invalidateStructure(level, current.target());
@@ -633,6 +670,9 @@ public final class ManipulatorTask {
                 }
                 level.removeBlockEntity(current.source());
                 if (!level.setBlock(current.source(), Blocks.AIR.defaultBlockState(), Block.UPDATE_ALL) && !level.getBlockState(current.source()).isAir()) throw new IllegalStateException("Move source removal failed");
+                // The connection phase will install only the bindings captured at the source.
+                WirelessAeNetworkRuntime.clearMemberBinding(level, current.source());
+                if (!current.state().isAir()) WirelessAeNetworkRuntime.clearMemberBinding(level, current.target());
             }
             ManipulatorConnections.initializeCore(level, current.target(), player);
             undo.record(this, level, undoBefore,
@@ -670,6 +710,25 @@ public final class ManipulatorTask {
                 (1 + distance / ((double) config.distanceScale * config.distanceScale)) * 0.5;
         if (!Double.isFinite(energy) || energy >= Long.MAX_VALUE) throw new IllegalArgumentException("mm.error.energy_overflow");
         return (long) Math.ceil(energy);
+    }
+
+    private boolean placeAndCheck(ServerLevel level, ServerPlayer player, Operation op, boolean moving, BlockSnapshot before) {
+        // Both ItemStack.useOn and the explicit Forge permission check can fire placement events.
+        GlobalPos previous = copyPlacement;
+        if (settings.mode == ManipulatorSettings.Mode.COPY) copyPlacement = GlobalPos.of(level.dimension(), op.target());
+        try {
+            if (!place(level, player, op, moving)) {
+                status("mm.error.placement");
+                return false;
+            }
+            if (!op.state().isAir() && !canPlace(player, before)) {
+                status("mm.error.permission");
+                return false;
+            }
+            return true;
+        } finally {
+            copyPlacement = previous;
+        }
     }
 
     private boolean place(ServerLevel level, ServerPlayer player, Operation op, boolean moving) {

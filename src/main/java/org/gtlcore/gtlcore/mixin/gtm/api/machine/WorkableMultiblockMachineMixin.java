@@ -145,7 +145,6 @@ public abstract class WorkableMultiblockMachineMixin extends MultiblockControlle
         original.call(activeRecipeType);
         if (!isRemote()) {
             // 配方复用的快速路径不看 activeRecipeType；不标记作废会一直重复上一模式的配方。
-            // 自建逻辑覆写了 findAndHandleRecipe 时不会读也不会清这个标记，由各自逻辑处理模式变化。
             if (changed && gtlcore$usesCachedRecipeFastPath(recipeLogic)) recipeLogic.markLastRecipeDirty();
             recipeLogic.updateTickSubscription();
         }

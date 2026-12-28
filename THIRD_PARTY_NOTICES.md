@@ -97,3 +97,24 @@ is distributed under the [GNU Lesser General Public License v3.0](https://github
   - `src/main/java/org/gtlcore/gtlcore/mixin/gtm/client/PipeBlockItemTooltipMixin.java`
   - `src/main/resources/assets/gtlcore/lang/en_us.json`
   - `src/main/resources/assets/gtlcore/lang/zh_cn.json`
+
+## GregTech-Odyssey (GTO) machine mode recipe cache fix
+
+The following GTLCore file contains code adapted from [GTO commit `a87b27e53f`](https://github.com/GregTech-Odyssey/GregTech-Modern/commit/a87b27e53f)
+(“切换模式”) by `nutant233` in GTO's `gto` branch. GTO's `GregTech-Modern` repository
+is distributed under the [GNU Lesser General Public License v3.0](https://github.com/GregTech-Odyssey/GregTech-Modern/blob/gto/LICENSE)
+(LGPL-3.0); GTLCore is also distributed under LGPL-3.0 (see `LICENSE`).
+
+- Upstream: <https://github.com/GregTech-Odyssey/GregTech-Modern/commit/a87b27e53f> (2025-10-06)
+- GTLCore changes: when the active machine mode (recipe type) actually changes, mark the
+  cached recipe dirty via `RecipeLogic#markLastRecipeDirty()` before refreshing the tick
+  subscription, using a MixinExtras `@WrapMethod` on GTCEu 1.4.4's
+  `WorkableMultiblockMachine#setActiveRecipeType`. GTCEu 1.4.4's setter only assigns the
+  field, so `RecipeLogic`'s cached-recipe fast path would otherwise keep repeating the
+  previous mode's recipe while materials suffice. The mark is only applied when the recipe
+  logic uses the base `RecipeLogic#findAndHandleRecipe` fast path; project recipe logics that
+  override it do not clear `recipeDirty`, so GTLCore's GTLAdditions side handles mode changes
+  in its own recipe logic (`MultiRecipeTypesLogic` checks the active mode before continuing a
+  cached recipe). GTCEu 1.4.4 only exposes machine mode switching on multiblock machines.
+- Affected files:
+  - `src/main/java/org/gtlcore/gtlcore/mixin/gtm/api/machine/WorkableMultiblockMachineMixin.java`

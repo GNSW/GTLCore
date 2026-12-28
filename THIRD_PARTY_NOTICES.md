@@ -42,3 +42,36 @@ The following GTLCore files contain portions adapted from AdvancedAE's ME Throug
 
 The collector, storage tracker, terminal, and wireless integration added around these classes are
 GTLCore extensions and are not attributed to AdvancedAE by this notice.
+
+## GregTech-Odyssey (GTO) resource-reload cache fix
+
+The following GTLCore files contain code adapted from [GregTech-Odyssey/GregTech-Modern PR #66](https://github.com/GregTech-Odyssey/GregTech-Modern/pull/66)
+("fix: 修复游戏内切换材质包导致材质错乱、紫黑与动画卡住") by
+`alcox233` and contributors (`remakefactory`, `xinxinsuried`). GTO's `GregTech-Modern`
+repository is distributed under the [GNU Lesser General Public License v3.0](https://github.com/GregTech-Odyssey/GregTech-Modern/blob/gto/LICENSE)
+(LGPL-3.0); GTLCore is also distributed under LGPL-3.0 (see `LICENSE`).
+
+- Upstream: <https://github.com/GregTech-Odyssey/GregTech-Modern/pull/66> (merged 2026-10-30)
+- GTLCore changes: ported the block-atlas resource epoch and texture/model cache
+  invalidation to official GTCEu 1.4.4 and LDLib 1.0.29–1.0.33 using GTLCore mixins.
+  The adaptation accounts for official 1.4.4's different `MaterialIconType` cache fields
+  and `TextureOverrideRenderer`/`PipeModel` APIs, adds cache invalidation for
+  `OverlayTieredMachineRenderer`, and keeps pipe sprite replacement atomic for chunk-build
+  threads. No closed-source GTOLib or GTOCore-Main code was copied.
+- Affected files:
+  - `src/main/java/org/gtlcore/gtlcore/client/fix/ResourceReloadEpoch.java`
+  - `src/main/java/org/gtlcore/gtlcore/client/fix/IModelRendererCacheInvalidatable.java`
+  - `src/main/java/org/gtlcore/gtlcore/client/fix/MaterialIconTypeCaches.java`
+  - `src/main/java/org/gtlcore/gtlcore/client/fix/PipeModelSprites.java`
+  - `src/main/java/org/gtlcore/gtlcore/client/fix/PipeModelRestrictors.java`
+  - `src/main/java/org/gtlcore/gtlcore/mixin/mc/client/MinecraftReloadCacheMixin.java`
+  - `src/main/java/org/gtlcore/gtlcore/mixin/mc/client/TextureAtlasReloadMixin.java`
+  - `src/main/java/org/gtlcore/gtlcore/mixin/ldlib/IModelRendererReloadMixin.java`
+  - `src/main/java/org/gtlcore/gtlcore/mixin/gtm/client/TextureOverrideRendererReloadMixin.java`
+  - `src/main/java/org/gtlcore/gtlcore/mixin/gtm/client/OverlayTieredMachineRendererReloadMixin.java`
+  - `src/main/java/org/gtlcore/gtlcore/mixin/gtm/client/PipeModelReloadMixin.java`
+
+The upstream PR's separate `GTOCore-GTOlib#12` dependency is not part of this adaptation:
+the LDLib 1.0.33.b `ResourceHelper.isResourceExist` used here performs an uncached query
+against the current resource manager, while GTLCore still invalidates GTCEu 1.4.4's own
+`MaterialIconType` cached model and texture paths (all five static tables) before each reload.

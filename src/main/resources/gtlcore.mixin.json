@@ -170,7 +170,13 @@
     "extendedae.NumberInputFieldMixin",
     "gtm.MultiblockInfoCategoryMixin",
     "gtm.client.MaterialFrameModelMixin",
-    "gtm.client.SimpleCoverRendererMixin"
+    "gtm.client.SimpleCoverRendererMixin",
+    "mc.client.MinecraftReloadCacheMixin",
+    "mc.client.TextureAtlasReloadMixin",
+    "ldlib.IModelRendererReloadMixin",
+    "gtm.client.TextureOverrideRendererReloadMixin",
+    "gtm.client.OverlayTieredMachineRendererReloadMixin",
+    "gtm.client.PipeModelReloadMixin"
   ],
   "mixins": [
     "skyblock.TeamNamesMixin",

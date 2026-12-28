@@ -2183,5 +2183,9 @@
   "message.gtlcore.pattern_tape.restored": "Restored %s with all patterns and settings!",
   "tooltip.gtlcore.me_auto_request.enabled": "Auto-request: ON (orders missing configured materials from the ME network)",
   "tooltip.gtlcore.me_auto_request.disabled": "Auto-request: OFF (click to enable automatic crafting of missing configured materials)",
-  "gtlcore.creative.chest.ipc": "Items per Cycle"
+  "gtlcore.creative.chest.ipc": "Items per Cycle",
+  "tooltip.gtlcore.pipe.wire_cutter.laser": "§8Use Wire Cutters to connect/disconnect laser pipes",
+  "tooltip.gtlcore.pipe.wire_cutter.optical": "§8Use Wire Cutters to connect/disconnect optical cables",
+  "tooltip.gtlcore.pipe.wrench.basic": "§8Use Wrench to connect/disconnect pipes",
+  "tooltip.gtlcore.pipe.wrench.blockable": "§8Use Wrench to connect/disconnect pipes; sneak-click blocks external input through that face (pipe contents can still exit to external inventories)"
 }

@@ -176,7 +176,8 @@
     "ldlib.IModelRendererReloadMixin",
     "gtm.client.TextureOverrideRendererReloadMixin",
     "gtm.client.OverlayTieredMachineRendererReloadMixin",
-    "gtm.client.PipeModelReloadMixin"
+    "gtm.client.PipeModelReloadMixin",
+    "gtm.client.PipeBlockItemTooltipMixin"
   ],
   "mixins": [
     "skyblock.TeamNamesMixin",

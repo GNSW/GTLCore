@@ -75,3 +75,25 @@ The upstream PR's separate `GTOCore-GTOlib#12` dependency is not part of this ad
 the LDLib 1.0.33.b `ResourceHelper.isResourceExist` used here performs an uncached query
 against the current resource manager, while GTLCore still invalidates GTCEu 1.4.4's own
 `MaterialIconType` cached model and texture paths (all five static tables) before each reload.
+
+## GregTech-Odyssey (GTO) pipe tooltip fix
+
+The following GTLCore file contains code adapted from [GregTech-Odyssey/GregTech-Modern PR #75](https://github.com/GregTech-Odyssey/GregTech-Modern/pull/75)
+("fix: 管道工具提示改为按实际调校工具显示") by `alcox233`. GTO's `GregTech-Modern` repository
+is distributed under the [GNU Lesser General Public License v3.0](https://github.com/GregTech-Odyssey/GregTech-Modern/blob/gto/LICENSE)
+(LGPL-3.0); GTLCore is also distributed under LGPL-3.0 (see `LICENSE`).
+
+- Upstream: <https://github.com/GregTech-Odyssey/GregTech-Modern/pull/75> (merged 2026-11-08)
+- GTLCore changes: upstream adds `PipeBlock#getTuneTool()` and makes the block entity
+  delegate to it; GTLCore keeps GTCEu 1.4.4 unmodified and selects the tooltip key in a
+  client Mixin on `PipeBlockItem`, using the existing cable/laser/optical pipe block types.
+  Only the client-side tooltip text changes. GTLCore also includes its own translations
+  (en_us/zh_cn): `tooltip.gtlcore.pipe.wire_cutter.laser` / `.optical` because GTCEu
+  1.4.4's shared wire-cutter tooltip calls every such connection “电线” (wire), and
+  `tooltip.gtlcore.pipe.wrench.blockable` / `.basic` because GTCEu 1.4.4's Chinese wrench
+  tooltip does not spell out the resulting one-way behavior at external inventories, and that
+  sneak operation is not available on Duct pipes. No GTOLib or GTOCore-Main code was copied.
+- Affected files:
+  - `src/main/java/org/gtlcore/gtlcore/mixin/gtm/client/PipeBlockItemTooltipMixin.java`
+  - `src/main/resources/assets/gtlcore/lang/en_us.json`
+  - `src/main/resources/assets/gtlcore/lang/zh_cn.json`

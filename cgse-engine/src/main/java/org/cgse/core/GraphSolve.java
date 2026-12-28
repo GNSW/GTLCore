@@ -43,11 +43,16 @@ final class GraphSolve<K> implements AutoCloseable {
     private BigInteger ordinaryCount;
     private int ordinaryPhase;
     private GraphDemandProgram<K> demandProgram;
-    private GraphDemandProgram.Ports ordinaryPorts;
+    private GraphDemandProgram.Ports<K> ordinaryPorts;
     private int ordinaryPort;
     private Iterator<K> applying;
     private PlanAssembly<K> assembly;
     private GraphPlan<K> result;
+    private SequenceSummary<K> assembled;
+    private boolean forcedInputs;
+    private boolean orderedBatches = true;
+
+    boolean forcedInputs() { return forcedInputs; }
     private Map<K, Long> startupLoans = Map.of();
     private GraphCompiler.Region<K> unresolvedRegion;
     private final CatalystPolicy catalystPolicy;
@@ -74,10 +79,18 @@ final class GraphSolve<K> implements AutoCloseable {
         this.started = started;
         this.catalystPolicy = catalystPolicy;
         targetProduced = !forceCraft;
-        demand.put(target, BigInteger.valueOf(amount));
-        requiredSeeds.forEach((key, count) -> demand.merge(key, BigInteger.valueOf(count), BigInteger::add));
+        if (requiresProduction(target)) demand.put(target, BigInteger.valueOf(amount));
+        requiredSeeds.forEach((key, count) -> {
+            // Emission can maintain reserves even at a forced root.
+            // PlanAssembly still bills every physical opening requirement.
+            if (!external.contains(key)) demand.merge(key, BigInteger.valueOf(count), BigInteger::add);
+        });
         seeds.putAll(requiredSeeds);
     }
+
+    private CatalystWaves<K> waves;
+
+    void regroup(CatalystWaves<K> waves) { this.waves = waves; }
 
     GraphSolve<K> startupCatalog(Collection<GraphRecipe<K>> available, Set<String> excluded) {
         if (regionIndex != 0) throw new IllegalStateException("Graph solve already started");
@@ -99,6 +112,29 @@ final class GraphSolve<K> implements AutoCloseable {
 
     Map<K, Long> startupLoans() { return startupLoans; }
 
+    /** Retry the same binding against the gross-output lower bound only
+     * after the net-output attempt. A singleton needs real opening stock:
+     * a hypothetical purchase cannot contribute to forced production. */
+    static <K> boolean canUseOpening(GraphCompiler.Compiled<K> graph, K target, Map<K, Long> stock,
+                                     Map<K, Long> seeds, boolean preserve) {
+        for (var region : graph.regions()) {
+            if (!region.cyclic()) continue;
+            if (region.recipes().size() > 1) {
+                if (!preserve && region.recipes().stream().anyMatch(r -> r.executionOutputs().containsKey(target)))
+                    return true;
+            } else {
+                var recipe = region.recipes().get(0);
+                long need = recipe.inputs().getOrDefault(target, 0L);
+                if (need == 0 || recipe.outputs().getOrDefault(target, 0L) <= need) continue;
+                var have = PlanningInventory.exactAmount(stock, target);
+                long reserve = Math.max(seeds.getOrDefault(target, 0L), preserve ? need : 0L);
+                if (have.compareTo(BigInteger.valueOf(need)) >= 0 &&
+                        have.compareTo(BigInteger.valueOf(reserve)) > 0) return true;
+            }
+        }
+        return false;
+    }
+
     GraphSolve<K> allowTargetSeedConsumption(boolean allow) {
         if (regionIndex != 0) throw new IllegalStateException("Graph solve already started");
         consumeTargetSeed = allow;
@@ -113,13 +149,14 @@ final class GraphSolve<K> implements AutoCloseable {
     }
 
     boolean step() {
-        budget.check();
+        if (result != null) { budget.checkCancellation(); return true; }
         budget.phase(PlanningBudget.Phase.SOLVE);
-        if (result != null) return true;
         if (assembly != null) {
             if (assembly.step()) {
                 result = assembly.result();
                 startupLoans = assembly.startupLoans();
+                assembled = assembly.completedSummary();
+                forcedInputs = assembly.forcedInputs();
                 assembly.close();
                 assembly = null;
             }
@@ -136,8 +173,10 @@ final class GraphSolve<K> implements AutoCloseable {
             return false;
         }
         if (applying != null) {
+            budget.check();
             if (applying.hasNext()) {
                 K key = applying.next();
+                if (!requiresProduction(key)) return false;
                 BigInteger runs = selected.runs();
                 BigInteger change = selected.summary().delta(key);
                 BigInteger required = selected.summary().required(key).add(change.negate().max(BigInteger.ZERO).multiply(runs.subtract(BigInteger.ONE)));
@@ -154,6 +193,7 @@ final class GraphSolve<K> implements AutoCloseable {
         }
         if (selection != null) {
             if (!selection.step()) return false;
+            orderedBatches = false;
             selected = selection.result();
             selection.close();
             selection = null;
@@ -174,28 +214,34 @@ final class GraphSolve<K> implements AutoCloseable {
             applying = selected.summary().delta().keySet().iterator();
             return false;
         }
+        budget.check();
         if (regionIndex < graph.regions().size()) {
             var region = graph.regions().get(regionIndex++);
             if (mode == GraphMode.ACYCLIC && region.cyclic())
                 throw new IllegalArgumentException("ACYCLIC solve cannot execute a production cycle");
             if (!region.cyclic() && region.recipes().size() == 1 &&
-                    Collections.disjoint(region.recipes().get(0).inputs().keySet(), region.recipes().get(0).outputs().keySet())) {
+                    !region.recipes().get(0).hasInputReturns()) {
                 ordinary = region.recipes().get(0);
                 ordinaryPorts = demandProgram == null ? null : demandProgram.region(regionIndex - 1);
                 ordinaryPort = 0;
                 ordinaryEntries = ordinaryPorts == null ? ordinary.outputs().entrySet().iterator() : null;
                 ordinaryCount = BigInteger.ZERO;
                 ordinaryPhase = 0;
-            } else selection = new RegionSelection<>(region, demand, stock, target, amount,
+            } else {
+                selection = new RegionSelection<>(region, demand, stock, target, amount,
                     preserve && mode == GraphMode.FULL, forceCraft && !targetProduced, external, budget, catalystPolicy, catalystStock)
                     .allowTargetSeedConsumption(consumeTargetSeed).seedCredits(requiredSeeds).scoutRegions(regionScout);
+                if (startupRecipes instanceof GraphRecipeCatalog<?> catalog) selection.startupSources(catalog);
+                if (waves != null && region.cyclic()) selection.regroup(waves);
+            }
         } else if (!targetProduced) {
             budget.note("selected_graph", "target_not_produced; target=" + target + "; recipes=" + graph.recipes().size() + "; force_craft=" + forceCraft);
             result = failure(GraphPlan.Result.UNKNOWN);
         } else {
             Collections.reverse(reversed);
             assembly = new PlanAssembly<>(target, amount, preserve, new PlanStep.Sequence(reversed), graph.recipes(),
-                    seeds, stock, external, graph, budget, started, catalystPolicy, mode).startupCatalog(startupRecipes, startupExcluded)
+                    seeds, stock, external, graph, budget, started, catalystPolicy, mode,
+                    orderedBatches && reversed.size() > 1).startupCatalog(startupRecipes, startupExcluded)
                     .deferMissingStartup(deferMissingStartup);
         }
         return result != null;
@@ -204,10 +250,11 @@ final class GraphSolve<K> implements AutoCloseable {
     /** Exact one-recipe DAG propagation; the final serial witness is still independently verified. */
     private void ordinaryStep() {
         if (ordinaryPorts != null) {
-            int[] keys = ordinaryPhase == 1 ? ordinaryPorts.inputs() : ordinaryPorts.outputs();
-            BigInteger[] quantities = ordinaryPhase == 1 ? ordinaryPorts.inputAmounts() : ordinaryPorts.outputAmounts();
-            if (ordinaryPort < keys.length) {
-                ordinaryValue(demandProgram.resource(keys[ordinaryPort]), quantities[ordinaryPort]);
+            boolean input = ordinaryPhase == 1;
+            int at = input ? ordinaryPort : ordinaryPorts.inputs() + ordinaryPort;
+            int end = input ? ordinaryPorts.inputs() : ordinaryPorts.amounts().length;
+            if (at < end) {
+                ordinaryValue(ordinaryPorts.keys().get(at), ordinaryPorts.amounts()[at]);
                 ordinaryPort++;
                 return;
             }
@@ -224,24 +271,45 @@ final class GraphSolve<K> implements AutoCloseable {
             }
             if (ordinaryPorts == null) ordinaryEntries = ordinary.inputs().entrySet().iterator();
             ordinaryPhase = 1;
-        } else if (ordinaryPhase == 1) {
+        } else if (ordinaryPhase == 1 && ordinary.outputs().size() > 1) {
             if (ordinaryPorts == null) ordinaryEntries = ordinary.outputs().entrySet().iterator();
             ordinaryPhase = 2;
         } else {
             if (ordinary.outputs().containsKey(target)) targetProduced = true;
-            reversed.add(PlanStep.batch(ordinary.id(), ordinaryCount));
+            var step = PlanStep.batch(ordinary.id(), ordinaryCount);
+            orderedBatches &= ordinary.outputs().size() == 1 && step instanceof PlanStep.Batch;
+            reversed.add(step);
             ordinary = null;
         }
     }
 
+    // An external key can still appear as a co-product in this branch.
+    // Keep the physical ports for assembly, not an upstream production goal.
+    private boolean requiresProduction(K key) {
+        return external.isEmpty() || !external.contains(key) || forceCraft && key.equals(target);
+    }
+
     private void ordinaryValue(K key, BigInteger quantity) {
+        if (!requiresProduction(key)) return;
+        if (ordinaryPhase == 1) {
+            demand.merge(key, scaled(quantity), BigInteger::add);
+            return;
+        }
+        var need = demand.getOrDefault(key, BigInteger.ZERO);
         if (ordinaryPhase == 0) {
-            BigInteger gap = demand.getOrDefault(key, BigInteger.ZERO).subtract(PlanningInventory.exactAmount(stock, key));
-            ordinaryCount = ordinaryCount.max(CheckedAmounts.ceilDiv(gap, quantity));
-            if (forceCraft && !targetProduced && key.equals(target))
-                ordinaryCount = ordinaryCount.max(CheckedAmounts.ceilDiv(BigInteger.valueOf(amount), quantity));
-        } else if (ordinaryPhase == 1) demand.merge(key, quantity.multiply(ordinaryCount), BigInteger::add);
-        else demand.put(key, demand.getOrDefault(key, BigInteger.ZERO).subtract(quantity.multiply(ordinaryCount)).max(BigInteger.ZERO));
+            var gap = need.subtract(PlanningInventory.exactAmount(stock, key));
+            if (forceCraft && !targetProduced && key.equals(target)) gap = gap.max(BigInteger.valueOf(amount));
+            if (gap.signum() > 0)
+                ordinaryCount = ordinaryCount.max(quantity.equals(BigInteger.ONE) ? gap : CheckedAmounts.ceilDiv(gap, quantity));
+            // One output fixes the lot count. Disjoint inputs cannot alter its
+            // demand, so settle it now. Co-products need the final maximum.
+            if (ordinary.outputs().size() > 1 || ordinaryCount.signum() == 0) return;
+        }
+        demand.put(key, need.subtract(scaled(quantity)).max(BigInteger.ZERO));
+    }
+
+    private BigInteger scaled(BigInteger quantity) {
+        return quantity.equals(BigInteger.ONE) ? ordinaryCount : quantity.multiply(ordinaryCount);
     }
 
     private GraphPlan<K> failure(GraphPlan.Result reason) {
@@ -259,8 +327,15 @@ final class GraphSolve<K> implements AutoCloseable {
         return result;
     }
 
+    PlanVerification.Fold<K> retainAssembly() {
+        if (assembled == null) return null;
+        long bytes = PlanVerification.Fold.bytesOf(assembled);
+        return budget.tryReserve(bytes) ? new PlanVerification.Fold<>(result.steps(), result.recipes(), assembled, bytes) : null;
+    }
+
     @Override
     public void close() {
+        assembled = null;
         if (selection != null) selection.close();
         selection = null;
         if (assembly != null) assembly.close();

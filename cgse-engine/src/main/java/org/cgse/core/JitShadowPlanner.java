@@ -8,7 +8,6 @@ import java.util.HashSet;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.Executor;
 import java.util.concurrent.RejectedExecutionException;
-import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Predicate;
 
@@ -130,7 +129,8 @@ final class JitShadowPlanner {
         }
     }
 
-    private static final class Work {
+    private static final class Work implements JitSubmission.Worker {
+        private Predicate<Runnable> continuation;
         final State state;
         final Pass pass;
         private int index, port;
@@ -193,19 +193,8 @@ final class JitShadowPlanner {
             complete = true;
         }
 
-        Runnable slice(Predicate<Runnable> continuation) {
-            long enqueued = System.nanoTime();
-            var once = new AtomicBoolean();
-            // A cancelled owner can release the graph and the detached batch
-            // even when the host retains this task in a stalled worker queue.
-            var owner = new java.lang.ref.WeakReference<>(this);
-            return () -> {
-                var work = owner.get();
-                if (work != null && once.compareAndSet(false, true)) work.run(enqueued, continuation);
-            };
-        }
-
-        private void run(long enqueued, Predicate<Runnable> continuation) {
+        @Override
+        public void runSlice(long enqueued) {
             state.running.incrementAndGet();
             long start = System.nanoTime();
             try {
@@ -213,24 +202,32 @@ final class JitShadowPlanner {
                 pieces++;
                 queued += start - enqueued;
                 advance(start + JitOptimizer.SLICE_NANOS);
-            } catch (RuntimeException error) {
+            } catch (RuntimeException | Error error) {
+                rethrowSignal(error);
                 failed = true;
-            } catch (Error error) {
-                failed = true;
-                pass.returned.add(this);
-                throw error;
             } finally {
                 nanos += System.nanoTime() - start;
                 if (state.running.decrementAndGet() == 0 && state.cancelled) state.cleanup.clean();
             }
-            if (!complete && !failed && !state.cancelled && continuation != null) {
-                try {
-                    if (continuation.test(slice(continuation))) return;
-                } catch (RuntimeException unavailable) {
-                    // Retain the cursor for the next owner pump.
-                }
-            }
+            if (!complete && !failed && !state.cancelled && continuation != null &&
+                    new JitSubmission(this).forward(continuation, this::abort)) return;
+            continuation = null;
             pass.returned.add(this);
+        }
+
+        private void abort() {
+            continuation = null;
+            failed = true;
+            pass.returned.add(this);
+        }
+
+        private void rethrowSignal(Throwable failure) {
+            try {
+                PlanRetention.checkSignal(failure);
+            } catch (Error | java.util.concurrent.CancellationException signal) {
+                abort();
+                throw signal;
+            }
         }
     }
 
@@ -321,7 +318,7 @@ final class JitShadowPlanner {
     }
 
     void disable() {
-        if (state != null) generation++;
+        generation++;
         enabled = false;
         if (state != null) state.cancel();
         if (pending != null) discarded++;
@@ -386,18 +383,28 @@ final class JitShadowPlanner {
             task = new Work(pending, next);
             pending.active.add(task);
         }
+        var pass = pending;
+        task.continuation = continuation;
+        var attempt = new JitSubmission(task);
+        if (submitted++ == 0) firstSubmit = System.nanoTime();
         try {
-            if (submitted == 0) firstSubmit = System.nanoTime();
-            executor.execute(task.slice(continuation));
-            submitted++;
+            executor.execute(attempt);
             return true;
-        } catch (RejectedExecutionException full) {
-            pending.resume.addFirst(task);
-            rejected++;
-            retryAt = plus(tick, GraphJobRuntime.PROVIDER_RETRY_TICKS);
-        } catch (RuntimeException stopped) {
-            failures++;
-            disable();
+        } catch (RuntimeException | Error stopped) {
+            if (attempt.started(stopped)) return true;
+            submitted--;
+            task.continuation = null;
+            if (stopped instanceof RejectedExecutionException) {
+                rejected++;
+                if (pending == pass) {
+                    pass.resume.addFirst(task);
+                    retryAt = plus(tick, GraphJobRuntime.PROVIDER_RETRY_TICKS);
+                }
+            } else {
+                failures++;
+                if (pending == pass) disable();
+                PlanRetention.checkSignal(stopped);
+            }
         }
         return false;
     }

@@ -5,8 +5,10 @@ package org.cgse.core;
 
 import java.math.BigInteger;
 import java.util.*;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Supplier;
 
 /** Bounded branch search with retained continuations, shared proofs and verified incumbents. */
@@ -34,19 +36,31 @@ final class IntegerCountSearch<K> implements AutoCloseable {
     private final Set<CountGuard> supportConflicts = new LinkedHashSet<>();
     private final CountConflictPool choiceConflicts;
     private OrderProofs<K> proofs;
+    private OrderProofs<K>.Exchange exchange;
     private CountBranchHistory branchHistory;
     private CountScheduleContinuations<K> scheduleContinuations;
     private long compilationWork;
-    private final List<Incumbent<K>> frontier = new ArrayList<>();
     private final AtomicBoolean stopped = new AtomicBoolean(), released = new AtomicBoolean();
-    private CompletableFuture<List<IntegerCountBranch<K>>> running;
+    private volatile CompletableFuture<List<IntegerCountBranch<K>>> running;
+    private PlanningScheduler.Slice waveOwner;
     private List<IntegerCountBranch<K>> dispatched = List.of();
     private Incumbent<K> best;
-    private boolean complete, infeasible, unresolved, rootProved, repairScheduled, paused;
+    // One obligation for each admitted ordinary domain, including those
+    // currently in a worker. An unfinished or refused domain never pays it.
+    private final AtomicLong outstanding = new AtomicLong();
+    private final PlanChannel<K> outcomes;
+    private volatile Throwable terminalSignal;
+    private PlanningBudget.Exhausted terminalLimit;
+
+    PlanningBudget.Exhausted terminalLimit() { return terminalLimit; }
+    private volatile boolean unresolved;
+    private boolean complete, repairScheduled, paused;
     private boolean scouting;
     private boolean repairScoutExtended;
-    private boolean finiteTailAttempted;
+    private boolean completionTailAttempted;
     private boolean portfolioScheduled;
+    private record Exchange(int free, long work, long bytes) {}
+    private Exchange rootSplit;
     private CountShellCompilation<K> shell;
     private CountShellSearch<K> shellSearch;
     private CountShellCompilation.Proposal shellProposal;
@@ -59,7 +73,12 @@ final class IntegerCountSearch<K> implements AutoCloseable {
     private IntegerCountBranch<K> reachabilityProbe;
     private long reachabilityWork, reachabilityAllowance, reachabilityMaximum;
     private boolean reachabilityProofGranted;
+    private final PlanningBudget.Charges charges = new PlanningBudget.Charges();
+    private final PlanningBudget.Charges shellCharges = new PlanningBudget.Charges();
+    private final PlanningBudget.Charges reachabilityCharges = new PlanningBudget.Charges();
     private long work, improvementUntil = Long.MAX_VALUE, firstWitnessWork = -1, firstWitnessNanos;
+    // Unsigned ticks, not rounded visits. Each bucket is a subset of
+    // the two request clocks and is drained exactly once per wave.
     private long frontierWork, continuationWork;
     private IntegerCountBranch<K> packingCompletionBranch;
     private CountPackingCore packingCompletionOwner;
@@ -68,7 +87,7 @@ final class IntegerCountSearch<K> implements AutoCloseable {
     private IntegerCountBranch<K> packingCompletionObserved, packingCompletionDispatched;
     private int branches, rounds, suspensions, boundPrunes, choicePrunes, peakWidth;
 
-    private record Incumbent<K>(GraphPlan<K> plan, PlanPreference<K> cost, long memory) {}
+    private record Incumbent<K>(GraphPlan<K> plan, PlanPreference<K> cost, BigInteger executions, long memory) {}
 
     IntegerCountSearch(GraphCompiler<K> compiler, K target, long amount, Map<K, Long> stock,
                        Map<K, Long> seeds, Set<K> external, Set<String> excluded, boolean preserve, boolean force,
@@ -90,6 +109,7 @@ final class IntegerCountSearch<K> implements AutoCloseable {
             this.compiler = compiler;
             this.target = target;
             this.amount = amount;
+        this.outcomes = new PlanChannel<>(amount);
             this.stock = PlanningInventory.snapshot(stock);
             this.seeds = Map.copyOf(seeds);
             this.external = Set.copyOf(external);
@@ -103,36 +123,50 @@ final class IntegerCountSearch<K> implements AutoCloseable {
             this.started = started;
             allowance = Math.min(2_000_000, budget.remainingWork() / 4);
             preprocessingAllowance = Math.min(16_000_000, budget.remainingWork() / 5 * 4);
-            long compilationStarted = budget.threadWork();
+            long compilationStarted = budget.threadTicks();
             model = RecipeCountModel.create(compiler, target, amount, this.stock, this.seeds, this.external, excluded, force, budget);
             try {
                 execution = model == null ? null : CountExecution.deferred(model, budget);
-                compilationWork = budget.threadWork() - compilationStarted;
-            } catch (RuntimeException | Error failure) {
-                if (model != null) model.close();
-                choiceConflicts.close();
-                throw failure;
-            }
-            if (model == null) {
-                complete = true;
-                close();
-                return;
-            }
-            if (proofs != null) {
-                proofs.adopt(model);
-                choiceConflicts.add(proofs.forModel(model));
-            }
-            try {
+                compilationWork = budget.workSince(compilationStarted);
+                if (model == null) {
+                    complete = true;
+                    close();
+                    return;
+                }
+                if (proofs != null) {
+                    exchange = proofs.connect(model, choiceConflicts);
+                    if (acceptRootProof()) return;
+                    exchange.receive();
+                }
                 branchHistory = new CountBranchHistory(model.recipes.size(), budget);
                 scheduleContinuations = new CountScheduleContinuations<>(model, budget);
-                choiceConflicts.add(compiler.countSessions.reuse(model, budget));
-                for (var cut : compiler.rowTemplates.reuse(model, budget)) materialConflicts.offer(cut.row());
-                enqueue(List.of());
+                if (!reuseCountFacts()) enqueue(List.of());
             } catch (RuntimeException | Error failure) {
                 close();
                 throw failure;
             }
         }
+    }
+
+    // Sessions recheck support against this exact model. An empty
+    // conjunction closes the model without admission to a bounded pool,
+    // branch construction or another search turn.
+    private boolean reuseCountFacts() {
+        var checked = compiler.countSessions.reuse(model, budget);
+        for (var conflict : checked) if (conflict.assumptions().isEmpty()) {
+            outcomes.proveOriginal();
+            return true;
+        }
+        choiceConflicts.add(checked);
+        for (var cut : compiler.rowTemplates.reuse(model, budget)) materialConflicts.offer(cut.row());
+        return false;
+    }
+
+    private boolean acceptRootProof() {
+        if (exchange == null || !exchange.closesModel()) return false;
+        outcomes.proveOriginal();
+        paused = false;
+        return true;
     }
 
     boolean step() {
@@ -154,6 +188,21 @@ final class IntegerCountSearch<K> implements AutoCloseable {
         // Equal dimensions or matching ids do not establish complete supply.
         // Check the destination's whole backward closure, including seed goals
         // and exclusions. Object identity also covers bindings and slot semantics.
+        // The selected columns alone cannot tell whether consuming the last
+        // unit still leaves a legal restart source. Check before sharing cuts.
+        if (model.graphMode != destination.mode()) return Handoff.DECLINED;
+        if (preserve && model.graphMode == GraphMode.FULL) {
+            if (!model.verificationExcluded.equals(excluded)) return Handoff.DECLINED;
+            var sources = destination.verificationCatalog();
+            if (model.verificationRecipes != sources) {
+                if (model.verificationRecipes == null || model.verificationRecipes.size() != sources.size()) return Handoff.DECLINED;
+                var other = sources.iterator();
+                for (var recipe : model.verificationRecipes) {
+                    budget.compilationCheck();
+                    if (recipe != other.next()) return Handoff.DECLINED;
+                }
+            }
+        }
         long workspace = (512L << 10) + 64L * model.recipes.size();
         if (!budget.tryReserve(workspace)) return Handoff.DECLINED;
         boolean sameOrder;
@@ -177,16 +226,19 @@ final class IntegerCountSearch<K> implements AutoCloseable {
         // together. No live state is remapped into a different recipe order.
         this.compiler = destination;
         this.proofs = proofs;
-        proofs.adopt(model);
-        proofs.publish(model, choiceConflicts.snapshot());
-        choiceConflicts.add(destination.countSessions.reuse(model, budget));
-        for (var cut : destination.rowTemplates.reuse(model, budget)) materialConflicts.offer(cut.row());
+        exchange = proofs.connect(model, choiceConflicts);
+        if (acceptRootProof()) return Handoff.TRANSFERRED;
+        exchange.publish();
+        if (reuseCountFacts()) {
+            paused = false;
+            return Handoff.TRANSFERRED;
+        }
         model.recoveryTemplates = destination.recoveryTemplates;
         model.rowTemplates = destination.rowTemplates;
         if (!sameOrder) {
             // Recipe order diversifies actual branching and candidate search.
             // A complete supply match permits clauses, not removal of that arm.
-            choiceConflicts.add(proofs.forModel(model));
+            exchange.receive();
             budget.note("integer_counts_share", "complete_scope; distinct_order; recipes=" + model.recipes.size());
             return Handoff.SHARED;
         }
@@ -199,7 +251,7 @@ final class IntegerCountSearch<K> implements AutoCloseable {
 
     /** Pull original order clauses into an optional program view. No reverse inference is made. */
     void importProgramConflicts(RecipeCountModel<K> original, Map<String, PlanStep> programs, List<CountConflict> conflicts) {
-        if (model == null || conflicts.isEmpty() || work != 0) return;
+        if (model == null || partitionComplete() || conflicts.isEmpty() || work != 0) return;
         Map<String, Integer> positions = new HashMap<>();
         for (int i = 0; i < original.recipes.size(); i++) positions.put(original.recipes.get(i).id(), i);
         List<Map<Integer, BigInteger>> terms = new ArrayList<>();
@@ -222,6 +274,24 @@ final class IntegerCountSearch<K> implements AutoCloseable {
     boolean step(PlanningScheduler.Slice slice) {
         try (var costs = budget.trace(budget.traceContext() == null ? PlanningCostTrace.Origin.INTEGER_COUNTS : null, PlanningCostTrace.Stage.SEARCH)) {
             return stepMeasured(slice);
+        } catch (Error failure) {
+            recordSignal(failure);
+            throw failure;
+        } catch (RuntimeException failure) {
+            // A caller can consume the search directly without a parent
+            // limited() hook. Only completed work can authorize recovery.
+            recordSignal(failure);
+            PlanRetention.checkSignal(failure);
+            budget.checkCancellation();
+            if (PlanRetention.inFlight(running)) throw failure;
+            collectCompleted();
+            if (!settled()) throw failure;
+            terminalLimit = PlanRetention.exhaustion(failure);
+            if (terminalLimit == null) PlanRetention.secondaryFailure(budget, "count_refinement", failure);
+            complete = true;
+            paused = false;
+            close();
+            return true;
         }
     }
 
@@ -231,8 +301,9 @@ final class IntegerCountSearch<K> implements AutoCloseable {
             if (!running.isDone()) return false;
             harvest(true);
         }
-        if (rootProved) return finish(true);
-        budget.check();
+        if (partitionComplete()) return finish(true);
+        budget.requireSearchRoom();
+        budget.dispatch();
         // Keep useful component work and its downstream candidate pipeline
         // alive for another bounded slice of the same order budget, instead of
         // discarding it at the branch-search quota and redoing sources.
@@ -248,20 +319,25 @@ final class IntegerCountSearch<K> implements AutoCloseable {
         }
         if (!scouting && work >= allowance && best == null && pending.size() == 1 && pending.peekFirst().matching != null)
             allowance = preprocessingAllowance;
-        if (!scouting && !finiteTailAttempted && work >= allowance && best == null &&
-                pending.size() == 1 && deferred.isEmpty() && pending.peekFirst().finiteProbing()) {
-            // Once a table is built, allow one small probing tail before paying
-            // another outer strategy's setup. Never grant this to construction,
-            // renew it within the same turn, or increase the shared order cap.
-            finiteTailAttempted = true;
-            long extra = Math.min(262144, Math.min(allowance / 16, budget.remainingWork() / 16));
-            allowance += Math.min(extra, Long.MAX_VALUE - allowance);
-            budget.note("integer_counts_tail", "completed_signature_table; allowance=" + allowance);
+        if (!scouting && !completionTailAttempted && work >= allowance && best == null &&
+                pending.size() == 1 && deferred.isEmpty()) {
+            // Once per unbounded visit, finish already funded allocation
+            // service or let an established signature table probe briefly.
+            var branch = pending.peekFirst();
+            boolean probing = branch.finiteProbing();
+            long extra = probing ? Math.min(262144, Math.min(allowance / 16, budget.remainingWork() / 16)) :
+                    branch.proofTask || branch.viewSearch == null ? 0 : branch.viewSearch.allocationCompletionQuantum();
+            if (probing || extra > 0) {
+                completionTailAttempted = true;
+                allowance += Math.min(extra, Long.MAX_VALUE - allowance);
+                budget.note("integer_counts_tail", (probing ? "completed_signature_table" : "allocation_completion") +
+                        "; allowance=" + allowance);
+            }
         }
         if (work >= allowance || work >= improvementUntil) {
             if (best == null && (!pending.isEmpty() || !deferred.isEmpty() || scheduleContinuations.hasPending() || reachability != null)) {
                 paused = true;
-                if (proofs != null) proofs.publish(model, choiceConflicts.snapshot());
+                if (exchange != null) exchange.publish();
                 budget.note("integer_counts_pause", "work=" + work + "; branches=" + branches + "; pending=" + (pending.size() + deferred.size()));
                 return true;
             }
@@ -275,10 +351,10 @@ final class IntegerCountSearch<K> implements AutoCloseable {
         if (best == null && executionScoutRequested && !executionScoutAssessed && !reachabilityAttempted &&
                 work >= 32768 && allowance - work >= 16384 && budget.remainingWork() >= 32768) {
             executionScoutAssessed = true;
-            long before = budget.threadWork();
+            long before = budget.threadTicks();
             boolean smallPopulation;
             try { smallPopulation = compileRecovery && CountReachability.smallClosedPopulation(model); }
-            finally { work += budget.threadWork() - before; }
+            finally { work += charges.add(budget, before); }
             if (smallPopulation) {
                 prepareReachability();
                 // Optional admission failure must not suppress the older
@@ -289,20 +365,14 @@ final class IntegerCountSearch<K> implements AutoCloseable {
         if (best == null && !reachabilityAttempted && work >= 32768 &&
                 (executionBlocked || unresolved && pending.isEmpty() && deferred.isEmpty())) prepareReachability();
         if (reachability != null) return stepReachability();
-        if (best == null) enqueueSchedule();
-        if (pending.isEmpty() && deferred.isEmpty()) {
-            if (unresolved && best == null && !portfolioScheduled) enqueuePortfolio();
-            if (pending.isEmpty()) return finish(!unresolved && best == null);
-        }
-        // Tiny count models benefit from immediate sibling feedback. Issuing
-        // many simultaneous branches delays that feedback and can spend the
-        // entire order budget before reaching the cheap sequential witness.
-        // Keep their search grain serial; the scheduler still runs other orders
-        // and larger independent models on the shared worker pool.
         int width = slice == null || model.recipes.size() <= 16 ? 1 : Math.min(16, slice.parallelism());
-        if (!scouting && best == null && !portfolioScheduled && work >= 131072 && width > 1 && !hasSpecializedWork())
-            enqueuePortfolio();
-        if (best == null && !repairScheduled && work >= 32_768) enqueueRepair();
+        long setup = budget.threadTicks();
+        try {
+            prepareDispatch(width);
+        } finally {
+            work += charges.add(budget, setup);
+        }
+        if (pending.isEmpty() && deferred.isEmpty()) return finish(!unresolved && best == null);
         int batchWidth = width == 1 ? 1 : width * 2;
         int residentLimit = Math.max(4, batchWidth);
         List<IntegerCountBranch<K>> wave = take(batchWidth, residentLimit);
@@ -325,13 +395,21 @@ final class IntegerCountSearch<K> implements AutoCloseable {
         BigInteger[] incumbentCounts = best == null ? null : model.recipes.stream()
                 .map(recipe -> best.plan().patternTimesExact().getOrDefault(recipe.id(), BigInteger.ZERO)).toArray(BigInteger[]::new);
         for (var branch : wave) partitions.add(() -> {
-            branch.incumbentCounts = incumbentCounts;
-            branch.run(quantum, materials, support, choices, incumbent,
-                    branch.proofTask ? CountPortfolioPolicy.Mode.PROOF : goal, stopped::get);
-            return branch;
+            try {
+                if (!sameOrder(branch)) return branch;
+                branch.publisher = this;
+                branch.incumbentCounts = incumbentCounts;
+                branch.run(quantum, materials, support, choices, incumbent,
+                        branch.proofTask ? CountPortfolioPolicy.Mode.PROOF : goal, stopped::get);
+                return branch;
+            } catch (RuntimeException | Error failure) {
+                recordSignal(failure);
+                throw failure;
+            }
         });
         rounds++;
         if (slice != null && wave.size() > 1) {
+            waveOwner = slice;
             running = slice.forkStealing(PlanningBudget.Phase.SOLVE, partitions);
             return false;
         }
@@ -342,7 +420,8 @@ final class IntegerCountSearch<K> implements AutoCloseable {
     }
 
     CompletableFuture<?> waitingFor() {
-        return running;
+        var join = running;
+        return join == null ? null : join.thenApply(ignored -> null);
     }
 
     boolean paused() {
@@ -394,15 +473,12 @@ final class IntegerCountSearch<K> implements AutoCloseable {
             return branch.state == IntegerCountBranch.State.OPEN && !branch.proofTask && branch.viewSearch != null &&
                     branch.viewSearch.activePackingCompletion() == packingCompletionOwner ? packingCompletionOwner : null;
         }
-        if (budget.nodes() < packingCompletionProbeAfter) return null;
-        long probeStarted = budget.nodes();
+        // Discovery and expiry use the outer planner's search clock.
+        // A queue scan consumes the service slice, never its own cooldown.
+        long probeStarted = budget.searchWork();
+        if (probeStarted < packingCompletionProbeAfter) return null;
         packingCompletionProbeAfter = probeStarted + Math.min(65_536, Long.MAX_VALUE - probeStarted);
-        budget.charge((long) pending.size() + deferred.size());
-        // Inspecting a large frontier must not itself make the next inspection
-        // immediately due. Preserve the ordinary deadline for small queues.
-        long probeFinished = budget.nodes();
-        if (probeFinished >= packingCompletionProbeAfter)
-            packingCompletionProbeAfter = probeFinished + Math.min(65_536, Long.MAX_VALUE - probeFinished);
+        budget.dispatch((long) pending.size() + deferred.size());
         packingCompletionObserved = uniquePackingCompletionBranch();
         return packingCompletionObserved == null ? null : packingCompletionObserved.viewSearch.activePackingCompletion();
     }
@@ -413,7 +489,7 @@ final class IntegerCountSearch<K> implements AutoCloseable {
         if (complete || stopped.get() || released.get() || running != null || branch == null ||
                 packingCompletionBranch != null || !(pending.contains(branch) || deferred.contains(branch)) ||
                 branch.proofTask || branch.state != IntegerCountBranch.State.OPEN || branch.viewSearch == null ||
-                branch.viewSearch.activePackingCompletion() != owner || until <= budget.nodes()) return false;
+                branch.viewSearch.activePackingCompletion() != owner || until <= budget.searchWork()) return false;
         packingCompletionBranch = branch;
         packingCompletionOwner = owner;
         packingCompletionUntil = until;
@@ -422,7 +498,7 @@ final class IntegerCountSearch<K> implements AutoCloseable {
 
     boolean ownsPackingCompletion(CountPackingCore owner) {
         return !complete && !stopped.get() && !released.get() && packingCompletionBranch != null &&
-                packingCompletionOwner == owner && budget.nodes() < packingCompletionUntil &&
+                packingCompletionOwner == owner && budget.searchWork() < packingCompletionUntil &&
                 packingCompletionBranch.state == IntegerCountBranch.State.OPEN &&
                 !packingCompletionBranch.proofTask && packingCompletionBranch.viewSearch != null &&
                 packingCompletionBranch.viewSearch.activePackingCompletion() == owner;
@@ -456,9 +532,18 @@ final class IntegerCountSearch<K> implements AutoCloseable {
     /** A short first attempt keeps its full frontier for the normal continuation. */
     void scout(long maxWork) {
         if (work != 0 || paused || running != null || maxWork <= 0) throw new IllegalStateException("Count search already started");
+        boundResumedTurn(maxWork);
+    }
+
+    /** Limit only the remaining service. A transferred search has already
+     * received a resume grant and may have built a frontier at zero work. */
+    void boundResumedTurn(long maxWork) {
+        if (maxWork <= 0 || paused || running != null) throw new IllegalStateException("No count turn");
+        if (complete) return;
         scouting = true;
-        scoutMaximum = Math.min(allowance, maxWork <= Long.MAX_VALUE / 4 ? maxWork * 4 : Long.MAX_VALUE);
-        allowance = Math.min(allowance, maxWork);
+        long available = Math.max(0, allowance - work);
+        scoutMaximum = work + Math.min(available, maxWork <= Long.MAX_VALUE / 4 ? maxWork * 4 : Long.MAX_VALUE);
+        allowance = work + Math.min(available, maxWork);
     }
 
     /** The coordinator returns unused order work, never refunds work already charged. */
@@ -481,9 +566,9 @@ final class IntegerCountSearch<K> implements AutoCloseable {
         allowance = work > Long.MAX_VALUE - extra ? Long.MAX_VALUE : work + extra;
         scouting = bounded;
         scoutMaximum = allowance;
-        finiteTailAttempted = false;
+        completionTailAttempted = false;
         paused = false;
-        if (proofs != null) choiceConflicts.add(proofs.forModel(model));
+        if (exchange != null && !acceptRootProof()) exchange.receive();
         budget.note("integer_counts_resume", "work=" + work + "; allowance=" + allowance + "; branches=" + branches);
     }
 
@@ -491,7 +576,7 @@ final class IntegerCountSearch<K> implements AutoCloseable {
         List<IntegerCountBranch<K>> selected = new ArrayList<>();
         if (packingCompletionBranch != null) {
             var owner = packingCompletionBranch;
-            if (budget.nodes() < packingCompletionUntil && owner.state == IntegerCountBranch.State.OPEN &&
+            if (budget.searchWork() < packingCompletionUntil && owner.state == IntegerCountBranch.State.OPEN &&
                     owner.viewSearch != null && owner.viewSearch.activePackingCompletion() == packingCompletionOwner &&
                     (pending.remove(owner) || deferred.remove(owner))) {
                 selected.add(owner);
@@ -501,20 +586,38 @@ final class IntegerCountSearch<K> implements AutoCloseable {
             }
             clearPackingCompletion();
         }
-        long resident = pending.stream().filter(branch -> branch.initialized).count() +
-                deferred.stream().filter(branch -> branch.initialized).count();
-        // Reserve a quarter of completed effort for continuations. Atomic LP
-        // or compilation steps can exceed a worker quantum, so counting turns
-        // alone does not actually preserve that share of the request budget.
-        if (!deferred.isEmpty() && continuationWork <= frontierWork / 3) selected.add(deferred.removeFirst());
+        budget.dispatch((long) pending.size() + deferred.size());
+        int resident = 0;
+        boolean partition = false;
+        for (var branch : pending) if (branch.initialized) {
+            resident++;
+            partition |= branch.ownsPartition;
+        }
+        for (var branch : deferred) if (branch.initialized) {
+            resident++;
+            partition |= branch.ownsPartition;
+        }
+        // Children still own the proof after a root split. Leave them a
+        // residency slot even if every optional search can suspend forever.
+        boolean split = rootSplit != null && outstanding.get() > 0;
+        boolean needPartition = split && !partition;
+        // Share paid service, not turns. After splitting, each retained root
+        // competes with one primary frontier. Queuing more siblings is not
+        // progress and must not dilute the original witness work.
+        if (!deferred.isEmpty() && (split
+                ? Long.compareUnsigned(Long.divideUnsigned(continuationWork, Math.min(residentLimit - 1, deferred.size())), frontierWork) <= 0
+                : Long.compareUnsigned(continuationWork, Long.divideUnsigned(frontierWork, 3)) <= 0))
+            selected.add(deferred.removeFirst());
         int scanned = pending.size();
         while (selected.size() < width && scanned-- > 0) {
             var branch = pending.removeFirst();
-            if (!branch.initialized && resident >= residentLimit) {
+            if (!branch.initialized && (resident >= residentLimit ||
+                    needPartition && !branch.ownsPartition && resident == residentLimit - 1)) {
                 pending.addLast(branch);
                 continue;
             }
             if (!branch.initialized) resident++;
+            if (branch.ownsPartition) needPartition = false;
             selected.add(branch);
         }
         while (selected.size() < width && !deferred.isEmpty()) selected.add(deferred.removeFirst());
@@ -527,6 +630,7 @@ final class IntegerCountSearch<K> implements AutoCloseable {
     private void harvest(boolean continueSearch) {
         var future = running;
         running = null;
+        waveOwner = null;
         try {
             if (future.isCompletedExceptionally()) {
                 // allOf completes only after every child has stopped. Recover
@@ -535,10 +639,10 @@ final class IntegerCountSearch<K> implements AutoCloseable {
                 future.join();
             } else merge(future.join(), continueSearch);
         } catch (RuntimeException | Error failure) {
-            dispatched.stream().filter(branch -> branch.state == IntegerCountBranch.State.FOUND).forEach(this::retain);
+            // Both merge paths have already inspected settled siblings.
+            // Repeating a failed comparison here can also prevent cleanup.
             dispatched.forEach(IntegerCountBranch::close);
-            Throwable cause = failure;
-            while (cause instanceof java.util.concurrent.CompletionException && cause.getCause() != null) cause = cause.getCause();
+            Throwable cause = PlanRetention.cause(failure);
             if (cause instanceof PlanningBudget.Exhausted limit) throw limit;
             throw failure;
         } finally {
@@ -546,67 +650,136 @@ final class IntegerCountSearch<K> implements AutoCloseable {
         }
     }
 
-    private void merge(List<IntegerCountBranch<K>> wave, boolean continueSearch) {
+    private boolean sameOrder(IntegerCountBranch<K> branch) {
+        if (branch.model != model || branch.budget != budget) return false;
+        // Registered children inherit the exact admission scope. A separate
+        // probe must match it before being attached or sharing feedback.
+        if (branch.publisher != null) return branch.publisher == this;
+        return branch.amount == amount && branch.force == force && branch.preserve == preserve &&
+                Objects.equals(branch.target, target) && branch.seeds.equals(seeds) &&
+                branch.external.equals(external) && PlanningInventory.sameAmounts(branch.stock, stock);
+    }
+
+    // Called by the owning worker only after original-domain physical
+    // validation. Do not transfer workspace or compare partially priced plans.
+    void publishWitness(IntegerCountBranch<K> branch) {
+        if (branch.model == model && branch.publisher == this && branch.state == IntegerCountBranch.State.FOUND &&
+                branch.plan != null && branch.plan.feasible() && branch.plan.missingExact().isEmpty())
+            outcomes.witness(branch.plan, true);
+    }
+
+    void publishContradiction(IntegerCountBranch<K> branch) {
+        if (branch.model != model || branch.publisher != this || (!branch.assumptionsClosed && !branch.cursorClosed)) return;
+        if (branch.proofContradiction) outcomes.proveOriginal();
+        if (branch.children.isEmpty() && (branch.owesCoverage() || branch.cursorClosed)) closePartition(branch);
+    }
+
+    // Single writer per branch. A parent is released only after all its
+    // children are registered. No queue walks or harvests on the read side.
+    private void closePartition(IntegerCountBranch<K> branch) {
+        if (branch.model != model || branch.publisher != this || !branch.ownsPartition) return;
+        branch.ownsPartition = false;
+        if (outstanding.decrementAndGet() == 0 && !unresolved && !settled()) {
+            outcomes.proveOriginal();
+            budget.note("count_proof_task", "scope=closed_partition; outcome=PROVEN_INFEASIBLE");
+        }
+    }
+
+    boolean partitionComplete() { return outcomes.latest().originalInfeasible(); }
+
+    void forward(PlanChannel<K> owner, PlanChannel.Scope scope) {
+        outcomes.forward(owner, scope);
+    }
+
+    private void collectSettled(List<IntegerCountBranch<K>> wave) {
         // Inspect every completed sibling before optional conflict caches or
         // resumed workspaces can encounter the shared limit. An earlier sibling
         // exhausting during merge must not hide a later closed root proof.
         for (var branch : wave) if (branch.proofContradiction &&
-                branch.state == IntegerCountBranch.State.DEAD && branch.current.isEmpty() && branch.model == model) {
-                    rootProved = true;
-                    budget.note("count_proof_task", "scope=full_root; outcome=PROVEN_INFEASIBLE; work=" + branch.auxiliaryWork);
-                }
+                branch.state == IntegerCountBranch.State.DEAD && sameOrder(branch)) {
+            outcomes.proveOriginal();
+            budget.note("count_proof_task", "scope=full_root; outcome=PROVEN_INFEASIBLE; work=" + branch.auxiliaryWork);
+        }
+        for (var branch : wave) if (branch.state == IntegerCountBranch.State.FOUND) retain(branch);
+    }
+
+    private void merge(List<IntegerCountBranch<K>> wave, boolean continueSearch) {
+        // Commit every paid conclusion before feedback, child setup or
+        // another sibling can hit the request limit.
         for (var branch : wave) {
-            work += branch.work;
             // Captured extra service is charged to raw work and request budget,
             // but creates no debt in the ordinary continuation/frontier ratio.
+            long ticks = branch.drainWorkTicks();
             if (branch == packingCompletionDispatched) packingCompletionDispatched = null;
-            else if (branch.deferredVisit) continuationWork += Math.min(branch.work, Long.MAX_VALUE - continuationWork);
-            else frontierWork += Math.min(branch.work, Long.MAX_VALUE - frontierWork);
-            branch.work = 0;
+            else if (branch.deferredVisit) continuationWork += ticks;
+            else frontierWork += ticks;
+            // Branch and coordinator can run on different workers. Merge the
+            // exact visit once, rounding after all branches have contributed.
+            work += charges.addTicks(ticks);
             if (branch.choicePruned) choicePrunes++;
-            if (!continueSearch) {
-                if (branch.state == IntegerCountBranch.State.FOUND) retain(branch);
-                else unresolved = true;
+        }
+        // All worker debits above come from branch-owned receipts,
+        // including the inline worker. Only now start a coordinator visit:
+        // conflict implications, child propagation and repair setup also
+        // belong to this scout. Never start its clock before inline run().
+        long before = budget.threadTicks();
+        try {
+            collectSettled(wave);
+            // Workers leave local stops to their owner. A refused
+            // cumulative debit, however, closes every search on this account.
+            // Commit the whole wave first, but do not start feedback, another
+            // view, or a parent recovery on the already refused account.
+            if (continueSearch && budget.workRejected()) {
+                budget.checkCancellation();
+                throw new PlanningBudget.Exhausted(PlanningBudget.Limit.SEARCH_LIMIT);
+            }
+            consumeBranches(wave, continueSearch);
+        } finally {
+            work += charges.add(budget, before);
+        }
+    }
+
+    private void consumeBranches(List<IntegerCountBranch<K>> wave, boolean continueSearch) {
+        for (var branch : wave) {
+            if (!continueSearch || !sameOrder(branch)) {
+                if (branch.ownsPartition && branch.state != IntegerCountBranch.State.FOUND) unresolved = true;
                 branch.close();
                 continue;
             }
             executionBlocked |= branch.needsRepair || branch.executionRefined;
             if (branch.needsRepair && !repairScheduled) enqueueRepair();
-            for (var conflict : branch.learnedMaterials) {
-                if (materialConflicts.offer(conflict)) {
-                    Map<Integer, BigInteger> opposite = new LinkedHashMap<>();
-                    conflict.terms().forEach((key, value) -> opposite.put(key, value.negate()));
-                    choiceConflicts.add(List.of(new CountConflict(List.of(new ExactLinearProgram.Constraint(
-                            opposite, conflict.upper().negate().subtract(BigInteger.ONE))))));
-                }
+            try {
+                shareFeedback(branch);
+            } catch (PlanningBudget.Exhausted limit) {
+                throw limit;
+            } catch (RuntimeException fault) {
+                // A completed sibling already settled the original question.
+                // Keep the witness/proof; only the shared cache may be partial.
+                if (!settled()) throw fault;
+                PlanRetention.secondaryFailure(budget, "count_feedback", fault);
             }
-            materialConflicts.used(branch.usedMaterials);
-            branch.usedMaterials.clear();
-            branch.learnedMaterials.clear();
-            if (supportConflicts.size() < 64) for (var conflict : branch.supportConflicts) {
-                if (supportConflicts.size() == 64) break;
-                supportConflicts.add(conflict);
-            }
-            // Partial auxiliary conflicts do not change the primary branch's
-            // established decision order. Only a closed
-            // root proof is promoted immediately; incumbent plans are shared
-            // after the same original-recipe execution verification as before.
-            if (branch.auxiliaryMode == 0) choiceConflicts.add(branch.learnedChoices);
-            else choiceConflicts.add(branch.learnedChoices.stream().filter(c -> c.assumptions().isEmpty()).toList());
             // This is a publication outbox, like learnedMaterials above.
             // Replaying an oversized batch on every yield makes its evicted
             // entries evict one another again, without new proof or usage.
             // Optional cache refusal/eviction loses pruning, never coverage.
+            branch.usedMaterials.clear();
+            branch.learnedMaterials.clear();
             branch.learnedChoices.clear();
             branch.releaseExecutionConflicts();
-            choiceConflicts.used(branch.usedChoices);
             branch.usedChoices.clear();
             // A proof scout may discover a useful count vector whose execution
             // requires support branching. Keep the primary search responsible
             // for those domains; otherwise a bounded optional task could spawn
             // an unbounded ordinary frontier outside its own allowance.
-            if (!branch.proofTask) for (var child : branch.children) enqueue(child, branch);
+            boolean handedOff = !branch.children.isEmpty() && !branch.proofTask;
+            if (handedOff && branch.ownsPartition && branch.current.isEmpty() &&
+                    branch.state == IntegerCountBranch.State.SPLIT) {
+                rootSplit = trial(branch);
+            }
+            if (handedOff) for (var child : branch.children) enqueue(child, branch);
             branch.children.clear();
+            if (handedOff && (branch.state == IntegerCountBranch.State.SPLIT || branch.cursorClosed))
+                closePartition(branch);
             if (duplicateAuxiliary(branch)) {
                 budget.note("count_portfolio_reuse", "identical_rows_domains_and_recipe_mapping; retired_mode=" + branch.auxiliaryMode);
                 branch.close();
@@ -622,10 +795,7 @@ final class IntegerCountSearch<K> implements AutoCloseable {
                     if (branch.deferredVisit) deferred.addLast(branch);
                     else pending.addLast(branch);
                 }
-                case FOUND -> {
-                    retain(branch);
-                    branch.close();
-                }
+                case FOUND -> branch.close();
                 case SPLIT -> {
                     // Keep owned root searches across the split. Children keep
                     // complete coverage; local cutoffs of this optional parent
@@ -642,7 +812,7 @@ final class IntegerCountSearch<K> implements AutoCloseable {
                         branch.deferredVisit = true;
                         deferred.addLast(branch);
                     } else {
-                        if (branch.auxiliaryMode == 0 && !branch.splitWitness && !branch.autonomousSchedule) unresolved = true;
+                        if (branch.ownsPartition && branch.owesCoverage()) unresolved = true;
                         branch.close();
                     }
                 }
@@ -655,6 +825,29 @@ final class IntegerCountSearch<K> implements AutoCloseable {
         }
     }
 
+    private void shareFeedback(IntegerCountBranch<K> branch) {
+        for (var conflict : branch.learnedMaterials) {
+            if (materialConflicts.offer(conflict)) {
+                Map<Integer, BigInteger> opposite = new LinkedHashMap<>();
+                conflict.terms().forEach((key, value) -> opposite.put(key, value.negate()));
+                choiceConflicts.add(List.of(new CountConflict(List.of(new ExactLinearProgram.Constraint(
+                        opposite, conflict.upper().negate().subtract(BigInteger.ONE))))));
+            }
+        }
+        materialConflicts.used(branch.usedMaterials);
+        if (supportConflicts.size() < 64) for (var conflict : branch.supportConflicts) {
+            if (supportConflicts.size() == 64) break;
+            supportConflicts.add(conflict);
+        }
+        // Partial auxiliary conflicts do not change the primary branch's
+        // established decision order. Only a closed
+        // root proof is promoted immediately; incumbent plans are shared
+        // after the same original-recipe execution verification as before.
+        if (branch.auxiliaryMode == 0) choiceConflicts.add(branch.learnedChoices);
+        else choiceConflicts.add(branch.learnedChoices.stream().filter(c -> c.assumptions().isEmpty()).toList());
+        choiceConflicts.used(branch.usedChoices);
+    }
+
     private boolean duplicateAuxiliary(IntegerCountBranch<K> branch) {
         if (branch.auxiliaryMode < 2 || branch.auxiliaryLcg == null || !branch.auxiliaryLive || branch.auxiliaryCompared ||
                 branch.state != IntegerCountBranch.State.OPEN && branch.state != IntegerCountBranch.State.UNRESOLVED)
@@ -665,12 +858,28 @@ final class IntegerCountSearch<K> implements AutoCloseable {
         return false;
     }
 
+    private void prepareDispatch(int width) {
+        if (best == null) enqueueSchedule();
+        if (pending.isEmpty() && deferred.isEmpty()) {
+            if (unresolved && best == null && !portfolioScheduled) enqueuePortfolio();
+            if (pending.isEmpty()) return;
+        }
+        // Tiny count models benefit from immediate sibling feedback. Issuing
+        // many simultaneous branches delays that feedback and can spend the
+        // entire order budget before reaching the cheap sequential witness.
+        // Keep their search grain serial; the scheduler still runs other orders
+        // and larger independent models on the shared worker pool.
+        if (best == null && !portfolioScheduled &&
+                (rootSplit != null || !scouting && work >= 131072 && width > 1 && !hasSpecializedWork()))
+            enqueuePortfolio();
+        if (best == null && !repairScheduled && work >= 32_768) enqueueRepair();
+    }
+
     private void enqueueSchedule() {
         if (!scheduleContinuations.hasPending()) return;
-        long before = budget.threadWork();
         IntegerCountBranch<K> branch = null;
         try {
-            budget.charge((long) pending.size() + deferred.size());
+            budget.dispatch((long) pending.size() + deferred.size());
             if (pending.stream().filter(value -> value.autonomousSchedule).count() +
                     deferred.stream().filter(value -> value.autonomousSchedule).count() >= 4) return;
             branch = new IntegerCountBranch<>(model, execution, target, amount, stock, seeds, external,
@@ -685,32 +894,36 @@ final class IntegerCountSearch<K> implements AutoCloseable {
             branches++;
         } finally {
             if (branch != null) branch.close();
-            work += budget.threadWork() - before;
         }
     }
 
     private void retain(IntegerCountBranch<K> branch) {
+        if (!sameOrder(branch) || branch.plan == null || !branch.plan.feasible() || !branch.plan.missingExact().isEmpty()) return;
         if (branch.workspace == 0) return; // Already transferred or disposed.
-        if (frontier.stream().anyMatch(old -> old.cost().dominates(branch.preference))) return;
-        boolean replaces = best == null || branch.preference.preferredTo(best.cost());
-        for (var iterator = frontier.iterator(); iterator.hasNext();) {
-            var old = iterator.next();
-            if (branch.preference.dominates(old.cost())) {
-                budget.release(old.memory());
-                iterator.remove();
+        // Strict preference is transitive, including a strict win on
+        // a known prefix. A previous nonwinner cannot dominate a later
+        // improvement. Only the incumbent needs a live workspace.
+        if (best != null) {
+            try {
+                boolean better = best.cost() != null && branch.preference != null
+                        ? branch.preference.preferredTo(best.cost())
+                        : PlanPreference.preferredPrefix(branch.plan, branch.witnessExecutions,
+                                best.plan(), best.executions());
+                if (!better) return;
+            } catch (RuntimeException failure) {
+                PlanRetention.secondaryFailure(budget, "count_comparison", failure);
+                improvementUntil = work;
+                return;
             }
-        }
-        if (frontier.size() == 16) {
-            if (!replaces) return;
-            budget.release(frontier.remove(frontier.size() - 1).memory());
         }
         // Transfer the branch's existing workspace reservation with the retained
         // program. Harvesting a verified result needs no new deadline-sensitive
         // allocation, and discarded alternatives release their own reservation.
-        Incumbent<K> candidate = new Incumbent<>(branch.plan, branch.preference, branch.workspace);
+        Incumbent<K> candidate = new Incumbent<>(branch.plan, branch.preference, branch.witnessExecutions, branch.workspace);
         branch.workspace = 0;
         if (best == null) {
             best = candidate;
+            outcomes.select(candidate.plan());
             firstWitnessWork = work;
             firstWitnessNanos = System.nanoTime();
             budget.note("integer_counts_first", "work=" + work + "; elapsed_ms=" + (firstWitnessNanos - started) / 1_000_000.0 +
@@ -718,11 +931,16 @@ final class IntegerCountSearch<K> implements AutoCloseable {
             // Cheap witnesses should not pay a fixed, larger optimization bill.
             // This caps optional improvement only; a verified incumbent is kept.
             long improvement = Math.min(16_384L, Math.max(1024L, work / 16));
-            improvementUntil = Math.min(allowance, work + Math.min(improvement, Math.max(0, (allowance - work) / 8)));
-        } else if (replaces) best = candidate;
-        // Incomparable materials remain separate candidates. This bound affects
-        // optimization only; it is never used to assert infeasibility.
-        frontier.add(candidate);
+            // An unpriced witness is feasible. Never use it as a bound.
+            improvementUntil = candidate.cost() == null ? work :
+                    Math.min(allowance, work + Math.min(improvement, Math.max(0, (allowance - work) / 8)));
+        } else {
+            var previous = best;
+            best = candidate;
+            outcomes.select(candidate.plan());
+            if (candidate.cost() == null) improvementUntil = work;
+            budget.release(previous.memory());
+        }
     }
 
     private void enqueue(List<ExactLinearProgram.Constraint> constraints) {
@@ -733,7 +951,7 @@ final class IntegerCountSearch<K> implements AutoCloseable {
         // Small models already have cheap propagation. Optional program views
         // must not recursively start another structural probe of their own.
         if (!compileRecovery || model.recipes.size() < 16) return;
-        long before = budget.threadWork();
+        long before = budget.threadTicks();
         try {
             shell = CountShellCompilation.create(model, target);
             if (shell == null) return;
@@ -753,12 +971,12 @@ final class IntegerCountSearch<K> implements AutoCloseable {
                 if (shellProposal == null) closeShell();
             } else shellSearch = new CountShellSearch<>(model, shell);
         } finally {
-            work += budget.threadWork() - before;
+            work += charges.add(budget, before);
         }
     }
 
     private boolean stepShell() {
-        long before = budget.threadWork();
+        long before = budget.threadTicks();
         try {
             if (shellProbe == null) {
                 if (shellProposal != null ? shellProposal.step(shellAllowance - shellWork) : shellSearch.step()) {
@@ -774,6 +992,7 @@ final class IntegerCountSearch<K> implements AutoCloseable {
                     }
                     shellProbe = new IntegerCountBranch<>(model, execution, target, amount, stock, seeds, external,
                             preserve, force, budget, started, List.of());
+                    shellProbe.publisher = this;
                     shellProbe.compiledCandidate(shellProposal != null ? shellProposal.counts() : shellSearch.counts(), witness);
                     closeShellSearch();
                     // Verification scales with the original program, not the
@@ -783,9 +1002,8 @@ final class IntegerCountSearch<K> implements AutoCloseable {
             } else shellProbe.run(Math.max(1, Math.min(4096, shellAllowance - shellWork)), List.of(), List.of(),
                     List.of(), null, CountPortfolioPolicy.Mode.FIRST_WITNESS, stopped::get);
         } finally {
-            long spent = budget.threadWork() - before;
-            shellWork += spent;
-            work += spent;
+            shellWork += shellCharges.add(budget, before);
+            work += charges.add(budget, before);
         }
         boolean found = shellProbe != null && shellProbe.state == IntegerCountBranch.State.FOUND;
         if (found) retain(shellProbe);
@@ -815,21 +1033,25 @@ final class IntegerCountSearch<K> implements AutoCloseable {
     }
 
     private void prepareReachability() {
+        // A short residual turn cannot start the retained traversal. Keep
+        // the conflict eligible when the coordinator resumes this branch.
+        if (allowance - work < ForwardCoverability.MINIMUM_WORK) return;
         reachabilityAttempted = true;
         if (!compileRecovery) return;
-        long before = budget.threadWork();
+        long before = budget.threadTicks();
         try {
             reachabilityMaximum = Math.min(524288, budget.remainingWork() / 16);
             reachabilityAllowance = Math.min(32768, Math.min(budget.remainingWork() / 32, allowance - work));
             reachability = CountReachability.create(model, reachabilityAllowance);
             if (reachability != null) reachability.retained();
         } finally {
-            accountReachability(budget.threadWork() - before);
+            accountReachability(before);
         }
     }
 
-    private void accountReachability(long spent) {
-        reachabilityWork += spent;
+    private void accountReachability(long before) {
+        reachabilityWork += reachabilityCharges.add(budget, before);
+        long spent = charges.add(budget, before);
         work += spent;
         // This separately bounded side task must not evict a nearly completed
         // primary branch from its current turn. Preserve that branch's grant;
@@ -840,7 +1062,7 @@ final class IntegerCountSearch<K> implements AutoCloseable {
     }
 
     private boolean stepReachability() {
-        long before = budget.threadWork();
+        long before = budget.threadTicks();
         try {
             if (reachabilityProbe == null) {
                 if (reachability.step()) {
@@ -848,10 +1070,11 @@ final class IntegerCountSearch<K> implements AutoCloseable {
                         // This proves the original execution problem, not its
                         // state equation. Never publish an empty count conflict
                         // or let a restricted branch/view export this result.
-                        rootProved = true;
+                        outcomes.proveOriginal();
                     } else if (reachability.result() == BackwardCoverability.Result.WITNESS) {
                         reachabilityProbe = new IntegerCountBranch<>(model, execution, target, amount, stock, seeds, external,
                                 preserve, force, budget, started, List.of());
+                        reachabilityProbe.publisher = this;
                         reachabilityProbe.compiledCandidate(reachability.counts(), reachability.witness());
                         // A coverability witness still owes forced production,
                         // seed preservation and original-recipe verification.
@@ -861,8 +1084,7 @@ final class IntegerCountSearch<K> implements AutoCloseable {
             } else reachabilityProbe.run(Math.max(1, Math.min(4096, reachabilityAllowance - reachabilityWork)),
                     List.of(), List.of(), List.of(), null, CountPortfolioPolicy.Mode.FIRST_WITNESS, stopped::get);
         } finally {
-            long spent = budget.threadWork() - before;
-            accountReachability(spent);
+            accountReachability(before);
         }
         boolean found = reachabilityProbe != null && reachabilityProbe.state == IntegerCountBranch.State.FOUND;
         if (found) retain(reachabilityProbe);
@@ -888,12 +1110,12 @@ final class IntegerCountSearch<K> implements AutoCloseable {
                 return false;
             }
         }
-        if (rootProved || found || reachabilityProbe != null && reachabilityWork >= reachabilityAllowance ||
+        if (partitionComplete() || found || reachabilityProbe != null && reachabilityWork >= reachabilityAllowance ||
                 reachabilityProbe == null && reachability.result() != null ||
                 reachabilityProbe != null && reachabilityProbe.state != IntegerCountBranch.State.OPEN) {
-            budget.note("count_reachability", "closed=" + rootProved + "; verified_witness=" + found + "; work=" + reachabilityWork);
+            budget.note("count_reachability", "closed=" + partitionComplete() + "; verified_witness=" + found + "; work=" + reachabilityWork);
             closeReachability();
-            if (rootProved || found) return finish(rootProved);
+            if (partitionComplete() || found) return finish(partitionComplete());
         }
         return false;
     }
@@ -908,13 +1130,13 @@ final class IntegerCountSearch<K> implements AutoCloseable {
     private void enqueueRepair() {
         repairScheduled = true;
         if (model.keys.size() > 16 || model.recipes.size() > 32) return;
-        long before = budget.threadWork();
         var branch = new IntegerCountBranch<>(model, execution, target, amount, stock, seeds, external, preserve, force, budget, started, List.of()).shareSchedules(scheduleContinuations);
         branch.compileRecovery = compileRecovery;
         try {
             if (branch.state != IntegerCountBranch.State.OPEN) return;
             branch.initialized = true;
             branch.partitioned = true;
+            branch.repairAssist = true;
             branch.supportSearch = CountSupportSearch.allSources(model, budget);
             if (branch.supportSearch.result() == CountSupportSearch.Result.UNKNOWN) return;
             // This is an optional witness/proof aid. The existing count branches
@@ -924,14 +1146,41 @@ final class IntegerCountSearch<K> implements AutoCloseable {
             branch = null;
         } finally {
             if (branch != null) branch.close();
-            work += budget.threadWork() - before;
         }
     }
 
+    /** A scheduling estimate. Immutable metadata is enough; the child still
+     * pays for and validates its own propagation, domain and physical check. */
+    private Exchange trial(IntegerCountBranch<K> root) {
+        if (root.modelViews == null) return null;
+        var reduced = root.modelViews.reduced();
+        var view = reduced == null ? root.modelViews.original() : reduced;
+        var shape = view.shape();
+        int n = shape.variables(), m = view.rows().size();
+        if (shape.unfixed() < 2 || !CountModelViews.admissible(n, m, shape.terms(), budget)) return null;
+        long first = Math.max(shape.cost(), CountLcg.rootVisit(n, m, shape.terms()));
+        long storage = root.workspace + CountLcg.workspaceBytes(n, m, shape.terms());
+        return new Exchange(shape.unfixed(), first, storage);
+    }
+
+    private static final int[] START_ORDER = {1, 2, 3, 4};
+    private static final int[] SPLIT_ORDER = {3, 4, 2, 1};
+
     private void enqueuePortfolio() {
+        int width = START_ORDER.length;
+        boolean split = rootSplit != null;
+        if (split) {
+            // Leave one first visit to the open primary domain. A short
+            // scout can try again on its next grant; it cannot enlarge it.
+            long room = Math.min(allowance - work, budget.remainingWork());
+            long estimate = Math.max(CountPortfolioPolicy.MIN_QUANTUM, rootSplit.work());
+            long count = Math.min(room / estimate, budget.availableBytes() / rootSplit.bytes()) - 1;
+            if (count <= 0) return;
+            width = (int) Math.min(Math.min(count, width), rootSplit.free());
+        } else if (model.recipes.size() < 8 || model.recipes.size() > 192 || budget.remainingWork() < 262144) return;
         portfolioScheduled = true;
-        if (model.recipes.size() < 8 || model.recipes.size() > 192 || budget.remainingWork() < 262144) return;
-        for (int mode = 1; mode <= 4; mode++) {
+        for (int i = 0; i < width; i++) {
+            int mode = split ? SPLIT_ORDER[i] : START_ORDER[i];
             var branch = new IntegerCountBranch<>(model, execution, target, amount, stock, seeds, external,
                     preserve, force, budget, started, List.of()).shareSchedules(scheduleContinuations);
             if (branch.state != IntegerCountBranch.State.OPEN) {
@@ -954,7 +1203,8 @@ final class IntegerCountSearch<K> implements AutoCloseable {
             pending.addLast(branch);
             branches++;
         }
-        budget.note("count_portfolio", "admitted=learning_rate_order,lazy_integer,root_proof,bounded_integer_lp; shared_order_budget; original_view_retained");
+        budget.note("count_portfolio", "offered=" + width + "; root_split=" + split +
+                "; shared_order_budget; original_view_retained");
     }
 
     private void enqueue(List<ExactLinearProgram.Constraint> constraints, IntegerCountBranch<K> parent) {
@@ -966,17 +1216,22 @@ final class IntegerCountSearch<K> implements AutoCloseable {
         branch.commonCompilationWork = compilationWork;
         branch.compileRecovery = compileRecovery;
         branches++;
+        boolean ordinary = parent == null || parent.ownsPartition;
         if (branch.state != IntegerCountBranch.State.OPEN) {
-            unresolved = true;
+            if (ordinary) unresolved = true;
             branch.close();
         } else {
             try {
                 if (parent != null && parent.sharedBounds != null) retainPropagationCache(branch, parent.sharedBounds);
+                if (parent != null) branch.inheritHint(parent);
                 if (parent != null && parent.sharedBasis != null) {
                     branch.inheritedBasis = parent.sharedBasis.retain();
                     branch.inheritedBasisOriginal = parent.sharedBasisOriginal;
                     branch.inheritedCoordinates = parent.reduction.coordinates();
                 }
+                branch.publisher = this;
+                branch.ownsPartition = ordinary;
+                if (ordinary) outstanding.incrementAndGet();
                 pending.addLast(branch);
             } catch (RuntimeException | Error failure) {
                 releasePropagationCache(branch);
@@ -1012,29 +1267,79 @@ final class IntegerCountSearch<K> implements AutoCloseable {
         budget.release(CACHE_ENTRY_BYTES);
     }
 
-    GraphPlan<K> result() {
+    private boolean settled() {
+        return outcomes.latest().revision() != 0;
+    }
+
+    private void collectCompleted() {
+        if (released.get()) return;
         // A global deadline can expire between parallel completion and the next
         // coordinator slice. Recover already verified witnesses before cleanup.
         if (running != null && running.isDone()) {
             try {
                 harvest(false);
-            } catch (PlanningBudget.Exhausted ignored) { /* An incumbent remains valid after the limit. */ }
+            } catch (PlanningBudget.Exhausted ignored) {
+                // Only the interrupted owner's caller classifies this limit.
+            } catch (RuntimeException failure) {
+                if (!settled()) throw failure;
+                PlanRetention.secondaryFailure(budget, "count_sibling", failure);
+            }
         }
-        if (running == null) dispatched.stream().filter(branch -> branch.state == IntegerCountBranch.State.FOUND).forEach(this::retain);
-        return best == null ? null : best.plan();
+        if (running == null && !dispatched.isEmpty()) collectSettled(dispatched);
+    }
+
+    // Observe a hard stop immediately, even when a different worker has not
+    // drained yet. Keep the scheduler's precedence for competing failures.
+    private synchronized void recordSignal(Throwable failure) {
+        var cause = PlanRetention.cause(failure);
+        if (PlanRetention.severity(cause) > PlanRetention.severity(terminalSignal))
+            terminalSignal = cause;
+    }
+
+    private void checkPublication() {
+        var join = running;
+        var signal = terminalSignal;
+        if (signal != null) PlanRetention.checkSignal(signal);
+        if (join != null && join.isCompletedExceptionally()) {
+            try { join.join(); }
+            catch (RuntimeException failure) {
+                PlanRetention.checkSignal(failure);
+                if (!released.get() && !settled() &&
+                        PlanRetention.exhaustion(failure) == null) {
+                    budget.checkCancellation();
+                    throw failure;
+                }
+            }
+        }
+        budget.checkCancellation();
+    }
+
+    /** Nonblocking reads. Only the coordinator can consume a worker barrier. */
+    GraphPlan<K> confirmedPlan() {
+        checkPublication();
+        return outcomes.latest().plan();
+    }
+
+    boolean confirmedInfeasible() {
+        checkPublication();
+        return partitionComplete();
+    }
+
+    // Once step has delivered a stop, the historical result remains
+    // inspectable. A live wave may still hold an unobserved hard stop.
+    GraphPlan<K> result() {
+        return running == null ? outcomes.latest().plan() : confirmedPlan();
     }
 
     boolean infeasible() {
-        // As with an already verified incumbent, an exact completed root proof
-        // survives a sibling's later budget exhaustion during wave harvesting.
-        return infeasible || rootProved && best == null;
+        return running == null ? partitionComplete() : confirmedInfeasible();
     }
 
     private boolean finish(boolean proved) {
         complete = true;
-        infeasible = proved && (!unresolved || rootProved) && best == null;
+        if (proved && !unresolved && outstanding.get() == 0 && !settled()) outcomes.proveOriginal();
         budget.note("integer_counts", "branches=" + branches + "; slices=" + rounds + "; suspended=" + suspensions +
-                "; peak_width=" + peakWidth + "; work=" + work + "/" + allowance + "; frontier=" + frontier.size() +
+                "; peak_width=" + peakWidth + "; work=" + work + "/" + allowance + "; incumbent_bytes=" + (best == null ? 0 : best.memory()) +
                 "; bound_prunes=" + boundPrunes + "; unresolved=" + unresolved + "; witness=" + (best != null) +
                 "; first_work=" + firstWitnessWork + "; improvement_work=" + (firstWitnessWork < 0 ? 0 : work - firstWitnessWork) +
                 "; improvement_ms=" + (firstWitnessWork < 0 ? 0 : (System.nanoTime() - firstWitnessNanos) / 1_000_000.0));
@@ -1042,12 +1347,15 @@ final class IntegerCountSearch<K> implements AutoCloseable {
         materialConflicts.report();
         try {
             if (model != null) compiler.countSessions.remember(model, choiceConflicts.snapshot(), budget);
-            if (proofs != null) proofs.publish(model, choiceConflicts.snapshot());
+            if (exchange != null) exchange.publish();
         } catch (PlanningBudget.Exhausted exhausted) {
             // Reusing a finished proof in a later request is optional. A cache
             // admission or its independent checker cannot revoke the already
             // established result when the shared deadline has just expired.
             budget.note("count_cache", "finished_result_retained; optional_publish_limit=" + exhausted.limit());
+        } catch (RuntimeException fault) {
+            if (!settled()) throw fault;
+            PlanRetention.secondaryFailure(budget, "count_cache", fault);
         } finally {
             close();
         }
@@ -1056,14 +1364,23 @@ final class IntegerCountSearch<K> implements AutoCloseable {
 
     @Override
     public void close() {
-        stopped.set(true);
+        if (!stopped.compareAndSet(false, true)) return;
         CompletableFuture<?> future = running;
-        if (future != null && !future.isDone()) future.whenComplete((value, failure) -> release());
+        if (future != null && waveOwner != null) waveOwner.releaseAfter(future, this::release);
         else release();
     }
 
     private void release() {
         if (!released.compareAndSet(false, true)) return;
+        // close() reaches here only after the workers drain. Drop the
+        // completed batch without keeping all of its branch objects alive.
+        var join = running;
+        if (join != null && join.isCompletedExceptionally()) {
+            try { join.join(); }
+            catch (RuntimeException failure) { recordSignal(failure); }
+        }
+        running = null;
+        waveOwner = null;
         clearPackingCompletion();
         packingCompletionDispatched = null;
         closeShell();
@@ -1083,7 +1400,18 @@ final class IntegerCountSearch<K> implements AutoCloseable {
         materialConflicts.close();
         if (branchHistory != null) branchHistory.close();
         if (scheduleContinuations != null) scheduleContinuations.close();
-        frontier.forEach(candidate -> budget.release(candidate.memory()));
-        frontier.clear();
+        if (best != null) budget.release(best.memory());
+    }
+
+    /** A local neighborhood may borrow this idle frontier only until resume. */
+    CountPaymentExchange<K> exchange(GraphPlan<K> receipt) {
+        if (!paused || complete || stopped.get() || released.get() || running != null ||
+                pending.size() + deferred.size() != 1) return null;
+        var branch = pending.isEmpty() ? deferred.peekFirst() : pending.peekFirst();
+        if (branch.state != IntegerCountBranch.State.OPEN || branch.proofTask ||
+                branch.auxiliaryMode != 0 || branch.viewSearch == null) return null;
+        var source = branch.viewSearch.paymentSource();
+        return source == null ? null : new CountPaymentExchange<>(model, receipt, budget,
+                source.work(), source.parentCount(), source::parentPoint);
     }
 }

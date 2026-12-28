@@ -168,6 +168,62 @@ final class StockLanes<K> {
         return (x & choose) | (y & ~choose);
     }
 
+    // A negative word means that this bound cannot be represented.
+    long scale(long unit, long n) {
+        long total = 0;
+        for (; n > 0; n >>>= 1) {
+            budget.operation(PlanningBudget.Operation.SCAN, 0);
+            if ((n & 1) != 0 && (total = sum(total, unit, high)) < 0) return -1;
+            if (n > 1 && (unit = sum(unit, unit, high)) < 0) return -1;
+        }
+        return total;
+    }
+
+    long read(long word, long end) {
+        return (word & ((end << 1) - 1)) >>> shift(end);
+    }
+
+    private int shift(long end) {
+        return Long.SIZE - Long.numberOfLeadingZeros(high & (end - 1));
+    }
+
+    /** Count useful, fully paid units for scheduling only. */
+    long covered(long stock, long demand) {
+        return units(minimum(spendable(stock), demand));
+    }
+
+    long units(long word) {
+        long total = 0;
+        for (long active = high ^ atLeast(0, word, high); active != 0; active &= active - 1) {
+            budget.operation(PlanningBudget.Operation.SCAN, 0);
+            long end = Long.lowestOneBit(active);
+            total += read(word, end);
+        }
+        return total;
+    }
+
+    /** Stop a repeat at the first useful threshold or full field. Each
+     *  field at the next period boundary must fit without carrying. */
+    long extraCopies(long stock, long gain, long demand) {
+        long copies = Long.MAX_VALUE;
+        boolean useful = false;
+        for (long active = high ^ atLeast(0, gain, high); active != 0; active &= active - 1) {
+            budget.operation(PlanningBudget.Operation.SCAN, 0);
+            long end = Long.lowestOneBit(active);
+            int shift = shift(end);
+            long mask = ((end << 1) - 1) >>> shift;
+            long step = (gain >>> shift) & mask;
+            long have = (stock >>> shift) & mask;
+            long need = (demand >>> shift) & mask;
+            if (have < need) {
+                useful = true;
+                copies = Math.min(copies, 1 + (need - have - 1) / step);
+            }
+            copies = Math.min(copies, (mask - have) / step);
+        }
+        return useful ? copies : 0;
+    }
+
     long spendable(long balance) {
         if (credit == 0) return balance;
         long enough = atLeast(balance, credit, high);
@@ -184,8 +240,7 @@ final class StockLanes<K> {
         for (; low != 0; low &= low - 1) {
             budget.operation(PlanningBudget.Operation.SCAN, 0);
             long end = Long.lowestOneBit(low);
-            long starts = high & (end - 1);
-            int k = Long.SIZE - Long.numberOfLeadingZeros(starts);
+            int k = shift(end);
             long field = (end << 1) - (1L << k);
             result += ((credit & field) - (stock & field)) >>> k;
         }

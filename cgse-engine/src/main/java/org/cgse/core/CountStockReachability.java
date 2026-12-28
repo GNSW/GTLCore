@@ -67,7 +67,7 @@ final class CountStockReachability<K> implements AutoCloseable {
         this.budget = budget;
         this.rows = rows;
         this.stock = stock;
-        if (reserve(512L + 160L * size + (budget.nextEnabled() ? 144L : 16L) * rows.size())) {
+        if (reserve(512L + 160L * size + 144L * rows.size())) {
             columns = (Column<K>[]) new Column<?>[size];
             reached = new BitSet(rows.size());
             phase = Phase.BUILD;
@@ -150,7 +150,7 @@ final class CountStockReachability<K> implements AutoCloseable {
         var m = rows.get(item);
         if (arc == null) {
             arc = m.terms.entrySet().iterator();
-            product = budget.nextEnabled() && !m.raw && !m.perPush ? new Product() : null;
+            product = !m.raw && !m.perPush ? new Product() : null;
         }
         if (!arc.hasNext()) {
             if (product != null) product.required = item == 0 || m.requiredPeak.signum() > 0 &&
@@ -203,18 +203,30 @@ final class CountStockReachability<K> implements AutoCloseable {
         }
     }
 
-    // Eliminating a common resource couples pairs of its incident
-    // columns. Several smaller pools can cost as much as one dense row.
-    // For long orders, restoring a short conversion period may also
-    // avoid solving for all the pooled lot multiples at once. Prefer
-    // the full inequalities when inventory already covers that horizon
-    // on a stocked branch: a periodic proposal may miss its credit.
-    boolean denseExchange(BigInteger amount) {
-        if (!indexed || !split || !join || widestPool == 0) return false;
-        if (widestPool * (widestPool - 1) >= incidences) return true;
+    boolean preferLinkedLots() { return indexed && pairs != 0 && rows.size() > columns.length; }
+
+    enum Deferral { NONE, POOLS, RECURRING_POOLS, WORKING }
+
+    // Eliminating one stocked row couples pairs of incident columns.
+    // First price without working stocks if just one pivot can touch the
+    // whole matrix, or on a long underfunded horizon. At lower pressure
+    // skip only shared pools, keeping all private credit. A failed price
+    // check on the sparse stock point favors the original inequalities.
+    Deferral deferral(BigInteger amount, boolean includePools) {
+        return deferral(amount, includePools, false);
+    }
+
+    Deferral deferral(BigInteger amount, boolean includePools, boolean recurringOnly) {
+        if (!indexed || !split || !join || widestPool == 0) return Deferral.NONE;
         var turns = amount.subtract(ONE).divide(targetLot).add(ONE);
-        return prepaid.compareTo(turns) < 0 &&
-                (pairs >= incidences || turns.compareTo(valueOf(columns.length)) >= 0);
+        boolean shortStock = prepaid.compareTo(turns) < 0;
+        boolean recurring = turns.compareTo(valueOf(columns.length)) >= 0;
+        if (recurringOnly && !recurring) return Deferral.NONE;
+        if (widestPool * (widestPool - 1) >= incidences || shortStock && (pairs >= incidences || recurring))
+            return Deferral.WORKING;
+        if (includePools && (pairs >= incidences || shortStock && pairs >= (long) rows.size() + columns.length))
+            return recurring ? Deferral.RECURRING_POOLS : Deferral.POOLS;
+        return Deferral.NONE;
     }
 
     @Override public void close() {

@@ -50,7 +50,7 @@ final class CountRendezvous<K> implements CountShellCompilation.Proposal {
 
     static <K> CountRendezvous<K> create(RecipeCountModel<K> model, CountShellCompilation<K> shell) {
         if (!shell.possibleRendezvous() || !shell.targetPeeled() || model.graphMode != GraphMode.FULL ||
-                !model.budget.nextEnabled() || model.budget.proofJournal() != null) return null;
+                model.budget.proofJournal() != null) return null;
         long words = (shell.entries() + 31L) / 32;
         // Four immutable masks per move. Each new state separately reserves
         // its parent link, queue and hash entry, and space for reconstruction.

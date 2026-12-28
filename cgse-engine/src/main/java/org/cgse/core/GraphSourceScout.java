@@ -19,7 +19,7 @@ final class GraphSourceScout {
     static <K> List<Map<K, Integer>> choices(GraphCompiler<K> compiler, K target,
                                              Map<K, Long> stock, Set<K> external, Set<K> seeds,
                                              boolean force, PlanningBudget budget) {
-        long started = budget.threadWork(), allowance = Math.min(131_072, budget.remainingWork() / 16);
+        long started = budget.threadTicks(), allowance = Math.min(131_072, budget.remainingWork() / 16);
         if (allowance < 1024) return List.of();
         long memory = 0;
         try (var ranking = GraphSourceRanking.create(compiler, stock, external, target, force, budget, allowance)) {
@@ -32,7 +32,7 @@ final class GraphSourceScout {
                 pending.add(target);
                 pending.addAll(seeds);
                 while (!pending.isEmpty()) {
-                    if (budget.threadWork() - started >= allowance) return proposals;
+                    if (budget.workSince(started) >= allowance) return proposals;
                     budget.check();
                     K key = pending.removeFirst();
                     if (!visited.add(key) || external.contains(key)) continue;

@@ -12,6 +12,7 @@ import java.util.*;
  * A local cutoff is UNKNOWN; a positive answer is not an integer execution plan.
  */
 final class ContinuousCoverability<K> implements AutoCloseable {
+    private final PlanningBudget.Charges charges = new PlanningBudget.Charges();
 
     enum Result {
         POSSIBLE,
@@ -89,11 +90,11 @@ final class ContinuousCoverability<K> implements AutoCloseable {
     }
 
     boolean step() {
-        long before = budget.threadWork();
+        long before = budget.threadTicks();
         try {
             return advance();
         } finally {
-            work += budget.threadWork() - before;
+            work += charges.add(budget, before);
         }
     }
 

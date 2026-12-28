@@ -3,6 +3,8 @@ package org.gtlcore.gtlcore.integration.ae2.graph;
 import org.gtlcore.gtlcore.GTLCore;
 import org.gtlcore.gtlcore.common.machine.virtual.VirtualSupplyRefundEscrowData;
 import org.gtlcore.gtlcore.config.ConfigHolder;
+import org.gtlcore.gtlcore.integration.ae2.InventorySnapshot;
+import org.gtlcore.gtlcore.integration.ae2.InventorySnapshotVersion;
 import org.gtlcore.gtlcore.integration.ae2.crafting.CraftingDispatchReason;
 import org.gtlcore.gtlcore.integration.ae2.crafting.transfinite.MissingCraftingPlan;
 import org.gtlcore.gtlcore.mixin.ae2.logic.ElapsedTimeTrackerAccessor;
@@ -22,6 +24,7 @@ import appeng.api.networking.IGrid;
 import appeng.api.networking.crafting.*;
 import appeng.api.networking.energy.IEnergyService;
 import appeng.api.networking.security.IActionSource;
+import appeng.api.networking.storage.IStorageService;
 import appeng.api.stacks.AEItemKey;
 import appeng.api.stacks.AEKey;
 import appeng.api.stacks.GenericStack;
@@ -40,12 +43,11 @@ import org.cgse.core.ReplanCoordinator;
 import org.jetbrains.annotations.Nullable;
 
 import java.util.*;
+import java.util.function.BiConsumer;
 
 /** AE CPU compatibility shell; it never hands an executing graph task to legacy logic. */
 public final class GraphCpuController {
 
-    private static final long STALL_AUDIT_NANOS = 2_000_000_000L;
-    private static final int MAX_STALL_REPLANS = 3;
     private static final int MAX_DEFERRED_VIRTUAL_RETURNS = 1_024;
     private static final int MAX_RETIRED_VIRTUAL_RETURN_TICKETS = 1_024;
 
@@ -80,22 +82,28 @@ public final class GraphCpuController {
     private ElapsedTimeTracker tracker = new ElapsedTimeTracker();
     private CompoundTag unreadable;
     private Integer playerId;
-    private Set<AEKey> indexed = Set.of();
+    private final Set<AEKey> indexed = new LinkedHashSet<>();
+    private GraphRequestTracker publishedReceiver;
+    private boolean dispatching, publishing, finishAfterPublish;
+    private BiConsumer<AEKey, Long> deferredBreak;
+    private boolean indexedChoices;
     private long observedVersion = -1;
     private long modifiedTick;
     private long tickNanos;
     private long tickCalls;
     private String lastDiagnostic = "";
-    private long progressVersion = -1, progressNanos, waitingLogNanos;
-    private final GtlPatternCatalog replanCatalog = new GtlPatternCatalog();
+    private long progressDispatches = -1, progressNanos, waitingLogNanos;
+    private GtlPatternCatalog replanCatalog = new GtlPatternCatalog();
     private final ReplanCoordinator<AEKey, ICraftingPlan> replanning = new ReplanCoordinator<>();
-    private final ReplanHost replanHost = new ReplanHost();
-    private GraphStorageWatch.Subscription dependencyWatch;
-    private Map<AEKey, List<String>> failedBindings = Map.of();
-    private long providerGeneration = Long.MIN_VALUE;
-    private Iterator<String> bindingsToCheck;
-    private long stallDispatches = -1, stallSinceNanos;
-    private int stallReplans;
+    private ReplanHost replanHost;
+    private GraphRecipe<AEKey> blockedRecipe;
+    private CraftingService jobService;
+
+    // One initial replan backoff for providers to register on a new grid.
+    // This delays planning only. A live binding can dispatch immediately.
+    private static final int REGISTRATION_TICKS = 40;
+    private long registrationTick;
+    private boolean restoring;
     private String replanOrigin = "";
     private GraphPlan<AEKey> supplyPlan;
     private List<AEKey> wideSupply = List.of();
@@ -115,11 +123,42 @@ public final class GraphCpuController {
     }
 
     public boolean ownsTask() {
-        return runtime != null || unreadable != null;
+        return runtime != null || unreadable != null || acquiring != null;
     }
 
+    // Storage providers may synchronously call back into the same CPU.
+    // Reserve it before the first lookup. A failed attempt owns only the
+    // amounts actually extracted, even if the CPU broke inside extract().
+    private static final class Intake {
+        final Map<AEKey, Long> taken = new LinkedHashMap<>();
+        boolean cancelled;
+        BiConsumer<AEKey, Long> destroyed;
+    }
+
+    private Intake acquiring;
+
     public ICraftingSubmitResult submit(IGrid grid, ICraftingPlan supplied, IActionSource source, ICraftingRequester requester) {
-        if (ownsTask() || !host.orphanInventory().list.isEmpty()) return CraftingSubmitResult.CPU_BUSY;
+        if (ownsTask()) return CraftingSubmitResult.CPU_BUSY;
+        var intake = acquiring = new Intake();
+        try {
+            return acquire(grid, supplied, source, requester, intake);
+        } finally {
+            if (acquiring == intake) {
+                try {
+                    if (intake.destroyed != null) intake.taken.forEach(intake.destroyed);
+                    else if (!intake.taken.isEmpty()) {
+                        intake.taken.forEach((key, count) -> host.orphanInventory().insert(key, count, Actionable.MODULATE));
+                        host.dirty();
+                    }
+                } finally {
+                    acquiring = null;
+                }
+            }
+        }
+    }
+
+    private ICraftingSubmitResult acquire(IGrid grid, ICraftingPlan supplied, IActionSource source, ICraftingRequester requester, Intake intake) {
+        if (!host.orphanInventory().list.isEmpty()) return CraftingSubmitResult.CPU_BUSY;
         if (!host.active()) return CraftingSubmitResult.CPU_OFFLINE;
         boolean allowMissing = supplied instanceof MissingCraftingPlan;
         AeGraphPlan view = (AeGraphPlan) (allowMissing ? ((MissingCraftingPlan) supplied).delegate() : supplied);
@@ -138,7 +177,7 @@ public final class GraphCpuController {
         CraftingLink cpuLink = new CraftingLink(CraftingCpuHelper.generateLinkData(id, requester == null, false), host.cpu());
         GtlExecutionAdapter preparedAdapter = new GtlExecutionAdapter(this, host, cpuLink);
         preparedAdapter.services((CraftingService) grid.getCraftingService(), grid.getEnergyService());
-        for (String recipe : plan.patternTimes().keySet()) {
+        for (String recipe : plan.patternTimesExact().keySet()) {
             var selected = plan.recipes().get(recipe);
             var captured = view.bindings().get(selected.binding());
             if (preparedAdapter.resolve(selected, captured) == null) {
@@ -153,53 +192,40 @@ public final class GraphCpuController {
                 return CraftingSubmitResult.INCOMPLETE_PLAN;
             }
         }
-        Map<AEKey, Long> taken = new LinkedHashMap<>(), waiting = new LinkedHashMap<>();
+        Map<AEKey, Long> taken = intake.taken, waiting = new LinkedHashMap<>();
         Map<AEKey, java.math.BigInteger> deferred = new LinkedHashMap<>();
         var storage = grid.getStorageService().getInventory();
         if (!allowMissing) {
             for (var entry : view.usedItems()) {
+                if (intake.cancelled) return CraftingSubmitResult.INCOMPLETE_PLAN;
                 long available = storage.extract(entry.getKey(), entry.getLongValue(), Actionable.SIMULATE, source);
                 if (available < entry.getLongValue()) return CraftingSubmitResult.missingIngredient(new GenericStack(entry.getKey(), entry.getLongValue() - available));
             }
         }
-        try {
-            for (var entry : plan.initialExact().entrySet()) {
-                long requested = ExactAmounts.capped(entry.getValue().subtract(
-                        view.emittedExact().getOrDefault(entry.getKey(), java.math.BigInteger.ZERO)));
-                long extracted = storage.extract(entry.getKey(), requested, Actionable.MODULATE, source);
-                if (extracted < 0 || extracted > requested) throw new IllegalStateException("Invalid initial extraction");
-                if (extracted > 0) taken.put(entry.getKey(), extracted);
-                if (extracted < requested) {
-                    if (!allowMissing) {
-                        // A short actual extraction may follow successful simulation. Transfer
-                        // every acquired item to AE's persistent idle/refund inventory.
-                        taken.forEach((key, count) -> host.orphanInventory().insert(key, count, Actionable.MODULATE));
-                        taken.clear();
-                        host.dirty();
-                        return CraftingSubmitResult.missingIngredient(new GenericStack(entry.getKey(), requested - extracted));
-                    }
-                }
-                // Only a bounded window is reserved in the physical CPU. Keep
-                // the rest as exact, unreceived supply, never as owned stock.
-                java.math.BigInteger owed = entry.getValue().subtract(java.math.BigInteger.valueOf(extracted));
-                long window = Math.min(Long.MAX_VALUE - extracted, ExactAmounts.capped(owed));
-                if (window > 0) waiting.put(entry.getKey(), window);
-                java.math.BigInteger later = owed.subtract(java.math.BigInteger.valueOf(window));
-                if (later.signum() > 0) deferred.put(entry.getKey(), later);
-            }
-        } catch (RuntimeException e) {
-            taken.forEach((key, count) -> host.orphanInventory().insert(key, count, Actionable.MODULATE));
-            host.dirty();
-            throw e;
+        if (!host.active() || host.grid() != grid) return CraftingSubmitResult.CPU_OFFLINE;
+        if (intake.cancelled) return CraftingSubmitResult.INCOMPLETE_PLAN;
+        for (var entry : plan.initialExact().entrySet()) {
+            long requested = ExactAmounts.capped(entry.getValue().subtract(
+                    view.emittedExact().getOrDefault(entry.getKey(), java.math.BigInteger.ZERO)));
+            long extracted = storage.extract(entry.getKey(), requested, Actionable.MODULATE, source);
+            if (extracted < 0 || extracted > requested) throw new IllegalStateException("Invalid initial extraction");
+            if (extracted > 0) taken.put(entry.getKey(), extracted);
+            if (intake.cancelled) return CraftingSubmitResult.INCOMPLETE_PLAN;
+            if (!allowMissing && extracted < requested)
+                return CraftingSubmitResult.missingIngredient(new GenericStack(entry.getKey(), requested - extracted));
+            // Only a bounded window is reserved in the physical CPU. Keep
+            // the rest as exact, unreceived supply, never as owned stock.
+            java.math.BigInteger owed = entry.getValue().subtract(java.math.BigInteger.valueOf(extracted));
+            long window = Math.min(Long.MAX_VALUE - extracted, ExactAmounts.capped(owed));
+            if (window > 0) waiting.put(entry.getKey(), window);
+            java.math.BigInteger later = owed.subtract(java.math.BigInteger.valueOf(window));
+            if (later.signum() > 0) deferred.put(entry.getKey(), later);
         }
-        try {
-            runtime = new GraphJobRuntime<>(plan, taken, waiting, deferred,
-                    view.useJit() ? GraphJobRuntime.Backend.JIT_GRAPH : GraphJobRuntime.Backend.GRAPH);
-        } catch (RuntimeException e) {
-            taken.forEach((key, count) -> host.orphanInventory().insert(key, count, Actionable.MODULATE));
-            host.dirty();
-            throw e;
-        }
+        if (!host.active() || host.grid() != grid) return CraftingSubmitResult.CPU_OFFLINE;
+        if (intake.cancelled) return CraftingSubmitResult.INCOMPLETE_PLAN;
+        runtime = new GraphJobRuntime<>(plan, taken, waiting, deferred,
+                view.useJit() ? GraphJobRuntime.Backend.JIT_GRAPH : GraphJobRuntime.Backend.GRAPH);
+        acquiring = null;
         link = cpuLink;
         adapter = preparedAdapter;
         deferredVirtualReturns.clear();
@@ -212,18 +238,20 @@ public final class GraphCpuController {
         tickCalls = 0;
         Arrays.fill(usedOps, 0);
         lastDiagnostic = "";
-        progressVersion = -1;
-        providerGeneration = Long.MIN_VALUE;
+        progressDispatches = -1;
+        jobService = null;
+        restoring = false;
         observedVersion = -1;
-        stallDispatches = -1;
-        stallSinceNanos = 0;
-        stallReplans = 0;
         playerId = source.player().map(player -> player instanceof ServerPlayer serverPlayer ? IPlayerRegistry.getPlayerId(serverPlayer) : null).orElse(null);
         tracker = new ElapsedTimeTracker();
         var time = (ElapsedTimeTrackerAccessor) tracker;
         waiting.forEach((key, count) -> time.invokeAddMaxItems(count, key.getType()));
         plan.patternTimesExact().forEach((recipe, count) -> runtime.plan().recipes().get(recipe).executionOutputs().forEach((key, amount) -> time.invokeAddMaxItems(ExactAmounts.capped(count.multiply(java.math.BigInteger.valueOf(amount))), key.getType())));
         publish(true);
+        // A first output or change listener can synchronously cancel or break
+        // the CPU before a requester link exists. Leave the refund with its
+        // current owner and let the menu release this attempt's reservation.
+        if (link != cpuLink || runtime == null || cpuLink.isCanceled()) return CraftingSubmitResult.INCOMPLETE_PLAN;
         notifyOwner(CraftingJobStatusPacket.Status.STARTED);
         if (ConfigHolder.INSTANCE.diagnostics.ae2GraphDiagnosticLogging) GTLCore.LOGGER.info(
                 "[Graph Crafting] submit accepted plan={} job={} cpu={} target={} amount={} executor={}",
@@ -241,24 +269,52 @@ public final class GraphCpuController {
     }
 
     public void tick(IEnergyService energy, CraftingService service) {
+        if (dispatching || publishing) return;
         if (runtime == null || !host.active()) {
             if (optimization != null) optimization.pause();
             return;
         }
-        runtime.intelligentScheduling(ConfigHolder.INSTANCE.ae.ae2GraphIntelligentScheduling);
+        var job = runtime;
         long start = System.nanoTime();
-        if (link.isCanceled()) runtime.cancel();
-        pumpDeferredVirtualReturns();
-        adapter.services(service, energy);
-        updateReplan(service);
-        long remaining = Math.max(0, host.dispatchCapacity() - usedOps[0] - usedOps[1] - usedOps[2]);
-        // A work budget limits calls, not material quantity. Batch size remains long.
-        int budget = (int) Math.min(4096, remaining);
-        if (runtime.state() == GraphJobRuntime.State.SETTLING || runtime.state() == GraphJobRuntime.State.CANCELLING) budget = 64;
-        long tick = TickHandler.instance().getCurrentTick();
-        if (optimization != null) CraftingEngineRouter.prepareTemplate(optimization);
-        int dispatched = runtime.tick(adapter, tick, budget);
-        pullDeferredStock();
+        int dispatched;
+        // Storage withdrawal, virtual delivery and provider push can all
+        // reenter this CPU. Finish the current transfer before handing the
+        // remaining inventory to a removed cluster.
+        dispatching = true;
+        try {
+            job.intelligentScheduling(ConfigHolder.INSTANCE.ae.ae2GraphIntelligentScheduling);
+            if (link.isCanceled()) job.cancel();
+            pumpDeferredVirtualReturns();
+            if (deferredBreak != null) return;
+            adapter.services(service, energy, job.intelligentScheduling());
+            updateReplan(service);
+            if (deferredBreak != null) return;
+            long remaining = Math.max(0, host.dispatchCapacity() - usedOps[0] - usedOps[1] - usedOps[2]);
+            // A work budget limits calls, not material quantity. Batch size remains long.
+            int budget = (int) Math.min(4096, remaining);
+            if (runtime.state() == GraphJobRuntime.State.SETTLING || runtime.state() == GraphJobRuntime.State.CANCELLING) budget = 64;
+            long tick = TickHandler.instance().getCurrentTick();
+            if (optimization != null) CraftingEngineRouter.prepareTemplate(optimization);
+            dispatched = job.tick(adapter, tick, budget);
+            if (deferredBreak != null) return;
+            // Let runnable branches progress while a different binding is missing.
+            if (dispatched > 0) adapter.takeUnavailable();
+            pullDeferredStock();
+        } finally {
+            dispatching = false;
+            var receiver = deferredBreak;
+            deferredBreak = null;
+            if (receiver != null && runtime == job) {
+                // pushPattern / transfer has now settled or recorded uncertain
+                // ownership. Only the still-owned balances may leave the CPU.
+                job.cancel();
+                // The adapter subscribed fixed and alternate outputs before
+                // entering the provider. This CPU has no next publish pass.
+                indexed.addAll(job.drainChangedKeys());
+                handoffCancelledInventory(receiver);
+            }
+        }
+        if (runtime != job) return;
         // Match the existing GTL named-book completion convention without
         // inventing the marker as physical output or dropping other returns.
         if (runtime.plan().target() instanceof AEItemKey item && item.getItem() == Items.WRITTEN_BOOK &&
@@ -277,7 +333,7 @@ public final class GraphCpuController {
         }
         logWaiting();
         publish(false);
-        if (runtime.finished()) finish();
+        if (runtime != null && runtime.finished()) finish();
     }
 
     /**
@@ -299,6 +355,7 @@ public final class GraphCpuController {
         var storage = grid.getStorageService().getInventory();
         long deadline = System.nanoTime() + 1_000_000;
         for (int i = 0; i < Math.min(8, wideSupply.size()); i++) {
+            if (deferredBreak != null || runtime.state() != GraphJobRuntime.State.RUNNING || runtime.suspended()) break;
             if (i > 0 && System.nanoTime() - deadline >= 0) break;
             AEKey key = wideSupply.get(supplyCursor++ % wideSupply.size());
             if (supplyCursor == wideSupply.size()) supplyCursor = 0;
@@ -309,8 +366,11 @@ public final class GraphCpuController {
             if (extracted == 0) continue;
             long accepted = insert(key, extracted, Actionable.MODULATE);
             if (accepted < extracted) {
-                host.orphanInventory().insert(key, extracted - accepted, Actionable.MODULATE);
-                host.dirty();
+                if (deferredBreak != null) deferredBreak.accept(key, extracted - accepted);
+                else {
+                    host.orphanInventory().insert(key, extracted - accepted, Actionable.MODULATE);
+                    host.dirty();
+                }
             }
         }
     }
@@ -318,8 +378,10 @@ public final class GraphCpuController {
     private void logWaiting() {
         if (!ConfigHolder.INSTANCE.diagnostics.ae2GraphDiagnosticLogging) return;
         long now = System.nanoTime();
-        if (progressVersion != runtime.version()) {
-            progressVersion = runtime.version();
+        // Bookkeeping, failed probes and replans change version, but
+        // only accepted batches and physical returns advance production.
+        if (progressDispatches != runtime.dispatches()) {
+            progressDispatches = runtime.dispatches();
             progressNanos = waitingLogNanos = now;
             return;
         }
@@ -328,26 +390,36 @@ public final class GraphCpuController {
             return;
         waitingLogNanos = now;
         try {
-            GTLCore.LOGGER.info("[Graph Crafting] job={} target={} waiting={} no_progress_s={} expected={} registered_providers={}",
+            var expected = runtime.expected();
+            GTLCore.LOGGER.info("[Graph Crafting] job={} target={} waiting={} no_progress_s={} executor={} dispatches={} " +
+                    "checks={} rejected={} replan={} pending_recipes={} expected={} capacity={} registered_providers={}",
                     link.getCraftingID(), runtime.plan().target(), runtime.reason(), (now - progressNanos) / 1_000_000_000L,
-                    runtime.expected().entrySet().stream().limit(4).toList(), runtime.expected().isEmpty() ?
-                            adapter.blockedDetails() : adapter.waitingDetails(runtime.plan(), runtime.expected()));
+                    runtime.backend(), runtime.dispatches(), runtime.checks(), runtime.rejections(),
+                    replanning.hasRequest() ? "solving" : replanning.waitingForDependency() ? "watching" : "idle",
+                    runtime.pendingRuns().size(), expected.entrySet().stream().limit(4).toList(), adapter.blockedDetails(),
+                    expected.isEmpty() ? "[]" : adapter.waitingDetails(runtime.plan(), expected));
         } catch (RuntimeException diagnosticFailure) {
             GTLCore.LOGGER.debug("Graph waiting diagnostic unavailable", diagnosticFailure);
         }
     }
 
     public long insert(AEKey key, long amount, Actionable mode) {
-        if (runtime == null) return 0;
-        long accepted = runtime.accept(key, amount, mode == Actionable.SIMULATE);
-        if (mode == Actionable.MODULATE && accepted > 0) {
-            ((ElapsedTimeTrackerAccessor) tracker).invokeDecrementItems(accepted, key.getType());
-            host.changed(key);
-            host.requesting(key, runtime.receivable(key) > 0);
-            host.dirty();
-            modifiedTick = TickHandler.instance().getCurrentTick();
-        }
+        var job = runtime;
+        if (job == null) return 0;
+        long accepted = job.accept(key, amount, mode == Actionable.SIMULATE);
+        if (mode == Actionable.MODULATE && accepted > 0) received(job, key, accepted);
         return accepted;
+    }
+
+    private void received(GraphJobRuntime<AEKey> job, AEKey key, long accepted) {
+        progressDispatches = -1;
+        ((ElapsedTimeTrackerAccessor) tracker).invokeDecrementItems(accepted, key.getType());
+        host.changed(key);
+        // A synchronous break can already have transferred this receipt.
+        if (runtime != job || deferredBreak != null) return;
+        host.requesting(key, job.receivable(key) > 0);
+        host.dirty();
+        modifiedTick = TickHandler.instance().getCurrentTick();
     }
 
     public boolean canAcceptVirtualBridgeReturn(AEKey wrapperKey, long amount) {
@@ -382,27 +454,27 @@ public final class GraphCpuController {
                 runtime.finished()) {
             return false;
         }
-        long accepted = insert(wrapperKey, amount, Actionable.MODULATE);
-        long rem = amount - Math.max(0L, Math.min(amount, accepted));
-        if (rem <= 0L) {
-            return true;
+        // A rejection must not have credited even a prefix of the transfer.
+        var job = runtime;
+        if (enforceQueueCap && deferredVirtualReturns.size() >= MAX_DEFERRED_VIRTUAL_RETURNS &&
+                job.accept(wrapperKey, amount, true) < amount) return false;
+        long accepted = job.accept(wrapperKey, amount, false);
+        long rem = amount - accepted;
+        if (rem > 0) {
+            if (deferredVirtualReturns.size() >= MAX_DEFERRED_VIRTUAL_RETURNS) {
+                GTLCore.LOGGER.warn("Deferred virtual bridge return queue exceeded soft cap ({} tickets) for job {}; " +
+                        "admitting post-seal fallback ticket {}", deferredVirtualReturns.size(), link.getCraftingID(), wrapperKey);
+            }
+            UUID ticketId = UUID.randomUUID();
+            UUID jobId = link.getCraftingID();
+            deferredVirtualReturns.put(ticketId, new DeferredVirtualReturn(ticketId, jobId, wrapperKey, rem));
+            if (mirrorLevel != null) {
+                virtualReturnMirrorMayExist = true;
+                VirtualSupplyRefundEscrowData.get(mirrorLevel).putDeferredVirtualReturn(ticketId, jobId, wrapperKey, rem);
+            }
         }
-        if (enforceQueueCap && deferredVirtualReturns.size() >= MAX_DEFERRED_VIRTUAL_RETURNS) {
-            return false;
-        }
-        if (!enforceQueueCap && deferredVirtualReturns.size() >= MAX_DEFERRED_VIRTUAL_RETURNS) {
-            GTLCore.LOGGER.warn("Deferred virtual bridge return queue exceeded soft cap ({} tickets) for job {}; " +
-                    "admitting post-seal fallback ticket {}", deferredVirtualReturns.size(), link.getCraftingID(),
-                    wrapperKey);
-        }
-        UUID ticketId = UUID.randomUUID();
-        UUID jobId = link.getCraftingID();
-        deferredVirtualReturns.put(ticketId, new DeferredVirtualReturn(ticketId, jobId, wrapperKey, rem));
-        host.dirty();
-        if (mirrorLevel != null) {
-            virtualReturnMirrorMayExist = true;
-            VirtualSupplyRefundEscrowData.get(mirrorLevel).putDeferredVirtualReturn(ticketId, jobId, wrapperKey, rem);
-        }
+        if (accepted > 0) received(job, wrapperKey, accepted);
+        else host.dirty();
         return true;
     }
 
@@ -452,36 +524,34 @@ public final class GraphCpuController {
             }
         }
         if (!deferredVirtualReturns.isEmpty()) {
-            Iterator<DeferredVirtualReturn> it = deferredVirtualReturns.values().iterator();
+            // Retire each ticket together with its stock credit. A listener can
+            // save, cancel, or append a ticket. Never call it mid-iteration.
+            Map<AEKey, Long> receipts = null;
+            var job = runtime;
+            var it = deferredVirtualReturns.values().iterator();
             while (it.hasNext()) {
-                DeferredVirtualReturn rec = it.next();
-                if (rec.remaining <= 0L || rec.key == null) {
-                    it.remove();
-                    recordRetiredTicket(rec.ticketId);
-                    removeTicketFromLoadedMirrors(rec.ticketId);
-                    dirty = true;
-                    continue;
+                var rec = it.next();
+                long accepted = job.accept(rec.key, rec.remaining, false);
+                if (accepted > 0) {
+                    rec.remaining -= accepted;
+                    if (receipts == null) receipts = new LinkedHashMap<>();
+                    receipts.merge(rec.key, accepted, Math::addExact);
+                    if (rec.remaining > 0) continue;
+                } else if (job.receivable(rec.key) > 0) continue;
+                it.remove();
+                recordRetiredTicket(rec.ticketId);
+                removeTicketFromLoadedMirrors(rec.ticketId);
+                dirty = true;
+            }
+            if (receipts != null) {
+                for (var entry : receipts.entrySet()) {
+                    if (job != runtime || deferredBreak != null) return;
+                    received(job, entry.getKey(), entry.getValue());
                 }
-                long accepted = insert(rec.key, rec.remaining, Actionable.MODULATE);
-                if (accepted > 0L) {
-                    rec.remaining -= Math.min(rec.remaining, accepted);
-                    dirty = true;
-                    if (rec.remaining <= 0L) {
-                        it.remove();
-                        recordRetiredTicket(rec.ticketId);
-                        removeTicketFromLoadedMirrors(rec.ticketId);
-                    }
-                } else if (runtime.receivable(rec.key) <= 0L) {
-                    it.remove();
-                    recordRetiredTicket(rec.ticketId);
-                    removeTicketFromLoadedMirrors(rec.ticketId);
-                    dirty = true;
-                }
+                return;
             }
         }
-        if (dirty) {
-            host.dirty();
-        }
+        if (dirty) host.dirty();
     }
 
     private void recordRetiredTicket(UUID ticketId) {
@@ -531,25 +601,44 @@ public final class GraphCpuController {
     }
 
     public void cancel() {
-        if (runtime == null) return;
+        if (acquiring != null) acquiring.cancelled = true;
+        if (runtime == null || runtime.finished()) return;
         UUID jobId = link != null ? link.getCraftingID() : null;
         if (optimization != null) optimization.pause();
         clearReplan();
-        link.cancel();
-        runtime.cancel();
+        var job = runtime;
+        job.cancel();
         clearDeferredVirtualReturnsAndPurgeMirror(jobId);
-        publish(true);
+        link.cancel();
+        if (runtime == job) publish(true);
     }
 
     /** Called by the native CPU's breakCluster after it cancels the task. */
     public void handoffCancelledInventory() {
-        if (runtime == null || runtime.state() != GraphJobRuntime.State.CANCELLING) return;
+        if (acquiring != null && acquiring.cancelled && acquiring.destroyed == null)
+            acquiring.destroyed = host.captureBreakReceiver();
+        if (runtime == null) return;
+        if (dispatching) {
+            // AE reads and clears its destruction inventory before the callback
+            // returns. Remember how to deliver the residual after this tick's
+            // physical handoff, without guessing whether the provider accepted.
+            if (link.isCanceled() && deferredBreak == null) deferredBreak = host.captureBreakReceiver();
+            return;
+        }
+        if (runtime.state() != GraphJobRuntime.State.CANCELLING) return;
+        handoffCancelledInventory((key, amount) -> host.orphanInventory().insert(key, amount, Actionable.MODULATE));
+    }
+
+    private void handoffCancelledInventory(BiConsumer<AEKey, Long> receiver) {
         UUID jobId = link != null ? link.getCraftingID() : null;
         if (ConfigHolder.INSTANCE.diagnostics.ae2GraphDiagnosticLogging) GTLCore.LOGGER.info(
                 "[Graph Crafting] job={} cancelled inventory handed to AE for CPU rebuild/break", link.getCraftingID());
         clearDeferredVirtualReturnsAndPurgeMirror(jobId);
-        runtime.detachCancelledInventory().forEach((key, amount) -> host.orphanInventory().insert(key, amount, Actionable.MODULATE));
-        finish();
+        runtime.detachCancelledInventory().forEach(receiver);
+        // Transfer stock immediately. Let the publisher clear provisional
+        // subscriptions before notifying listeners of retirement.
+        if (publishing) finishAfterPublish = true;
+        else finish();
     }
 
     private void logJitProfile() {
@@ -596,17 +685,17 @@ public final class GraphCpuController {
             host.requesting(key, false);
             host.changed(key);
         }
-        indexed = Set.of();
+        indexed.clear();
+        publishedReceiver = null;
+        indexedChoices = false;
         if (optimization != null) optimization.close();
         optimization = null;
         runtime = null;
         supplyPlan = null;
         wideSupply = List.of();
         supplyCursor = 0;
-        stallDispatches = -1;
-        stallSinceNanos = 0;
-        stallReplans = 0;
         adapter = null;
+        jobService = null;
         link = null;
         host.output(null);
         host.dirty();
@@ -614,21 +703,67 @@ public final class GraphCpuController {
     }
 
     private void publish(boolean force) {
-        if (runtime == null || !force && runtime.version() == observedVersion) return;
-        observedVersion = runtime.version();
-        Set<AEKey> next = runtime.receivableKeys();
-        Set<AEKey> changed = new HashSet<>(indexed);
-        changed.addAll(next);
-        changed.addAll(runtime.drainChangedKeys());
-        for (AEKey key : changed) {
-            host.requesting(key, next.contains(key));
-            host.changed(key);
+        if (runtime == null || publishing) return;
+        // A provider may suspend or cancel while inputs are in escrow.
+        // Never drain the notification set for that provisional handoff:
+        // a refusal will roll back its expected outputs before tick returns.
+        if (dispatching) {
+            observedVersion = -1;
+            return;
         }
-        if (host.grid() != null) for (AEKey key : next) ((GraphRequestTracker) host.grid().getCraftingService()).gtlcore$expectGraphOutput(key);
-        indexed = next;
+        publishing = true;
+        try {
+            var job = runtime;
+            publishSettled(force);
+            // A change listener can cancel after its key was registered.
+            // Remove subscriptions before the CPU can go offline. Cancellation
+            // is terminal, so one follow-up pass suffices even for a listener
+            // that calls cancel again on every notification.
+            if (runtime == job && job.version() != observedVersion &&
+                    (finishAfterPublish || job.state() == GraphJobRuntime.State.CANCELLING)) publishSettled(true);
+            if (finishAfterPublish && runtime == job) finish();
+        } finally {
+            finishAfterPublish = false;
+            publishing = false;
+        }
+    }
+
+    private void publishSettled(boolean force) {
+        var job = runtime;
+        var grid = host.grid();
+        var receiver = grid == null ? null : (GraphRequestTracker) grid.getCraftingService();
+        long version = runtime.version();
+        boolean rebuild = force || observedVersion < 0 || receiver != publishedReceiver;
+        if (!rebuild && version == observedVersion) return;
+
+        // Changes cover fixed output keys. Resolving a state return also
+        // retires its unchosen aliases, so reconcile both sides of that transition.
+        boolean choices = runtime.pendingStateReturns();
+        observedVersion = -1;
+        Set<AEKey> changed = runtime.drainChangedKeys();
+        if (rebuild || indexedChoices || choices) {
+            var all = new LinkedHashSet<>(indexed);
+            all.addAll(runtime.receivableKeys());
+            all.addAll(changed);
+            changed = all;
+        }
+        for (AEKey key : changed) {
+            boolean waiting = runtime.receivable(key) > 0;
+            boolean added = waiting && indexed.add(key);
+            host.requesting(key, waiting);
+            host.changed(key);
+            if (runtime != job) return;
+            if (waiting && receiver != null && (added || rebuild) && (version == job.version() || job.receivable(key) > 0))
+                receiver.gtlcore$expectGraphOutput(key);
+            if (!waiting) indexed.remove(key);
+        }
         host.output(finalOutput());
         host.dirty();
+        if (runtime != job) return;
         modifiedTick = TickHandler.instance().getCurrentTick();
+        publishedReceiver = receiver;
+        indexedChoices = choices;
+        observedVersion = version;
     }
 
     public void read(CompoundTag parent) {
@@ -639,10 +774,6 @@ public final class GraphCpuController {
         supplyPlan = null;
         wideSupply = List.of();
         supplyCursor = 0;
-        providerGeneration = Long.MIN_VALUE;
-        stallDispatches = -1;
-        stallSinceNanos = 0;
-        stallReplans = 0;
         deferredVirtualReturns.clear();
         retiredVirtualReturnTickets.clear();
         mirrorReclaimPending = false;
@@ -652,6 +783,9 @@ public final class GraphCpuController {
             runtime = new GraphJobRuntime<>(GraphJobCodec.read(tag));
             link = new CraftingLink(tag.getCompound("link"), host.cpu());
             adapter = new GtlExecutionAdapter(this, host, link);
+            progressDispatches = -1;
+            jobService = null;
+            restoring = true;
             tracker = new ElapsedTimeTracker(tag.getCompound("time"));
             playerId = tag.contains("playerId") ? tag.getInt("playerId") : null;
             for (int i = 0; i < usedOps.length; i++) usedOps[i] = Math.max(0, Math.min(4096, tag.getLong("ops" + i)));
@@ -668,8 +802,9 @@ public final class GraphCpuController {
             }
             if (tag.contains(TAG_DEFERRED_VIRTUAL_RETURNS, Tag.TAG_LIST)) {
                 ListTag deferredList = tag.getList(TAG_DEFERRED_VIRTUAL_RETURNS, Tag.TAG_COMPOUND);
-                for (int i = 0; i < deferredList.size() &&
-                        deferredVirtualReturns.size() < MAX_DEFERRED_VIRTUAL_RETURNS; i++) {
+                // The intake cap is soft after the machine seals the transfer.
+                // Every persisted ticket has already been admitted.
+                for (int i = 0; i < deferredList.size(); i++) {
                     try {
                         CompoundTag entry = deferredList.getCompound(i);
                         if (!entry.hasUUID(TAG_TICKET_ID)) continue;
@@ -704,7 +839,9 @@ public final class GraphCpuController {
             Set<AEKey> next = runtime.receivableKeys();
             for (AEKey key : indexed) if (!next.contains(key)) host.requesting(key, false);
             for (AEKey key : next) host.requesting(key, true);
-            indexed = next;
+            indexed.clear();
+            indexed.addAll(next);
+            publishedReceiver = null;
             observedVersion = -1;
             unreadable = null;
             if (runtime.backend() == GraphJobRuntime.Backend.JIT_GRAPH) optimization = new JitTemplateService.Order(runtime);
@@ -789,7 +926,10 @@ public final class GraphCpuController {
     }
 
     public void waitingKeys(Set<AEKey> out) {
-        if (runtime != null) out.addAll(runtime.receivableKeys());
+        // A provider can query us during push, after prepare but before the
+        // runtime publishes a new version. Only use a settled projection.
+        if (runtime != null)
+            out.addAll(!dispatching && observedVersion == runtime.version() ? indexed : runtime.receivableKeys());
     }
 
     public boolean suspended() {
@@ -873,11 +1013,10 @@ public final class GraphCpuController {
 
     private void clearReplan(boolean resetFailures) {
         replanning.clear(resetFailures);
-        if (dependencyWatch != null) dependencyWatch.close();
-        dependencyWatch = null;
-        failedBindings = Map.of();
-        bindingsToCheck = null;
+        if (replanHost != null && replanHost.watch != null) replanHost.watch.close();
+        replanHost = null;
         if (resetFailures) {
+            blockedRecipe = null;
             replanOrigin = "";
         }
     }
@@ -888,18 +1027,32 @@ public final class GraphCpuController {
             clearReplan();
             return;
         }
+        long tick = TickHandler.instance().getCurrentTick();
+        if (jobService != service || (replanHost != null && replanHost.storage != host.grid().getStorageService())) {
+            if (replanHost != null) {
+                runtime.abortReplan(replanning.checkpoint().epoch(), "");
+                clearReplan();
+            }
+            if (jobService != null || restoring) {
+                replanCatalog = new GtlPatternCatalog();
+                restoring = true;
+                registrationTick = tick;
+            }
+            jobService = service;
+        }
         // A predicted tool state is not funded inventory until its physical
         // return has resolved. Keep accepting old flights before replanning.
+        var miss = adapter.takeUnavailable();
         if (runtime.pendingStateReturns()) return;
-        long generation = ((GraphRequestTracker) service).gtlcore$graphProviderGeneration();
-        long tick = TickHandler.instance().getCurrentTick();
-        if (generation != providerGeneration) {
-            providerGeneration = generation;
-            bindingsToCheck = runtime.pendingRuns().keySet().iterator();
-            if (replanning.waitingForDependency() && !bindingSignatures(service, failedBindings.keySet()).equals(failedBindings))
-                replanning.dependencyChanged();
+        if (replanHost != null) {
+            boolean changed = replanHost.observe();
+            if (blockedRecipe != null && (runtime.needsStateReplan() ||
+                    (changed && adapter.hasProvider(blockedRecipe)))) {
+                // Do not dispatch a suffix invalidated by an actual return.
+                runtime.abortReplan(replanning.checkpoint().epoch(), "");
+                clearReplan();
+            }
         }
-        replanHost.service = service;
         ReplanCoordinator.Update update = replanning.update(runtime, tick, replanHost);
         switch (update) {
             case INSTALLED -> {
@@ -912,14 +1065,33 @@ public final class GraphCpuController {
                 return;
             }
             case RETRY -> {
+                if (blockedRecipe != null && (!runtime.pendingRuns().containsKey(blockedRecipe.id()) ||
+                        adapter.hasProvider(blockedRecipe))) {
+                    clearReplan();
+                    return;
+                }
                 clearReplan(false);
                 startReplan(service);
                 return;
             }
-            case WAITING, FAILED -> {
+            case FAILED -> {
+                // No unverified candidate may commit now. Retain the watch and
+                // backoff but release the original, physically verified plan.
+                // RETRY always takes a fresh checkpoint after any progress.
+                if (blockedRecipe != null && !runtime.needsStateReplan())
+                    runtime.abortReplan(replanning.checkpoint().epoch(), runtime.reason());
+                return;
+            }
+            case WAITING -> {
                 return;
             }
             case IDLE -> {}
+        }
+        if (restoring && (miss != null || runtime.stateReplanReady())) {
+            if (tick - registrationTick < REGISTRATION_TICKS) return;
+            var pathing = host.grid().getPathingService();
+            if (pathing != null && pathing.isNetworkBooting()) return;
+            restoring = false;
         }
         if (runtime.stateReplanReady()) {
             boolean local = runtime.backend() == GraphJobRuntime.Backend.JIT_GRAPH;
@@ -936,86 +1108,49 @@ public final class GraphCpuController {
             startReplan(service);
             return;
         }
-        if (runtime.suspended()) return;
-        if (bindingsToCheck == null) {
-            auditStalledBindings(service);
-            return;
-        }
-        long deadline = System.nanoTime() + 1_000_000L;
-        for (int checked = 0; checked < 32 && bindingsToCheck.hasNext(); checked++) {
-            var recipe = runtime.plan().recipes().get(bindingsToCheck.next());
-            if (recipe != null && adapter.resolve(recipe) == null) {
-                replanOrigin = "recipe=" + recipe.id() + " binding=" + recipe.binding() +
-                        " reason=" + adapter.bindingFailure() + " detail=" + adapter.bindingDetail() +
-                        " provider_revision=" + generation;
-                GTLCore.LOGGER.warn("[Graph Crafting] job={} replan=required origin={} selected_slots={} selected_outputs={}",
-                        link.getCraftingID(), replanOrigin, recipe.slots(), recipe.executionOutputs());
-                bindingsToCheck = null;
-                startReplan(service);
-                return;
-            }
-            if (System.nanoTime() - deadline >= 0) return;
-        }
-        if (!bindingsToCheck.hasNext()) bindingsToCheck = null;
-    }
-
-    /**
-     * A dispatch that cannot be bound to a live provider (the plan's pattern no longer
-     * resolves through AE's index, or no provider owns it) only ever returns a zero
-     * capacity, so the job would poll it forever without a provider edit. Confirm the
-     * failure and re-plan from a fresh snapshot instead of stalling silently.
-     */
-    private void auditStalledBindings(CraftingService service) {
-        if (runtime.suspended() || replanning.hasRequest() || replanning.waitingForDependency()) return;
-        if (stallReplans >= MAX_STALL_REPLANS) return;
-        long now = System.nanoTime();
-        long dispatches = runtime.dispatches();
-        if (dispatches != stallDispatches) {
-            stallDispatches = dispatches;
-            stallSinceNanos = now;
-            stallReplans = 0;
-            return;
-        }
-        if (now - stallSinceNanos < STALL_AUDIT_NANOS) return;
-        // Only a zero capacity caused by missing patterns can reach this state;
-        // busy providers, energy and inputs report their own reasons.
-        if (!runtime.reason().equals("WAIT_PROVIDER_OR_ENERGY")) return;
-        String reason = adapter.reason();
-        if (!reason.equals("PROVIDER_OFFLINE") && !reason.equals("PLAN_STALE_OR_PROVIDER_OFFLINE")) return;
-        String culprit = null;
-        var pending = runtime.pendingRuns().keySet().iterator();
-        long deadline = now + 1_000_000L;
-        for (int checked = 0; checked < 64 && pending.hasNext(); checked++) {
-            String id = pending.next();
-            var recipe = runtime.plan().recipes().get(id);
-            if (recipe == null) continue;
-            var pattern = adapter.resolve(recipe);
-            if (pattern == null || !service.getProviders(pattern).iterator().hasNext()) {
-                culprit = "recipe=" + id + " binding=" + recipe.binding() + " failure=" + adapter.bindingFailure() +
-                        " detail=" + adapter.bindingDetail() + " provider_revision=" +
-                        ((GraphRequestTracker) service).gtlcore$graphProviderGeneration();
-                break;
-            }
-            if (System.nanoTime() - deadline >= 0) return;
-        }
-        if (culprit == null) return;
-        stallReplans++;
-        stallSinceNanos = now;
-        replanOrigin = "stalled_binding " + culprit;
-        GTLCore.LOGGER.warn("[Graph Crafting] job={} stuck dispatch, replan={}/{} origin={}",
-                link.getCraftingID(), stallReplans, MAX_STALL_REPLANS, replanOrigin);
+        if (runtime.suspended() || miss == null || adapter.hasProvider(miss)) return;
+        blockedRecipe = miss;
+        replanOrigin = "recipe=" + miss.id() + " binding=" + miss.binding() +
+                " reason=" + adapter.bindingFailure() + " detail=" + adapter.bindingDetail() +
+                " provider_revision=" + ((GraphRequestTracker) service).gtlcore$graphProviderGeneration();
+        GTLCore.LOGGER.warn("[Graph Crafting] job={} replan=required origin={} selected_slots={} selected_outputs={}",
+                link.getCraftingID(), replanOrigin, miss.slots(), miss.executionOutputs());
         startReplan(service);
     }
 
     private final class ReplanHost implements ReplanCoordinator.Host<AEKey, ICraftingPlan> {
 
-        private CraftingService service;
-        private int watchedKeys;
+        private final CraftingService source;
+        private final IStorageService storage;
+        private InventorySnapshot before;
+        private long generation;
+        private GraphStorageWatch.Subscription watch;
+        private Map<AEKey, List<String>> failedBindings = Map.of();
+        private Set<AEKey> missing = Set.of();
+
+        private ReplanHost(CraftingService source) {
+            this.source = source;
+            storage = host.grid().getStorageService();
+            generation = ((GraphRequestTracker) source).gtlcore$graphProviderGeneration();
+            if (storage instanceof InventorySnapshotVersion version) before = version.gtlcore$inventorySnapshot();
+        }
+
+        private boolean observe() {
+            long current = ((GraphRequestTracker) source).gtlcore$graphProviderGeneration();
+            if (current == generation) return false;
+            generation = current;
+            if (watch == null || !bindingSignatures(source, failedBindings.keySet()).equals(failedBindings))
+                replanning.dependencyChanged();
+            return true;
+        }
 
         @Override
         public String install(ICraftingPlan plan) {
             AeGraphPlan selected = (AeGraphPlan) plan;
-            if (!selected.graph().feasible()) return "REPLAN_" + selected.graph().result();
+            if (!selected.graph().feasible()) {
+                missing = selected.graph().missingExact().keySet();
+                return "REPLAN_" + selected.graph().result();
+            }
             if (!selected.fitsStorage(host.cpu().getAvailableStorage(), host.unboundedJobStorage())) return "REPLAN_CPU_TOO_SMALL";
             if (!installReplan(selected)) return "REPLAN_RESOURCES_OR_PROVIDER_CHANGED";
             if (ConfigHolder.INSTANCE.diagnostics.ae2GraphDiagnosticLogging)
@@ -1026,23 +1161,38 @@ public final class GraphCpuController {
 
         @Override
         public void watch(Set<AEKey> dependencies, Runnable changed) {
-            watchedKeys = dependencies.size();
-            failedBindings = bindingSignatures(service, dependencies);
-            if (dependencyWatch != null) dependencyWatch.close();
-            dependencyWatch = ((GraphStorageWatch) host.grid().getStorageService())
-                    .gtlcore$watchGraphResources(dependencies, changed);
+            var keys = new LinkedHashSet<>(dependencies);
+            keys.addAll(missing);
+            if (blockedRecipe != null) keys.addAll(blockedRecipe.inputs().keySet());
+            watch = ((GraphStorageWatch) storage).gtlcore$watchGraphResources(keys, changed);
+            failedBindings = bindingSignatures(source, keys);
+            // Subscribe before validating the interval that began at capture.
+            if (before == null || ((InventorySnapshotVersion) storage).gtlcore$inventorySnapshot()
+                    .mayHaveChangesSince(before, keys::contains)) changed.run();
+            before = null;
         }
 
         @Override
         public void failed(String diagnostic, ReplanCoordinator.Failure failure) {
             if (failure.shouldLog()) GTLCore.LOGGER.info(
-                    "[Graph Crafting] job={} {}; failures={} retry_after_ticks={} watched_keys={} origin={}; waiting for relevant storage/provider change",
-                    link.getCraftingID(), diagnostic, failure.attempts(), failure.delay(), watchedKeys, replanOrigin);
+                    "[Graph Crafting] job={} {}; failures={} retry_after_ticks={} watched_keys={} origin={}",
+                    link.getCraftingID(), diagnostic, failure.attempts(), failure.delay(), failedBindings.size(), replanOrigin);
         }
     }
 
     private void startReplan(CraftingService service) {
-        replanning.begin(runtime, checkpoint -> CraftingEngineRouter.replan(replanCatalog, host, service, checkpoint, runtime.plan().preserveSeeds()));
+        replanHost = new ReplanHost(service);
+        if (!replanning.begin(runtime, checkpoint -> {
+            try {
+                return CraftingEngineRouter.replan(replanCatalog, host, service, checkpoint, runtime.plan().preserveSeeds());
+            } catch (RuntimeException failure) {
+                // A synchronous capture failure follows the same bounded
+                // retry path as a failed asynchronous request.
+                var request = new GraphPlanningRequest(CraftingEngineRouter.planningBudget(1));
+                request.completeExceptionally(failure);
+                return request;
+            }
+        })) clearReplan();
     }
 
     private boolean installReplan(AeGraphPlan selected) {
@@ -1052,7 +1202,7 @@ public final class GraphCpuController {
         } catch (ArithmeticException e) {
             return false;
         }
-        for (String id : replacement.patternTimes().keySet()) if (adapter.resolve(replacement.recipes().get(id)) == null) return false;
+        for (String id : replacement.patternTimes().keySet()) if (!adapter.hasProvider(replacement.recipes().get(id))) return false;
         var funding = PlanningInventory.requirements(replacement.initial(), runtime.forecastInventory(), selected.emitted());
         Map<AEKey, Long> needed = funding.needed(), emitted = funding.emitted();
         var storage = host.grid().getStorageService().getInventory();

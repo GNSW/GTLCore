@@ -28,10 +28,10 @@ final class JitResidualWord {
             if (n.signum() > 0) cuts.put(id, n);
         });
         if (!cuts.isEmpty()) {
-            if (witness instanceof PlanStep.Sequence seq && batches(seq))
-                return remainder(seq, cuts);
-            if (witness instanceof PlanStep.Repeat loop && loop.body() instanceof PlanStep.Sequence body &&
-                    batches(body)) return repeated(body, loop.times(), cuts);
+            if (witness instanceof PlanStep.Sequence seq && flat(seq.children()))
+                return remainder(seq.children(), cuts);
+            if (witness instanceof PlanStep.Repeat loop && flatBody(loop))
+                return remainder(List.of(loop), cuts);
             // For arbitrary nesting convert each paid count to the exclusive
             // end of its last removed run in the original word.
             var positions = new JitRunPositions(witness, cuts.keySet());
@@ -67,11 +67,34 @@ final class JitResidualWord {
         return true;
     }
 
-    // No repeated subtree. Delete the exact prefix of each binding in
-    // encounter order without building rank and interval indexes.
-    private static PlanStep remainder(PlanStep.Sequence sequence, Map<String, BigInteger> cuts) {
+    private static boolean flatBody(PlanStep.Repeat loop) {
+        return loop.body() instanceof PlanStep.Batch ||
+                loop.body() instanceof PlanStep.Sequence seq && batches(seq);
+    }
+
+    // A sequence of plain batches and disjoint periods can be paid left to
+    // right, without rank/select or a second copy of the whole plan tree.
+    // A shared body could make this traversal quadratic. Leave DAGs and
+    // nested periods to the indexed path.
+    private static boolean flat(List<PlanStep> pieces) {
+        IdentityHashMap<PlanStep, Boolean> seen = null;
+        for (var piece : pieces) {
+            if (piece instanceof PlanStep.Batch) continue;
+            if (!(piece instanceof PlanStep.Repeat loop)) return false;
+            if (loop.times() == 0) continue;
+            if (seen == null) seen = new IdentityHashMap<>();
+            if (seen.put(loop.body(), Boolean.TRUE) != null || !flatBody(loop)) return false;
+        }
+        return true;
+    }
+
+    private static PlanStep remainder(List<PlanStep> pieces, Map<String, BigInteger> cuts) {
         var kept = new ArrayList<PlanStep>();
-        for (var child : sequence.children()) {
+        for (var child : pieces) {
+            if (child instanceof PlanStep.Repeat loop) {
+                if (loop.times() > 0) repeated(loop, cuts, kept);
+                continue;
+            }
             var batch = (PlanStep.Batch) child;
             if (batch.runs() == 0) continue;
             var n = cuts.get(batch.recipe());
@@ -93,18 +116,25 @@ final class JitResidualWord {
         BigInteger per = BigInteger.ZERO, pending = BigInteger.ZERO;
         long turns;
 
-        void split(BigInteger runs, long limit) {
+        // Remaining credit belongs to the next occurrence of this
+        // binding. Only the final unspent credit is an overpayment.
+        void take(String id, long times, Map<String, BigInteger> cuts) {
+            var runs = cuts.remove(id);
+            if (runs == null) return;
+            var total = per.multiply(BigInteger.valueOf(times));
+            if (runs.compareTo(total) >= 0) {
+                turns = times;
+                if (!runs.equals(total)) cuts.put(id, runs.subtract(total));
+                return;
+            }
             if (per.bitLength() <= 63 && runs.bitLength() <= 63) {
                 turns = runs.longValue() / per.longValue();
                 pending = BigInteger.valueOf(runs.longValue() % per.longValue());
             } else {
                 var qr = runs.divideAndRemainder(per);
-                if (qr[0].bitLength() > 63) throw new IllegalArgumentException("Excess runs");
-                turns = qr[0].longValue();
+                turns = qr[0].longValueExact();
                 pending = qr[1];
             }
-            if (turns > limit || turns == limit && pending.signum() > 0)
-                throw new IllegalArgumentException("Excess runs");
         }
     }
 
@@ -112,27 +142,27 @@ final class JitResidualWord {
     // three states: removed, partially paid, and fully retained. Group
     // adjacent turns with identical remainders, sharing every unchanged
     // part between consecutive states.
-    private static PlanStep repeated(PlanStep.Sequence body, long times, Map<String, BigInteger> cuts) {
+    private static void repeated(PlanStep.Repeat loop, Map<String, BigInteger> cuts, List<PlanStep> parts) {
+        var body = loop.body();
+        var steps = body instanceof PlanStep.Sequence seq ? seq.children() : List.of(body);
+        var times = loop.times();
         var rows = new HashMap<String, Progress>();
-        for (var step : body.children()) {
+        for (var step : steps) {
             var b = (PlanStep.Batch) step;
             if (b.runs() == 0) continue;
             var row = rows.computeIfAbsent(b.recipe(), k -> new Progress());
             row.per = row.per.add(BigInteger.valueOf(b.runs()));
         }
-        for (var e : cuts.entrySet()) {
-            var row = rows.get(e.getKey());
-            if (row == null) throw new IllegalArgumentException("Unknown run " + e.getKey());
-            row.split(e.getValue(), times);
-        }
+        if (rows.isEmpty()) return;
         long lo = times, hi = 0;
-        for (var row : rows.values()) {
+        for (var entry : rows.entrySet()) {
+            var row = entry.getValue();
+            row.take(entry.getKey(), times, cuts);
             lo = Math.min(lo, row.turns);
             hi = Math.max(hi, row.pending.signum() == 0 ? row.turns : row.turns + 1);
         }
-        var parts = new ArrayList<PlanStep>();
         if (hi > lo) {
-            var tree = new TurnTree(body.children(), 0, body.children().size(), rows);
+            var tree = new TurnTree(steps, 0, steps.size(), rows);
             while (lo < hi) {
                 tree.advance(lo);
                 // A row at the minimum quotient still has at least one
@@ -142,8 +172,8 @@ final class JitResidualWord {
                 lo = end;
             }
         }
-        if (times > hi) parts.add(times == hi + 1 ? body : new PlanStep.Repeat(body, times - hi));
-        return parts.size() == 1 ? parts.get(0) : FrozenPlanSteps.owned(parts);
+        if (hi == 0) parts.add(loop);
+        else if (times > hi) parts.add(times - hi == 1 ? body : new PlanStep.Repeat(body, times - hi));
     }
 
     // A batch becoming visible only invalidates the logarithmic path
@@ -206,7 +236,7 @@ final class JitResidualWord {
     private static final class Node {
         PlanStep source; // null on intermediate nodes introduced by balancing
         final Node first, second;
-        final long copies;
+        final BigInteger copies;
         final BigInteger length;
         BigInteger until; // null means indefinitely
         PlanStep result;
@@ -215,16 +245,16 @@ final class JitResidualWord {
             source = batch;
             length = BigInteger.valueOf(batch.runs());
             first = second = null;
-            copies = 0;
+            copies = BigInteger.ZERO;
             until = cut;
             if (cut == null) result = batch;
         }
 
-        Node(Node first, Node second, long copies) {
+        Node(Node first, Node second, BigInteger copies) {
             this.first = first;
             this.second = second;
             this.copies = copies;
-            length = second == null ? first.length.multiply(BigInteger.valueOf(copies)) : first.length.add(second.length);
+            length = second == null ? first.length.multiply(copies) : first.length.add(second.length);
             until = BigInteger.ZERO;
         }
     }
@@ -232,33 +262,41 @@ final class JitResidualWord {
     private static final class Frame {
         final Node node;
         BigInteger start, until;
-        long used;
+        BigInteger left;
         final List<PlanStep> parts = new ArrayList<>();
 
         Frame(Node node, BigInteger start) {
             this.node = node;
             this.start = start;
+            left = node.copies;
         }
 
         Node next() {
-            if (used == node.copies) return null;
-            return used == 0 || node.second == null ? node.first : node.second;
+            if (left.signum() == 0) return null;
+            return node.second == null || left.equals(BigInteger.TWO) ? node.first : node.second;
         }
 
         void append(Node child) {
-            long n = 1;
-            if (node.second == null) {
-                // Jump over identical whole turns. A turn straddling a cut is used exactly once.
-                n = node.copies - used;
-                if (child.until != null) {
-                    var stable = child.until.subtract(start).divide(child.length);
-                    n = Math.max(1, stable.min(BigInteger.valueOf(n)).longValueExact());
-                }
-            }
-            if (child.result != null) parts.add(n == 1 ? child.result : new PlanStep.Repeat(child.result, n));
             if (child.until != null && (until == null || child.until.compareTo(until) < 0)) until = child.until;
-            used += n;
-            start = start.add(child.length.multiply(BigInteger.valueOf(n)));
+            if (node.second != null) {
+                if (child.result != null) parts.add(child.result);
+                left = left.equals(BigInteger.TWO) ? BigInteger.ONE : BigInteger.ZERO;
+                start = start.add(child.length);
+                return;
+            }
+            // Emit a run of identical residual bodies up to the next cut.
+            var n = left;
+            if (child.until != null) {
+                var stable = child.until.subtract(start).divide(child.length);
+                n = stable.min(n).max(BigInteger.ONE);
+            }
+            if (child.result != null) {
+                if (n.equals(BigInteger.ONE)) parts.add(child.result);
+                else if (n.bitLength() <= 63) parts.add(new PlanStep.Repeat(child.result, n.longValue()));
+                else parts.add(PlanStep.repeat(child.result, n));
+            }
+            left = left.subtract(n);
+            start = start.add(child.length.multiply(n));
         }
 
         void finish() {
@@ -287,13 +325,23 @@ final class JitResidualWord {
         while (!stack.isEmpty()) {
             var step = stack.peek();
             if (done.containsKey(step)) { stack.pop(); continue; }
+            var wide = WideRepeat.of(step);
             if (step instanceof PlanStep.Batch b) {
                 done.put(step, b.runs() == 0 ? null : new Node(b, cuts.get(b.recipe())));
-            } else if (step instanceof PlanStep.Repeat r) {
-                if (r.times() > 0 && !done.containsKey(r.body())) { stack.push(r.body()); continue; }
-                var body = done.get(r.body());
-                done.put(step, r.times() == 0 || body == null ? null :
-                        r.times() == 1 ? body : new Node(body, null, r.times()));
+            } else if (wide != null || step instanceof PlanStep.Repeat) {
+                PlanStep key;
+                if (wide != null) key = wide.body;
+                else {
+                    var r = (PlanStep.Repeat) step;
+                    key = r.times() == 0 ? null : RepeatedBatch.body(r, done);
+                }
+                if (key != null && !done.containsKey(key)) { stack.push(key); continue; }
+                var body = done.get(key);
+                if (body == null) done.put(step, null);
+                else {
+                    var n = wide == null ? RepeatedBatch.factor(step, key, false) : wide.count;
+                    done.put(step, n.equals(BigInteger.ONE) ? body : new Node(body, null, n));
+                }
             } else {
                 var children = ((PlanStep.Sequence) step).children();
                 for (var child : children) if (!done.containsKey(child)) stack.push(child);
@@ -315,6 +363,6 @@ final class JitResidualWord {
         int mid = (lo + hi) >>> 1;
         var left = join(children, lo, mid, done);
         var right = join(children, mid, hi, done);
-        return left == null ? right : right == null ? left : new Node(left, right, 2);
+        return left == null ? right : right == null ? left : new Node(left, right, BigInteger.TWO);
     }
 }

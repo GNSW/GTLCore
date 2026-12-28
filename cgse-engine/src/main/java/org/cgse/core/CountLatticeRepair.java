@@ -42,7 +42,7 @@ final class CountLatticeRepair implements AutoCloseable {
             complete = true;
             return;
         }
-        long before = budget.threadWork();
+        long before = budget.threadTicks();
         CountLatticeStructure owned = null;
         try {
             for (int i = 0; i < upper.length; i++) {
@@ -70,7 +70,7 @@ final class CountLatticeRepair implements AutoCloseable {
             throw failure;
         } finally {
             if (owned != null) owned.close();
-            work = budget.threadWork() - before;
+            work = budget.workSince(before);
         }
     }
 

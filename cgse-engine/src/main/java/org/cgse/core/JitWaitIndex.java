@@ -19,6 +19,7 @@ final class JitWaitIndex<K> {
         final boolean capacity;
         Channel<K> previous, next;
         JitFlowQueue queue;
+        boolean delivery;
         private boolean unrestricted, sharedMachine, depleted, observed;
         private long unit;
         // Minimum one-batch debit among subscribers. While a wave is
@@ -48,7 +49,7 @@ final class JitWaitIndex<K> {
         }
 
         int poll(boolean intelligent) {
-            if (eligible == 0) return queue.poll(intelligent);
+            if (eligible == 0) return delivery && intelligent ? queue.pollProvider() : queue.poll(intelligent);
             // New subscriptions come after the released prefix. Picking by
             // score could offer them a receipt that preceded their arrival.
             if (!intelligent || queue.size() != eligible) return queue.poll(false);
@@ -100,16 +101,21 @@ final class JitWaitIndex<K> {
             else if (c.unit != unit) c.unit = -1;
         }
         if (c.queue == null) c.queue = new JitFlowQueue();
+        if (c.queue.isEmpty()) c.delivery = false;
         if (c.eligible == 0 && !linked(c)) append(c);
         return c;
     }
 
-    void probe(IntConsumer resume) {
+    // The idle path checks the oldest node directly, after restoring
+    // the rest of its channel. A busy poll must score it while detached.
+    int probe(IntConsumer resume) {
         var c = oldest;
         detach(c);
         // As on a real wake, this key is not a pending consumer during scoring.
-        resume.accept(c.queue.poll(false));
+        int node = c.queue.poll(false);
+        if (resume != null) resume.accept(node);
         if (!c.queue.isEmpty()) append(c);
+        return node;
     }
 
     Channel<K> release(K key, boolean capacity) {
@@ -124,6 +130,9 @@ final class JitWaitIndex<K> {
         if (!c.queue.fanOut()) return c;
         if (c.unrestricted) {
             var separate = new Channel<K>(key, capacity);
+            // A finite return wave sharing a provider can use the
+            // same bounded priority bypass as a released machine.
+            separate.delivery = c.delivery;
             separate.queue = c.queue;
             c.queue = null;
             return separate;

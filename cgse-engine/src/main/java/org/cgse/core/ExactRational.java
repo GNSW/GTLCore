@@ -6,12 +6,13 @@ package org.cgse.core;
 import java.math.BigInteger;
 
 import static org.cgse.core.CheckedAmounts.gcd;
+import static org.cgse.core.CheckedAmounts.product;
 import static org.cgse.core.CheckedAmounts.quotient;
 
 /** Reduced rationals for bounded analyses; never round a long-sized deficit. */
 final class ExactRational implements Comparable<ExactRational> {
 
-    private static final int MAX_BITS = 2048;
+    static final int MAX_BITS = 2048;
     private final BigInteger numerator, denominator;
 
     static final ExactRational ZERO = new ExactRational(BigInteger.ZERO, BigInteger.ONE);
@@ -135,8 +136,8 @@ final class ExactRational implements Comparable<ExactRational> {
         BigInteger b = integral() ? BigInteger.ONE : gcd(other.numerator, denominator);
         // Cross-cancellation completely reduces this product. Recomputing a
         // GCD of the products repeats the expensive part of every LP pivot.
-        return new ExactRational(quotient(numerator, a).multiply(quotient(other.numerator, b)),
-                quotient(denominator, b).multiply(quotient(other.denominator, a)), true);
+        return new ExactRational(product(quotient(numerator, a), quotient(other.numerator, b)),
+                product(quotient(denominator, b), quotient(other.denominator, a)), true);
     }
 
     /**
@@ -223,20 +224,18 @@ final class ExactRational implements Comparable<ExactRational> {
         if (other.equals(ONE)) return this;
         BigInteger a = gcd(numerator, other.numerator);
         BigInteger b = integral() || other.integral() ? BigInteger.ONE : gcd(denominator, other.denominator);
-        return new ExactRational(quotient(numerator, a).multiply(quotient(other.denominator, b)),
-                quotient(denominator, b).multiply(quotient(other.numerator, a)), true);
+        return new ExactRational(product(quotient(numerator, a), quotient(other.denominator, b)),
+                product(quotient(denominator, b), quotient(other.numerator, a)), true);
     }
 
     BigInteger floor() {
         if (integral()) return numerator;
-        BigInteger[] parts = numerator.divideAndRemainder(denominator);
-        return numerator.signum() < 0 && parts[1].signum() != 0 ? parts[0].subtract(BigInteger.ONE) : parts[0];
+        return IntegerBounds.floor(numerator, denominator);
     }
 
     BigInteger ceil() {
         if (integral()) return numerator;
-        BigInteger[] parts = numerator.divideAndRemainder(denominator);
-        return numerator.signum() > 0 && parts[1].signum() != 0 ? parts[0].add(BigInteger.ONE) : parts[0];
+        return IntegerBounds.ceil(numerator, denominator);
     }
 
     boolean integral() {

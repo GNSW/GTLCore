@@ -16,6 +16,7 @@ final class CountConflictPool implements AutoCloseable {
 
         final Map<Map<Integer, BigInteger>, BigInteger> rows = new HashMap<>();
         final long bytes, signature;
+        long revision;
         double activity = 1;
         long used;
 
@@ -61,7 +62,11 @@ final class CountConflictPool implements AutoCloseable {
         this.budget = budget;
     }
 
-    void add(Collection<CountConflict> proofs) {
+    void add(Collection<CountConflict> proofs) { admit(proofs); }
+
+    /** Zero if settled, otherwise retry when this much room is available. */
+    long admit(Collection<CountConflict> proofs) {
+        long retry = 0;
         for (var conflict : proofs) {
             budget.checkpoint();
             if (entries.containsKey(conflict) || aliases.containsKey(conflict)) continue;
@@ -69,7 +74,10 @@ final class CountConflictPool implements AutoCloseable {
             if (bytes < 0) continue;
             // Admission is optional. Reserve before creating the lookup table;
             // a denied addition leaves every existing explanation untouched.
-            if (!budget.tryReserve(bytes)) continue;
+            if (!budget.tryReserve(bytes)) {
+                if (retry == 0 || bytes < retry) retry = bytes;
+                continue;
+            }
             boolean retained = false;
             try {
                 Entry next = new Entry(conflict, bytes);
@@ -115,12 +123,26 @@ final class CountConflictPool implements AutoCloseable {
                 memory += bytes;
                 retained = true;
                 cached = null;
-                revision++;
+                next.revision = ++revision;
                 learned++;
             } finally {
                 if (!retained) budget.release(bytes);
             }
         }
+        return retry;
+    }
+
+    long evictions() { return evicted; }
+
+    List<CountConflict> since(long version) {
+        if (version == revision) return List.of();
+        if (version <= 0) return snapshot();
+        var result = new ArrayList<CountConflict>();
+        for (var value : snapshot()) {
+            budget.operation(PlanningBudget.Operation.SCAN, 0);
+            if (entries.get(value).revision > version) result.add(value);
+        }
+        return result;
     }
 
     private long retainedBytes(CountConflict conflict) {

@@ -41,7 +41,7 @@ final class CountStartup<K> {
     private CountStartup(RecipeCountModel<K> model, PlanningBudget budget) {
         this.model = model;
         this.budget = budget;
-        started = budget.threadWork();
+        started = budget.threadSearchTicks();
         allowance = Math.min(65_536, budget.remainingWork() / 16);
     }
 
@@ -62,7 +62,7 @@ final class CountStartup<K> {
         } catch (Stopped ignored) {
             // An unfinished closure supplies no cut. Once its invariant is
             // checked, stopping an optional sibling explanation keeps only the
-            // already checked (and, when requested, archived) explanations.
+            // already checked explanations. The archive may be incomplete.
         } finally {
             budget.release(separating.memory);
         }
@@ -70,7 +70,7 @@ final class CountStartup<K> {
     }
 
     private void tick() {
-        if (budget.threadWork() - started >= allowance) throw Stopped.INSTANCE;
+        if (budget.searchSince(started) >= allowance) throw Stopped.INSTANCE;
         budget.operation(PlanningBudget.Operation.SCAN, 1);
     }
 
@@ -139,7 +139,7 @@ final class CountStartup<K> {
             tick();
             if (counts[repair].signum() != 0) return;
         }
-        if (!accept(proof)) return;
+        accept(proof);
         // Keep the extra shared clauses small even when this box has many
         // repair alternatives. The mandatory first explanation is unchanged.
         maximum = Math.min(maximum, Math.max(1, 256 / (repairs.size() + 1)));
@@ -150,16 +150,17 @@ final class CountStartup<K> {
         for (int i = 0; i < model.recipes.size() && learned.size() < maximum; i++) {
             tick();
             if (i != blocked && !enabled(model.recipes.get(i), proof.unbounded))
-                if (!accept(new Proof<>(i, proof.unbounded, proof.repairs))) break;
+                accept(new Proof<>(i, proof.unbounded, proof.repairs));
         }
         budget.note("count_startup", "quantity_box; recipe=" + blocked + "; repairs=" + repairs.size() +
-                "; learned=" + learned.size() + "; work=" + (budget.threadWork() - started));
+                "; learned=" + learned.size() + "; work=" + (budget.searchSince(started)));
     }
 
-    private boolean accept(Proof<K> proof) {
-        if (budget.proofJournal() != null && !archive(proof)) return false;
+    private void accept(Proof<K> proof) {
+        // The checked invariant and the blocked transition justify the guard.
+        // A separate replay of its portable encoding only authorizes export.
         learned.add(proof);
-        return true;
+        budget.exportProof(sink -> archive(proof, sink));
     }
 
     private boolean available(K key, long amount, Set<K> unbounded) {
@@ -213,15 +214,31 @@ final class CountStartup<K> {
         }
     }
 
-    private boolean archive(Proof<K> proof) {
+    private void archive(Proof<K> proof, CountProof.Export sink) {
         long cells = (long) model.keys.size() * (model.recipes.size() - proof.repairs.size() + 2);
-        if (cells > 32768) return false;
-        reserve(512L + 96L * cells);
+        long bytes = 512L + 192L * cells;
+        // Include vector validation, the box scan and its markers in the
+        // export reservation. This is optional archive work only.
+        if (cells > 32768 || !sink.prepare(12L * cells + model.recipes.size(), 96L * cells) ||
+                !budget.tryReserve(bytes)) {
+            sink.markIncomplete();
+            return;
+        }
+        try {
+            var certificate = encode(proof);
+            if (ExecutionProof.verify(certificate, 5L * cells + 3) == CountProof.Verdict.VERIFIED) sink.add(certificate);
+            else sink.markIncomplete();
+        } finally {
+            budget.release(bytes);
+        }
+    }
+
+    private ExecutionProof.Certificate encode(Proof<K> proof) {
         List<BigInteger> initial = new ArrayList<>(), goal = new ArrayList<>();
         List<List<BigInteger>> inputs = new ArrayList<>(), outputs = new ArrayList<>();
         Set<Integer> unlimited = new LinkedHashSet<>();
         for (int k = 0; k < model.keys.size(); k++) {
-            tick();
+            if ((k & 255) == 0) budget.checkpoint();
             K key = model.keys.get(k);
             initial.add(PlanningInventory.exactAmount(model.stock, key));
             goal.add(BigInteger.valueOf(model.recipes.get(proof.recipe).inputs().getOrDefault(key, 0L)));
@@ -230,8 +247,8 @@ final class CountStartup<K> {
         for (int i = 0; i < model.recipes.size(); i++) if (!proof.repairs.contains(i)) {
             var recipe = model.recipes.get(i);
             List<BigInteger> in = new ArrayList<>(), out = new ArrayList<>();
+            budget.checkpoint();
             for (K key : model.keys) {
-                tick();
                 in.add(BigInteger.valueOf(recipe.inputs().getOrDefault(key, 0L)));
                 out.add(BigInteger.valueOf(recipe.outputs().getOrDefault(key, 0L)).add(BigInteger.valueOf(
                         recipe.configurationInputs().getOrDefault(key, 0L) - recipe.reusableInputs().getOrDefault(key, 0L))));
@@ -239,11 +256,7 @@ final class CountStartup<K> {
             inputs.add(in);
             outputs.add(out);
         }
-        var certificate = new ExecutionProof.Certificate("startup_cut:recipe=" + proof.recipe + "; zero_repairs=" + proof.repairs,
+        return new ExecutionProof.Certificate("startup_cut:recipe=" + proof.recipe + "; zero_repairs=" + proof.repairs,
                 ExecutionProof.Kind.STARTUP_BOX, initial, goal, inputs, outputs, List.of(), unlimited);
-        long remaining = Math.max(0, allowance - (budget.threadWork() - started));
-        if (ExecutionProof.verify(certificate, remaining, budget::charge) != CountProof.Verdict.VERIFIED) return false;
-        budget.proofJournal().add(certificate);
-        return true;
     }
 }

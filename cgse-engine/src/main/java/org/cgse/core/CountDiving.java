@@ -13,6 +13,7 @@ import java.util.*;
  * quota. A dive exports checked integer witnesses, never an infeasibility proof.
  */
 final class CountDiving implements AutoCloseable {
+    private final PlanningBudget.Charges charges = new PlanningBudget.Charges();
 
     private record Node(BigInteger[] lower, BigInteger[] upper, ExactRational[] point, int depth) {}
 
@@ -51,31 +52,31 @@ final class CountDiving implements AutoCloseable {
             return;
         }
         memory = bytes;
-        long before = budget.threadWork();
+        long before = budget.threadTicks();
         try {
             downLocks = new int[lower.length];
             upLocks = new int[lower.length];
             for (var row : rows) for (var term : row.terms().entrySet()) {
                 budget.check();
-                if (budget.threadWork() - before >= allowance / 4) {
+                if (budget.workSince(before) >= allowance / 4) {
                     complete = true;
                     return;
                 }
                 if (term.getValue().signum() < 0) downLocks[term.getKey()]++;
                 else if (term.getValue().signum() > 0) upLocks[term.getKey()]++;
             }
-            push(lower, upper, point, 0);
+            push(lower.clone(), upper.clone(), point, 0);
         } catch (RuntimeException | Error failure) {
             close();
             throw failure;
         } finally {
-            work += budget.threadWork() - before;
+            work += charges.add(budget, before);
         }
     }
 
     boolean step() {
         if (complete) return true;
-        long before = budget.threadWork();
+        long before = budget.threadTicks();
         try {
             budget.check();
             if (work >= allowance || visited >= 32) return finish("local_limit");
@@ -93,7 +94,7 @@ final class CountDiving implements AutoCloseable {
                     if (upper[i] != null) problem.add(bound(i, upper[i], false));
                 }
                 nodeStart = work;
-                propagating = new CountBounds(lower.length, problem, budget);
+                propagating = CountBounds.propagateInto(lower, upper, problem, budget);
                 return false;
             }
             if (propagating != null) {
@@ -102,8 +103,6 @@ final class CountDiving implements AutoCloseable {
                     return false;
                 }
                 boolean blocked = propagating.blocked();
-                lower = propagating.lowerBounds();
-                upper = propagating.upperBounds();
                 propagating.close();
                 propagating = null;
                 if (blocked) {
@@ -164,7 +163,7 @@ final class CountDiving implements AutoCloseable {
         } catch (ExactRational.PrecisionLimit ignored) {
             return finish("precision_limit");
         } finally {
-            work += budget.threadWork() - before;
+            work += charges.add(budget, before);
         }
     }
 
@@ -208,7 +207,7 @@ final class CountDiving implements AutoCloseable {
     private void push(BigInteger[] low, BigInteger[] high, ExactRational[] value, int depth) {
         if (!budget.tryReserve(nodeBytes)) return;
         memory += nodeBytes;
-        pending.push(new Node(low.clone(), high.clone(), value, depth));
+        pending.push(new Node(low, high, value, depth));
     }
 
     private boolean acceptRounded(ExactRational[] value) {

@@ -252,24 +252,31 @@ final class JitRunPositions {
 
     // Only shared or repeated sequences need separate rows. Inline ordinary
     // nesting to avoid copying a growing recipe map at each level of a long chain.
-    private record Part(Node node, BigInteger copies) {
+    // A leaf is already a run count. Only composite words need a
+    // separate node, shared indexing and a repetition multiplier.
+    private record Part(String recipe, Node node, BigInteger copies) {
         boolean sameBody(Part other) {
-            return node == other.node || node.batch != null && node.batch.equals(other.node.batch);
+            return node != null ? node == other.node : recipe.equals(other.recipe);
         }
+
+        Part withCopies(BigInteger count) { return new Part(recipe, node, count); }
     }
-    private static final Part EMPTY = new Part(null, BigInteger.ZERO);
+
+    private static final Part EMPTY = new Part(null, null, BigInteger.ZERO);
+
+    private static BigInteger product(BigInteger a, BigInteger b) {
+        return a.equals(BigInteger.ONE) ? b : b.equals(BigInteger.ONE) ? a : a.multiply(b);
+    }
 
     private static final class Node {
-        final PlanStep.Batch batch;
         final List<Part> parts;
         boolean used, shared;
         Map<Object, Row> rows;
         BigInteger width;
 
-        Node(PlanStep.Batch batch, List<Part> parts) {
-            this.batch = batch;
+        Node(List<Part> parts) {
             this.parts = parts;
-            for (Part part : parts) {
+            for (Part part : parts) if (part.node != null) {
                 part.node.shared |= part.node.used || !part.copies.equals(BigInteger.ONE);
                 part.node.used = true;
             }
@@ -283,11 +290,11 @@ final class JitRunPositions {
             while (!stack.isEmpty()) {
                 var part = stack.pop();
                 var node = part.node;
-                if (node.batch != null) {
-                    var runs = part.copies.multiply(BigInteger.valueOf(node.batch.runs()));
-                    if (tracked.contains(node.batch.recipe()))
-                        rows.computeIfAbsent(node.batch.recipe(), k -> new Row()).append(width, runs, null, null);
-                    var debits = charges.get(node.batch.recipe());
+                if (node == null) {
+                    var runs = part.copies;
+                    if (tracked.contains(part.recipe))
+                        rows.computeIfAbsent(part.recipe, k -> new Row()).append(width, runs, null, null);
+                    var debits = charges.get(part.recipe);
                     if (debits != null) {
                         for (var debit : debits) {
                             var units = debit.amount.equals(BigInteger.ONE) ? runs : runs.multiply(debit.amount);
@@ -299,8 +306,8 @@ final class JitRunPositions {
                     node.push(stack);
                 } else {
                     node.rows.forEach((id, child) -> rows.computeIfAbsent(id, k -> new Row())
-                            .append(width, part.copies.multiply(child.count), child, node.width));
-                    width = width.add(part.copies.multiply(node.width));
+                            .append(width, product(part.copies, child.count), child, node.width));
+                    width = width.add(product(part.copies, node.width));
                 }
             }
         }
@@ -310,8 +317,15 @@ final class JitRunPositions {
         }
     }
 
+    private static Part partOf(PlanStep step, Map<PlanStep, Part> done) {
+        if (step instanceof PlanStep.Batch batch)
+            return batch.runs() == 0 ? EMPTY : new Part(batch.recipe(), null, BigInteger.valueOf(batch.runs()));
+        return done.get(step);
+    }
+
     private static final class Frame {
         final PlanStep step;
+        PlanStep body;
         int child;
         Frame(PlanStep step) { this.step = step; }
     }
@@ -328,46 +342,53 @@ final class JitRunPositions {
         var done = new IdentityHashMap<PlanStep, Part>();
         var order = new ArrayList<Node>();
         var stack = new ArrayDeque<Frame>();
-        stack.push(new Frame(root));
+        if (!(root instanceof PlanStep.Batch)) stack.push(new Frame(root));
         while (!stack.isEmpty()) {
             var frame = stack.peek();
             var step = frame.step;
             PlanStep child = null;
-            if (step instanceof PlanStep.Sequence s && frame.child < s.children().size())
+            var wide = WideRepeat.of(step);
+            if (wide != null) {
+                if (frame.child++ == 0) child = frame.body = wide.body;
+            } else if (step instanceof PlanStep.Sequence s && frame.child < s.children().size())
                 child = s.children().get(frame.child++);
-            else if (step instanceof PlanStep.Repeat r && r.times() > 0 && frame.child++ == 0) child = r.body();
+            else if (step instanceof PlanStep.Repeat r && r.times() > 0 && frame.child++ == 0) {
+                frame.body = RepeatedBatch.body(r, done);
+                child = frame.body;
+            }
             if (child != null) {
-                if (!done.containsKey(child)) stack.push(new Frame(child));
+                if (!(child instanceof PlanStep.Batch) && !done.containsKey(child)) stack.push(new Frame(child));
                 continue;
             }
             stack.pop();
             Part part;
-            if (step instanceof PlanStep.Batch batch) {
-                part = batch.runs() == 0 ? EMPTY : new Part(new Node(batch, List.of()), BigInteger.ONE);
-            } else if (step instanceof PlanStep.Repeat r) {
-                var body = r.times() == 0 ? EMPTY : done.get(r.body());
-                part = body == EMPTY ? EMPTY : new Part(body.node, body.copies.multiply(BigInteger.valueOf(r.times())));
+            if (frame.body != null) {
+                var body = partOf(frame.body, done);
+                var copies = wide != null ? wide.count : RepeatedBatch.factor(step, frame.body, false);
+                part = body == EMPTY ? EMPTY : body.withCopies(product(body.copies, copies));
+            } else if (step instanceof PlanStep.Repeat) {
+                part = EMPTY;
             } else {
                 var parts = new ArrayList<Part>();
                 for (var item : ((PlanStep.Sequence) step).children()) {
-                    var next = done.get(item);
+                    var next = partOf(item, done);
                     if (next == EMPTY) continue;
                     int last = parts.size() - 1;
                     if (last >= 0 && parts.get(last).sameBody(next))
-                        parts.set(last, new Part(next.node, parts.get(last).copies.add(next.copies)));
+                        parts.set(last, next.withCopies(parts.get(last).copies.add(next.copies)));
                     else parts.add(next);
                 }
                 if (parts.size() <= 1) part = parts.isEmpty() ? EMPTY : parts.get(0);
                 else {
-                    var node = new Node(null, parts);
+                    var node = new Node(parts);
                     order.add(node);
-                    part = new Part(node, BigInteger.ONE);
+                    part = new Part(null, node, BigInteger.ONE);
                 }
             }
             done.put(step, part);
         }
-        Part word = done.get(root);
-        var top = new Node(null, word == EMPTY ? List.of() : List.of(word));
+        Part word = partOf(root, done);
+        var top = new Node(word == EMPTY ? List.of() : List.of(word));
         for (var node : order) if (node.shared) node.build(tracked, charges);
         top.build(tracked, charges);
         rows = top.rows;

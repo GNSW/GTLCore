@@ -10,6 +10,7 @@ import java.util.*;
  * the same fixed counts may be easy to order from the opposite endpoint.
  * Every returned word is checked again against the original recipes and stock. */
 final class CountReverseSchedule<K> implements AutoCloseable {
+    private final PlanningBudget.Charges charges = new PlanningBudget.Charges();
     private static final int SINK = 0;
     private final CountScheduleInput<K> original;
     private final BigInteger[] counts;
@@ -47,10 +48,10 @@ final class CountReverseSchedule<K> implements AutoCloseable {
         if (allowance < 4096) { done = true; return; }
         // Covers the request-local key mapping, exact final amounts, reversed
         // ports and both recipe indices. Subsearches reserve their own state.
-        long ports = 0, bits = 64, before = budget.threadWork();
+        long ports = 0, bits = 64, before = budget.threadTicks();
         for (int i = 0; i < counts.length; i++) {
             budget.check();
-            if (budget.threadWork() - before >= allowance) { done = true; return; }
+            if (budget.workSince(before) >= allowance) { done = true; return; }
             if (counts[i].signum() < 0) { done = true; return; }
             if (counts[i].signum() == 0) continue;
             var rule = original.recipes.get(i);
@@ -58,16 +59,16 @@ final class CountReverseSchedule<K> implements AutoCloseable {
             bits = Math.max(bits, counts[i].bitLength() + 64L);
             for (K key : rule.inputs().keySet()) {
                 budget.check();
-                if (budget.threadWork() - before >= allowance) { done = true; return; }
+                if (budget.workSince(before) >= allowance) { done = true; return; }
                 if (!original.external.contains(key)) bits = Math.max(bits, PlanningInventory.exactAmount(original.stock, key).bitLength() + 64L);
             }
             for (K key : rule.outputs().keySet()) {
                 budget.check();
-                if (budget.threadWork() - before >= allowance) { done = true; return; }
+                if (budget.workSince(before) >= allowance) { done = true; return; }
                 if (!original.external.contains(key)) bits = Math.max(bits, PlanningInventory.exactAmount(original.stock, key).bitLength() + 64L);
             }
         }
-        work = budget.threadWork() - before;
+        work = charges.add(budget, before);
         long bytes = 4096L + 640L * counts.length + (768L + 4L * ((bits + 7) / 8)) * ports;
         if (!budget.tryReserve(bytes)) { done = true; return; }
         memory = bytes;
@@ -75,7 +76,7 @@ final class CountReverseSchedule<K> implements AutoCloseable {
 
     boolean step() {
         if (done) return true;
-        long before = budget.threadWork();
+        long before = budget.threadTicks();
         try {
             budget.check();
             if (work >= allowance) return stop();
@@ -124,7 +125,7 @@ final class CountReverseSchedule<K> implements AutoCloseable {
                     budget.check();
                     if (!entry.getValue().equals(counting.result().get(entry.getKey()))) return stop();
                 }
-                summary = new SummaryComputation<>(proposed, originals, budget);
+                summary = SummaryComputation.borrowed(proposed, originals, budget);
                 phase = 5;
                 return false;
             }
@@ -141,7 +142,7 @@ final class CountReverseSchedule<K> implements AutoCloseable {
             close();
             throw failure;
         } finally {
-            work += budget.threadWork() - before;
+            work += charges.add(budget, before);
         }
     }
 
@@ -240,20 +241,9 @@ final class CountReverseSchedule<K> implements AutoCloseable {
     private boolean stop() { done = true; return true; }
     PlanStep witness() { return witness; }
 
-    /** Only the exact forward word was folded and counted, using the
-     * original recipes (including any ports external to this schedule).
-     * No stock, force-craft or seed conclusion transfers with this data. */
-    record Fold<K>(PlanStep word, Map<String, GraphRecipe<K>> bindings,
-                   SequenceSummary<K> summary, PlanCountComputation counts) {
-        long bytes() {
-            return 512L + 448L * bindings.size() + 128L *
-                    (summary.required().size() + summary.delta().size() + summary.peak().size());
-        }
-    }
-
-    Fold<K> fold() {
+    CountSchedule.Fold<K> fold() {
         return witness == null || originals == null ? null :
-                new Fold<>(witness, Collections.unmodifiableMap(originals), summary.result(), counting);
+                new CountSchedule.Fold<>(witness, Collections.unmodifiableMap(originals), summary.result(), counting);
     }
 
     @Override public void close() {

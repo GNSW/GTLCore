@@ -44,11 +44,16 @@ final class CountNumericRelaxation {
 
         Result solve(int variables, List<ExactLinearProgram.Constraint> rows, BigInteger[] costs,
                      PlanningBudget budget, long maximumWork) {
+            return solve(variables, rows, costs, budget, maximumWork, null);
+        }
+
+        Result solve(int variables, List<ExactLinearProgram.Constraint> rows, BigInteger[] costs,
+                     PlanningBudget budget, long maximumWork, int[] oldToNew) {
             if (this.budget != budget) {
                 clear();
                 this.budget = budget;
             }
-            long started = budget.threadWork();
+            long started = budget.threadTicks();
             try {
                 budget.checkpoint();
                 if (!admissible(variables, rows, costs, maximumWork, wideProjection)) {
@@ -62,7 +67,7 @@ final class CountNumericRelaxation {
                     // RHS. It is not a completed basis for a different branch.
                     if (matching) {
                         boolean wasWarm = warmPending;
-                        solver.resetWork(Math.max(1, maximumWork - (budget.threadWork() - started)));
+                        solver.resetWork(Math.max(1, maximumWork - (budget.workSince(started))));
                         Result result = null;
                         try {
                             if (warmPending) {
@@ -101,9 +106,10 @@ final class CountNumericRelaxation {
                     matching = true;
                     restored++;
                 }
+                boolean growing = false;
                 if (solver != null) {
                     if (matching) {
-                        solver.resetWork(Math.max(1, (maximumWork - (budget.threadWork() - started)) / 2));
+                        solver.resetWork(Math.max(1, (maximumWork - (budget.workSince(started))) / 2));
                         Result result = null;
                         try {
                             solver.beginWarm();
@@ -130,21 +136,31 @@ final class CountNumericRelaxation {
                         // An interrupted warm tableau is not a reusable basis.
                         clearActive();
                     } else {
-                        invalidated++;
-                        park();
+                        growing = oldToNew != null && retainCold && solver.coldPhase == 3 &&
+                                (solver.warmPhase == 0 || solver.warmPhase == 6) && variables > solver.variables &&
+                                oldToNew.length == solver.variables && rows.size() == solver.rowCount;
+                        if (!growing) invalidated++;
+                        // A monotone projection never returns to the old size.
+                        if (oldToNew != null && !growing) clear();
+                        else park();
                     }
                 }
-                long remaining = maximumWork - (budget.threadWork() - started);
+                long remaining = maximumWork - (budget.workSince(started));
                 if (remaining <= 0) return null;
                 long terms = 0;
                 for (var row : rows) terms += row.terms().size();
                 // The snapshot can outlive the caller's projected rows. Include
                 // their maps and finite-double (at most 1024-bit) integer data,
                 // plus the separately retained objective, before copying them.
-                long bytes = workspaceBytes(variables, rows.size()) + 256L * (rows.size() + variables + terms);
-                boolean reserved = budget.tryReserve(bytes);
+                long workspace = workspaceBytes(variables, rows.size());
+                long bytes = retainedBytes(variables, rows.size(), terms);
+                // A lift reads the caller's projection. Retain the new snapshot
+                // only after the previous snapshot and tableau are unlinked.
+                long extra = growing && previous != null ? Math.max(workspace, bytes - previous.memory()) : bytes;
+                boolean reserved = budget.tryReserve(extra);
                 if (!reserved && previous != null) {
                     clearPrevious();
+                    extra = bytes;
                     reserved = budget.tryReserve(bytes);
                 }
                 if (!reserved) {
@@ -153,11 +169,35 @@ final class CountNumericRelaxation {
                     var result = CountNumericRelaxation.solve(variables, rows, costs, budget, remaining, wideProjection);
                     return result == null ? null : accounted(result, started);
                 }
-                memory = bytes;
+                memory = extra;
                 solver = new CountNumericRelaxation(variables, rows.size(), budget, remaining);
+                boolean expanded = false;
+                if (growing && previous != null) {
+                    boolean rejected = false;
+                    try {
+                        expanded = solver.extend(previous, rows, costs, oldToNew, terms);
+                        if (expanded) reused++;
+                        else fallbacks++;
+                    } catch (Stop incompatible) {
+                        fallbacks++;
+                        rejected = true;
+                    } finally {
+                        long surplus = memory + previous.memory() - bytes;
+                        previous = null;
+                        memory = bytes;
+                        budget.release(surplus);
+                        solver.flush();
+                    }
+                    if (rejected) {
+                        solver = null;
+                        long left = maximumWork - budget.workSince(started);
+                        if (left <= 0) { clearActive(); return null; }
+                        solver = new CountNumericRelaxation(variables, rows.size(), budget, left);
+                    }
+                }
                 Result result;
                 try {
-                    solver.initialize(rows, costs, wideProjection);
+                    if (!expanded) solver.initialize(rows, costs, wideProjection);
                     if (retainCold) {
                         matrix = List.copyOf(rows);
                         objective = costs.clone();
@@ -173,7 +213,7 @@ final class CountNumericRelaxation {
                 } finally {
                     solver.flush();
                 }
-                rebuilt++;
+                if (!expanded) rebuilt++;
                 if (result != null && !result.phaseOneInfeasible()) {
                     matrix = List.copyOf(rows);
                     objective = costs.clone();
@@ -198,7 +238,7 @@ final class CountNumericRelaxation {
             // repeated row scan is needed to prove an unchanged pending scope.
             if (sameBounds && matrix == rows) return true;
             for (int r = 0; r < rows.size(); r++) {
-                if (budget.threadWork() - started >= allowance) return false;
+                if (budget.workSince(started) >= allowance) return false;
                 budget.operation(PlanningBudget.Operation.SCAN, 0);
                 if (sameBounds && !matrix.get(r).upper().equals(rows.get(r).upper())) return false;
                 var old = matrix.get(r).terms();
@@ -206,7 +246,7 @@ final class CountNumericRelaxation {
                 if (old == next) continue;
                 if (old.size() != next.size()) return false;
                 for (var term : old.entrySet()) {
-                    if (budget.threadWork() - started >= allowance) return false;
+                    if (budget.workSince(started) >= allowance) return false;
                     budget.operation(PlanningBudget.Operation.SCAN, 0);
                     if (!term.getValue().equals(next.get(term.getKey()))) return false;
                 }
@@ -216,7 +256,7 @@ final class CountNumericRelaxation {
 
         private Result accounted(Result result, long started) {
             return new Result(result.point(), result.dual(), result.phaseOneInfeasible(),
-                    budget.threadWork() - started, result.pivots());
+                    budget.workSince(started), result.pivots());
         }
 
         long reused() {
@@ -277,6 +317,84 @@ final class CountNumericRelaxation {
         }
     }
 
+    /**
+     * One immutable projection. Its owner keeps the exact operands live
+     * through the last visit, so no second RHS snapshot is needed here.
+     * Visits yield at complete pivots, but exhaustion of the enclosing
+     * search share discards an interrupted tableau at the scalar boundary.
+     */
+    static final class Projection implements AutoCloseable {
+        private final PlanningBudget budget;
+        private final boolean wide;
+        private CountSparseRelaxation sparse;
+        private CountNumericRelaxation dense;
+        private long memory;
+        private boolean pending;
+
+        Projection(PlanningBudget budget, boolean wide) {
+            this.budget = budget;
+            this.wide = wide;
+        }
+
+        boolean pending() { return pending; }
+
+        Result solve(List<ExactLinearProgram.Constraint> rows, BigInteger[] costs, long entries, long grant) {
+            budget.checkpoint();
+            grant = Math.min(grant, budget.remainingWork());
+            int n = costs.length, m = rows.size();
+            boolean legacy = denseShape(n, m, wide);
+            if (!pending && (!legacy || CountSparseRelaxation.economical(n, m, entries)))
+                sparse = new CountSparseRelaxation(true);
+            pending = false;
+            if (grant <= 0) return null;
+            if (sparse != null) {
+                var proposal = sparse.solve(n, rows, costs, budget, grant, CountPortfolioPolicy.MIN_QUANTUM);
+                pending = sparse.pending();
+                if (pending || proposal != null) return proposal;
+                // Only an early refusal may switch representation, with
+                // the remaining share on the next visit.
+                sparse.close();
+                sparse = null;
+                pending = legacy;
+                return null;
+            }
+            if (!legacy) return null;
+            boolean first = dense == null;
+            if (first) {
+                long bytes = workspaceBytes(n, m);
+                if (!budget.tryReserve(bytes)) return null;
+                memory = bytes;
+                dense = new CountNumericRelaxation(n, m, budget, grant);
+            } else dense.resetWork(grant);
+            dense.hardOperations = Math.min(Long.MAX_VALUE / OPERATIONS_PER_UNIT, grant) * OPERATIONS_PER_UNIT;
+            try {
+                if (first) dense.initialize(rows, costs, wide);
+                dense.maximumWork = Math.min(grant, CountPortfolioPolicy.MIN_QUANTUM);
+                if (dense.operations / OPERATIONS_PER_UNIT >= dense.maximumWork) {
+                    pending = true;
+                    return null;
+                }
+                return dense.solveRetained();
+            } catch (Pause yield) {
+                pending = true;
+                return null;
+            } catch (Stop declined) {
+                return null;
+            } finally {
+                dense.flush();
+            }
+        }
+
+        @Override public void close() {
+            if (sparse != null) sparse.close();
+            sparse = null;
+            dense = null;
+            pending = false;
+            budget.release(memory);
+            memory = 0;
+        }
+    }
+
     private static final double EPSILON = 1e-8;
     private static final int OPERATIONS_PER_UNIT = 16;
 
@@ -299,6 +417,7 @@ final class CountNumericRelaxation {
     private long maximumWork;
     private double objectiveScale;
     private long operations, charged;
+    private long hardOperations = Long.MAX_VALUE;
     private int pivots;
     private int coldPhase, coldRow, coldIterations;
     private int warmPhase, warmRow, warmColumn, warmIterations;
@@ -378,16 +497,35 @@ final class CountNumericRelaxation {
 
     private static boolean admissible(int variables, List<ExactLinearProgram.Constraint> rows,
                                       BigInteger[] objective, long maximumWork, boolean wideProjection) {
-        // Sparse stock-supported requests can leave more free coordinates than
-        // larger orders. Bound the actual rectangle as well as each dimension;
-        // ordinary branch relaxations retain their previous admission limits.
-        return variables >= 1 && variables <= (wideProjection ? 1024 : 512) &&
-                objective.length == variables && rows.size() <= 2048 &&
-                (rows.size() + 2L) * (variables + 2L) <= (wideProjection ? 2_097_152 : 1_048_576) && maximumWork >= 1;
+        return denseShape(variables, rows.size(), wideProjection) && objective.length == variables && maximumWork >= 1;
     }
 
-    private static long workspaceBytes(int variables, int rows) {
+    static int denseColumns(boolean wide) {
+        return wide ? 1024 : 512;
+    }
+
+    static boolean denseShape(int variables, int rows, boolean wide) {
+        return variables >= 1 && variables <= denseColumns(wide) && rows <= 2048 &&
+                (rows + 2L) * (variables + 2L) <= (wide ? 2_097_152 : 1_048_576);
+    }
+
+    static long workspaceBytes(int variables, int rows) {
         return 4096L + (rows + 2L) * (variables + 2L) * Double.BYTES + 96L * (variables + rows);
+    }
+
+    static long retainedBytes(int variables, int rows, long terms) {
+        return workspaceBytes(variables, rows) + 256L * (rows + variables + terms);
+    }
+
+    // Initialization visits each sparse entry and each cost twice. Once a
+    // pivot commits, cover a full entering/leaving scan and terminal readout.
+    // Neither estimate grants work or asserts convergence.
+    static long initialWork(int variables, long terms) {
+        return 1 + 2L * (terms + variables) / OPERATIONS_PER_UNIT;
+    }
+
+    static long continuationWork(int variables, int rows) {
+        return 1 + 2L * (rows + variables + 1L) / OPERATIONS_PER_UNIT;
     }
 
     private CountNumericRelaxation(int variables, int rowCount, PlanningBudget budget, long maximumWork) {
@@ -574,6 +712,110 @@ final class CountNumericRelaxation {
         var result = new Result(warmResult.point(), warmResult.dual(), false, charged, pivots);
         warmResult = null;
         return result;
+    }
+
+    /** Lift a completed feasible basis to a strict enlargement of its column domain.
+     * A column is admitted nonbasic at zero. Row scaling must remain that of B.
+     * This is a proposal only. Exact checks on every original recipe are unchanged. */
+    private boolean extend(Session.Saved saved, List<ExactLinearProgram.Constraint> rows,
+                        BigInteger[] objective, int[] oldToNew, long terms) {
+        var old = saved.solver();
+        int prior = old.variables, next = prior + 1, copied = 0;
+        // A nonbasic slack requires a scaled column addition. An incomplete
+        // lift cannot be resumed, so decline before building a large one.
+        long estimate = (rowCount + 1L) * (prior + 2L) + terms * PlanningBudget.Operation.SCAN.ticks +
+                2L * variables + rowCount + prior + 2;
+        for (int id : old.nonbasic) {
+            operation();
+            if (id < prior) continue;
+            int r = id - prior;
+            int added = rows.get(r).terms().size() - saved.matrix().get(r).terms().size();
+            if (added < 0) throw new Stop();
+            estimate += added * (rowCount + 1L);
+        }
+        if ((estimate + operations + OPERATIONS_PER_UNIT - 1) / OPERATIONS_PER_UNIT >= maximumWork)
+            return false;
+        objectiveScale = old.objectiveScale;
+        // Reuse pivot scratch for the inverse map. Slots through prior belong
+        // to the existing tableau, including the nonbasic artificial variable.
+        for (int c = 0; c < variables; c++) {
+            operation();
+            if (copied < prior && oldToNew[copied] == c) {
+                if (!objective[c].equals(saved.objective()[copied])) throw new Stop();
+                pivotColumns[c] = copied++;
+            } else {
+                if (next > variables) throw new Stop();
+                nonbasic[next] = c;
+                pivotColumns[c] = next++;
+                objectiveScale = Math.max(objectiveScale, Math.abs(finite(objective[c].doubleValue())));
+            }
+        }
+        if (copied != prior) throw new Stop();
+        // Basic slacks are unit columns of B^-1. Every other slack is
+        // represented by a tableau column, encoded here by its complement.
+        int[] slack = new int[rowCount];
+        double[] point = new double[prior];
+        for (int r = 0; r < rowCount; r++) {
+            operation();
+            if (!rows.get(r).upper().equals(saved.matrix().get(r).upper()) ||
+                    old.basic[r] < 0 || old.tableau[r][prior + 1] < -EPSILON) throw new Stop();
+            rowScales[r] = old.rowScales[r];
+            int id = old.basic[r];
+            if (id >= prior) slack[id - prior] = r;
+            else point[id] = old.tableau[r][prior + 1];
+            basic[r] = id < prior ? oldToNew[id] : id - prior + variables;
+        }
+        for (int j = 0; j <= prior; j++) {
+            operation();
+            int id = old.nonbasic[j];
+            if (id >= prior) slack[id - prior] = ~j;
+            nonbasic[j] = id < 0 ? id : id < prior ? oldToNew[id] : id - prior + variables;
+        }
+        for (int r = 0; r <= rowCount; r++) {
+            double ratio = r == rowCount ? old.objectiveScale / objectiveScale : 1;
+            for (int j = 0; j <= prior; j++) {
+                operation();
+                tableau[r][j] = finite(old.tableau[r][j] * ratio);
+            }
+            operation();
+            tableau[r][variables + 1] = finite(old.tableau[r][prior + 1] * ratio);
+        }
+        for (int j = prior + 1; j <= variables; j++) {
+            operation();
+            tableau[rowCount][j] = -finite(objective[nonbasic[j]].doubleValue() / objectiveScale);
+        }
+        for (int r = 0; r < rowCount; r++) {
+            var before = saved.matrix().get(r).terms();
+            double bound = finite(rows.get(r).upper().doubleValue() / rowScales[r]);
+            double sum = 0, magnitude = 1 + Math.abs(bound);
+            int matched = 0;
+            for (var term : rows.get(r).terms().entrySet()) {
+                for (int i = 0; i < PlanningBudget.Operation.SCAN.ticks; i++) operation();
+                int key = term.getKey();
+                if (key < 0 || key >= variables) throw new Stop();
+                int j = pivotColumns[key];
+                if (j < prior) {
+                    if (!term.getValue().equals(before.get(j))) throw new Stop();
+                    matched++;
+                    if (point[j] != 0) {
+                        double v = finite(term.getValue().doubleValue() / rowScales[r] * point[j]);
+                        sum = finite(sum + v);
+                        magnitude = finite(magnitude + Math.abs(v));
+                    }
+                    continue;
+                }
+                double a = finite(term.getValue().doubleValue() / rowScales[r]);
+                int k = slack[r];
+                if (k >= 0) tableau[k][j] = finite(tableau[k][j] + a);
+                else for (int i = 0; i <= rowCount; i++) {
+                    operation();
+                    tableau[i][j] = finite(tableau[i][j] + tableau[i][~k] * a);
+                }
+            }
+            if (matched != before.size() || sum > bound + EPSILON * magnitude) throw new Stop();
+        }
+        coldPhase = 3;
+        return true;
     }
 
     private void initialize(List<ExactLinearProgram.Constraint> rows, BigInteger[] objective) {
@@ -819,7 +1061,8 @@ final class CountNumericRelaxation {
                 // Keep the original check BEFORE each 256th scalar operation.
                 // Between those boundaries, count locally so the hot cell loop
                 // need not update the solver object or call operation each time.
-                int end = index + Math.min(columns - index, 255 - (int) (operations & 255));
+                int batch = Math.min(columns - index, 255 - (int) (operations & 255));
+                int end = index + (int) Math.min(batch, hardOperations - operations);
                 int visited = 0;
                 try {
                     while (index < end) {
@@ -859,6 +1102,7 @@ final class CountNumericRelaxation {
     }
 
     private void operation() {
+        if (operations >= hardOperations) throw new Stop();
         operations++;
         if ((operations & 255) == 0) {
             flush();

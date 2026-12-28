@@ -54,13 +54,31 @@ final class CountLpHint {
         private CountNumericRelaxation.Result ready;
         private long memory;
 
+
+
+        // A retained basis only needs to reach a complete pivot or the end of
+        // a scan. Lifting a ready point must fit in one visit.
+        long minimumVisit() {
+            if (ready != null) return projection.low.length;
+            if (projection == null) return MIN_VISIT;
+            if (!numerical.pending())
+                return Math.max(MIN_VISIT, CountNumericRelaxation.initialWork(projection.cost.length, projection.terms));
+            return CountNumericRelaxation.continuationWork(projection.cost.length, projection.rows.size());
+        }
+
+        boolean ready() { return ready != null; }
         boolean pending() { return projection != null; }
         long resumptions() { return numerical.resumed(); }
 
         Result start(List<ExactLinearProgram.Constraint> rows, BigInteger[] low, BigInteger[] high,
                      PlanningBudget budget, long maximumWork, Attempt attempt) {
+            return start(rows, low, high, budget, maximumWork, maximumWork, attempt);
+        }
+
+        Result start(List<ExactLinearProgram.Constraint> rows, BigInteger[] low, BigInteger[] high,
+                     PlanningBudget budget, long maximumWork, long visit, Attempt attempt) {
             if (pending()) throw new IllegalStateException("Hint already started");
-            return CountLpHint.solve(rows, low, high, budget, maximumWork, attempt, this);
+            return CountLpHint.solve(rows, low, high, budget, maximumWork, attempt, this, visit);
         }
 
         Result resume(long maximumWork, Attempt attempt) {
@@ -69,7 +87,7 @@ final class CountLpHint {
             var helper = new CountLpHint(budget, Math.min(maximumWork, budget.remainingWork()), attempt);
             try {
                 budget.checkpoint();
-                if (helper.allowance < 1024) {
+                if (helper.allowance < minimumVisit()) {
                     attempt.outcome = Outcome.WORK_LIMIT;
                     return null;
                 }
@@ -80,6 +98,10 @@ final class CountLpHint {
                         else close();
                         return null;
                     }
+                }
+                if (ready.point() != null && helper.allowance - helper.spent() < projection.low.length) {
+                    attempt.outcome = Outcome.WORK_LIMIT;
+                    return null;
                 }
                 Result result = helper.lift(projection, ready, memory);
                 if (result != null) memory = 0; // Result owns the point until its caller copies it.
@@ -105,8 +127,10 @@ final class CountLpHint {
         }
     }
 
+    static final long MIN_VISIT = 1024;
+
     private record Projection(int[] map, BigInteger[] low, List<ExactLinearProgram.Constraint> rows,
-                              BigInteger[] cost) {}
+                              BigInteger[] cost, long terms) {}
 
     private static final class Stop extends RuntimeException {
 
@@ -124,7 +148,7 @@ final class CountLpHint {
 
     private CountLpHint(PlanningBudget budget, long allowance, Attempt attempt) {
         this.budget = budget;
-        started = budget.threadWork();
+        started = budget.threadTicks();
         this.allowance = allowance;
         this.attempt = attempt;
     }
@@ -136,14 +160,14 @@ final class CountLpHint {
 
     static Result solve(List<ExactLinearProgram.Constraint> rows, BigInteger[] lower, BigInteger[] upper,
                         PlanningBudget budget, long maximumWork, Attempt attempt) {
-        return solve(rows, lower, upper, budget, maximumWork, attempt, null);
+        return solve(rows, lower, upper, budget, maximumWork, attempt, null, maximumWork);
     }
 
     private static Result solve(List<ExactLinearProgram.Constraint> rows, BigInteger[] lower, BigInteger[] upper,
-                                PlanningBudget budget, long maximumWork, Attempt attempt, Session session) {
+                                PlanningBudget budget, long maximumWork, Attempt attempt, Session session, long visit) {
         if (attempt != null) attempt.outcome = Outcome.UNSUPPORTED;
         if (lower.length < 2 || lower.length > 512 || upper.length != lower.length || rows.size() > 1024) return null;
-        if (maximumWork < 1024) {
+        if (maximumWork < MIN_VISIT) {
             if (attempt != null) attempt.outcome = Outcome.WORK_LIMIT;
             return null;
         }
@@ -183,7 +207,14 @@ final class CountLpHint {
                 session.budget = budget;
                 session.memory = bytes;
                 bytes = 0;
-                return session.resume(Math.max(0, helper.allowance - helper.spent()), attempt);
+                long spent = helper.spent(), remaining = Math.max(0, helper.allowance - spent);
+                // A one-shot workspace cannot resume. Limit a visit only
+                // if a retained tableau fits with the actual projected rows.
+                long retained = CountNumericRelaxation.retainedBytes(
+                        projection.cost.length, projection.rows.size(), projection.terms);
+                if (visit < helper.allowance && retained <= budget.availableBytes())
+                    remaining = Math.min(remaining, Math.max(session.minimumVisit(), visit - spent));
+                return session.resume(remaining, attempt);
             }
             if (attempt != null) attempt.outcome = Outcome.ATTEMPTED;
             var numerical = CountNumericRelaxation.solve(projection.cost.length, projection.rows, projection.cost,
@@ -218,6 +249,7 @@ final class CountLpHint {
         }
         if (!unfixed) return null;
         List<ExactLinearProgram.Constraint> reduced = new ArrayList<>();
+        long kept = free.size(); // one upper bound per free variable
         int objective = -1;
         for (int r = 0; r < rows.size(); r++) {
             var row = rows.get(r);
@@ -232,7 +264,8 @@ final class CountLpHint {
                     objective = r;
             }
             BigInteger bound = row.upper(), maximum = BigInteger.ZERO;
-            Map<Integer, BigInteger> terms = new LinkedHashMap<>();
+            // An unchanged column map can borrow the immutable original row.
+            var terms = free.size() == variables ? null : new ExactLinearProgram.RowBuilder();
             {
                 for (var term : row.terms().entrySet()) {
                     check();
@@ -241,14 +274,16 @@ final class CountLpHint {
                     // Both endpoints are mathematical integers, including nonzero offsets.
                     if (low[id].signum() != 0) bound = subtract(bound, multiply(coefficient, low[id]));
                     if (map[id] >= 0) {
-                        terms.put(map[id], coefficient);
+                        if (terms != null) terms.add(map[id], coefficient);
                         if (coefficient.signum() > 0) maximum = add(maximum, multiply(coefficient, high[id].subtract(low[id])));
                     }
                 }
             }
             // A row implied by this finite box cannot improve this LP point.
             if (bound.compareTo(maximum) >= 0) continue;
-            reduced.add(new ExactLinearProgram.Constraint(terms, bound));
+            if (terms != null) reduced.add(terms.build(bound));
+            else reduced.add(bound.equals(row.upper()) ? row : new ExactLinearProgram.Constraint(row.terms(), bound));
+            kept += reduced.get(reduced.size() - 1).terms().size();
         }
         for (int i = 0; i < free.size(); i++) {
             check();
@@ -261,7 +296,7 @@ final class CountLpHint {
             check();
             if (map[term.getKey()] >= 0) cost[map[term.getKey()]] = term.getValue().negate();
         }
-        return new Projection(map, low.clone(), List.copyOf(reduced), cost);
+        return new Projection(map, low.clone(), List.copyOf(reduced), cost, kept);
     }
 
     private Result lift(Projection projection, CountNumericRelaxation.Result numerical, long bytes) {
@@ -305,6 +340,6 @@ final class CountLpHint {
     }
 
     private long spent() {
-        return budget.threadWork() - started;
+        return budget.workSince(started);
     }
 }

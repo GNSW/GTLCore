@@ -12,6 +12,7 @@ import java.util.*;
  * own the result. A bounded eta chain may decline without a negative claim.
  */
 final class ExactRevisedProgram implements AutoCloseable {
+    private final PlanningBudget.Charges charges = new PlanningBudget.Charges();
 
     private record Eta(int pivot, int[] rows, ExactRational[] values, ExactRational divisor) {}
 
@@ -40,6 +41,10 @@ final class ExactRevisedProgram implements AutoCloseable {
     private ExactLinearProgram.Result result;
     private boolean hot;
 
+    static long grant(PlanningBudget budget) {
+        return Math.min(750_000, budget.remainingWork() / 4);
+    }
+
     static boolean suitable(int variables, List<ExactLinearProgram.Constraint> rows) {
         if (variables > 1024 || rows.size() > 1024) return false;
         long terms = rows.stream().mapToLong(row -> row.terms().size()).sum();
@@ -57,12 +62,17 @@ final class ExactRevisedProgram implements AutoCloseable {
     }
 
     ExactRevisedProgram(int variables, List<ExactLinearProgram.Constraint> rows, BigInteger[] objective, PlanningBudget budget, ExactLinearProgram.Basis ancestor) {
+        this(variables, rows, objective, budget, ancestor, null);
+    }
+
+    ExactRevisedProgram(int variables, List<ExactLinearProgram.Constraint> rows, BigInteger[] objective,
+                        PlanningBudget budget, ExactLinearProgram.Basis ancestor, Match match) {
         n = variables;
         m = rows.size();
         this.rows = rows;
         this.objective = objective;
         this.budget = budget;
-        allowance = Math.min(750000, budget.remainingWork() / 4);
+        allowance = grant(budget);
         long entries = rows.stream().mapToLong(row -> row.terms().size()).sum();
         long bytes = 4096L + 1024L * (n + 3L * m) + 384L * entries;
         if (n > 1024 || m > 1024 || entries > 32768 || allowance < 2048 || !budget.tryReserve(bytes)) {
@@ -88,7 +98,7 @@ final class ExactRevisedProgram implements AutoCloseable {
                 occupied.set(basic[r]);
                 values[r] = ExactRational.of(rows.get(r).upper().abs());
             }
-            if (ancestor != null) warm(ancestor);
+            if (ancestor != null) warm(ancestor, match);
         } catch (Stop | ExactRational.PrecisionLimit limit) {
             finish(ExactLinearProgram.Result.UNKNOWN);
         } catch (RuntimeException | Error failure) {
@@ -124,13 +134,7 @@ final class ExactRevisedProgram implements AutoCloseable {
                 if (phase == 0) {
                     boolean artificial = false;
                     for (int r = 0; r < m; r++) if (basic[r] >= n + m && values[r].signum() > 0) artificial = true;
-                    if (artificial) {
-                        certificate = dual.clone();
-                        var proof = CountProof.certificate("sparse_revised_phase_one", n, rows, List.of(), certificate, true);
-                        if (CountProof.verify(proof, 2_000_000) != CountProof.Verdict.VERIFIED) return finish(ExactLinearProgram.Result.UNKNOWN);
-                        if (budget.proofJournal() != null) budget.proofJournal().add(proof);
-                        return finish(ExactLinearProgram.Result.INFEASIBLE);
-                    }
+                    if (artificial) return certify("sparse_revised_phase_one", dual);
                     phase = 1;
                     dual = null;
                     return false;
@@ -163,21 +167,71 @@ final class ExactRevisedProgram implements AutoCloseable {
         }
     }
 
-    private void warm(ExactLinearProgram.Basis ancestor) {
-        if (ancestor.revised == null || ancestor.variables != n || ancestor.constraints.size() > m) return;
-        for (int i = 0; i < ancestor.constraints.size(); i++) if (!rows.get(i).equals(ancestor.constraints.get(i))) return;
+    // The exact constraint lists are immutable. Never accept a match for a
+    // different ancestor or projected row set.
+    static final class Match {
+        private final ExactLinearProgram.Basis ancestor;
+        final List<ExactLinearProgram.Constraint> rows;
+
+        private Match(ExactLinearProgram.Basis ancestor, List<ExactLinearProgram.Constraint> rows) {
+            this.ancestor = ancestor;
+            this.rows = rows;
+        }
+    }
+
+    static Match match(ExactLinearProgram.Basis ancestor, List<ExactLinearProgram.Constraint> rows, PlanningBudget budget) {
+        if (ancestor == null || ancestor.revised == null || ancestor.constraints.size() != rows.size()) return null;
+        var current = List.copyOf(rows);
+        return sameMatrix(ancestor.constraints, current, budget, Long.MAX_VALUE) ? new Match(ancestor, current) : null;
+    }
+
+    private static boolean sameMatrix(List<ExactLinearProgram.Constraint> saved,
+                                      List<ExactLinearProgram.Constraint> current, PlanningBudget budget, long scans) {
+        if (saved.size() != current.size() || scans < saved.size()) return false;
+        scans -= saved.size();
+        // A single parameter can move in either direction. A variable's
+        // two original bound rows belong to the same parameter.
+        Integer moved = null;
+        for (int i = 0; i < saved.size(); i++) {
+            budget.operation(PlanningBudget.Operation.SCAN, 0);
+            var old = saved.get(i).terms();
+            var next = current.get(i).terms();
+            if (!saved.get(i).upper().equals(current.get(i).upper())) {
+                int id = old.size() == 1 ? old.keySet().iterator().next() : -1;
+                if (moved != null && (id < 0 || id != moved)) return false;
+                moved = id;
+            }
+            if (old == next) continue;
+            if (old.size() != next.size() || scans < old.size()) return false;
+            scans -= old.size();
+            for (var term : old.entrySet()) {
+                budget.operation(PlanningBudget.Operation.SCAN, 0);
+                if (!term.getValue().equals(next.get(term.getKey()))) return false;
+            }
+        }
+        return true;
+    }
+
+    private void warm(ExactLinearProgram.Basis ancestor, Match match) {
+        if (ancestor.revised == null || ancestor.variables != n || ancestor.constraints.size() > m ||
+                ancestor.revised.length != ancestor.constraints.size() || !Arrays.equals(objective, ancestor.objective)) return;
+        if (ancestor.constraints.size() == m) {
+            if (ancestor.constraints != rows && (match == null || match.ancestor != ancestor || match.rows != rows)) {
+                long before = budget.threadTicks();
+                try {
+                    long scans = (allowance - work) * PlanningBudget.WORK_SCALE / PlanningBudget.Operation.SCAN.ticks;
+                    if (!sameMatrix(ancestor.constraints, rows, budget, scans)) return;
+                } finally {
+                    work += charges.add(budget, before);
+                }
+            }
+        } else for (int i = 0; i < ancestor.constraints.size(); i++) if (!rows.get(i).equals(ancestor.constraints.get(i))) return;
         int[] candidate = Arrays.copyOf(ancestor.revised, m);
         for (int r = ancestor.revised.length; r < m; r++) candidate[r] = n + r;
         for (int id : candidate) if (id < 0 || id >= n + m) return;
         List<Map<Integer, ExactRational>> basis = new ArrayList<>();
         for (int id : candidate) basis.add(id < n ? columns.get(id) : Map.of(id - n, ExactRational.ONE));
-        long before = budget.threadWork();
-        ExactSparseFactor proposal;
-        try {
-            proposal = ExactSparseFactor.build(basis, budget, Math.min(131072, allowance - work));
-        } finally {
-            work += budget.threadWork() - before;
-        }
+        ExactSparseFactor proposal = buildFactor(basis, 131072);
         if (proposal == null) return;
         factor = proposal;
         basic = candidate;
@@ -197,12 +251,7 @@ final class ExactRevisedProgram implements AutoCloseable {
         for (int id : proposal) basis.add(id < n ? columns.get(id) : Map.of(id - n, ExactRational.ONE));
         ExactSparseFactor candidate = null;
         try {
-            long before = budget.threadWork();
-            try {
-                candidate = ExactSparseFactor.build(basis, budget, Math.min(131072, allowance - work));
-            } finally {
-                work += budget.threadWork() - before;
-            }
+            candidate = buildFactor(basis, 131072);
             if (candidate == null) return false;
             ExactRational[] primal = rows.stream().map(row -> ExactRational.of(row.upper())).toArray(ExactRational[]::new);
             candidate.solve(primal, this::charge);
@@ -256,13 +305,7 @@ final class ExactRevisedProgram implements AutoCloseable {
                 ratio = next;
             }
         }
-        if (chosen < 0) {
-            var proof = CountProof.certificate("sparse_dual_reoptimization", n, rows, List.of(), inverseRow, true);
-            if (CountProof.verify(proof, 2000000) != CountProof.Verdict.VERIFIED) return finish(ExactLinearProgram.Result.UNKNOWN);
-            certificate = inverseRow;
-            if (budget.proofJournal() != null) budget.proofJournal().add(proof);
-            return finish(ExactLinearProgram.Result.INFEASIBLE);
-        }
+        if (chosen < 0) return certify("sparse_dual_reoptimization", inverseRow);
         ExactRational[] direction = column(chosen);
         solve(direction);
         pivot(leaving, chosen, direction, values[leaving].divide(direction[leaving]));
@@ -354,22 +397,26 @@ final class ExactRevisedProgram implements AutoCloseable {
         else for (int i = 0; i < m; i++) if (signs[i] < 0) value[i] = value[i].negate();
     }
 
+    // Sample the grant after collecting basis columns. Charge the caller for
+    // completed work even if the factorization is cancelled or declined.
+    private ExactSparseFactor buildFactor(List<Map<Integer, ExactRational>> basis, long cap) {
+        long before = budget.threadTicks();
+        try {
+            return ExactSparseFactor.build(basis, budget, Math.min(cap, allowance - work));
+        } finally {
+            work += charges.add(budget, before);
+        }
+    }
+
     private void refactor() {
         nextRefactor += 64;
-        long available = Math.min(65536, allowance - work);
-        if (available < 2048) return;
+        if (allowance - work < 2048) return;
         List<Map<Integer, ExactRational>> basisColumns = new ArrayList<>();
         for (int id : basic) {
             charge();
             basisColumns.add(id < n ? columns.get(id) : Map.of((id - n) % m, id < n + m ? ExactRational.ONE : ExactRational.ONE.negate()));
         }
-        long before = budget.threadWork();
-        ExactSparseFactor candidate;
-        try {
-            candidate = ExactSparseFactor.build(basisColumns, budget, available);
-        } finally {
-            work += budget.threadWork() - before;
-        }
+        ExactSparseFactor candidate = buildFactor(basisColumns, 65536);
         if (candidate == null) return;
         if (factor != null) factor.close();
         factor = candidate;
@@ -427,9 +474,27 @@ final class ExactRevisedProgram implements AutoCloseable {
         return primal.equals(bound);
     }
 
+    private boolean certify(String scope, ExactRational[] weights) {
+        long limit = Math.min(allowance - work, budget.remainingWork());
+        if (limit <= 0) return finish(ExactLinearProgram.Result.UNKNOWN);
+        var proof = CountProof.certificate(scope, n, rows, List.of(), weights, true);
+        var verdict = CountProof.verify(proof, limit, units -> {
+            budget.charge(units);
+            work += units;
+        });
+        if (verdict != CountProof.Verdict.VERIFIED) return finish(ExactLinearProgram.Result.UNKNOWN);
+        certificate = weights.clone();
+        budget.exportProof(sink -> sink.add(proof));
+        return finish(ExactLinearProgram.Result.INFEASIBLE);
+    }
+
     private void charge() {
+        if (work >= allowance) {
+            budget.checkpoint();
+            throw new Stop();
+        }
         budget.check();
-        if (++work > allowance) throw new Stop();
+        work++;
     }
 
     private boolean finish(ExactLinearProgram.Result outcome) {

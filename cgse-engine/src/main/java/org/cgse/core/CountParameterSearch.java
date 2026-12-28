@@ -73,8 +73,10 @@ final class CountParameterSearch implements AutoCloseable {
         switch (phase) {
             case MAP -> {
                 if (cursor < source.size()) {
-                    if (!project(source.get(cursor++))) return true;
-                } else if (endpoint) {
+                    if (!project(source.get(cursor))) return true;
+                    if (++cursor < source.size()) return false;
+                }
+                if (endpoint) {
                     result = origin;
                     return true;
                 } else {
@@ -113,7 +115,8 @@ final class CountParameterSearch implements AutoCloseable {
             }
             case CHECK -> {
                 if (cursor == rows.size()) return restore();
-                if (!holds(rows.get(cursor++), point, budget)) beginAffine();
+                if (!CountBounds.holds(rows.get(cursor), point, budget)) beginAffine();
+                else if (++cursor == rows.size()) return restore();
             }
             case AFFINE -> {
                 if (affine.paused()) affine.resume(2048);
@@ -168,15 +171,6 @@ final class CountParameterSearch implements AutoCloseable {
         if (exact < high.length && (hint != null || 2 * exact < rows.size()))
             affine.interior(hint == null ? low : hint);
         phase = Phase.AFFINE;
-    }
-
-    static boolean holds(ExactLinearProgram.Constraint row, BigInteger[] point, PlanningBudget budget) {
-        var sum = ZERO;
-        for (var term : row.terms().entrySet()) {
-            budget.check();
-            sum = CountBounds.addProduct(sum, term.getValue(), point[term.getKey()]);
-        }
-        return sum.compareTo(row.upper()) <= 0;
     }
 
     private boolean restore() {

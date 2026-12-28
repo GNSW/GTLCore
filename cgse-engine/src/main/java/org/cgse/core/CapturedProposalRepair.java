@@ -5,7 +5,6 @@ package org.cgse.core;
 
 import java.math.BigInteger;
 import java.util.ArrayList;
-import java.util.ArrayDeque;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -25,8 +24,9 @@ final class CapturedProposalRepair<K> implements AutoCloseable {
     private final List<GraphRecipe<K>> recipes = new ArrayList<>();
     private final Map<String, BigInteger> counts = new LinkedHashMap<>();
     private CapturedRecipeDomain<K> domain;
-    private final Map<String, ArrayDeque<BigInteger>> hints = new LinkedHashMap<>();
-    private ArrayDeque<BigInteger> selected;
+    private final Map<String, List<BigInteger>> hints = new LinkedHashMap<>();
+    private List<BigInteger> selected;
+    private int hint;
     private RecipeCountModel<K> model;
     private CountLcg search;
     private CapturedFlowWitness<K> witness;
@@ -60,20 +60,19 @@ final class CapturedProposalRepair<K> implements AutoCloseable {
             }
             if (!budget.tryReserve(bytes)) return null;
             repair.memory = bytes;
-            if (budget.nextEnabled()) {
-                for (var id : previous.keySet()) {
-                    budget.check();
-                    int split = id.lastIndexOf('#');
-                    if (split < 0) return null;
-                    long extra = 192L + 4L * id.length();
-                    if (!budget.tryReserve(extra)) return null;
-                    repair.memory += extra;
-                    try {
-                        var ordinal = new BigInteger(id.substring(split + 1));
-                        if (ordinal.signum() < 0) return null;
-                        repair.hints.computeIfAbsent(id.substring(0, split), ignored -> new ArrayDeque<>()).add(ordinal);
-                    } catch (NumberFormatException invalid) { return null; }
-                }
+            for (var id : previous.keySet()) {
+                budget.check();
+                int split = id.lastIndexOf('#');
+                if (split < 0) return null;
+                long extra = 192L + 4L * id.length();
+                if (!budget.tryReserve(extra)) return null;
+                repair.memory += extra;
+                try {
+                    String suffix = id.substring(split + 1);
+                    var ordinal = new BigInteger(suffix);
+                    if (ordinal.signum() < 0 || !suffix.equals(ordinal.toString())) return null;
+                    repair.hints.computeIfAbsent(id.substring(0, split), ignored -> new ArrayList<>()).add(ordinal);
+                } catch (NumberFormatException invalid) { return null; }
             }
             retained = true;
             return repair;
@@ -112,36 +111,32 @@ final class CapturedProposalRepair<K> implements AutoCloseable {
                 var source = entries.get(entry);
                 if (domain == null) {
                     domain = source.recipe().domain(budget);
-                    if (budget.nextEnabled()) {
-                        selected = hints.remove(source.id());
-                        if (selected == null) selected = new ArrayDeque<>();
-                        // State support repairs are FULL-only hints. Reuse the
-                        // previously selected support and at most one current
-                        // inventory choice, independent of domain cardinality.
-                        if (domain.size().signum() > 0) {
-                            var choice = domain.size().equals(BigInteger.ONE) ? BigInteger.ZERO :
-                                    CapturedBindingChoice.select(source.recipe(), domain, stock, external, GraphMode.FULL, budget);
-                            if (choice != null && !selected.contains(choice)) selected.add(choice);
-                        }
-                        if (selected.size() > 128 - recipes.size()) return finish("support_limit");
-                    } else if (domain.size().compareTo(BigInteger.valueOf(128 - recipes.size())) > 0) return finish("domain_limit");
+                    selected = hints.getOrDefault(source.id(), List.of());
+                    hint = 0;
+                    if (selected.size() > 128 - recipes.size()) return finish("support_limit");
                 }
-                if (budget.nextEnabled() ? selected.isEmpty() : !domain.hasNext()) {
-                    domain.close(); domain = null; selected = null; entry++; return false;
+                boolean known = hint < selected.size();
+                BigInteger ordinal = known ? selected.get(hint++) : extraChoice(source.recipe());
+                if (ordinal != null) {
+                    if (ordinal.compareTo(domain.size()) >= 0) return finish("changed_domain");
+                    if (recipes.size() == 128) return finish("support_limit");
+                    long idBytes = 128L + 2L * source.id().length() + ordinal.bitLength();
+                    if (!budget.tryReserve(idBytes)) return finish("workspace");
+                    memory += idBytes;
+                    String id = source.id() + "#" + ordinal;
+                    // Re-resolve every hint against the current physical rows.
+                    // Transfer the binding's existing reservation to this repair.
+                    long mark = domain.markResolved();
+                    var recipe = domain.bind(ordinal, id, source.binding());
+                    memory += domain.transferResolved(mark);
+                    ports += recipe.slots().size() + recipe.outputs().size();
+                    if (ports > 2048) return finish("port_limit");
+                    recipes.add(recipe);
+                    if (known) matched++;
                 }
-                BigInteger ordinal = budget.nextEnabled() ? selected.removeFirst() : domain.coveredPrefix();
-                if (ordinal.compareTo(domain.size()) >= 0) return finish("changed_domain");
-                var value = budget.nextEnabled() ? domain.resolve(ordinal) : domain.next();
-                ports += value.slots().size() + value.outputs().size();
-                if (ports > 2048) return finish("port_limit");
-                long bytes = 384L + 256L * (value.slots().size() + value.outputs().size());
-                if (!budget.tryReserve(bytes)) return finish("workspace");
-                memory += bytes;
-                String id = source.id() + "#" + ordinal;
-                // Re-resolve slots and outputs after the feedback revision.
-                // The old ID supplies only a lower-bound hint, never semantics.
-                recipes.add(new GraphRecipe<>(id, source.binding(), value.slots(), value.outputs()));
-                if (previous.containsKey(id)) matched++;
+                if (!known) {
+                    domain.close(); domain = null; selected = null; entry++;
+                }
                 return false;
             }
             if (matched != previous.size()) return finish("changed_domain");
@@ -164,6 +159,61 @@ final class CapturedProposalRepair<K> implements AutoCloseable {
             // limits must not prevent a fresh solve on a different support.
             return finish("unrepresentable_variant");
         }
+    }
+
+    /** Add at most one new binding per source. A repeated funded choice
+     * would add no column. In that case, spend the current support's finite
+     * inputs in a private ledger and ask for one firing from the remainder.
+     * This is only a ranking hint. The count model still uses the original
+     * stock, exact lower bounds and full execution checks. */
+    private BigInteger extraChoice(CapturedRecipe<K> source) {
+        if (domain.size().compareTo(BigInteger.valueOf(selected.size())) <= 0) return null;
+        if (domain.size().equals(BigInteger.ONE)) return BigInteger.ZERO;
+        var choice = CapturedBindingChoice.select(source, domain, stock, external, GraphMode.FULL, budget);
+        if (choice == null || !selected.contains(choice)) return choice;
+
+        // Leave space for all remaining prior hints and one choice per
+        // later source. Do not let this retry start a new search allowance.
+        int first = recipes.size() - selected.size();
+        if (recipes.size() + (previous.size() - matched) + (entries.size() - entry - 1) >= 128) return null;
+        long inputs = 0;
+        for (int i = first; i < recipes.size(); i++) {
+            budget.check();
+            inputs += recipes.get(i).inputs().size();
+        }
+        long scratch = 256L + 192L * inputs;
+        if (2L * inputs + source.structuralSize() > (allowance - (budget.nodes() - started)) / 2 ||
+                !budget.tryReserve(scratch)) return null;
+        try {
+            var left = new LinkedHashMap<K, BigInteger>();
+            for (int i = first; i < recipes.size(); i++) {
+                var recipe = recipes.get(i);
+                BigInteger runs = null;
+                for (var input : recipe.inputs().entrySet()) {
+                    budget.check();
+                    K key = input.getKey();
+                    long net = input.getValue() - recipe.outputs().getOrDefault(key, 0L);
+                    if (net <= 0 || external.contains(key)) continue;
+                    var have = left.computeIfAbsent(key, k -> PlanningInventory.exactAmount(stock, k));
+                    var lots = have.divide(BigInteger.valueOf(net));
+                    runs = runs == null ? lots : runs.min(lots);
+                }
+                if (runs == null || runs.signum() == 0) continue;
+                // Deplete a limiting resource in bulk, even for very large
+                // lots. Never credit outputs of an unverified firing.
+                for (var input : recipe.inputs().entrySet()) {
+                    budget.check();
+                    K key = input.getKey();
+                    long net = input.getValue() - recipe.outputs().getOrDefault(key, 0L);
+                    if (net > 0 && !external.contains(key))
+                        left.put(key, left.get(key).subtract(runs.multiply(BigInteger.valueOf(net))));
+                }
+            }
+            if (left.isEmpty() || budget.nodes() - started >= allowance) return null;
+            var extra = domain.payable(key -> external.contains(key) ? null :
+                    left.containsKey(key) ? left.get(key) : PlanningInventory.exactAmount(stock, key));
+            return extra == null || selected.contains(extra) ? null : extra;
+        } finally { budget.release(scratch); }
     }
 
     private boolean finish(String reason) {

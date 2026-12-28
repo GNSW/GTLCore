@@ -33,11 +33,11 @@ final class CountRowTemplates {
         Work(PlanningBudget budget, boolean retaining) {
             this.budget = budget;
             this.retaining = retaining;
-            started = retaining ? 0 : budget.threadWork();
+            started = retaining ? 0 : budget.threadTicks();
             allowance = retaining ? 0 : Math.min(65536, budget.remainingWork() / 32);
         }
         long remaining() {
-            return retaining ? budget.remainingCachePreparationWork() : Math.max(0, allowance - (budget.threadWork() - started));
+            return retaining ? budget.remainingCachePreparationWork() : Math.max(0, allowance - (budget.workSince(started)));
         }
         void check() {
             if (retaining) charge(1);
@@ -312,7 +312,7 @@ final class CountRowTemplates {
         steps.add(new CountProof.Combination(localParents, divisor, CountProof.row(row)));
         var proof = new CountProof.Derivation("current_inventory_template", model.recipes.size(), axioms, steps);
         if (CountProof.verify(proof, work.remaining(), work::charge) != CountProof.Verdict.VERIFIED) return null;
-        if (journal && work.budget.proofJournal() != null) work.budget.proofJournal().add(proof);
+        if (journal) work.budget.exportProof(sink -> sink.add(proof));
         return new Consequence(row);
     }
 
@@ -332,7 +332,6 @@ final class CountRowTemplates {
     private static BigInteger floor(BigInteger upper, BigInteger divisor, Work work) {
         work.check();
         work.operation(PlanningBudget.Operation.INTEGER, Math.max(upper.bitLength(), divisor.bitLength()));
-        var qr = upper.divideAndRemainder(divisor);
-        return qr[1].signum() < 0 ? qr[0].subtract(BigInteger.ONE) : qr[0];
+        return IntegerBounds.floor(upper, divisor);
     }
 }

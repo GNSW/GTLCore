@@ -17,8 +17,6 @@ public final class RegisteredPatternIndex {
     private final Map<IPatternDetails, Declaration> declarations = new HashMap<>();
     private final PatternIndexMap<AEKey, List<IPatternDetails>> primary = new PatternIndexMap<>(), secondary = new PatternIndexMap<>();
     private final PatternIndexMap<Object, List<IPatternDetails>> primaryFamilies = new PatternIndexMap<>(), allFamilies = new PatternIndexMap<>();
-    private final Map<AEKey, int[]> references = new LinkedHashMap<>();
-    private final PatternIndexMap<AEKey, Boolean> candidates = new PatternIndexMap<>();
     private long retainedBytes;
     private ByproductPatternIndex view;
 
@@ -68,8 +66,6 @@ public final class RegisteredPatternIndex {
             secondary.clear();
             primaryFamilies.clear();
             allFamilies.clear();
-            references.clear();
-            candidates.clear();
             retainedBytes = 0;
             invalidate();
         }
@@ -96,7 +92,7 @@ public final class RegisteredPatternIndex {
         removals.clear();
         if (!oversized.isEmpty()) throw new PlanningBudget.Exhausted(PlanningBudget.Limit.GRAPH_LIMIT, "byproduct_index_size");
         if (view == null) view = new ByproductPatternIndex(primary.snapshot(), secondary.snapshot(),
-                primaryFamilies.snapshot(), allFamilies.snapshot(), candidates.snapshot());
+                primaryFamilies.snapshot(), allFamilies.snapshot());
         return view;
     }
 
@@ -114,13 +110,6 @@ public final class RegisteredPatternIndex {
         Set<Object> families = new HashSet<>();
         for (AEKey key : declaration.outputs()) {
             boolean primary = key.equals(declaration.primary());
-            int[] counts = references.computeIfAbsent(key, ignored -> new int[2]);
-            counts[0] += add ? 1 : -1;
-            if (primary) counts[1] += add ? 1 : -1;
-            if (counts[0] == 0) {
-                references.remove(key);
-                candidates.remove(key);
-            } else candidates.put(key, counts[1] > 0);
             Object family = key.getPrimaryKey();
             if (families.add(family)) {
                 if (batch == null) update(allFamilies, family, declaration.pattern(), add);

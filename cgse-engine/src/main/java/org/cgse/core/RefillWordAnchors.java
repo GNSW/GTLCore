@@ -9,12 +9,10 @@ import java.util.List;
 import java.util.Map;
 
 /** Bounded tandem hints from repeated atoms; every accepted block is compared exactly. */
-final class RefillWordAnchors implements AutoCloseable {
+final class RefillWordAnchors extends RefillWordScan {
     private enum Phase { FIND, MATCH, EXTEND, PREFIX, BODY, EMIT, TAIL, OUTPUT, DONE }
     private record BatchKey(String recipe, long runs) {}
     private final List<PlanStep> reverse, groups = new ArrayList<>(), output = new ArrayList<>();
-    private final PlanningBudget budget;
-    private final long started, allowance;
     private final int minimumPeriod;
     private Map<BatchKey, Integer> batches = new HashMap<>();
     private Map<PlanStep, Integer> composites = new IdentityHashMap<>();
@@ -30,17 +28,17 @@ final class RefillWordAnchors implements AutoCloseable {
     }
 
     RefillWordAnchors(List<PlanStep> reverse, PlanningBudget budget, long allowance, int minimumPeriod) {
+        super(budget, allowance);
         if (minimumPeriod < 2) throw new IllegalArgumentException("Invalid minimum tandem period");
-        this.reverse = reverse; this.budget = budget; this.allowance = allowance; started = budget.nodes();
+        this.reverse = reverse;
         this.minimumPeriod = minimumPeriod;
     }
 
-    boolean step() {
-        budget.checkpoint();
+    @Override boolean scan() {
         if (phase == Phase.DONE) return true;
         if (!allocated) { reserve(384); allocated = true; }
         for (int i = 0; i < 64; i++) {
-            if (budget.nodes() - started >= allowance) { phase = Phase.DONE; return true; }
+            if (remaining() == 0) { phase = Phase.DONE; return true; }
             budget.check();
             switch (phase) {
                 case FIND -> {

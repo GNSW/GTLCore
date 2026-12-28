@@ -15,6 +15,7 @@ import java.util.*;
  * Exhausting this neighborhood never proves the original problem infeasible.
  */
 final class CountLpProximity implements AutoCloseable {
+    private final PlanningBudget.Charges charges = new PlanningBudget.Charges();
 
     private static final int MAX_STATES = 32768, LEAF_SIZE = 8;
 
@@ -78,7 +79,7 @@ final class CountLpProximity implements AutoCloseable {
         int n = lower.length;
         if (point == null || n < 2 || n > 128 || upper.length != n || point.length != n ||
                 rows.isEmpty() || rows.size() > 16 || priceOrdered && preference == null) return null;
-        long started = budget.threadWork();
+        long started = budget.threadTicks();
         long allowance = Math.min(priceOrdered ? 524288 : 131072, budget.remainingWork() / (priceOrdered ? 32 : 16));
         if (allowance < 4096) return null;
         long bytes = 2048L + 192L * n + 128L * rows.size();
@@ -159,7 +160,7 @@ final class CountLpProximity implements AutoCloseable {
                     prices[i] = a.abs().shiftRight(shift).longValueExact();
                 }
             }
-            if (budget.threadWork() - started >= allowance) return null;
+            if (budget.workSince(started) >= allowance) return null;
             int states = (1 << fractional.size()) * (integral.size() + 1);
             if (states > MAX_STATES) return null;
             int leaves = 1;
@@ -192,7 +193,7 @@ final class CountLpProximity implements AutoCloseable {
         this.states = states;
         stride = integral.size() + 1;
         this.budget = budget;
-        work = budget.threadWork() - started;
+        work = charges.add(budget, started);
         this.allowance = allowance;
         memory = bytes;
         dimensions = rows.size();
@@ -206,7 +207,7 @@ final class CountLpProximity implements AutoCloseable {
     boolean step() {
         if (complete) return true;
         budget.checkpoint();
-        visitStarted = budget.threadWork();
+        visitStarted = budget.threadTicks();
         try {
             scan();
             if (phase == 0) {
@@ -283,7 +284,7 @@ final class CountLpProximity implements AutoCloseable {
         } catch (Stop stopped) {
             return finish("local_work_limit");
         } finally {
-            work += budget.threadWork() - visitStarted;
+            work += charges.add(budget, visitStarted);
         }
     }
 
@@ -541,7 +542,7 @@ final class CountLpProximity implements AutoCloseable {
     }
 
     private void check() {
-        if (work + budget.threadWork() - visitStarted >= allowance) throw new Stop();
+        if (work + charges.pending(budget, visitStarted) >= allowance) throw new Stop();
     }
 
     private boolean finish(String detail) {
@@ -550,7 +551,7 @@ final class CountLpProximity implements AutoCloseable {
                 "; neighborhood=" + (priced == null ? "three_changes" : "priced_five_changes") +
                 "; pending_peak=" + (priced == null ? 0 : priced.peak()) +
                 "; index=" + (buckets == null ? "dominance" : "equality") +
-                "; phase=" + phase + "; queries=" + queries + "; work=" + (work + budget.threadWork() - visitStarted));
+                "; phase=" + phase + "; queries=" + queries + "; work=" + (work + charges.pending(budget, visitStarted)));
         return true;
     }
 

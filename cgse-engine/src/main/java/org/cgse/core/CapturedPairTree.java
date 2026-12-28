@@ -148,12 +148,12 @@ final class CapturedPairTree<K> {
     private final Map<K, Stock> stocks = new LinkedHashMap<>();
     private final List<Stock> exclusive = new ArrayList<>();
     private final boolean commonUnit;
-    private final long end;
+    private final java.util.function.LongSupplier remaining;
     private BigInteger cheapest;
 
     CapturedPairTree(List<CapturedEdgeCounts.Group<K>> groups, PlanningBudget budget,
-                     long end, boolean commonUnit) {
-        this.end = end;
+                     java.util.function.LongSupplier remaining, boolean commonUnit) {
+        this.remaining = remaining;
         this.commonUnit = commonUnit;
         this.budget = budget;
         this.groups = groups;
@@ -228,7 +228,7 @@ final class CapturedPairTree<K> {
     }
 
     private boolean room(long work) {
-        return end - budget.nodes() >= work;
+        return remaining.getAsLong() >= work;
     }
 
     private boolean orient() {
@@ -336,7 +336,7 @@ final class CapturedPairTree<K> {
             var den = child == link.left ? link.dy : link.dx;
             var num = child == link.left ? link.dx : link.dy;
             // Inward rounding may reject a fractional price, never add one.
-            link.other(child).bounds(CountDiophantine.ceil(child.low.multiply(num), den),
+            link.other(child).bounds(IntegerBounds.ceil(child.low.multiply(num), den),
                     child.high.multiply(num).divide(den));
         }
         return order.get(0).low.compareTo(order.get(0).high) <= 0;

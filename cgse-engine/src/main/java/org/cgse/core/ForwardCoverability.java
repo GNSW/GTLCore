@@ -8,6 +8,8 @@ import java.util.*;
 
 /** Bounded explicit coverability with persistent sets, visibility and the DFS cycle proviso. */
 final class ForwardCoverability<K> implements AutoCloseable {
+    static final long MINIMUM_WORK = 1024;
+    private final PlanningBudget.Charges charges = new PlanningBudget.Charges();
 
     private static final class Stop extends RuntimeException {
         final boolean workLimit;
@@ -61,7 +63,7 @@ final class ForwardCoverability<K> implements AutoCloseable {
     private long sliceStarted;
     private boolean retained, paused, closed;
     private ExecutionProof.Certificate certificate;
-    private ExecutionProof.ForwardCheck checking;
+    private ExecutionProof.Replay checking;
     private BackwardCoverability.Result result;
     private PlanStep witness;
 
@@ -81,7 +83,7 @@ final class ForwardCoverability<K> implements AutoCloseable {
         this.budget = budget;
         allowance = Math.min(maximumWork, budget.remainingWork() / 32);
         order = reduce ? new PartialOrder<>(actions.stream().map(BackwardCoverability.Action::summary).toList(), budget) : null;
-        if (keys.size() > 32 || actions.size() > 64 || allowance < 1024 || recipes.stream().anyMatch(GraphRecipe::batchSensitiveInputs)) {
+        if (keys.size() > 32 || actions.size() > 64 || allowance < MINIMUM_WORK || recipes.stream().anyMatch(GraphRecipe::batchSensitiveInputs)) {
             result = BackwardCoverability.Result.UNKNOWN;
             return;
         }
@@ -101,7 +103,7 @@ final class ForwardCoverability<K> implements AutoCloseable {
 
     boolean step() {
         if (result != null) return true;
-        long before = budget.threadWork();
+        long before = budget.threadTicks();
         sliceStarted = before;
         try {
             charge();
@@ -166,7 +168,7 @@ final class ForwardCoverability<K> implements AutoCloseable {
             paused = retained && stopped.workLimit;
             return finish(BackwardCoverability.Result.UNKNOWN);
         } finally {
-            work += budget.threadWork() - before;
+            work += charges.add(budget, before);
         }
     }
 
@@ -300,21 +302,21 @@ final class ForwardCoverability<K> implements AutoCloseable {
             certificate = new ExecutionProof.Certificate(order == null ? "forward_original_closure" : "forward_por_original_closure",
                     dominanceCoordinate < 0 ? ExecutionProof.Kind.FORWARD_BOUNDARY : ExecutionProof.Kind.FORWARD_DOMINANCE,
                     initial, goal, in, out, List.copyOf(visited), Set.of());
-            checking = new ExecutionProof.ForwardCheck(certificate);
+            checking = new ExecutionProof.Replay(certificate);
         }
         // A reduced traversal alone is never an absence certificate. Require
         // explicit closure under all original transitions before exporting DEAD.
-        long remaining = allowance - work - (budget.threadWork() - sliceStarted);
+        long remaining = allowance - work - charges.pending(budget, sliceStarted);
         if (remaining <= 0) throw new Stop(true);
-        if (!checking.step(Math.min(1024, remaining), budget::charge)) return false;
+        if (!checking.stepWithin(remaining, budget::charge)) return false;
         if (checking.result() != CountProof.Verdict.VERIFIED)
             return finish(BackwardCoverability.Result.UNKNOWN);
-        if (budget.proofJournal() != null) budget.proofJournal().add(certificate);
+        budget.exportProof(sink -> sink.add(certificate));
         return finish(BackwardCoverability.Result.CLOSED);
     }
 
     private void charge() {
-        if (work + budget.threadWork() - sliceStarted >= allowance) throw new Stop(true);
+        if (work + charges.pending(budget, sliceStarted) >= allowance) throw new Stop(true);
         budget.check();
     }
 

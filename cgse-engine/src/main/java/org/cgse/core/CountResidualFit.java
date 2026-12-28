@@ -30,7 +30,7 @@ final class CountResidualFit implements AutoCloseable {
 
     static CountResidualFit create(List<ExactLinearProgram.Constraint> rows,
                                    BigInteger[] low, BigInteger[] high, PlanningBudget budget) {
-        if (!budget.nextEnabled() || budget.proofJournal() != null || rows.size() <= low.length ||
+        if (budget.proofJournal() != null || rows.size() <= low.length ||
                 !CountJump.supportsSize(low.length, rows.size(), 0)) return null;
         // A double must distinguish nearby counts to produce a useful seed.
         boolean wideDomain = false;

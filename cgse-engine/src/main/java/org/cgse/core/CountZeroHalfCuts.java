@@ -8,6 +8,7 @@ import java.util.*;
 
 /** Bounded parity-guided row aggregation, with independently checked integer-rounding cuts. */
 final class CountZeroHalfCuts implements AutoCloseable {
+    private final PlanningBudget.Charges charges = new PlanningBudget.Charges();
     private record Row(int source, ExactRational slack) {}
     private record Basis(BitSet parity, BitSet sources) {}
     private static final class Stop extends RuntimeException {
@@ -105,7 +106,7 @@ final class CountZeroHalfCuts implements AutoCloseable {
 
     boolean step() {
         if (complete) return true;
-        turnStarted = budget.threadWork();
+        turnStarted = budget.threadTicks();
         try {
             charge();
             if (!ready) {
@@ -145,7 +146,7 @@ final class CountZeroHalfCuts implements AutoCloseable {
             }
             return false;
         } catch (Stop | ExactRational.PrecisionLimit cutoff) { return finish(); }
-        finally { work += budget.threadWork() - turnStarted; }
+        finally { work += charges.add(budget, turnStarted); }
     }
 
     private void prepare() {
@@ -239,7 +240,7 @@ final class CountZeroHalfCuts implements AutoCloseable {
         if (CountProof.verify(proof, checks) != CountProof.Verdict.VERIFIED) return;
         cuts.add(cut);
         known.add(cut);
-        if (budget.proofJournal() != null) budget.proofJournal().add(proof);
+        budget.exportProof(sink -> sink.add(proof));
     }
 
     private ExactRational activity(ExactLinearProgram.Constraint row) {
@@ -317,7 +318,7 @@ final class CountZeroHalfCuts implements AutoCloseable {
             if (CountProof.verify(proof, checks) != CountProof.Verdict.VERIFIED) continue;
             cuts.add(consequence);
             known.add(consequence);
-            if (budget.proofJournal() != null) budget.proofJournal().add(proof);
+            budget.exportProof(sink -> sink.add(proof));
             if (cuts.size() >= 16) return;
         }
     }
@@ -325,7 +326,7 @@ final class CountZeroHalfCuts implements AutoCloseable {
     private void charge() {
         charge(1);
     }
-    private long spent() { return work + budget.threadWork() - turnStarted; }
+    private long spent() { return work + charges.pending(budget, turnStarted); }
     private void charge(long amount) {
         if (amount > allowance - spent()) throw new Stop();
         budget.charge(amount);

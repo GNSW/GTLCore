@@ -8,6 +8,7 @@ import java.util.*;
 
 /** Repeat funded chains without expanding their primitive count vector. Witness only. */
 final class CountChainSchedule<K> implements AutoCloseable {
+    private final PlanningBudget.Charges charges = new PlanningBudget.Charges();
     private record Call<K>(List<Integer> word, SequenceSummary<K> summary, PlanStep program) {}
     private static final class Stop extends RuntimeException {
         Stop() { super(null, null, false, false); }
@@ -27,7 +28,7 @@ final class CountChainSchedule<K> implements AutoCloseable {
     private final List<PlanStep> program = new ArrayList<>();
     private final long allowance;
     private long memory, work, sliceStarted;
-    private int phase, cursor, expanded, rounds;
+    private int phase, cursor, expanded, rounds, unfinished;
     private boolean complete, progress;
     private PlanStep witness;
 
@@ -55,7 +56,7 @@ final class CountChainSchedule<K> implements AutoCloseable {
         remaining = counts.length > 256 ? new BigInteger[0] : counts.clone();
         allowance = Math.min(131072, budget.remainingWork() / 16);
         if (counts.length > 256 || model.keys.size() > 512 || allowance < 4096 ||
-                model.recipes.stream().anyMatch(GraphRecipe::batchSensitiveInputs) ||
+                model.batchSensitive(counts) ||
                 Arrays.stream(counts).anyMatch(n -> n.signum() < 0) ||
                 !entriesOnly && Arrays.stream(counts).noneMatch(n -> n.compareTo(BigInteger.valueOf(512)) > 0)) {
             complete = true;
@@ -63,13 +64,14 @@ final class CountChainSchedule<K> implements AutoCloseable {
         }
         long entries = model.recipes.stream().mapToLong(r -> (long) r.inputs().size() + r.outputs().size()).sum();
         if (!reserve(2048L + 192L * counts.length + 640L * entries)) return;
-        long before = sliceStarted = budget.threadWork();
+        long before = sliceStarted = budget.threadTicks();
         try {
             for (int i = 0; i < counts.length; i++) {
                 tick();
                 var r = model.recipes.get(i);
                 primitive.add(SequenceSummary.recipe(r));
                 if (counts[i].signum() <= 0) continue;
+                unfinished++;
                 for (K key : r.inputs().keySet()) {
                     tick();
                     consumers.computeIfAbsent(key, unused -> new ArrayList<>()).add(i);
@@ -90,12 +92,12 @@ final class CountChainSchedule<K> implements AutoCloseable {
         } catch (RuntimeException | Error failure) {
             close();
             throw failure;
-        } finally { work += budget.threadWork() - before; }
+        } finally { work += charges.add(budget, before); }
     }
 
     boolean step() {
         if (complete) return true;
-        long before = sliceStarted = budget.threadWork();
+        long before = sliceStarted = budget.threadTicks();
         try {
             tick();
             if (work >= allowance) { complete = true; return true; }
@@ -105,7 +107,7 @@ final class CountChainSchedule<K> implements AutoCloseable {
         } catch (Stop exhausted) {
             complete = true;
             return true;
-        } finally { work += budget.threadWork() - before; }
+        } finally { work += charges.add(budget, before); }
     }
 
     private void discover() {
@@ -171,11 +173,7 @@ final class CountChainSchedule<K> implements AutoCloseable {
 
     private void schedule() {
         if (cursor == calls.size()) {
-            if (Arrays.stream(remaining).allMatch(n -> n.signum() == 0)) {
-                witness = new PlanStep.Sequence(program);
-                budget.note("count_chain_schedule", "exact_repetitions; words=" + program.size() + "; calls=" + calls.size());
-                complete = true;
-            } else if (!progress || ++rounds == 32) complete = true;
+            if (!progress || ++rounds == 32) complete = true;
             else { cursor = 0; progress = false; }
             if (entriesOnly && complete && !program.isEmpty()) witness = new PlanStep.Sequence(program);
             return;
@@ -210,6 +208,7 @@ final class CountChainSchedule<K> implements AutoCloseable {
         for (int id : call.word) {
             tick();
             remaining[id] = remaining[id].subtract(copies);
+            if (remaining[id].signum() == 0) unfinished--;
         }
         for (var e : call.summary.delta().entrySet()) if (!model.external.contains(e.getKey())) {
             tick();
@@ -217,6 +216,13 @@ final class CountChainSchedule<K> implements AutoCloseable {
         }
         program.add(PlanStep.repeat(call.program, copies));
         progress = true;
+        // Each word contains distinct recipes, each column decreases
+        // monotonically. Commit only after the last inventory update.
+        if (unfinished == 0) {
+            witness = new PlanStep.Sequence(program);
+            complete = true;
+            budget.note("count_chain_schedule", "exact_repetitions; words=" + program.size() + "; calls=" + calls.size());
+        }
     }
 
     private boolean reserve(long bytes) {
@@ -240,7 +246,7 @@ final class CountChainSchedule<K> implements AutoCloseable {
     }
 
     private void tick() {
-        if (work + budget.threadWork() - sliceStarted >= allowance) throw new Stop();
+        if (work + charges.pending(budget, sliceStarted) >= allowance) throw new Stop();
         budget.check();
     }
 

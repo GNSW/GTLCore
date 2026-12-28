@@ -14,7 +14,7 @@ final class CountRepairPortfolio implements AutoCloseable {
         final ExactRational[] point;
         CountLatticeRepair repair;
         int attempt;
-        long slice;
+        long sliceTicks;
 
         View(ExactRational[] point) {
             this.point = point;
@@ -29,7 +29,7 @@ final class CountRepairPortfolio implements AutoCloseable {
     private CountLatticeStructure lattice;
     private boolean latticePrepared;
     private boolean diveDone;
-    private long diveSlice;
+    private long diveTicks;
     private int cursor;
     private BigInteger[] counts;
     private long memory;
@@ -65,7 +65,7 @@ final class CountRepairPortfolio implements AutoCloseable {
             cursor = (cursor + 1) % (views.size() + 1);
             return false;
         }
-        long before = budget.threadWork();
+        long before = budget.threadTicks();
         try {
             if (!latticePrepared) {
                 latticePrepared = true;
@@ -96,9 +96,9 @@ final class CountRepairPortfolio implements AutoCloseable {
             }
             return false;
         } finally {
-            view.slice += budget.threadWork() - before;
-            if (view.slice >= 4096 || view.attempt == 4) {
-                view.slice = 0;
+            view.sliceTicks += budget.threadTicks() - before;
+            if (PlanningBudget.units(view.sliceTicks) >= 4096 || view.attempt == 4) {
+                view.sliceTicks = 0;
                 cursor = (cursor + 1) % (views.size() + 1);
             }
         }
@@ -111,7 +111,7 @@ final class CountRepairPortfolio implements AutoCloseable {
             cursor = 0;
             return complete;
         }
-        long before = budget.threadWork();
+        long before = budget.threadTicks();
         try {
             // This member retains its own bounded search across handoffs. A
             // new quantum neither recreates it nor replenishes its local quota.
@@ -127,9 +127,9 @@ final class CountRepairPortfolio implements AutoCloseable {
             }
             return complete;
         } finally {
-            diveSlice += budget.threadWork() - before;
-            if (diveSlice >= 4096 || diveDone) {
-                diveSlice = 0;
+            diveTicks += budget.threadTicks() - before;
+            if (PlanningBudget.units(diveTicks) >= 4096 || diveDone) {
+                diveTicks = 0;
                 cursor = 0;
             }
         }

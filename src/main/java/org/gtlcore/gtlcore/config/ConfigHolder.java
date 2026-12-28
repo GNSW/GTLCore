@@ -313,10 +313,6 @@ public class ConfigHolder {
         public AECraftingEngine ae2CraftingEngine = AECraftingEngine.GRAPH;
 
         @Configurable
-        @Configurable.Comment("config.gtlcore.option.ae2CgseNext.comment")
-        public boolean ae2CgseNext = true;
-
-        @Configurable
         @Configurable.Comment("config.gtlcore.option.ae2CgseNextUnitFlow.comment")
         public boolean ae2CgseNextUnitFlow = true;
 
@@ -560,11 +556,6 @@ public class ConfigHolder {
     }
 
     public static class InteractionOptions {
-
-        @Configurable
-        @Configurable.Range(min = 1, max = 600000)
-        @Configurable.Comment("config.gtlcore.option.ae2GraphPlannerNoticeAfterMs.comment")
-        public int ae2GraphPlannerNoticeAfterMs = 2000;
 
         @Configurable
         @Configurable.Range(min = 100, max = 5000)

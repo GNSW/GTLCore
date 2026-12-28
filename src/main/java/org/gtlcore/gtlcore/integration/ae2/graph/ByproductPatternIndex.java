@@ -11,21 +11,14 @@ public final class ByproductPatternIndex {
 
     private final Map<AEKey, List<IPatternDetails>> primaryOutputs, outputs;
     private final Map<Object, List<IPatternDetails>> fuzzyPrimary, fuzzyAll;
-    private final Map<AEKey, Boolean> candidates;
 
     ByproductPatternIndex(Map<AEKey, List<IPatternDetails>> primaryOutputs, Map<AEKey, List<IPatternDetails>> outputs,
                           Map<Object, List<IPatternDetails>> fuzzyPrimary,
-                          Map<Object, List<IPatternDetails>> fuzzyAll, Map<AEKey, Boolean> candidates) {
+                          Map<Object, List<IPatternDetails>> fuzzyAll) {
         this.primaryOutputs = Collections.unmodifiableMap(primaryOutputs);
         this.outputs = Collections.unmodifiableMap(outputs);
         this.fuzzyPrimary = Collections.unmodifiableMap(fuzzyPrimary);
         this.fuzzyAll = Collections.unmodifiableMap(fuzzyAll);
-        this.candidates = Collections.unmodifiableMap(candidates);
-    }
-
-    Iterator<AEKey> candidates(boolean includeSecondary) {
-        return candidates.entrySet().stream().filter(entry -> includeSecondary || entry.getValue())
-                .map(Map.Entry::getKey).iterator();
     }
 
     Iterator<IPatternDetails> familyCandidates(AEKey key, boolean includeSecondary) {
@@ -77,7 +70,6 @@ public final class ByproductPatternIndex {
         private final Map<AEKey, List<IPatternDetails>> outputs = new LinkedHashMap<>();
         private final Map<AEKey, List<IPatternDetails>> primaryOutputs = new LinkedHashMap<>();
         private final Map<Object, List<IPatternDetails>> fuzzyPrimary = new LinkedHashMap<>(), fuzzyAll = new LinkedHashMap<>();
-        private final Map<AEKey, Boolean> candidates = new LinkedHashMap<>();
         private final Set<IPatternDetails> seen = Collections.newSetFromMap(new IdentityHashMap<>());
         private Iterator<Map.Entry<AEKey, List<IPatternDetails>>> freezing;
         private Iterator<Map.Entry<Object, List<IPatternDetails>>> freezingFamilies;
@@ -121,7 +113,6 @@ public final class ByproductPatternIndex {
                     if (output.amount() <= 0 || !keys.add(output.what())) continue;
                     reserve(budget, 96);
                     boolean isPrimary = output.what().equals(primary);
-                    candidates.merge(output.what(), isPrimary, (left, right) -> left || right);
                     Object family = output.what().getPrimaryKey();
                     if (primaryKeys.add(family)) fuzzyAll.computeIfAbsent(family, ignored -> new ArrayList<>()).add(pattern);
                     if (isPrimary) {
@@ -147,7 +138,7 @@ public final class ByproductPatternIndex {
                 freezingFamilies = fuzzyAll.entrySet().iterator();
                 return false;
             }
-            result = new ByproductPatternIndex(primaryOutputs, outputs, fuzzyPrimary, fuzzyAll, candidates);
+            result = new ByproductPatternIndex(primaryOutputs, outputs, fuzzyPrimary, fuzzyAll);
             budget.note("byproduct_index", "patterns=" + seen.size() + "; secondary_keys=" + outputs.size());
             return true;
         }

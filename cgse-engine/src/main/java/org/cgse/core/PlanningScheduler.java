@@ -3,18 +3,25 @@
 
 package org.cgse.core;
 
+import static org.cgse.core.PlanRetention.cause;
+
+import java.lang.ref.WeakReference;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.ExecutorService;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Function;
 import java.util.function.Supplier;
 
 /** Bounded FIFO work slices shared by orders and their parallel construction batches. */
@@ -40,12 +47,17 @@ public final class PlanningScheduler implements AutoCloseable {
         }
     }
 
+    private volatile boolean closed;
     private final int workers;
     private final int maxRequests;
     private final int stepsPerSlice;
     private final long nanosPerSlice;
-    private final ExecutorService executor;
+    private final ThreadPoolExecutor executor;
     private final Set<Job<?>> jobs = ConcurrentHashMap.newKeySet();
+    // A cancelled future releases admission before its last partition exits.
+    // Protect both identities until cleanup even across scheduler replacement.
+    // Weak keys avoid anchoring an abandoned scheduler through a suspended job.
+    private static final Set<Job<?>> owners = Collections.newSetFromMap(new java.util.WeakHashMap<>());
     private final AtomicInteger admitted = new AtomicInteger();
     private final AtomicInteger active = new AtomicInteger();
     private final AtomicInteger peakActive = new AtomicInteger();
@@ -68,21 +80,87 @@ public final class PlanningScheduler implements AutoCloseable {
                 }, new ThreadPoolExecutor.AbortPolicy());
     }
 
+    // Claim built-in state before even a refusal path can close it. A
+    // prepared catalog can use a separate compilation account. Do not call
+    // custom Work callbacks from the caller or while holding the registry.
+    private static PlanningBudget boundAccount(Work<?> work) {
+        if (work instanceof GraphPlanningWork<?> job) return job.ownerBudget();
+        if (work instanceof GraphCompilation<?> job) return job.ownerBudget();
+        if (work instanceof CatalystPlanningWork<?> job) return job.ownerBudget();
+        if (work instanceof CapturedCatalog<?>.Work job) return job.ownerBudget();
+        if (work instanceof PreparedCatalog<?>.Build job) return job.ownerBudget();
+        if (work instanceof RequestPlanningWork<?> request) return request.activeBudget();
+        return null;
+    }
+
     public <T> CompletableFuture<T> submit(Work<T> work, PlanningBudget budget) {
+        Job<T> job = new Job<>(work, budget);
+        var bound = boundAccount(work);
+        synchronized (owners) {
+            for (var active : owners) {
+                if (active.work == work || active.owns(budget) || bound != null && active.owns(bound)) {
+                    // No transfer of either argument. Even closing a distinct
+                    // Work could access the active account (or vice versa).
+                    return CompletableFuture.failedFuture(new IllegalStateException("Planning request already owned"));
+                }
+            }
+            if (bound != null && bound != budget) job.borrowed.add(bound);
+            owners.add(job);
+        }
+        // A dependent can submit from a cancellation callback before our
+        // completion callback runs. Reclaim only terminal owners, and only
+        // under pressure. Draining and memory ownership are independent.
+        if (admitted.get() >= maxRequests) {
+            for (var active : jobs) if (active.bound && active.future.isDone()) active.withdraw();
+        }
         if (admitted.incrementAndGet() > maxRequests) {
             admitted.decrementAndGet();
-            try { work.close(); } finally { budget.closeMemory(); }
-            return CompletableFuture.failedFuture(new PlanningBudget.Exhausted(PlanningBudget.Limit.QUEUE_LIMIT));
+            var refusal = new PlanningBudget.Exhausted(PlanningBudget.Limit.QUEUE_LIMIT);
+            // Admission failures are terminal. Do not run arbitrary user
+            // work (including limited()) when a request never owned a slot.
+            if (work instanceof RequestPlanningWork<?> request) request.reject(refusal);
+            return CompletableFuture.failedFuture(cleanup(job, null, refusal));
         }
-        Job<T> job = new Job<>(work, budget);
+        for (var account : job.borrowed) account.bindStage(budget);
         jobs.add(job);
+        // A concurrent close may complete the future before this handler
+        // is installed. Bind first, so retirement always detaches it last.
+        budget.bindCancellation(job::withdraw);
+        job.bound = true;
         job.future.whenComplete((result, error) -> {
-            if (error != null) budget.cancel();
-            job.releaseAdmission();
-            if (!job.queued.get()) job.dispose();
+            // dispose releases admission before publishing. An ordinary
+            // negative answer or resource limit is not a cancellation.
+            if (error != null && (job.future.isCancelled() || !job.admissionReleased.get())) budget.cancel();
+            job.withdraw();
         });
-        job.enqueue();
+        // Register before checking the gate: a submission racing shutdown
+        // is either visible in jobs or rejected here, including reentry via cancel.
+        if (closed) job.retire(new RejectedExecutionException("Scheduler closed"));
+        else job.enqueue();
         return job.future;
+    }
+
+    private static int priority(Throwable failure) {
+        Throwable root = cause(failure);
+        if (root == null) return 0;
+        return root instanceof PlanningBudget.Exhausted ? 1 : 2 + PlanRetention.severity(root);
+    }
+
+    private static Throwable stronger(Throwable first, Throwable next) {
+        return priority(first) >= priority(next) ? first : next;
+    }
+
+    private static Throwable cleanup(Job<?> owner, Object value, Throwable failure) {
+        try {
+            if (owner.releaseFailure != null)
+                failure = PlanRetention.cleanupFailure(owner.work, owner.budget, value, failure, owner.releaseFailure);
+            return PlanRetention.retire(owner.work, owner.budget, value, failure);
+        } finally {
+            for (var borrowed : owner.borrowed) borrowed.unbindCancellation();
+            owner.budget.unbindCancellation();
+            try { owner.budget.closeMemory(); }
+            finally { synchronized (owners) { owners.remove(owner); } }
+        }
     }
 
     public int parallelism() {
@@ -107,12 +185,14 @@ public final class PlanningScheduler implements AutoCloseable {
 
     @Override
     public void close() {
+        closed = true;
         for (Job<?> job : jobs) job.future.cancel(false);
         for (Runnable task : executor.shutdownNow()) if (task instanceof QueuedTask queued) queued.abandon();
     }
 
     private interface QueuedTask extends Runnable {
 
+        Job<?> owner();
         void abandon();
     }
 
@@ -124,24 +204,25 @@ public final class PlanningScheduler implements AutoCloseable {
         private final long workStarted;
         private int steps;
 
-        private Slice(Job<?> owner) {
+        private Slice(Job<?> owner, PlanningBudget account) {
             this.owner = owner;
-            var active = owner.work.activeBudget();
-            this.account = active == null ? owner.budget : active;
+            this.account = account;
             deadline = System.nanoTime() + nanosPerSlice;
-            workStarted = account.threadWork();
+            workStarted = account.serviceTicks();
         }
 
         private Slice(Slice parent, PlanningBudget account) {
             this.owner = parent.owner;
             this.account = account;
             deadline = parent.deadline;
-            workStarted = account.threadWork();
+            workStarted = account.serviceTicks();
         }
 
         /** Same queued request and cancellation ownership, independent solve account. */
         Slice withBudget(PlanningBudget account) {
-            return this.account == account ? this : new Slice(this, account);
+            if (this.account == account) return this;
+            owner.claimStage(account);
+            return new Slice(this, account);
         }
 
         /** At least one bounded operation per slice; no tick gate or artificial sleep. */
@@ -162,14 +243,22 @@ public final class PlanningScheduler implements AutoCloseable {
             return next(compilation, true);
         }
 
+        // A ticket may finish before its cancellation listener runs. An
+        // independent stage may also outlive cancellation of the admission
+        // account. Check both before taking more work on any partition.
+        private void checkOwner() {
+            if (owner.future.isDone())
+                throw new java.util.concurrent.CancellationException();
+        }
+
         private boolean next(boolean compilation, boolean charge) {
             // An advance can perform many charged arithmetic operations. Count
             // their deterministic effort as well as continuation calls, so one
             // expensive order yields even before its wall-time slice expires.
-            if (steps != 0 && (steps >= stepsPerSlice || account.threadWork() - workStarted >= stepsPerSlice ||
+            if (steps != 0 && (steps >= stepsPerSlice || account.serviceSince(workStarted) >= stepsPerSlice ||
                     System.nanoTime() - deadline >= 0))
                 return false;
-            if (owner.future.isDone()) throw new java.util.concurrent.CancellationException();
+            checkOwner();
             if (!charge) account.checkpoint();
             else if (compilation) account.compilationCheck();
             else account.check();
@@ -191,15 +280,56 @@ public final class PlanningScheduler implements AutoCloseable {
         }
 
         public <R> CompletableFuture<List<R>> fork(PlanningBudget.Phase phase, List<? extends Supplier<R>> partitions) {
-            if (partitions.size() > workers) throw new IllegalArgumentException("Too many parallel partitions");
+            return fork(phase, snapshot(partitions, workers), Function.identity());
+        }
+
+        // Capture before submitting any supplier. Check the actual snapshot bound
+        // while copying, so a caller cannot race admission or force an unbounded copy.
+        private static <R> List<Supplier<R>> snapshot(List<? extends Supplier<R>> partitions, long maximum) {
+            var tasks = new ArrayList<Supplier<R>>();
+            for (var task : partitions) {
+                if (tasks.size() >= maximum) throw new IllegalArgumentException("Too many parallel partitions");
+                tasks.add(java.util.Objects.requireNonNull(task));
+            }
+            return tasks;
+        }
+
+        private <R, T> CompletableFuture<T> fork(PlanningBudget.Phase phase, List<? extends Supplier<R>> partitions,
+                                                  Function<List<R>, T> project) {
+            int size = partitions.size();
+            if (size > workers) throw new IllegalArgumentException("Too many parallel partitions");
             // Only immutable labels cross workers, never an active timing scope.
             var context = account.traceContext();
-            var children = new ArrayList<CompletableFuture<R>>();
-            for (Supplier<R> partition : partitions) {
-                CompletableFuture<R> child = new CompletableFuture<>();
-                children.add(child);
+            var children = new ArrayList<CompletableFuture<R>>(size);
+            for (int i = 0; i < size; i++) children.add(new CompletableFuture<>());
+            // Register before submitting. A cancelled public future is not a
+            // signal that the suppliers have dropped their working sets.
+            var drained = CompletableFuture.allOf(children.toArray(CompletableFuture[]::new));
+            // allOf is a drain barrier, not an arbitration rule. Its exception
+            // can be an ordinary deadline even if another supplier failed fatally.
+            var result = drained.handle((ignored, failure) -> {
+                if (failure != null) {
+                    Throwable winner = null;
+                    for (var child : children) if (child.isCompletedExceptionally()) {
+                        try { child.join(); }
+                        catch (CompletionException | java.util.concurrent.CancellationException stopped) {
+                            winner = stronger(winner, stopped);
+                        }
+                    }
+                    throw new CompletionException(cause(winner));
+                }
+                return project.apply(children.stream().map(CompletableFuture::join).toList());
+            });
+            // The public projection may be cancelled before the suppliers
+            // exit. Conversely, close() must observe a settled projection
+            // before releasing its own search buffers and global account.
+            owner.track(CompletableFuture.allOf(drained, result));
+            for (int i = 0; i < size; i++) {
+                var child = children.get(i);
                 try {
-                    executor.execute(new QueuedTask() {
+                    var partition = partitions.get(i);
+                    if (!owner.schedule(new QueuedTask() {
+                        public Job<?> owner() { return owner; }
 
                         @Override
                         public void run() {
@@ -207,13 +337,14 @@ public final class PlanningScheduler implements AutoCloseable {
                             try {
                                 R value;
                                 try (var timing = account.work(phase); var costs = account.trace(context)) {
-                                    if (owner.future.isDone()) throw new java.util.concurrent.CancellationException();
+                                    checkOwner();
                                     account.checkpoint();
                                     value = partition.get();
                                 }
                                 // A completed partition must have published its exclusive costs.
                                 child.complete(value);
                             } catch (Throwable failure) {
+                                owner.recordHardStop(account, failure);
                                 child.completeExceptionally(failure);
                             } finally {
                                 leave(start);
@@ -224,40 +355,68 @@ public final class PlanningScheduler implements AutoCloseable {
                         public void abandon() {
                             child.cancel(false);
                         }
-                    });
+                    })) child.cancel(false);
                 } catch (RuntimeException rejected) {
                     child.completeExceptionally(rejected);
+                } catch (Error failed) {
+                    for (; i < size; i++) children.get(i).completeExceptionally(failed);
+                    throw failed;
                 }
             }
-            return CompletableFuture.allOf(children.toArray(CompletableFuture[]::new))
-                    .thenApply(ignored -> children.stream().map(CompletableFuture::join).toList());
+            return result;
+        }
+
+        /**
+         * Retire an abandoned internal wave without blocking this worker. A
+         * completed future only signals that the suppliers returned. A separate
+         * completion callback can still be holding buffers when the owner wakes.
+         * Join that callback to the same private drain as the suppliers.
+         */
+        void releaseAfter(CompletableFuture<?> batch, Runnable release) {
+            if (batch.isDone()) {
+                if (owner.retiring) release.run();
+                else releaseBuffers(release);
+                return;
+            }
+            owner.track(batch.handle((ignored, failure) -> {
+                releaseBuffers(release);
+                return null;
+            }));
+        }
+
+        private void releaseBuffers(Runnable release) {
+            try { release.run(); }
+            catch (RuntimeException | Error fault) { owner.recordReleaseFailure(account, fault); }
         }
 
         /** Workers claim bounded continuations from the same order queue; no nested pools or blocking joins. */
         public <R> CompletableFuture<List<R>> forkStealing(PlanningBudget.Phase phase, List<? extends Supplier<R>> partitions) {
-            if (partitions.size() <= workers) return fork(phase, partitions);
-            if (partitions.size() > 2 * workers) throw new IllegalArgumentException("Too many resident continuations");
+            var tasks = snapshot(partitions, 2L * workers);
+            if (tasks.size() <= workers) return fork(phase, tasks, Function.identity());
             var next = new AtomicInteger();
-            var outputs = new java.util.concurrent.atomic.AtomicReferenceArray<R>(partitions.size());
-            var failure = new java.util.concurrent.atomic.AtomicReference<Throwable>();
+            var outputs = new java.util.concurrent.atomic.AtomicReferenceArray<R>(tasks.size());
             List<Supplier<Boolean>> runners = new ArrayList<>();
             for (int worker = 0; worker < workers; worker++) runners.add(() -> {
+                Throwable failure = null;
                 int id;
-                while ((id = next.getAndIncrement()) < partitions.size()) {
+                while ((id = next.getAndIncrement()) < tasks.size()) {
                     try {
+                        checkOwner();
                         account.checkpoint();
-                        outputs.set(id, partitions.get(id).get());
+                        outputs.set(id, tasks.get(id).get());
                     } catch (Throwable stopped) {
-                        failure.compareAndSet(null, stopped);
+                        failure = stronger(failure, stopped);
                     }
                 }
+                // Publish the runner's failure through the same barrier as
+                // failures before task acquisition (e.g. a worker checkpoint).
+                if (failure != null) throw new CompletionException(cause(failure));
                 return true;
             });
-            return fork(phase, runners).thenApply(ignored -> {
-                if (failure.get() != null) throw new java.util.concurrent.CompletionException(failure.get());
+            return fork(phase, runners, ignored -> {
                 List<R> values = new ArrayList<>();
-                for (int id = 0; id < partitions.size(); id++) values.add(outputs.get(id));
-                return List.copyOf(values);
+                for (int id = 0; id < tasks.size(); id++) values.add(outputs.get(id));
+                return Collections.unmodifiableList(values);
             });
         }
     }
@@ -277,9 +436,17 @@ public final class PlanningScheduler implements AutoCloseable {
 
         private final Work<T> work;
         private final PlanningBudget budget;
+        // Bound once per independent request. FULL and ACYCLIC share a
+        // request identity. Separate accounts remain caller-owned, but no
+        // other job may retire them while this job or a child is using them.
+        private final List<PlanningBudget> borrowed = new ArrayList<>();
         private final CompletableFuture<T> future = new CompletableFuture<>();
         private final AtomicBoolean queued = new AtomicBoolean();
-        private final AtomicBoolean disposed = new AtomicBoolean();
+        private CompletableFuture<Void> draining;
+        // Until the cancellation listener is installed a concurrent close
+        // may complete the ticket, but cannot yet withdraw the registration.
+        private volatile boolean bound;
+        private volatile boolean retiring;
         private final AtomicBoolean admissionReleased = new AtomicBoolean();
 
         private Job(Work<T> work, PlanningBudget budget) {
@@ -287,101 +454,261 @@ public final class PlanningScheduler implements AutoCloseable {
             this.budget = budget;
         }
 
+        private boolean owns(PlanningBudget account) {
+            if (budget.sameRequest(account)) return true;
+            for (var stage : borrowed) if (stage.sameRequest(account)) return true;
+            return false;
+        }
+
+        private void claimStage(PlanningBudget account) {
+            // Family identity prevents a competing admission. Only ledgers
+            // we actually use may signal cancellation of this job.
+            if (budget == account || borrowed.contains(account)) return;
+            synchronized (owners) {
+                for (var job : owners) if (job != this && job.owns(account))
+                    throw new IllegalStateException("Planning stage already owned");
+                borrowed.add(account);
+            }
+            account.bindStage(budget);
+        }
+
+        public Job<?> owner() { return this; }
+
+        // Publish and withdraw under the same owner lock. A cancellation
+        // during partition capture cannot refill the queue after withdrawal.
+        private synchronized boolean schedule(QueuedTask task) {
+            if (future.isDone() || retiring || budget.explicitlyCancelled()) return false;
+            executor.execute(task);
+            return true;
+        }
+
+        private void withdraw() {
+            if (admissionReleased.get()) return;
+            List<QueuedTask> abandoned = new ArrayList<>();
+            synchronized (this) {
+                if (queued.get() && executor.remove(this)) queued.set(false);
+                if (draining != null && !draining.isDone()) {
+                    for (var task : executor.getQueue().toArray()) {
+                        if (task instanceof QueuedTask partition && partition.owner() == this &&
+                                executor.remove(partition)) abandoned.add(partition);
+                    }
+                }
+                releaseAdmission();
+            }
+            // Completion can invoke user code and drain callbacks. Never
+            // invoke those while holding the queue or owner lock. Dequeued
+            // work belongs to its running slice until the normal barrier.
+            for (var partition : abandoned) partition.abandon();
+            if (!queued.get()) retire(null);
+        }
+
         private void enqueue() {
             if (future.isDone() || !queued.compareAndSet(false, true)) return;
             try {
-                executor.execute(this);
-            } catch (RuntimeException rejected) {
-                queued.set(false);
-                try { dispose(); }
-                catch (Throwable cleanupFailure) { if (cleanupFailure != rejected) rejected.addSuppressed(cleanupFailure); }
-                releaseAdmission();
-                future.completeExceptionally(rejected);
+                if (!schedule(this)) {
+                    queued.set(false);
+                    retire(null);
+                }
+            } catch (RuntimeException | Error rejected) {
+                retire(rejected);
             }
         }
 
         @Override
         public void run() {
-            if (future.isDone()) {
-                queued.set(false);
-                dispose();
+            if (future.isDone() || releaseStop != null) {
+                retire(releaseStop);
                 return;
             }
             long start = enter();
-            boolean again = false, terminal = false;
-            T result = null;
+            boolean terminal = false;
             Throwable terminalFailure = null;
             CompletableFuture<?> waiting = null;
-            var activeAccount = work.activeBudget();
-            if (activeAccount == null) activeAccount = budget;
-            try (var timing = activeAccount.work(activeAccount.phase())) {
-                if (work.advance(new Slice(this))) {
-                    result = work.result();
-                    terminal = true;
-                }
-                else {
-                    waiting = work.waitingFor();
-                    again = waiting == null;
+            try {
+                // Work may finish from a cache without requesting a step.
+                // A staged solve can own a different clock and still shares
+                // the request's cancellation boundary.
+                if (budget.requestCancelled()) throw new java.util.concurrent.CancellationException();
+                var account = work.activeBudget();
+                if (account == null) {
+                    var actual = boundAccount(work);
+                    account = actual == null ? budget : actual;
+                    if (account != budget) budget.checkpoint();
+                } else claimStage(account);
+                if (future.isDone() || budget.explicitlyCancelled())
+                    throw new java.util.concurrent.CancellationException();
+                try (var timing = account.work(account.phase())) {
+                    terminal = work.advance(new Slice(this, account));
+                    if (!terminal) {
+                        waiting = work.waitingFor();
+                        // advance() can switch accounts and park before another slice.
+                        // Bind the new cancellation source before leaving the worker.
+                        if (waiting != null && !waiting.isDone() && !future.isDone()) {
+                            var parked = work.activeBudget();
+                            if (parked != null && parked != account) claimStage(parked);
+                        }
+                    }
                 }
             } catch (Throwable failure) {
                 terminal = true;
-                Throwable cause = failure;
-                while (cause instanceof java.util.concurrent.CompletionException && cause.getCause() != null) cause = cause.getCause();
-                if (cause instanceof PlanningBudget.Exhausted limit) {
-                    try {
-                        result = work.limited(limit);
-                    } catch (Throwable limitedFailure) {
-                        terminalFailure = limitedFailure;
-                    }
-                } else terminalFailure = failure;
+                terminalFailure = failure;
             } finally {
-                // Do not publish a successful/failed request while its own
-                // synchronous resources and final cost scopes are still live.
-                // External cancellation remains immediate; running child work
-                // retains its existing cooperative release contract.
-                if (terminalFailure != null) budget.cancel();
-                if (terminal || future.isDone()) {
-                    try { dispose(); }
-                    catch (Throwable cleanupFailure) {
-                        terminal = true;
-                        if (terminalFailure == null) terminalFailure = cleanupFailure;
-                        else if (terminalFailure != cleanupFailure) terminalFailure.addSuppressed(cleanupFailure);
-                    }
-                }
                 leave(start);
-                queued.set(false);
-                // Cancellation can race the preceding check while this slice
-                // still owns the queued flag.
-                if (future.isDone()) dispose();
             }
-            if (terminal) {
-                // User completion callbacks can immediately submit the next
-                // order. Do not depend on CompletableFuture callback ordering
-                // to free this request's admission slot.
-                releaseAdmission();
-                if (terminalFailure == null) future.complete(result);
-                else future.completeExceptionally(terminalFailure);
+            if (!terminal && waiting != null && !future.isDone()) {
+                await(waiting);
                 return;
             }
-            // Register only after releasing this slice: even immediately-completed
-            // dependencies cannot run two coordinator slices concurrently.
-            if (again) enqueue();
-            // The coordinator owns failure handling too: it may have a verified
-            // sibling to retain when one partition exhausts the shared budget.
-            else if (waiting != null) waiting.whenComplete((ignored, failure) -> enqueue());
+            if (terminal) {
+                retire(terminalFailure);
+                return;
+            }
+            queued.set(false);
+            if (future.isDone() || budget.explicitlyCancelled() || releaseStop != null) retire(releaseStop);
+            else enqueue();
+        }
+
+        private enum WaitState { REGISTERING, ARMED, SIGNALLED }
+
+        private void await(CompletableFuture<?> dependency) {
+            // Callbacks can fire inline, even before a failing registration
+            // returns. Keep exclusive ownership until registration has exited.
+            // A parked dependency should not keep a cancelled job alive.
+            var owner = new WeakReference<>(this);
+            var state = new AtomicReference<>(WaitState.REGISTERING);
+            try {
+                dependency.whenComplete((ignored, failure) -> {
+                    if (state.getAndSet(WaitState.SIGNALLED) == WaitState.ARMED) {
+                        var job = owner.get();
+                        if (job != null) job.enqueue();
+                    }
+                });
+            } catch (Throwable failed) {
+                retire(failed);
+                return;
+            }
+            queued.set(false);
+            if (future.isDone() || budget.explicitlyCancelled() || releaseStop != null) retire(releaseStop);
+            else if (!state.compareAndSet(WaitState.REGISTERING, WaitState.ARMED)) enqueue();
         }
 
         @Override
         public void abandon() {
             future.cancel(false);
             queued.set(false);
-            dispose();
+            retire(null);
         }
 
-        private void dispose() {
-            if (disposed.compareAndSet(false, true)) {
-                try { work.close(); } finally { budget.closeMemory(); }
+        // Keep the actual join private. Most forks replace an already joined
+        // batch. If several overlap, cleanup must wait for *all* suppliers.
+        private synchronized void track(CompletableFuture<Void> batch) {
+            if (retiring) throw new java.util.concurrent.CancellationException();
+            draining = draining == null || draining.isDone() ? batch : CompletableFuture.allOf(draining, batch);
+        }
+
+        // Retirement can start before the owner observes its join. Only
+        // hard stops cross that boundary; a child limit is local to its work.
+        private volatile Throwable hardStop;
+        private volatile Throwable releaseFailure;
+
+        // A release callback has no dependent responsible for observing
+        // its failure. A terminal signal must also wake an owner waiting
+        // on unrelated work. Reuse the owner claim; never close a live
+        // advance() or run a callback while holding the queue lock.
+        private volatile Throwable releaseStop;
+
+        private void recordReleaseFailure(PlanningBudget account, Throwable failure) {
+            Throwable root = cause(failure);
+            if (account.stoppedHere(root)) return;
+            synchronized (this) {
+                if (PlanRetention.severity(root) == 0) {
+                    releaseFailure = stronger(releaseFailure, failure);
+                    return;
+                }
+                releaseStop = stronger(releaseStop, root);
+                // A sibling may be ahead of the coordinator in a single-worker
+                // queue, or already running while the owner drains. Signal now.
+                budget.stopWorkers();
+                if (retiring || !queued.compareAndSet(false, true)) return;
             }
+            retire(releaseStop);
+        }
+
+        private synchronized void recordHardStop(PlanningBudget account, Throwable failure) {
+            Throwable root = cause(failure);
+            // A superseded attempt still drains, but its own stop signal
+            // has no authority over the replacement. Preserve real cancels.
+            if (account.stoppedHere(root)) return;
+            if (PlanRetention.severity(root) != 0)
+                hardStop = stronger(hardStop, root);
+        }
+
+        private void retire(Throwable failure) {
+            CompletableFuture<Void> pending;
+            synchronized (this) {
+                if (retiring) return;
+                // Do not surrender the last slice before claiming its
+                // terminal failure. A concurrent withdraw can retire an
+                // unowned job but must not win over that failure.
+                retiring = true;
+                queued.set(false);
+                pending = draining;
+            }
+            if (failure != null && !(cause(failure) instanceof PlanningBudget.Exhausted)) {
+                if (cause(failure) instanceof PlanningFailure) {
+                    if (pending != null && !pending.isDone()) budget.stopWorkers();
+                } else budget.stopWorkers();
+            }
+            // Never wait on a worker: it may own the last queued partition.
+            // Cancellation can release admission now, but not the workspace.
+            if (pending != null && !pending.isDone())
+                pending.whenComplete((ignored, error) -> dispose(failure));
+            else dispose(failure);
+        }
+
+        // Explicit cancellation remains effective through publication,
+        // including while inspecting a result or releasing resources. Do
+        // not resample user callbacks or mask an initiating failure.
+        private Throwable cancellationBoundary(Throwable failure) {
+            if (!budget.explicitlyCancelled() || failure != null &&
+                    !(cause(failure) instanceof PlanningBudget.Exhausted)) return failure;
+            var cancelled = new java.util.concurrent.CancellationException();
+            if (failure != null) cancelled.addSuppressed(failure);
+            return cancelled;
+        }
+
+        private void dispose(Throwable failure) {
+            // A non-limit owner fault cancels outstanding workers in
+            // retire(). Their induced cancellation is secondary to the fault.
+            // Preserve the release signal over cancellation it induced in advance().
+            failure = stronger(releaseStop, failure);
+            if (hardStop != null && (failure == null || cause(failure) instanceof PlanningBudget.Exhausted ||
+                    PlanRetention.severity(hardStop) > 1)) failure = stronger(failure, hardStop);
+            failure = cancellationBoundary(failure);
+            // Both callbacks may inspect a verified sibling or retire its
+            // model. Neither may race a supplier writing that state.
+            T result = null;
+            if (!future.isDone()) {
+                try {
+                    if (failure == null) result = work.result();
+                } catch (Throwable failed) { failure = cancellationBoundary(failed); }
+                if (cause(failure) instanceof PlanningBudget.Exhausted limit) {
+                    try {
+                        result = work.limited(limit);
+                        failure = null;
+                    } catch (Throwable failed) { failure = failed; }
+                }
+            }
+            try {
+                failure = cleanup(this, result, failure);
+            } catch (Throwable cleanup) {
+                failure = stronger(failure, cleanup);
+            } finally {
+                releaseAdmission();
+            }
+            failure = cancellationBoundary(failure);
+            if (failure == null) future.complete(result);
+            else future.completeExceptionally(failure);
         }
 
         private void releaseAdmission() {

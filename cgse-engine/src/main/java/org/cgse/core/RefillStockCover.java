@@ -85,7 +85,7 @@ final class RefillStockCover<K> extends RefillCover<K> {
                 case GROUP -> {
                     if (need.signum() == 0) {
                         word = FrozenPlanSteps.owned(steps);
-                        computation = new SummaryComputation<>(word, recipes, budget);
+                        computation = SummaryComputation.borrowed(word, recipes, budget);
                         phase = Phase.SUMMARY; return false;
                     }
                     key = keys.hasNext() ? keys.next() : purchased;

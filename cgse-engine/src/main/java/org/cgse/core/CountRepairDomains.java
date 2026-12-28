@@ -31,7 +31,7 @@ final class CountRepairDomains {
 
     private static int probe(List<ExactLinearProgram.Constraint> rows, BigInteger[] originalLower, BigInteger[] originalUpper,
                              BigInteger[] lower, BigInteger[] upper, BitSet fixed, PlanningBudget budget, long allowance) {
-        long started = budget.threadWork();
+        long started = budget.threadSearchTicks();
         int released = 0;
         long copyWork = (4L * lower.length + 2L * lower.length * ((lower.length + 63L) / 64) + 3) / 4;
         if (copyWork >= allowance) return 0;
@@ -45,7 +45,7 @@ final class CountRepairDomains {
                 BigInteger minimum = BigInteger.ZERO;
                 int unknown = 0;
                 for (var term : row.terms().entrySet()) {
-                    if (budget.threadWork() - started >= allowance) return released;
+                    if (budget.searchSince(started) >= allowance) return released;
                     budget.operation(PlanningBudget.Operation.SCAN, 1);
                     if (term.getValue().signum() == 0) continue;
                     BigInteger value = term.getValue().signum() > 0 ? probeLower[term.getKey()] : probeUpper[term.getKey()];
@@ -60,7 +60,7 @@ final class CountRepairDomains {
                     int selected = -1;
                     BigInteger potential = BigInteger.ZERO;
                     for (var term : row.terms().entrySet()) {
-                        if (budget.threadWork() - started >= allowance || released >= 32) return released;
+                        if (budget.searchSince(started) >= allowance || released >= 32) return released;
                         budget.operation(PlanningBudget.Operation.SCAN, 1);
                         int id = term.getKey();
                         if (!fixed.get(id)) continue;
@@ -104,7 +104,7 @@ final class CountRepairDomains {
                     break;
                 }
                 for (var term : row.terms().entrySet()) {
-                    if (budget.threadWork() - started >= allowance) return released;
+                    if (budget.searchSince(started) >= allowance) return released;
                     budget.operation(PlanningBudget.Operation.SCAN, 1);
                     int id = term.getKey();
                     BigInteger coefficient = term.getValue();

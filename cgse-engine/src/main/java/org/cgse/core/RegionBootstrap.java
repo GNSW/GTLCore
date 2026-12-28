@@ -12,6 +12,7 @@ import java.util.*;
  * must still prove all inputs, joint outputs and retained seeds.
  */
 final class RegionBootstrap<K> implements AutoCloseable {
+    private final PlanningBudget.Charges charges = new PlanningBudget.Charges();
 
     private record Introduction<K>(GraphRecipe<K> recipe, Set<K> outputs) {}
 
@@ -68,7 +69,7 @@ final class RegionBootstrap<K> implements AutoCloseable {
 
     boolean step() {
         if (complete) return true;
-        long before = budget.threadWork();
+        long before = budget.threadTicks();
         try {
             charge();
             if (work >= allowance) return finish("work_limit");
@@ -247,7 +248,7 @@ final class RegionBootstrap<K> implements AutoCloseable {
                     if (!scheduling.step()) return false;
                     if (scheduling.result() == CountSchedule.Result.WITNESS) {
                         candidateProgram = scheduling.witness();
-                        computation = new SummaryComputation<>(candidateProgram, byId, budget);
+                        computation = SummaryComputation.borrowed(candidateProgram, byId, budget);
                         phase = 8;
                     } else phase = 2;
                     closeSchedule();
@@ -274,7 +275,7 @@ final class RegionBootstrap<K> implements AutoCloseable {
             }
             return false;
         } finally {
-            work += budget.threadWork() - before;
+            work += charges.add(budget, before);
         }
     }
 
@@ -323,7 +324,7 @@ final class RegionBootstrap<K> implements AutoCloseable {
         }
         int missing = missing(reserve), previous = missing(best.seeds());
         if (missing < previous || missing == previous && reserve.size() < best.seeds().size())
-            best = new RegionSelection.Choice<>(candidateProgram, summary, BigInteger.ONE, Map.copyOf(reserve));
+            best = new RegionSelection.Choice<>(candidateProgram, summary, BigInteger.ONE, PlanningInventory.orderedCopy(reserve));
     }
 
     private int missing(Map<K, Long> seeds) {

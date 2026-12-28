@@ -8,6 +8,7 @@ import java.util.*;
 
 /** Bounded startup/return-path ordering hints. Never removes a firing or proves failure. */
 final class CountScheduleOrder<K> implements AutoCloseable {
+    private final PlanningBudget.Charges charges = new PlanningBudget.Charges();
 
     private final CountScheduleInput<K> model;
     private final List<SequenceSummary<K>> actions;
@@ -26,7 +27,7 @@ final class CountScheduleOrder<K> implements AutoCloseable {
         long bytes = 512 + 96L * model.keys.size() + 16L * actions.size() * actions.size();
         if (actions.size() > 64 || model.keys.size() > 256 || incidences > 1024 || allowance < 1024 || !budget.tryReserve(bytes)) return;
         memory = bytes;
-        long before = budget.threadWork();
+        long before = budget.threadTicks();
         try {
             BitSet[] paths = new BitSet[actions.size()];
             for (int i = 0; i < paths.length; i++) {
@@ -38,7 +39,7 @@ final class CountScheduleOrder<K> implements AutoCloseable {
                         budget.check();
                         if (actions.get(i).delta(key).signum() > 0 && actions.get(j).required(key).signum() > 0) paths[i].set(j);
                     }
-                    if (budget.threadWork() - before >= allowance / 2) {
+                    if (budget.workSince(before) >= allowance / 2) {
                         close();
                         return;
                     }
@@ -46,7 +47,7 @@ final class CountScheduleOrder<K> implements AutoCloseable {
             }
             for (int via = 0; via < paths.length; via++) for (int from = 0; from < paths.length; from++) {
                 budget.check();
-                if (budget.threadWork() - before >= allowance / 2) {
+                if (budget.workSince(before) >= allowance / 2) {
                     close();
                     return;
                 }
@@ -59,7 +60,7 @@ final class CountScheduleOrder<K> implements AutoCloseable {
                 for (int i = 0; i < paths.length; i++) {
                     budget.check();
                     if (paths[i].intersects(suppliers)) capable.set(i);
-                    if (model.graphMode == GraphMode.FULL && budget.nextEnabled() && capable.get(i)
+                    if (model.graphMode == GraphMode.FULL && capable.get(i)
                             && actions.get(i).required(key).signum() > 0 && !model.external.contains(key))
                         cyclic.set(i);
                 }
@@ -69,7 +70,7 @@ final class CountScheduleOrder<K> implements AutoCloseable {
             close();
             throw error;
         } finally {
-            work += budget.threadWork() - before;
+            work += charges.add(budget, before);
         }
     }
 
@@ -80,7 +81,7 @@ final class CountScheduleOrder<K> implements AutoCloseable {
     int choose(Map<K, BigInteger> held, BigInteger[] remaining, BitSet visited) {
         int fallback = visited.nextClearBit(0);
         if (!available()) return fallback;
-        long before = budget.threadWork();
+        long before = budget.threadTicks();
         int best = -1, bestCycles = Integer.MIN_VALUE, bestUnlock = Integer.MIN_VALUE, bestFunded = Integer.MIN_VALUE;
         try {
             // A return can re-enable an earlier producer in the same pass.
@@ -97,7 +98,7 @@ final class CountScheduleOrder<K> implements AutoCloseable {
                     // Several newly payable sinks can otherwise win the score
                     // and spend the only start of a coupled cycle.
                     if (next && cyclic.get(j)) cycles++;
-                    if (work + budget.threadWork() - before >= allowance) return best < 0 ? i : best;
+                    if (work + charges.pending(budget, before) >= allowance) return best < 0 ? i : best;
                 }
                 if (best < 0 || cycles > bestCycles || cycles == bestCycles &&
                         (unlocked > bestUnlock || unlocked == bestUnlock && funded > bestFunded)) {
@@ -109,7 +110,7 @@ final class CountScheduleOrder<K> implements AutoCloseable {
             }
             return best < 0 ? fallback : best;
         } finally {
-            work += budget.threadWork() - before;
+            work += charges.add(budget, before);
         }
     }
 
@@ -126,7 +127,7 @@ final class CountScheduleOrder<K> implements AutoCloseable {
 
     BigInteger batch(int action, BigInteger maximum, Map<K, BigInteger> held, BigInteger[] remaining) {
         if (!available()) return maximum;
-        long before = budget.threadWork();
+        long before = budget.threadTicks();
         try {
             for (var change : actions.get(action).delta().entrySet()) {
                 if (change.getValue().signum() >= 0 || model.external.contains(change.getKey())) continue;
@@ -136,7 +137,7 @@ final class CountScheduleOrder<K> implements AutoCloseable {
                 for (int other = capable.nextSetBit(0); other >= 0; other = capable.nextSetBit(other + 1)) {
                     budget.check();
                     if (other != action && remaining[other].signum() > 0) reserve = reserve.max(actions.get(other).required(change.getKey()));
-                    if (work + budget.threadWork() - before >= allowance) return maximum;
+                    if (work + charges.pending(budget, before) >= allowance) return maximum;
                 }
                 if (reserve.signum() > 0) {
                     BigInteger spare = held.getOrDefault(change.getKey(), BigInteger.ZERO).subtract(reserve).max(BigInteger.ZERO);
@@ -147,7 +148,7 @@ final class CountScheduleOrder<K> implements AutoCloseable {
             }
             return maximum;
         } finally {
-            work += budget.threadWork() - before;
+            work += charges.add(budget, before);
         }
     }
 

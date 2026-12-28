@@ -885,7 +885,7 @@ public class MachineRecipe {
                     .inputItems(ME_STOCKING_PATTERN_BUFFER, 2)
                     .inputItems(EMITTER_UEV, 16)
                     .inputItems(CIRCUIT.getIngredient(UIV), 16)
-                    .inputItems(FullerenePolymerMatrixPulp, 8)
+                    .inputItems(plate, FullerenePolymerMatrixPulp, 8)
                     .inputItems(getItem("kubejs:rydberg_spinorial_assembly"), 8)
                     .inputItems(plate, EchoShard, 16)
                     .inputFluids(SuperMutatedLivingSolder.getFluid(1440))

@@ -153,10 +153,10 @@ final class CountPartition implements AutoCloseable {
                 if (vector == null) vector = terms;
                 else if (!vector.equals(terms)) return finish(null); // Shared constraints cannot be dropped.
                 if (positive) {
-                    BigInteger bound = floorDiv(limit, gcd);
+                    BigInteger bound = IntegerBounds.floor(limit, gcd);
                     maximum = maximum == null ? bound : maximum.min(bound);
                 } else {
-                    BigInteger bound = floorDiv(limit, gcd).negate();
+                    BigInteger bound = IntegerBounds.floor(limit, gcd).negate();
                     minimum = minimum == null ? bound : minimum.max(bound);
                 }
             }
@@ -185,18 +185,21 @@ final class CountPartition implements AutoCloseable {
                 if (selected >= 0) recover();
             }
             case 4 -> {
+                if (rowIndex < rows.size()) {
+                    var row = rows.get(rowIndex);
+                    BigInteger value = BigInteger.ZERO;
+                    for (var term : row.terms().entrySet()) {
+                        charge();
+                        value = value.add(term.getValue().multiply(counts[term.getKey()]));
+                    }
+                    if (value.compareTo(row.upper()) > 0) return finish(null);
+                    rowIndex++;
+                }
                 if (rowIndex == rows.size()) {
                     budget.note("count_partition", "witness; choices=" + weights.length + "; pairs=" + pairs +
                             "; trial_counts=" + pinned + "; normalized_range=" + cap + "; work=" + work);
                     return finish(counts);
                 }
-                var row = rows.get(rowIndex++);
-                BigInteger value = BigInteger.ZERO;
-                for (var term : row.terms().entrySet()) {
-                    charge();
-                    value = value.add(term.getValue().multiply(counts[term.getKey()]));
-                }
-                if (value.compareTo(row.upper()) > 0) return finish(null);
             }
             case 5 -> {
                 if (rowIndex < reduced.size()) {
@@ -297,11 +300,6 @@ final class CountPartition implements AutoCloseable {
         }
         rowIndex = 0;
         phase = 4;
-    }
-
-    private static BigInteger floorDiv(BigInteger value, BigInteger divisor) {
-        BigInteger[] parts = value.divideAndRemainder(divisor);
-        return parts[1].signum() < 0 ? parts[0].subtract(BigInteger.ONE) : parts[0];
     }
 
     private void charge() {

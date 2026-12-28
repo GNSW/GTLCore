@@ -8,6 +8,7 @@ import java.util.*;
 
 /** Explains a failed source support, then jumps only over decisions absent from its proof. */
 final class SourceExplanation<K> implements AutoCloseable {
+    private final PlanningBudget.Charges charges = new PlanningBudget.Charges();
 
     private final OrderProofs<K> proofs;
     private final GraphCompiler<K> compiler;
@@ -35,7 +36,7 @@ final class SourceExplanation<K> implements AutoCloseable {
         this.additional = additional;
         this.excluded = excluded;
         this.budget = budget;
-        stepStarted = budget.threadWork();
+        stepStarted = budget.threadTicks();
         allowance = Math.min(32768, budget.remainingWork() / 16);
         for (K key : graph.selected().keySet()) {
             if (compiler.producers(key).stream().filter(r -> !excluded.contains(r.id())).limit(2).count() > 1)
@@ -49,7 +50,7 @@ final class SourceExplanation<K> implements AutoCloseable {
                 assumptions.add(new ExactLinearProgram.Constraint(Map.of(i, BigInteger.ONE), BigInteger.ZERO));
             check(assumptions);
         }
-        work = budget.threadWork() - stepStarted;
+        work = charges.add(budget, stepStarted);
     }
 
     private void check(List<ExactLinearProgram.Constraint> assumptions) {
@@ -60,16 +61,16 @@ final class SourceExplanation<K> implements AutoCloseable {
     }
 
     boolean step() {
-        stepStarted = budget.threadWork();
+        stepStarted = budget.threadTicks();
         try {
             return advance();
         } finally {
-            work += budget.threadWork() - stepStarted;
+            work += charges.add(budget, stepStarted);
         }
     }
 
     private long usedWork() {
-        return work + budget.threadWork() - stepStarted;
+        return work + charges.pending(budget, stepStarted);
     }
 
     private boolean advance() {

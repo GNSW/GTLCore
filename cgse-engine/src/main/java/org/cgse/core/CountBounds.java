@@ -9,6 +9,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 /** Work-queue integer bound propagation over joint material and branch constraints. */
 final class CountBounds implements AutoCloseable {
+    private final PlanningBudget.Charges charges = new PlanningBudget.Charges();
 
     private static final int MAX_ELIMINATION_TERMS = 16;
 
@@ -23,7 +24,7 @@ final class CountBounds implements AutoCloseable {
     private long memory, work;
     private long allowance;
     private final long continuationLimit;
-    private boolean complete, blocked;
+    private boolean complete, blocked, declined;
     private boolean combined;
     private long propagated;
     private boolean tryRatios;
@@ -94,6 +95,13 @@ final class CountBounds implements AutoCloseable {
         }
     }
 
+    // The propagation kernel starts counts at zero. Never import this
+    // implicit non-negativity constraint into a signed coordinate system.
+    static boolean supports(BigInteger[] lower) {
+        for (var bound : lower) if (bound == null || bound.signum() < 0) return false;
+        return true;
+    }
+
     CountBounds(int variables, List<ExactLinearProgram.Constraint> rows, PlanningBudget budget) {
         this(variables, rows, budget, -1);
     }
@@ -103,27 +111,49 @@ final class CountBounds implements AutoCloseable {
     }
 
     CountBounds(int variables, List<ExactLinearProgram.Constraint> rows, PlanningBudget budget, int assumptionStart, Seed seed) {
-        this(variables, rows, budget, assumptionStart, seed, true);
+        this(variables, rows, budget, assumptionStart, seed, true, null, null);
     }
 
     /** Cheap necessary check; leave consequence generation to the full count search. */
     static CountBounds propagationOnly(int variables, List<ExactLinearProgram.Constraint> rows, PlanningBudget budget) {
-        return new CountBounds(variables, rows, budget, -1, null, false);
+        return new CountBounds(variables, rows, budget, -1, null, false, null, null);
+    }
+
+    /** Identical columns can be replaced by their sum. The representative
+     * carries the proven lower bound for that sum, its aliases are fixed at
+     * zero. Used for propagation only, never for recovering a physical word. */
+    static CountBounds groupedPropagation(BigInteger[] floors, List<ExactLinearProgram.Constraint> rows,
+                                          PlanningBudget budget) {
+        var result = propagationOnly(floors.length, rows, budget);
+        for (int i = 0; i < floors.length; i++) {
+            if (floors[i] == null) result.upper[i] = BigInteger.ZERO;
+            else result.lower[i] = floors[i];
+        }
+        return result;
+    }
+
+    // These arrays are owned by the requesting node in this exact domain.
+    // Mutate only by sound intersections. A refused allocation leaves the
+    // endpoints intact, and an interrupted sweep keeps its completed work.
+    // Explanation and conflict learning always start with separate state.
+    static CountBounds propagateInto(BigInteger[] low, BigInteger[] high,
+                                     List<ExactLinearProgram.Constraint> rows, PlanningBudget budget) {
+        return new CountBounds(low.length, rows, budget, -1, null, true, low, high);
     }
 
     private CountBounds(int variables, List<ExactLinearProgram.Constraint> rows, PlanningBudget budget,
-                        int assumptionStart, Seed seed, boolean combine) {
+                        int assumptionStart, Seed seed, boolean combine, BigInteger[] low, BigInteger[] high) {
         this.rows = new ArrayList<>(rows);
         originalRows = List.copyOf(rows);
         this.assumptionStart = assumptionStart;
         this.budget = budget;
         combined = !combine;
         explain = assumptionStart >= 0;
-        lower = new BigInteger[variables];
-        upper = new BigInteger[variables];
+        lower = low == null ? new BigInteger[variables] : low;
+        upper = high == null ? new BigInteger[variables] : high;
         lowerReasons = explain ? new BitSet[variables] : null;
         upperReasons = explain ? new BitSet[variables] : null;
-        Arrays.fill(lower, BigInteger.ZERO);
+        if (low == null) Arrays.fill(lower, BigInteger.ZERO);
         long bytes = 128L + 128L * variables + 64L * rows.size();
         long incidences = 0;
         for (var row : rows) incidences += row.terms().size();
@@ -135,6 +165,7 @@ final class CountBounds implements AutoCloseable {
         allowance = Math.min(262_144L, Math.max(50_000L, 64L * incidences));
         continuationLimit = Math.min(2_000_000L, Math.max(allowance, 512L * incidences));
         if (!budget.tryReserve(bytes)) {
+            declined = true;
             complete = true;
             return;
         }
@@ -306,8 +337,7 @@ final class CountBounds implements AutoCloseable {
     private void combineCapacityGroups() {
         if (lower.length > 512 || rows.size() > 2048) return;
         List<Integer> capacities = new ArrayList<>();
-        int[] parent = new int[lower.length];
-        for (int i = 0; i < parent.length; i++) parent[i] = i;
+        int[] parent = IndexForest.singletons(lower.length);
         int initial = rows.size();
         Set<ExactLinearProgram.Constraint> known = new HashSet<>(rows);
         for (int r = 0; r < initial; r++) {
@@ -317,13 +347,13 @@ final class CountBounds implements AutoCloseable {
             int first = row.terms().keySet().iterator().next();
             for (int id : row.terms().keySet()) {
                 charge();
-                int a = root(parent, first), b = root(parent, id);
+                int a = IndexForest.root(parent, first), b = IndexForest.root(parent, id);
                 parent[a] = b;
             }
         }
         propagateCapacityChains(capacities, known, initial);
         Map<Integer, List<Integer>> components = new LinkedHashMap<>();
-        for (int r : capacities) components.computeIfAbsent(root(parent, rows.get(r).terms().keySet().iterator().next()), unused -> new ArrayList<>()).add(r);
+        for (int r : capacities) components.computeIfAbsent(IndexForest.root(parent, rows.get(r).terms().keySet().iterator().next()), unused -> new ArrayList<>()).add(r);
         for (var component : components.values()) {
             if (component.size() < 2) continue;
             Map<Integer, BigInteger> terms = new LinkedHashMap<>();
@@ -490,14 +520,6 @@ final class CountBounds implements AutoCloseable {
         }
     }
 
-    private static int root(int[] parent, int id) {
-        while (parent[id] != id) {
-            parent[id] = parent[parent[id]];
-            id = parent[id];
-        }
-        return id;
-    }
-
     private boolean addConsequence(ExactLinearProgram.Constraint row, BitSet reason, Set<ExactLinearProgram.Constraint> known) {
         var reduced = normalized(row);
         if (!known.add(reduced)) return false;
@@ -563,8 +585,11 @@ final class CountBounds implements AutoCloseable {
     }
 
     boolean step() {
+        if (complete) {
+            budget.checkCancellation();
+            return true;
+        }
         budget.check();
-        if (complete) return true;
         if (conflictCursor < checking.size()) {
             propagateConflict(checking.get(conflictCursor++));
             if (blocked) return true;
@@ -636,7 +661,9 @@ final class CountBounds implements AutoCloseable {
             // Lower bounds are finite. Only this negative term has a
             // finite residual, so a second walk over the row is unnecessary.
             charge();
-            BigInteger next = lowerQuotient(rowLimit.subtract(finite), row.terms().get(unknown));
+            BigInteger slack = rowLimit.subtract(finite);
+            if (slack.signum() >= 0 && lower[unknown].signum() >= 0) return false;
+            BigInteger next = lowerQuotient(slack, row.terms().get(unknown));
             if (next.bitLength() > 2048) return finish(false);
             if (next.compareTo(lower[unknown]) > 0) {
                 if (explain) lowerReasons[unknown] = reason(id, unknown);
@@ -651,7 +678,7 @@ final class CountBounds implements AutoCloseable {
             }
             return false;
         }
-        if (finite.compareTo(rowLimit) > 0) return contradiction(id);
+        if (finite.compareTo(rowLimit) > 0) return contradiction(() -> reason(id, -1));
 
         BigInteger slack = rowLimit.subtract(finite);
         for (var term : row.terms().entrySet()) {
@@ -690,19 +717,21 @@ final class CountBounds implements AutoCloseable {
     }
 
     private boolean advanceRatios() {
-        long start = budget.threadWork();
+        long start = budget.threadTicks();
         try {
-            if (work < allowance && candidate != null) {
+            // A local propagation stop applies to generating another offer.
+            // Finish checking an existing one under the request's work and
+            // cancellation limits, or leave the rows pending on rejection.
+            if (candidate != null) {
                 // A complete count witness can skip slow fixed-point waves.
                 // Retain the queue in the snapshot. An invalid candidate
                 // leaves the entire queue for ordinary propagation.
-                if (checkedRows == rows.size()) {
+                if (checkedRows == rows.size() || holds(rows.get(checkedRows), candidate.counts(), budget)) {
+                    if (checkedRows < rows.size() && ++checkedRows < rows.size()) return false;
                     proposal = candidate;
                     budget.note("count_parameter_witness", "rows=" + checkedRows);
                     return finish(false);
                 }
-                if (CountParameterSearch.holds(rows.get(checkedRows++), candidate.counts(), budget))
-                    return false;
             } else if (work < allowance && parameters != null) {
                 if (!parameters.step()) return false;
                 candidate = parameters.result();
@@ -732,24 +761,23 @@ final class CountBounds implements AutoCloseable {
             ratioMemory = 0;
             return false;
         } finally {
-            work += budget.threadWork() - start;
+            work += charges.add(budget, start);
         }
     }
 
     CountRatioForest.Proposal proposal() { return proposal; }
 
-    /** No saturation: promote the entire operation if the product or sum overflows. */
-    static BigInteger addProduct(BigInteger sum, BigInteger coefficient, BigInteger bound) {
-        if (coefficient.signum() == 0 || bound.signum() == 0) return sum;
-        if (bound.equals(BigInteger.ONE)) return sum.add(coefficient);
-        if (coefficient.equals(BigInteger.ONE)) return sum.add(bound);
-        if (sum.bitLength() <= 63 && coefficient.bitLength() <= 63 && bound.bitLength() <= 63) {
-            long a = coefficient.longValue(), b = bound.longValue(), s = sum.longValue();
-            long product = a * b, result = s + product;
-            if (Math.multiplyHigh(a, b) == product >> 63 && ((s ^ result) & (product ^ result)) >= 0)
-                return BigInteger.valueOf(result);
+    static boolean holds(ExactLinearProgram.Constraint row, BigInteger[] point, PlanningBudget budget) {
+        var sum = BigInteger.ZERO;
+        for (var term : row.terms().entrySet()) {
+            budget.check();
+            sum = CountBounds.addProduct(sum, term.getValue(), point[term.getKey()]);
         }
-        return sum.add(coefficient.multiply(bound));
+        return sum.compareTo(row.upper()) <= 0;
+    }
+
+    static BigInteger addProduct(BigInteger sum, BigInteger coefficient, BigInteger bound) {
+        return ExactAmounts.addProduct(sum, coefficient, bound);
     }
 
     /**
@@ -784,9 +812,11 @@ final class CountBounds implements AutoCloseable {
         return bound == null ? slack : addProduct(slack, coefficient, bound);
     }
 
-    /** A negative coefficient derives max(0, ceil(limit/coefficient)). */
+    /** For a negative coefficient the floor is ceil(limit / coefficient).
+     *  The caller intersects it with the current, possibly signed interval. */
     static BigInteger lowerQuotient(BigInteger limit, BigInteger coefficient) {
-        if (limit.signum() >= 0) return BigInteger.ZERO;
+        // For a nonpositive quotient, truncation toward zero is ceiling.
+        if (limit.signum() >= 0) return limit.divide(coefficient);
         if (limit.bitLength() <= 63 && coefficient.bitLength() <= 63) {
             long n = limit.longValue(), d = coefficient.longValue(), quotient = n / d;
             // MIN_VALUE / -1 is the only overflowing signed division. Keep
@@ -800,22 +830,25 @@ final class CountBounds implements AutoCloseable {
         var consequence = learned.propagate(lower, upper, budget);
         if (consequence == null) return;
         usedConflicts.add(learned);
-        BitSet reason = explain ? new BitSet() : null;
-        if (explain) for (var premise : consequence.premises()) for (var term : premise.terms().entrySet()) {
+        if (consequence.row() == null) {
+            contradiction(() -> support(consequence));
+            return;
+        }
+        if (propagatedRows.contains(consequence.row())) return;
+        long bytes = 192L + 128L * consequence.row().terms().size();
+        if (!budget.tryReserve(bytes)) return;
+        memory += bytes;
+        propagatedRows.add(consequence.row());
+        append(consequence.row(), explain ? support(consequence) : null);
+    }
+
+    private BitSet support(CountConflict.Propagation consequence) {
+        var reason = new BitSet();
+        for (var premise : consequence.premises()) for (var term : premise.terms().entrySet()) {
             charge();
             union(reason, term.getValue().signum() > 0 ? upperReasons[term.getKey()] : lowerReasons[term.getKey()]);
         }
-        if (consequence.row() == null) {
-            conflict = reason;
-            finish(true);
-        } else {
-            if (propagatedRows.contains(consequence.row())) return;
-            long bytes = 192L + 128L * consequence.row().terms().size();
-            if (!budget.tryReserve(bytes)) return;
-            memory += bytes;
-            propagatedRows.add(consequence.row());
-            append(consequence.row(), reason);
-        }
+        return reason;
     }
 
     // A lower bound only raises the minimum of rows with positive
@@ -861,13 +894,13 @@ final class CountBounds implements AutoCloseable {
         // A large surrounding DAG must not hide a small conversion cycle.
         // Bound the sparse elimination work, rather than rejecting every
         // pending component as soon as their combined variable count is large.
-        long started = budget.threadWork();
+        long started = budget.threadTicks();
         Set<ExactLinearProgram.Constraint> known = new HashSet<>(rows);
         int added = 0;
         for (int round = 0; round < 3; round++) {
             int before = added;
             for (int variable : variables) {
-                if (budget.threadWork() - started >= 65_536) return added > 0;
+                if (budget.workSince(started) >= 65_536) return added > 0;
                 List<Integer> positive = new ArrayList<>(), negative = new ArrayList<>();
                 for (int edge : affected.get(variable)) {
                     int row = edge < 0 ? ~edge : edge;
@@ -949,6 +982,8 @@ final class CountBounds implements AutoCloseable {
         return blocked;
     }
 
+    boolean declined() { return declined; }
+
     /** A candidate only; callers must check every row after a work cutoff. */
     BigInteger[] lowerBounds() {
         return lower.clone();
@@ -963,8 +998,19 @@ final class CountBounds implements AutoCloseable {
         return blocked && conflict != null ? (BitSet) conflict.clone() : null;
     }
 
-    private boolean contradiction(int row) {
-        if (explain) conflict = reason(row, -1);
+    // Only a *proved* contradiction can use this path. Minimizing
+    // its support is optional. On exhaustion retain every local premise,
+    // never turn a branch proof into a global cut.
+    private boolean contradiction(java.util.function.Supplier<BitSet> support) {
+        if (explain) {
+            try {
+                conflict = support.get();
+            } catch (PlanningBudget.Exhausted interrupted) {
+                int size = originalRows.size() - assumptionStart;
+                conflict = new BitSet(size);
+                conflict.set(0, size);
+            }
+        }
         return finish(true);
     }
 

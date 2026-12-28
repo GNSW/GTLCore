@@ -12,27 +12,43 @@ public final class CatalogIndex<K> {
     private final Map<K, List<GraphRecipe<K>>> producers = new LinkedHashMap<>();
     private final Set<String> ids = new HashSet<>();
     private int cursor;
+    private final GraphCompiler<K> parent;
+    private Iterator<K> outputs;
     private Iterator<Map.Entry<K, List<GraphRecipe<K>>>> freezing;
     private GraphCompiler<K> result;
 
     public CatalogIndex(List<GraphRecipe<K>> catalog) {
+        this(catalog, null);
+    }
+
+    CatalogIndex(List<GraphRecipe<K>> catalog, GraphCompiler<K> parent) {
         this.catalog = List.copyOf(catalog);
+        this.parent = parent;
     }
 
     public boolean step(PlanningBudget budget) {
         budget.compilationCheck();
         if (cursor < catalog.size()) {
             GraphRecipe<K> recipe = catalog.get(cursor);
-            if (!ids.add(recipe.id())) throw new IllegalArgumentException("Duplicate recipe ID: " + recipe.id());
-            cursor++;
-            for (K output : recipe.executionOutputs().keySet()) producers.computeIfAbsent(output, ignored -> new ArrayList<>()).add(recipe);
+            if (outputs == null) {
+                if (!ids.add(recipe.id())) throw new IllegalArgumentException("Duplicate recipe ID: " + recipe.id());
+                outputs = recipe.executionOutputs().keySet().iterator();
+            }
+            for (int i = 0; i < 32 && outputs.hasNext(); i++)
+                producers.computeIfAbsent(outputs.next(), ignored -> new ArrayList<>()).add(recipe);
+            if (!outputs.hasNext()) {
+                cursor++;
+                outputs = null;
+            }
         } else {
             if (freezing == null) freezing = producers.entrySet().iterator();
             if (freezing.hasNext()) {
                 var entry = freezing.next();
                 entry.setValue(List.copyOf(entry.getValue()));
             } else {
-                result = new GraphCompiler<>(catalog, Collections.unmodifiableMap(producers));
+                var index = Collections.unmodifiableMap(producers);
+                result = parent == null ? new GraphCompiler<>(catalog, index) :
+                        new GraphCompiler<>(catalog, index, parent.mode(), parent.verificationCatalog());
                 ids.clear();
                 return true;
             }

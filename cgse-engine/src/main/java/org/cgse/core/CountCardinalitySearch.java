@@ -70,33 +70,41 @@ final class CountCardinalitySearch implements AutoCloseable {
             complete = true;
             return;
         }
-        long bytes = 4096L + 256L * lower.length + 1024L * rows.size() + 64L * 64 * 32;
-        if (!budget.tryReserve(bytes)) {
+        // Validate the bit-mask domain before requesting the matrix. A
+        // declined view must not reclaim parked work for unused storage.
+        long buffers = 128L + 8L * lower.length;
+        if (!budget.tryReserve(buffers)) {
             complete = true;
             return;
         }
-        memory = bytes;
+        memory = buffers;
         try {
-            int[] indices = new int[lower.length];
+            int[] indices = new int[lower.length], free = new int[lower.length];
+            int size = 0;
             Arrays.fill(indices, -1);
-            var free = new ArrayList<Integer>();
             for (int i = 0; i < lower.length; i++) {
                 charge();
-                if (upper[i] == null || upper[i].subtract(lower[i]).signum() < 0 ||
+                if (upper[i] == null || upper[i].compareTo(lower[i]) < 0 ||
                         upper[i].subtract(lower[i]).compareTo(BigInteger.ONE) > 0) {
                     finish(false, "unsupported_domain");
                     return;
                 }
                 if (!lower[i].equals(upper[i])) {
-                    indices[i] = free.size();
-                    free.add(i);
+                    indices[i] = size;
+                    free[size++] = i;
                 }
             }
-            if (free.size() > 63 || free.isEmpty()) {
+            if (size > 63 || size == 0) {
                 finish(false, "unsupported_size");
                 return;
             }
-            variables = free.stream().mapToInt(Integer::intValue).toArray();
+            long bytes = 4096L + 256L * lower.length + 1024L * rows.size() + 64L * 64 * 32;
+            if (!budget.tryReserve(bytes - memory)) {
+                complete = true;
+                return;
+            }
+            memory = bytes;
+            variables = Arrays.copyOf(free, size);
             all = -1L >>> (64 - variables.length);
             for (var source : rows) {
                 BigInteger bound = source.upper(), scale = null, complemented = BigInteger.ZERO;
@@ -174,7 +182,7 @@ final class CountCardinalitySearch implements AutoCloseable {
             if (goal > 0 && edges > 0) cliques.push(new CliqueNode(goalVariables, 0, compatible));
             else {
                 prepareConditionalBound();
-                if (conditionalConflicts != null && budget.nextEnabled()) prepareTripleSearch(compatible);
+                if (conditionalConflicts != null) prepareTripleSearch(compatible);
                 if (cliques.isEmpty()) open.push(new Node(0, 0));
             }
             coloring = !cliques.isEmpty();
@@ -191,14 +199,20 @@ final class CountCardinalitySearch implements AutoCloseable {
         if (retaining && work >= allowance) return paused = true;
         try {
             charge();
-            return coloring ? cliqueStep() : cardinalityStep();
+            if (coloring ? cliqueStep() : cardinalityStep()) return true;
+            // A completed prune owns the empty-tree proof. Do not
+            // require a further grant merely to observe it. A rejected
+            // coloring witness may have switched back to literal search.
+            if (!coloring) return open.isEmpty() && finish(true, "exhausted");
+            while (!cliques.isEmpty() && cliques.peek().order != null && cliques.peek().cursor < 0)
+                cliques.pop();
+            return cliques.isEmpty() && finish(true, "coloring_exhausted");
         } catch (Stop stopped) {
             return finish(false, "local_limit");
         }
     }
 
     private boolean cardinalityStep() {
-        if (open.isEmpty()) return finish(true, "exhausted");
         Node node = open.peek();
         long one = node.one, zero = node.zero;
         nodes++;
@@ -378,7 +392,6 @@ final class CountCardinalitySearch implements AutoCloseable {
     }
 
     private boolean cliqueStep() {
-        if (cliques.isEmpty()) return finish(true, "coloring_exhausted");
         CliqueNode node = cliques.peek();
         if (node.order == null) {
             nodes++;
@@ -491,8 +504,7 @@ final class CountCardinalitySearch implements AutoCloseable {
 
     void resume(long quantum) {
         if (!retaining || complete || quantum <= 0) throw new IllegalStateException("Cardinality search cannot resume");
-        if (budget.remainingWork() == 0) budget.check();
-        allowance = work + Math.min(quantum, budget.remainingWork());
+        allowance = work + Math.min(quantum, budget.requireSearchRoom());
         paused = false;
     }
 

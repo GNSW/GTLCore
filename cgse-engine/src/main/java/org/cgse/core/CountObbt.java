@@ -17,7 +17,8 @@ final class CountObbt implements AutoCloseable {
     private ExactLinearProgram linear;
     private BigInteger[] counts;
     private int cursor, side;
-    private long work, memory;
+    private final PlanningBudget.Meter service = new PlanningBudget.Meter();
+    private long memory, certificateWork;
     private boolean complete, infeasible;
 
     CountObbt(List<ExactLinearProgram.Constraint> rows, BigInteger[] lower, BigInteger[] upper, ExactRational[] point, PlanningBudget budget) {
@@ -25,7 +26,7 @@ final class CountObbt implements AutoCloseable {
         this.upper = upper;
         this.budget = budget;
         allowance = Math.min(65536, budget.remainingWork() / 32);
-        if (lower.length > 64 || rows.size() > 256 || allowance < 4096) {
+        if (lower.length > 64 || rows.size() > 256 || allowance < 4096 || !CountBounds.supports(lower)) {
             complete = true;
             return;
         }
@@ -41,15 +42,21 @@ final class CountObbt implements AutoCloseable {
             if (upper[i] != null) this.rows.add(bound(i, upper[i], false));
             if (!lower[i].equals(upper[i])) variables.add(i);
         }
+        // Building a dual certificate scans each multiplier, term and
+        // column once. Reserve room for the independent check as well.
+        certificateWork = this.rows.size() + lower.length +
+                this.rows.stream().mapToLong(row -> row.terms().size()).sum();
         if (point != null) variables.sort(Comparator.<Integer>comparingInt(i -> point[i].integral() ? 1 : 0).thenComparingInt(i -> i));
     }
 
     boolean step() {
         if (complete) return true;
-        long started = budget.threadWork();
-        try {
+        try (var turn = service.enter(budget)) {
+            if (turn.search() >= allowance || cursor >= Math.min(6, variables.size())) {
+                budget.checkpoint();
+                return finish();
+            }
             budget.check();
-            if (work >= allowance || cursor >= Math.min(6, variables.size())) return finish();
             int id = variables.get(cursor);
             if (linear == null) {
                 BigInteger[] objective = new BigInteger[lower.length];
@@ -64,16 +71,24 @@ final class CountObbt implements AutoCloseable {
             }
             if (linear.result() == ExactLinearProgram.Result.OPTIMAL) {
                 var point = linear.point();
+                // An integral LP point takes precedence over optional cuts.
+                // The caller restores and physically checks this vector.
+                counts = ExactLinearProgram.integralPoint(point);
+                if (counts != null) return finish();
                 BigInteger endpoint = side == 0 ? point[id].ceil() : point[id].floor();
                 if (side == 0 ? endpoint.compareTo(lower[id]) > 0 : upper[id] == null || endpoint.compareTo(upper[id]) < 0) {
+                    if (remaining() <= certificateWork) return finish();
+                    var dual = linear.optimumDual();
+                    if (dual == null || remaining() <= certificateWork) return finish();
                     var cut = bound(id, endpoint, side == 0);
-                    var proof = certificate(id, side == 0, linear.optimumDual(), cut);
-                    if (proof != null && CountProof.verify(proof, 200000) == CountProof.Verdict.VERIFIED) {
+                    var proof = certificate(id, side == 0, dual, cut);
+                    long limit = remaining();
+                    if (proof != null && limit > 0 &&
+                            CountProof.verify(proof, limit, budget::charge) == CountProof.Verdict.VERIFIED) {
                         cuts.add(cut);
-                        if (budget.proofJournal() != null) budget.proofJournal().add(proof);
+                        budget.exportProof(sink -> sink.add(proof));
                     }
                 }
-                if (Arrays.stream(point).allMatch(ExactRational::integral)) counts = Arrays.stream(point).map(ExactRational::numerator).toArray(BigInteger[]::new);
             }
             linear.close();
             linear = null;
@@ -81,11 +96,13 @@ final class CountObbt implements AutoCloseable {
                 side = 0;
                 cursor++;
             }
-            if (counts != null) return finish();
+            if (remaining() == 0) return finish();
             return false;
-        } finally {
-            work += budget.threadWork() - started;
         }
+    }
+
+    private long remaining() {
+        return Math.min(Math.max(0, allowance - service.search()), budget.remainingWork());
     }
 
     private CountProof.Rounding certificate(int variable, boolean minimum, ExactRational[] dual, ExactLinearProgram.Constraint cut) {
@@ -127,7 +144,7 @@ final class CountObbt implements AutoCloseable {
 
     private boolean finish() {
         complete = true;
-        budget.note("count_obbt", "bounds=" + cuts.size() + "; witness=" + (counts != null) + "; infeasible=" + infeasible + "; work=" + work);
+        budget.note("count_obbt", "bounds=" + cuts.size() + "; witness=" + (counts != null) + "; infeasible=" + infeasible + "; work=" + service.search());
         return true;
     }
 

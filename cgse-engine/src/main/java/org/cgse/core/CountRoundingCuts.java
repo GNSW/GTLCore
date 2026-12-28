@@ -91,10 +91,10 @@ final class CountRoundingCuts implements AutoCloseable {
             sum.values().stream().map(BigInteger::abs).filter(v -> v.compareTo(BigInteger.ONE) > 0).distinct().sorted().limit(4).forEach(divisors::add);
             for (var divisor : divisors) {
                 Map<Integer, BigInteger> terms = new TreeMap<>();
-                BigInteger rhs = floor(shifted, divisor);
+                BigInteger rhs = IntegerBounds.floor(shifted, divisor);
                 for (var term : sum.entrySet()) {
                     charge();
-                    BigInteger coefficient = floor(term.getValue(), divisor);
+                    BigInteger coefficient = IntegerBounds.floor(term.getValue(), divisor);
                     if (coefficient.signum() != 0) terms.put(term.getKey(), coefficient);
                     rhs = rhs.add(coefficient.multiply(lower[term.getKey()]));
                 }
@@ -120,7 +120,7 @@ final class CountRoundingCuts implements AutoCloseable {
                 if (CountProof.verify(proof, checkWork) != CountProof.Verdict.VERIFIED) continue;
                 cuts.add(cut);
                 known.add(cut);
-                if (budget.proofJournal() != null) budget.proofJournal().add(proof);
+                budget.exportProof(sink -> sink.add(proof));
                 if (cuts.size() == 8) return finish();
             }
             return false;
@@ -136,11 +136,6 @@ final class CountRoundingCuts implements AutoCloseable {
             value = value.add(point[term.getKey()].multiply(ExactRational.of(term.getValue())));
         }
         return value;
-    }
-
-    private static BigInteger floor(BigInteger value, BigInteger divisor) {
-        BigInteger[] qr = value.divideAndRemainder(divisor);
-        return qr[1].signum() < 0 ? qr[0].subtract(BigInteger.ONE) : qr[0];
     }
 
     private void charge() {

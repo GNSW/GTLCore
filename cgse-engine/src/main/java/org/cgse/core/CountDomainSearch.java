@@ -12,7 +12,8 @@ import java.util.*;
  * lower-bound face of a wide domain can yield a witness but cannot export a
  * negative conclusion or a learned clause about the unrestricted model.
  */
-final class CountDomainSearch implements CountContinuation {
+final class CountDomainSearch implements CountContinuation.WithProof {
+    private final PlanningBudget.Charges charges = new PlanningBudget.Charges();
 
     private final List<ExactLinearProgram.Constraint> original;
     private final BigInteger[] lower, upper;
@@ -40,44 +41,70 @@ final class CountDomainSearch implements CountContinuation {
         this.lower = lower;
         this.upper = upper;
         this.budget = budget;
-        start = new int[lower.length];
-        width = new int[lower.length];
-        // Match the actual PB backend's sparse admission. A binary model must
-        // not be rejected merely because the original variable count is 513.
-        if (lower.length > 1024 || rows.size() > 4096) {
-            complete = true;
-            return;
-        }
-        int variables = 0;
-        for (int i = 0; i < lower.length; i++) {
-            start[i] = variables;
-            BigInteger span = upper[i] == null ? null : upper[i].subtract(lower[i]);
-            if (span == null || span.compareTo(BigInteger.valueOf(32)) > 0) {
-                lazy = new CountLcg(rows, lower, upper, budget, Math.min(65536, allowance));
-                return;
-            } else if (span.signum() < 0) {
+        // Fixed columns have width zero. They shift the RHS but contribute
+        // no literals. Keep the raw matrix within normal indexing limits,
+        // and test the PB limits on its exact order encoding below.
+        boolean projected = !CountCdcl.supportsShape(lower.length, rows.size(), 0);
+        if (projected) {
+            long bytes = 64L + 16L * lower.length;
+            if (!CountCdcl.supportsShape(0, rows.size(), 0) ||
+                    !CountModelViews.admissible(lower.length, rows.size(),
+                            rows.stream().mapToLong(r -> r.terms().size()).sum(), budget) ||
+                    !budget.tryReserve(bytes)) {
+                start = width = null;
                 complete = true;
                 return;
-            } else width[i] = span.intValueExact();
-            variables += width[i];
+            }
+            memory = bytes;
         }
-        if (variables > 1024) {
-            lazy = new CountLcg(rows, lower, upper, budget, Math.min(65536, allowance));
-            return;
-        }
-        long terms = rows.stream().flatMap(r -> r.terms().keySet().stream()).mapToLong(i -> width[i]).sum();
-        if (terms > 65536) {
-            lazy = new CountLcg(rows, lower, upper, budget, Math.min(65536, allowance));
-            return;
-        }
-        long bytes = 2048 + 256L * variables + 192L * rows.size() + 128L * terms;
-        if (!budget.tryReserve(bytes)) {
-            complete = true;
-            return;
-        }
-        memory = bytes;
-        long before = budget.threadSearchWork();
+        long before = budget.threadSearchTicks();
         try {
+            start = new int[lower.length];
+            width = new int[lower.length];
+            int variables = 0, links = 0;
+            for (int i = 0; i < lower.length; i++) {
+                if (projected) budget.operation(PlanningBudget.Operation.SCAN, 0);
+                start[i] = variables;
+                if (lower[i].equals(upper[i])) continue;
+                BigInteger span = upper[i] == null ? null : upper[i].subtract(lower[i]);
+                if (span == null || span.compareTo(BigInteger.valueOf(32)) > 0) {
+                    compact(allowance);
+                    return;
+                }
+                if (span.signum() < 0) {
+                    complete = true;
+                    return;
+                }
+                width[i] = span.intValueExact();
+                variables += width[i];
+                links += width[i] - 1;
+                if (projected && !CountCdcl.supportsShape(variables, rows.size() + links, 0)) {
+                    complete = true;
+                    return;
+                }
+            }
+            // Every adjacent pair of ordered literals adds one two-term row.
+            // Size and price the matrix actually handed to the PB solver.
+            int encodedRows = rows.size() + links;
+            if (!CountCdcl.supportsShape(variables, encodedRows, 0)) {
+                compact(allowance);
+                return;
+            }
+            long terms = 2L * links;
+            for (var row : rows) for (int id : row.terms().keySet()) {
+                if (projected) budget.operation(PlanningBudget.Operation.SCAN, 0);
+                terms += width[id];
+                if (!CountCdcl.supportsShape(variables, encodedRows, terms)) {
+                    compact(allowance);
+                    return;
+                }
+            }
+            long bytes = 2048 + 256L * variables + 192L * encodedRows + 128L * terms;
+            if (!budget.tryReserve(bytes)) {
+                complete = true;
+                return;
+            }
+            memory += bytes;
             List<ExactLinearProgram.Constraint> encoded = new ArrayList<>();
             for (int i = 0; i < lower.length; i++) for (int k = 1; k <= width[i]; k++) {
                 budget.check();
@@ -106,20 +133,28 @@ final class CountDomainSearch implements CountContinuation {
             // Encoding can expose many threshold decisions from few original
             // variables. Give that expanded representation a short first try,
             // preserving time for the compact LP and arithmetic representations.
-            long work = variables > 128 && variables > 2L * lower.length ? Math.min(65536, allowance) : allowance;
+            int columns = projected ? variables - links : lower.length;
+            long work = variables > 128 && variables > 2L * columns ? Math.min(65536, allowance) : allowance;
             search = new CountCdcl(encoded, low, high, budget, work, branching);
             symmetryAttempted = branching != CountCdcl.Branching.ACTIVITY;
         } catch (RuntimeException | Error failure) {
             close();
             throw failure;
-        } finally { work += budget.threadSearchWork() - before; }
+        } finally { work += charges.addSearch(budget, before); }
+    }
+
+    private void compact(long allowance) {
+        // A newly admitted fixed-column projection is only an encoding
+        // opportunity. Do not restart the large original LCG model here.
+        if (!CountCdcl.supportsShape(lower.length, original.size(), 0)) complete = true;
+        else lazy = new CountLcg(original, lower, upper, budget, Math.min(65536, allowance));
     }
 
     public boolean step() {
         if (complete || paused) return true;
-        long before = budget.threadSearchWork();
+        long before = budget.threadSearchTicks();
         try { return advance(); }
-        finally { work += budget.threadSearchWork() - before; }
+        finally { work += charges.addSearch(budget, before); }
     }
 
     private boolean advance() {
@@ -139,7 +174,7 @@ final class CountDomainSearch implements CountContinuation {
             if (retaining && lazy.paused()) return paused = true;
             counts = lazy.counts();
             infeasible = lazy.infeasible();
-            memory += CountMapping.retain(learned, lazy.learnedConflicts(), budget);
+            if (counts == null && !infeasible) memory += CountMapping.retain(learned, lazy.learnedConflicts(), budget);
             lazy.close();
             lazy = null;
             complete = true;
@@ -150,24 +185,27 @@ final class CountDomainSearch implements CountContinuation {
         var binary = search.counts();
         infeasible = search.infeasible() && !trial;
         if (binary != null) {
-            counts = lower.clone();
+            var decoded = lower.clone();
             for (int i = 0; i < lower.length; i++) for (int k = 0; k < width[i]; k++) {
                 budget.check();
                 if (k > 0 && binary[start[i] + k].compareTo(binary[start[i] + k - 1]) > 0) throw new IllegalStateException("Nonmonotone order encoding");
-                counts[i] = counts[i].add(binary[start[i] + k]);
+                decoded[i] = decoded[i].add(binary[start[i] + k]);
             }
-            for (int i = 0; i < counts.length; i++) if (counts[i].compareTo(lower[i]) < 0 || upper[i] != null && counts[i].compareTo(upper[i]) > 0)
+            for (int i = 0; i < decoded.length; i++) if (decoded[i].compareTo(lower[i]) < 0 || upper[i] != null && decoded[i].compareTo(upper[i]) > 0)
                 throw new IllegalStateException("Integer encoding violates original domain");
             for (var row : original) {
                 BigInteger sum = BigInteger.ZERO;
                 for (var term : row.terms().entrySet()) {
                     budget.check();
-                    sum = sum.add(term.getValue().multiply(counts[term.getKey()]));
+                    sum = sum.add(term.getValue().multiply(decoded[term.getKey()]));
                 }
                 if (sum.compareTo(row.upper()) > 0) throw new IllegalStateException("Integer encoding violates original row");
             }
+            counts = decoded;
         }
-        if (!trial) for (var conflict : search.learnedConflicts()) {
+        // Learned clauses are for continuing an unresolved search. Once
+        // a checked point is available, yield it before optional mapping.
+        if (counts == null && !trial && !infeasible) for (var conflict : search.learnedConflicts()) {
             // Long threshold clauses are valuable inside the encoded search,
             // but can flood the small cross-strategy pool with nearly identical
             // interval combinations. Export short implications in that case.
@@ -202,7 +240,8 @@ final class CountDomainSearch implements CountContinuation {
         return counts == null ? null : counts.clone();
     }
 
-    boolean infeasible() {
+    @Override
+    public boolean infeasible() {
         return infeasible;
     }
 

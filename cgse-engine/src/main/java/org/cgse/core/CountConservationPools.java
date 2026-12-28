@@ -25,9 +25,9 @@ final class CountConservationPools {
         long bytes = 4096L + 512L * keys.size() + 256L * model.recipes.size() +
                 192L * incidences + 96L * keys.size() * model.recipes.size();
         if (!budget.tryReserve(bytes)) return List.of();
-        long started = budget.threadWork();
+        long started = budget.threadTicks();
         Runnable tick = () -> {
-            if (budget.threadWork() - started >= allowance) throw new Stop();
+            if (budget.workSince(started) >= allowance) throw new Stop();
             budget.check();
         };
         var result = new ArrayList<List<K>>();
@@ -80,7 +80,7 @@ final class CountConservationPools {
                 var rows = new ArrayList<>(base);
                 rows.add(new ExactLinearProgram.Constraint(terms, BigInteger.ONE.negate()));
                 tick.run();
-                long grant = Math.min(8192, allowance - (budget.threadWork() - started));
+                long grant = Math.min(8192, allowance - (budget.workSince(started)));
                 if (grant < 256) break;
                 try (var search = new CountCdcl(rows, low, high, budget, grant)) {
                     while (!search.step()) { /* bounded separator; UNKNOWN contributes no pool */ }
@@ -108,7 +108,7 @@ final class CountConservationPools {
         } catch (Stop ignored) {
             // Keep only completed certificates; a partial separator is not a proof.
         } finally {
-            budget.note("count_conservation_pools", "verified=" + result.size() + "; work=" + (budget.threadWork() - started));
+            budget.note("count_conservation_pools", "verified=" + result.size() + "; work=" + (budget.workSince(started)));
             budget.release(bytes);
         }
         return List.copyOf(result);

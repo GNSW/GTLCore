@@ -66,6 +66,10 @@ final class CountComponents implements AutoCloseable {
         }
         if (aggregationReduction != null && equation == null) {
             if (!aggregationReduction.step()) return false;
+            if (aggregationReduction.infeasible()) {
+                fail();
+                return true;
+            }
             var component = components.get(cursor);
             if (aggregationReduction.variables() <= 3 && aggregationReduction.variables() < component.lower.length) {
                 equation = new CountDiophantine(aggregationReduction.rows(), aggregationReduction.lower(), aggregationReduction.upper(), budget);
@@ -148,7 +152,7 @@ final class CountComponents implements AutoCloseable {
             if (!binary.step()) return false;
             var found = binary.counts();
             boolean impossible = binary.infeasible();
-            importConflicts(binary.learnedConflicts());
+            if (found == null && !impossible) importConflicts(binary.learnedConflicts());
             binary.close();
             binary = null;
             if (found != null || impossible) accept(found, impossible);
@@ -161,8 +165,8 @@ final class CountComponents implements AutoCloseable {
         if (polishing != null) {
             if (!polishing.step()) return false;
             var found = polishing.counts();
-            importConflicts(polishing.learnedConflicts());
             boolean impossible = polishing.infeasible();
+            if (found == null && !impossible) importConflicts(polishing.learnedConflicts());
             polishing.close();
             polishing = null;
             accept(found, impossible);
@@ -249,9 +253,9 @@ final class CountComponents implements AutoCloseable {
             int id = term.getKey();
             BigInteger a = term.getValue();
             if (a.signum() > 0) {
-                BigInteger value = floor(row.upper(), a);
+                BigInteger value = IntegerBounds.floor(row.upper(), a);
                 upper[id] = upper[id] == null ? value : upper[id].min(value);
-            } else if (a.signum() < 0) lower[id] = lower[id].max(floor(row.upper(), a.negate()).negate());
+            } else if (a.signum() < 0) lower[id] = lower[id].max(IntegerBounds.floor(row.upper(), a.negate()).negate());
         }
         widths = new BigInteger[lower.length];
         for (int i = 0; i < lower.length; i++) {
@@ -320,8 +324,7 @@ final class CountComponents implements AutoCloseable {
                 high[g] = high[g].add(widths[id]);
             }
         }
-        int[] parent = new int[groups.size()];
-        for (int i = 0; i < parent.length; i++) parent[i] = i;
+        int[] parent = IndexForest.singletons(groups.size());
         var aggregated = new ArrayList<ExactLinearProgram.Constraint>();
         for (var row : rows) {
             Map<Integer, BigInteger> terms = new LinkedHashMap<>();
@@ -332,12 +335,12 @@ final class CountComponents implements AutoCloseable {
                 // Equal columns multiply their SUM, not sum * group size.
                 terms.put(g, term.getValue());
                 if (first < 0) first = g;
-                else parent[root(parent, g)] = root(parent, first);
+                else parent[IndexForest.root(parent, g)] = IndexForest.root(parent, first);
             }
             aggregated.add(new ExactLinearProgram.Constraint(terms, row.upper()));
         }
         Map<Integer, List<Integer>> parts = new LinkedHashMap<>();
-        for (int i = 0; i < parent.length; i++) parts.computeIfAbsent(root(parent, i), unused -> new ArrayList<>()).add(i);
+        for (int i = 0; i < parent.length; i++) parts.computeIfAbsent(IndexForest.root(parent, i), unused -> new ArrayList<>()).add(i);
         if (parts.size() <= 1 && groups.size() == live) {
             complete = true;
             return;
@@ -390,19 +393,6 @@ final class CountComponents implements AutoCloseable {
             if (sum.compareTo(row.upper()) > 0) return false;
         }
         return true;
-    }
-
-    private static int root(int[] parent, int id) {
-        while (id != parent[id]) {
-            parent[id] = parent[parent[id]];
-            id = parent[id];
-        }
-        return id;
-    }
-
-    private static BigInteger floor(BigInteger a, BigInteger b) {
-        var divided = a.divideAndRemainder(b);
-        return divided[1].signum() < 0 ? divided[0].subtract(BigInteger.ONE) : divided[0];
     }
 
     private void charge() {

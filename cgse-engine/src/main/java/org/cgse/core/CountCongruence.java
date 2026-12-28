@@ -26,42 +26,21 @@ final class CountCongruence implements AutoCloseable {
         this.budget = budget;
         this.variables = variables;
         allowance = Math.min(262_144, budget.remainingWork() / 32);
-        if (variables > 16384 || rows.size() > 1024 || allowance < 1024) {
+        if (variables > 16384 || allowance < 1024) {
             complete = true;
             return;
         }
         try {
-            long terms = 0;
-            for (var row : rows) terms += row.terms().size();
-            // Pairing and original-coordinate proof rows are accounted before
-            // they are copied. Dense reference grids contain shared ZERO values;
-            // only live nonzero values receive the additional magnitude charge.
-            reserve(4096L + 192L * rows.size() + 192L * terms);
-            Map<Map<Integer, BigInteger>, BigInteger> known = new HashMap<>();
-            for (var row : rows) {
-                scan();
-                known.merge(row.terms(), row.upper(), BigInteger::min);
-            }
-            Set<Map<Integer, BigInteger>> used = new HashSet<>();
-            var active = new TreeSet<Integer>();
-            for (var row : rows) {
-                scan();
-                if (row.terms().size() < 2 || used.contains(row.terms())) continue;
-                var opposite = new TreeMap<Integer, BigInteger>();
-                for (var term : row.terms().entrySet()) {
-                    scan();
-                    if (term.getKey() < 0 || term.getKey() >= variables || oversized(term.getValue())) throw new Stop();
-                    opposite.put(term.getKey(), term.getValue().negate());
-                }
-                if (!row.upper().negate().equals(known.get(opposite))) continue;
-                if (oversized(row.upper())) throw new Stop();
-                used.add(row.terms());
-                used.add(opposite);
-                equations.add(row);
-                axioms.add(CountProof.row(row));
-                axioms.add(new CountProof.Row(opposite, row.upper().negate()));
-                active.addAll(row.terms().keySet());
-                if (equations.size() > MAX_EQUATIONS || active.size() > MAX_COLUMNS) throw new Stop();
+            Set<Integer> active;
+            if (rows.size() <= 1024) active = collect(rows);
+            else {
+                var pairs = CountEqualityPairs.select(rows, variables, MAX_COLUMNS, MAX_EQUATIONS, budget, allowance);
+                if (pairs == null) throw new Stop();
+                memory += pairs.memory;
+                workTicks += pairs.ticks;
+                active = pairs.active;
+                equations.addAll(pairs.equations);
+                axioms.addAll(pairs.axioms);
             }
             if (equations.size() < 2) throw new Stop();
             columns = active.size();
@@ -93,6 +72,42 @@ final class CountCongruence implements AutoCloseable {
             close();
             throw failure;
         }
+    }
+
+    private Set<Integer> collect(List<ExactLinearProgram.Constraint> rows) {
+        long terms = 0;
+        for (var row : rows) terms += row.terms().size();
+        // Pairing and original-coordinate proof rows are accounted before
+        // they are copied. Dense reference grids contain shared ZERO values;
+        // only live nonzero values receive the additional magnitude charge.
+        reserve(4096L + 192L * rows.size() + 192L * terms);
+        Map<Map<Integer, BigInteger>, BigInteger> known = new HashMap<>();
+        for (var row : rows) {
+            scan();
+            known.merge(row.terms(), row.upper(), BigInteger::min);
+        }
+        Set<Map<Integer, BigInteger>> used = new HashSet<>();
+        var active = new TreeSet<Integer>();
+        for (var row : rows) {
+            scan();
+            if (row.terms().size() < 2 || used.contains(row.terms())) continue;
+            var opposite = new TreeMap<Integer, BigInteger>();
+            for (var term : row.terms().entrySet()) {
+                scan();
+                if (term.getKey() < 0 || term.getKey() >= variables || oversized(term.getValue())) throw new Stop();
+                opposite.put(term.getKey(), term.getValue().negate());
+            }
+            if (!row.upper().negate().equals(known.get(opposite))) continue;
+            if (oversized(row.upper())) throw new Stop();
+            used.add(row.terms());
+            used.add(opposite);
+            equations.add(row);
+            axioms.add(CountProof.row(row));
+            axioms.add(new CountProof.Row(opposite, row.upper().negate()));
+            active.addAll(row.terms().keySet());
+            if (equations.size() > MAX_EQUATIONS || active.size() > MAX_COLUMNS) throw new Stop();
+        }
+        return active;
     }
 
     private static BitSet[] bits(int size) {
@@ -199,7 +214,7 @@ final class CountCongruence implements AutoCloseable {
             workTicks += used * PlanningBudget.WORK_SCALE;
         }) == CountProof.Verdict.VERIFIED;
         if (infeasible) {
-            if (budget.proofJournal() != null) budget.proofJournal().add(proof);
+            budget.exportProof(sink -> sink.add(proof));
             budget.note("count_congruence", "verified_infeasible; equalities=" + equations.size() +
                     "; support=" + columns + "; work=" + work());
         }

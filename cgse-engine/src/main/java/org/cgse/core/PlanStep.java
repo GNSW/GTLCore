@@ -28,9 +28,7 @@ public sealed interface PlanStep permits PlanStep.Batch, PlanStep.Sequence, Plan
             if (runs.compareTo(ExactAmounts.LONG_MAX) <= 0) return new Batch(batch.recipe(), runs.longValueExact());
         }
         if (count.compareTo(ExactAmounts.LONG_MAX) <= 0) return new Repeat(body, count.longValueExact());
-        BigInteger[] division = count.divideAndRemainder(ExactAmounts.LONG_MAX);
-        PlanStep full = repeat(new Repeat(body, Long.MAX_VALUE), division[0]);
-        return division[1].signum() == 0 ? full : new Sequence(List.of(full, new Repeat(body, division[1].longValueExact())));
+        return WideRepeat.encode(body, count);
     }
 
     record Batch(String recipe, long runs) implements PlanStep {

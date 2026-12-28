@@ -13,7 +13,6 @@ final class CountScheduleContinuations<K> implements AutoCloseable {
     private final PlanningBudget budget;
     private final List<CountSchedule<K>> paused = new ArrayList<>();
     private final LinkedHashMap<List<BigInteger>, Witness> witnesses = new LinkedHashMap<>();
-    private final boolean sequential;
     final CountProgramSummaries<K> programs;
 
     private record Witness(PlanStep program, long bytes) {}
@@ -21,7 +20,6 @@ final class CountScheduleContinuations<K> implements AutoCloseable {
     CountScheduleContinuations(RecipeCountModel<K> model, PlanningBudget budget) {
         this.model = model;
         this.budget = budget;
-        sequential = model.recipes.stream().noneMatch(GraphRecipe::batchSensitiveInputs);
         programs = new CountProgramSummaries<>(budget);
     }
 
@@ -42,9 +40,6 @@ final class CountScheduleContinuations<K> implements AutoCloseable {
     synchronized boolean retain(CountSchedule<K> schedule) {
         budget.checkpoint();
         if (!schedule.resumableIn(model, budget) || budget.availableBytes() < budget.reservedBytes()) return false;
-        // A supplied macro program bypasses this pool. Batch grouping is also
-        // semantic: do not identify batch-sensitive candidates by counts alone.
-        if (!sequential) return false;
         if (paused.contains(schedule)) return true;
         // Leases are removed on acquisition, so parallel workers never mutate
         // one continuation concurrently. Reservations remain with the owner.
@@ -80,7 +75,7 @@ final class CountScheduleContinuations<K> implements AutoCloseable {
     }
 
     synchronized PlanStep witness(BigInteger[] counts) {
-        if (!sequential) return null;
+        if (witnesses.isEmpty()) return null;
         Witness result = witnesses.get(Arrays.asList(counts));
         if (result == null) return null;
         budget.note("count_schedule_reuse", "positive_program; same_request_model; assembly_and_verification_required");
@@ -96,24 +91,27 @@ final class CountScheduleContinuations<K> implements AutoCloseable {
             // Optional reuse cannot discard an already verified witness. The
             // shared budget stays exhausted, stopping any later mandatory work.
             budget.note("count_schedule_reuse", "verified_witness_cache_declined; " + exhausted.limit());
+        } catch (RuntimeException fault) {
+            PlanRetention.secondaryFailure(budget, "count_schedule_reuse", fault);
         }
     }
 
     private void rememberWithinBudget(BigInteger[] counts, PlanStep program) {
-        if (!sequential || budget.availableBytes() < budget.reservedBytes()) return;
+        if (budget.availableBytes() < budget.reservedBytes() || !budget.tryCacheCharge(counts.length)) return;
+        // A supplied macro bypasses this pool. A per-push debit matters only
+        // if this verified count vector actually uses the binding.
+        if (model.batchSensitive(counts)) return;
         List<BigInteger> key = List.copyOf(Arrays.asList(counts));
         if (witnesses.containsKey(key)) return;
         long bytes = 256 + counts.length * 64L;
         for (var count : counts) {
-            budget.check();
             bytes += (count.bitLength() + 7L) / 8;
         }
         Deque<PlanStep> pending = new ArrayDeque<>();
         pending.add(program);
         int nodes = 0;
         while (!pending.isEmpty()) {
-            budget.check();
-            if (++nodes > 4096) return;
+            if (++nodes > 4096 || !budget.tryCacheCharge(1)) return;
             PlanStep next = pending.removeLast();
             bytes += 128;
             if (next instanceof PlanStep.Sequence s) {

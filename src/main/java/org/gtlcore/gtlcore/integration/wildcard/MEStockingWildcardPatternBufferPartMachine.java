@@ -345,7 +345,7 @@ public class MEStockingWildcardPatternBufferPartMachine extends MEPatternBufferP
         patternToSlotMap.clear();
         activeSlotIndices.clear();
         persistenceHelper.clearPatternIndex();
-        persistenceHelper.clearPendingRestoreData();
+        persistenceHelper.refundPending(this::refundPersistedSlotData);
     }
 
     private void clearRuntimeRecipeCache() {
@@ -375,13 +375,12 @@ public class MEStockingWildcardPatternBufferPartMachine extends MEPatternBufferP
                 });
                 internalSlots.add(slot);
             }
-
-            if (restorePersistedData) {
-                persistenceHelper.restore(
-                        recipeCacheMap,
-                        (slot, slotData) -> internalSlots.get(slot).deserializeNBT(slotData),
-                        this::refundPersistedSlotData);
-            }
+        }
+        if (restorePersistedData) {
+            persistenceHelper.restore(
+                    recipeCacheMap,
+                    (slot, slotData) -> internalSlots.get(slot).deserializeNBT(slotData),
+                    this::refundPersistedSlotData);
         }
     }
 

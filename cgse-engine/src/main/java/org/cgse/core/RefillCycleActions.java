@@ -64,7 +64,7 @@ final class RefillCycleActions<K> implements AutoCloseable {
                 // words supply all side-input, tool and coproduct semantics.
                 reserve(1024L + 512L * (first.summary().delta().size() + second.summary().delta().size()));
                 word = new PlanStep.Sequence(List.of(PlanStep.repeat(first.program(), a), PlanStep.repeat(second.program(), b)));
-                summarizing = new SummaryComputation<>(word, recipes, budget);
+                summarizing = SummaryComputation.borrowed(word, recipes, budget);
                 return false;
             }
             if (right == components.size()) { left++; right = 0; continue; }

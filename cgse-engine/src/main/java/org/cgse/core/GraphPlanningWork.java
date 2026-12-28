@@ -1542,8 +1542,19 @@ public final class GraphPlanningWork<K> implements PlanningScheduler.Work<GraphP
         for (var seed : candidate.seeds().entrySet()) {
             budget.check();
             var used = verified.initialExact().get(seed.getKey());
-            if (used != null && used.compareTo(BigInteger.valueOf(seed.getValue())) <= 0 &&
+            if (used == null) continue;
+            if (used.compareTo(BigInteger.valueOf(seed.getValue())) <= 0 &&
                     seed.getValue() > verified.seeds().getOrDefault(seed.getKey(), 0L)) return true;
+            // Extra copies of a returned tool are working stock. They allow
+            // wider dispatch without increasing the mandatory return floor.
+            // A larger serial prefix alone is not evidence of parallelism.
+            if (sourceFold != null && sourceFold.word() == candidate.steps() &&
+                    verified.seeds().containsKey(seed.getKey())) {
+                var opening = candidate.initialExact().getOrDefault(seed.getKey(), BigInteger.ZERO);
+                var flow = sourceFold.summary();
+                if (opening.compareTo(used) > 0 && opening.compareTo(flow.required(seed.getKey())) > 0 &&
+                        flow.delta(seed.getKey()).signum() >= 0) return true;
+            }
         }
         return false;
     }
@@ -2037,7 +2048,11 @@ public final class GraphPlanningWork<K> implements PlanningScheduler.Work<GraphP
         if (!plan.alternatives().isEmpty()) plan = plan.withAlternatives(List.of());
         if (!plan.conditionalPreview())
             plan = plan.reportedInDomain(GraphPlan.Result.INCOMPLETE_MODEL, plan.searchNodes(), plan.planningNanos());
-        outcomes.selectArchive(combineBills(previous, plan), completeDomain());
+        // Publish a strict reduction as soon as the relation is known. The
+        // owner's resumable merge still owns longer bills and alternatives.
+        var selected = previous.alternatives().isEmpty() && previous.conditionalPreview() &&
+                RefillFrontier.strictReduction(plan, previous, budget) ? plan : combineBills(previous, plan);
+        outcomes.selectArchive(selected, completeDomain());
     }
 
     private GraphPlan<K> combineBills(GraphPlan<K> saved, GraphPlan<K> next) {

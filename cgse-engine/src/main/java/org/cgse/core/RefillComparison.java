@@ -27,7 +27,9 @@ abstract class RefillComparison<K> {
         reverse = false;
     }
 
-    final boolean advance() {
+    final boolean advance() { return advance(false); }
+
+    final boolean advance(boolean publication) {
         int visited = 0;
         while (true) {
             if (pending == null && !entries.hasNext()) {
@@ -38,7 +40,8 @@ abstract class RefillComparison<K> {
                 continue;
             }
             if (visited++ == 64) return false;
-            budget.check();
+            if (publication) budget.dispatch();
+            else budget.check();
             if (pending == null) pending = entries.next();
             var e = pending;
             K key = e.getKey();

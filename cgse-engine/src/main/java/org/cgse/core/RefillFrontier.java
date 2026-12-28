@@ -100,6 +100,19 @@ final class RefillFrontier<K> {
     GraphPlan<K> primary() { return primary; }
     GraphPlan<K> result() { return published; }
 
+    /** At most one comparison slice for an already verified handoff. This is
+     * publication work, not search. Never call from limit/cleanup handlers. */
+    static <K> boolean strictReduction(GraphPlan<K> next, GraphPlan<K> old, PlanningBudget budget) {
+        if (budget.remainingWork() == 0) return false;
+        try {
+            var order = new Comparison<>(next, old, budget);
+            return order.advance(true) && order.improvesMissing() && order.leftDominates();
+        } catch (RuntimeException failure) {
+            PlanRetention.secondaryFailure(budget, "refill_publication", failure);
+            return false;
+        }
+    }
+
     /** Same per-key initial/missing/seed order as SeedPortfolio.dominates,
      * with resumable union traversal and a separate missing-only objective. */
     static final class Comparison<K> extends RefillComparison<K> {

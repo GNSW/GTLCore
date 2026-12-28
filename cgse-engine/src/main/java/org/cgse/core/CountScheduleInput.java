@@ -30,13 +30,26 @@ sealed class CountScheduleInput<K> implements AutoCloseable permits RecipeCountM
         this.goals = new LinkedHashMap<>(goals);
     }
 
+    /** Zero-run alternatives have no per-push debit in this fixed multiset. */
+    boolean batchSensitive(BigInteger[] counts) {
+        if (counts.length != recipes.size()) throw new IllegalArgumentException("Incomplete counts");
+        for (int i = 0; i < counts.length; i++)
+            if (counts[i].signum() != 0 && recipes.get(i).batchSensitiveInputs()) return true;
+        return false;
+    }
+
+    static long fixedBytes(int recipes, int goals, long ports) {
+        return 1024L + 16L * recipes + 192L * goals + 96L * ports;
+    }
+
     static <K> CountScheduleInput<K> fixed(List<GraphRecipe<K>> recipes, Map<K, BigInteger> goals,
                                            Map<K, Long> stock, Set<K> external, PlanningBudget budget) {
-        long bytes = 1024L + 16L * recipes.size() + 192L * goals.size();
+        long ports = 0;
         for (var recipe : recipes) {
             budget.check();
-            bytes += 96L * (recipe.inputs().size() + (long) recipe.outputs().size());
+            ports += recipe.inputs().size() + (long) recipe.outputs().size();
         }
+        long bytes = fixedBytes(recipes.size(), goals.size(), ports);
         if (!budget.tryReserve(bytes)) return null;
         try {
             var keys = new LinkedHashSet<>(goals.keySet());

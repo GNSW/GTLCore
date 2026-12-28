@@ -6,10 +6,18 @@ package org.cgse.core;
 import java.math.BigInteger;
 import java.util.*;
 
+import static org.cgse.core.CountLpLearning.MAX_BITS;
+import static org.cgse.core.CountLpLearning.MAX_COLUMNS;
+import static org.cgse.core.CountLpLearning.MAX_ROWS;
+import static org.cgse.core.CountLpLearning.bounded;
+
 /** Bounded integer LP proposals on complete sparse row supports, never a numerical proof. */
 final class CountIntegerLpLearning implements AutoCloseable {
 
-    private static final int MAX_COLUMNS = 128, MAX_ROWS = 512, MAX_TERMS = 4096;
+    // Lower numerical visit plus room to lift an exact explanation.
+    private static final long LIFT = 1024;
+    static final long MIN_VISIT = CountLpLearning.MIN_VISIT + LIFT;
+    private static final int MAX_TERMS = 4096;
     private CountLpLearning.Session numerical = new CountLpLearning.Session(true);
     private PlanningBudget budget;
     private List<ExactLinearProgram.Constraint> sources = List.of(), projected = List.of();
@@ -21,33 +29,36 @@ final class CountIntegerLpLearning implements AutoCloseable {
         Stop() { super(null, null, false, false); }
     }
 
-    /** Cheap admission for the integer portfolio, not a claim that the LP is feasible. */
-    static boolean hasBoundedIntegerSupport(List<ExactLinearProgram.Constraint> rows, BigInteger[] low,
-                                            BigInteger[] high, PlanningBudget budget) {
-        long started = budget.threadWork(), limit = Math.min(16384, budget.remainingWork() / 64);
-        if (limit < 1024 || budget.remainingWork() < 65536 || low.length != high.length ||
-                low.length < 2 || low.length > 8192 || rows.size() > 32768) return false;
-        for (var row : rows) {
-            if (budget.threadWork() - started >= limit) return false;
+    /** The numerical kernel needs a complete bounded row, not finite
+     * bounds on unrelated variables. Return the row we actually inspected;
+     * a missed or interrupted scan has no proof meaning. */
+    static int support(List<ExactLinearProgram.Constraint> rows, BigInteger[] low, BigInteger[] high,
+                       PlanningBudget budget, long grant) {
+        grant = Math.min(grant, budget.remainingWork());
+        if (grant <= 0 || low.length != high.length || low.length < 2) return -1;
+        long started = budget.threadTicks();
+        for (int r = 0; r < rows.size(); r++) {
+            if (budget.workSince(started) >= grant) break;
             budget.check();
-            if (row.terms().size() < 2 || row.terms().size() > MAX_COLUMNS) continue;
-            boolean finite = row.upper().bitLength() <= 1024, integer = false, weighted = false;
+            var row = rows.get(r);
+            if (row.terms().size() < 2 || row.terms().size() > MAX_COLUMNS || row.upper().bitLength() > MAX_BITS) continue;
+            boolean integer = false, weighted = false;
             for (var term : row.terms().entrySet()) {
-                if (budget.threadWork() - started >= limit) return false;
+                if (budget.workSince(started) >= grant) return -1;
                 budget.check();
                 int id = term.getKey();
-                if (id < 0 || id >= low.length || !bounded(low[id], high[id]) || term.getValue().bitLength() > 1024) {
-                    finite = false;
+                if (id < 0 || id >= low.length || !bounded(low[id], high[id]) || term.getValue().bitLength() > MAX_BITS) {
+                    integer = false;
                     break;
                 }
                 if (!low[id].equals(high[id])) {
-                    integer |= high[id].compareTo(BigInteger.ONE) > 0 || low[id].signum() < 0;
+                    integer |= !IntegerBounds.binary(low[id], high[id]);
                     weighted |= term.getValue().abs().compareTo(BigInteger.ONE) > 0;
                 }
             }
-            if (finite && integer && weighted) return true;
+            if (integer && weighted) return r;
         }
-        return false;
+        return -1;
     }
 
     CountLpLearning.Result solve(List<ExactLinearProgram.Constraint> rows, BigInteger[] low, BigInteger[] high,
@@ -60,10 +71,10 @@ final class CountIntegerLpLearning implements AutoCloseable {
             // continuation without changing the established small-model arm.
             numerical = new CountLpLearning.Session(true, low.length > MAX_COLUMNS);
         }
-        started = budget.threadWork();
+        started = budget.threadTicks();
         allowance = Math.min(maximumWork, budget.remainingWork());
         checkLimit = allowance / 3;
-        if (allowance < 2048 || low.length != high.length || low.length > 8192 || rows.size() > 32768) return null;
+        if (allowance < MIN_VISIT || low.length != high.length) return null;
         try {
             if (!matches(rows, low, high, focus)) {
                 clearKernel();
@@ -77,7 +88,7 @@ final class CountIntegerLpLearning implements AutoCloseable {
                 lower[i] = low[columns[i]];
                 upper[i] = high[columns[i]];
             }
-            try (var result = numerical.solve(projected, lower, upper, budget, allowance - spent() - 1024)) {
+            try (var result = numerical.solve(projected, lower, upper, budget, allowance - spent() - LIFT)) {
                 if (result == null) return null;
                 long bytes = 256L + 16L * low.length + 192L * columns.length + (result.cut == null ? 0 :
                         512L * result.cut.row().terms().size() + 256L * result.cut.parents().size());
@@ -122,7 +133,7 @@ final class CountIntegerLpLearning implements AutoCloseable {
     boolean pending() { return numerical.pending(); }
 
     long continuationWork() {
-        return Math.min(65536, numerical.continuationWork() + 1024L + 2L * (columns.length + rowIds.length));
+        return Math.min(65536, numerical.continuationWork() + LIFT + 2L * (columns.length + rowIds.length));
     }
 
     void abandonPending() {
@@ -169,13 +180,21 @@ final class CountIntegerLpLearning implements AutoCloseable {
             long terms = rows.get(anchor).terms().size();
             // Bounded closure around the triggering row. Each selected row retains
             // ALL of its boundary variables, even if they do not occur in the anchor.
+            // Keep enough preparation work to remap every term already
+            // selected. Disconnected rows after a useful block do not
+            // invalidate the relaxation. Never truncate a row itself.
+            closure:
             for (int pass = 0; pass < 4 && selectedRows.size() < MAX_ROWS; pass++) {
                 int before = selectedRows.size();
-                for (int r = 0; r < rows.size() && selectedRows.size() < MAX_ROWS; r++) {
+                for (int offset = 0; offset < rows.size() && selectedRows.size() < MAX_ROWS; offset++) {
+                    int r = (anchor + offset) % rows.size();
+                    long slack = checkLimit - spent() - terms - selected.size();
+                    if (slack <= 0) break closure;
                     check();
                     if (selectedRows.contains(r)) continue;
                     var row = rows.get(r);
-                    if (row.terms().size() > MAX_COLUMNS || terms + row.terms().size() > MAX_TERMS) continue;
+                    int width = row.terms().size();
+                    if (width > MAX_COLUMNS || terms + width > MAX_TERMS || slack <= 4L * width) continue;
                     int added = 0;
                     boolean connected = low.length <= MAX_COLUMNS;
                     for (int id : row.terms().keySet()) {
@@ -220,20 +239,16 @@ final class CountIntegerLpLearning implements AutoCloseable {
     }
 
     private boolean eligible(ExactLinearProgram.Constraint row, BigInteger[] low, BigInteger[] high) {
-        if (row.terms().size() > MAX_COLUMNS || row.upper().bitLength() > 1024) return false;
+        if (row.terms().size() > MAX_COLUMNS || row.upper().bitLength() > MAX_BITS) return false;
         for (var term : row.terms().entrySet()) {
             check();
             int id = term.getKey();
-            if (id < 0 || id >= low.length || term.getValue().bitLength() > 1024 || !bounded(low[id], high[id])) return false;
+            if (id < 0 || id >= low.length || term.getValue().bitLength() > MAX_BITS || !bounded(low[id], high[id])) return false;
         }
         return true;
     }
 
-    private static boolean bounded(BigInteger low, BigInteger high) {
-        return high != null && low.compareTo(high) <= 0 && low.bitLength() <= 1024 && high.bitLength() <= 1024;
-    }
-
-    private long spent() { return budget.threadWork() - started; }
+    private long spent() { return budget.workSince(started); }
     private void check() {
         if (spent() >= checkLimit) throw new Stop();
         budget.check();

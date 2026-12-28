@@ -41,6 +41,100 @@ final class CountHittingSet implements AutoCloseable {
     private long memory, work, branches, bounds;
     private int current;
     private boolean ready, complete, infeasible, optimal;
+    private int[] representative;
+    private int originalWidth;
+
+    /**
+     * A positive unit-cost cover only needs one selector per distinct, nonempty
+     * incidence column. Every original cover maps to a no-more-expensive cover
+     * of these rows, and each compact cover lifts with exactly the same cost.
+     * Equivalence is local to this set of clauses, never to the seed choices.
+     */
+    static CountHittingSet unitCosts(List<BitSet> input, int width, PlanningBudget budget, long maximumWork) {
+        if (width <= 64) return units(input, width, budget, maximumWork);
+        long grant = Math.min(maximumWork, budget.remainingWork() / 16);
+        int rows = input.size();
+        if (rows > 128 || grant < 257L + rows) return null;
+        budget.charge(rows);
+        int end = 0;
+        long words = 0;
+        for (var bits : input) {
+            if (bits.length() > width) throw new IllegalArgumentException("Hitting-set element outside domain");
+            end = Math.max(end, bits.length());
+            words += (bits.length() + 63L) / 64;
+        }
+        long span = (end + 63L) / 64;
+        // Refine blocks of selectors with word operations on whole supports.
+        // Every pair left in a block after row r has identical membership
+        // in rows 0..r. Never charge or store a dense choices-by-cuts matrix.
+        long remaining = grant - rows - words - 2 * span - 1;
+        long retained = 384L + 8L * width;
+        long bytes = retained + 8192L + 128L * rows + 8L * 65 * span;
+        if (remaining < 256 || !budget.tryReserve(bytes)) return null;
+        try {
+            budget.charge(words + 2 * span);
+            var active = new BitSet(end);
+            for (var row : input) active.or(row);
+            int n = active.cardinality();
+            int[] ids;
+            if (n <= 64) {
+                long cost = (rows + 1L) * n + span;
+                if ((remaining -= cost) < 256) return null;
+                budget.charge(cost);
+                ids = new int[n];
+                for (int i = 0, id = -1; i < n; i++) ids[i] = id = active.nextSetBit(id + 1);
+            } else {
+                var blocks = new ArrayList<BitSet>(64);
+                blocks.add(active);
+                var match = new BitSet(end);
+                for (var row : input) {
+                    int before = blocks.size();
+                    long cost = (5 * span + 1) * before;
+                    if ((remaining -= cost) < 256) return null;
+                    budget.charge(cost);
+                    for (int i = 0; i < before; i++) {
+                        var part = blocks.get(i);
+                        if (!part.intersects(row)) continue;
+                        match.clear();
+                        match.or(part);
+                        match.and(row);
+                        if (part.equals(match)) continue;
+                        if (blocks.size() == 64) return null;
+                        part.andNot(row);
+                        blocks.add(match);
+                        match = new BitSet(end);
+                    }
+                }
+                n = blocks.size();
+                long cost = n * (rows + span);
+                if ((remaining -= cost) < 256) return null;
+                budget.charge(cost);
+                ids = new int[n];
+                for (int i = 0; i < n; i++) ids[i] = blocks.get(i).nextSetBit(0);
+            }
+            var reduced = new ArrayList<BitSet>(rows);
+            for (var row : input) {
+                var bits = new BitSet(n);
+                for (int j = 0; j < n; j++) if (row.get(ids[j])) bits.set(j);
+                reduced.add(bits);
+            }
+            budget.note("count_hitting_set_projection", "columns=" + width + "->" + n + "; rows=" + rows);
+            var result = units(reduced, n, budget, remaining);
+            result.representative = ids;
+            result.originalWidth = width;
+            result.memory += retained;
+            bytes -= retained;
+            return result;
+        } finally {
+            budget.release(bytes);
+        }
+    }
+
+    private static CountHittingSet units(List<BitSet> input, int width, PlanningBudget budget, long maximumWork) {
+        var weights = new BigInteger[width];
+        Arrays.fill(weights, BigInteger.ONE);
+        return new CountHittingSet(input, weights, budget, maximumWork);
+    }
 
     CountHittingSet(List<BitSet> input, BigInteger[] weights, PlanningBudget budget, long maximumWork) {
         this.weights = weights.clone();
@@ -103,6 +197,7 @@ final class CountHittingSet implements AutoCloseable {
                 components.add(new Component(List.copyOf(group), union, cost(union)));
             }
             ready = true;
+            if (components.isEmpty()) optimal = complete = true;
         } catch (Stop stopped) {
             complete = true;
         } catch (RuntimeException | Error failure) {
@@ -115,10 +210,6 @@ final class CountHittingSet implements AutoCloseable {
         if (complete) return true;
         try {
             charge();
-            if (current == components.size()) {
-                optimal = true;
-                return finish("optimal");
-            }
             Component part = components.get(current);
             if (!part.seeded) {
                 long greedy = 0;
@@ -127,11 +218,6 @@ final class CountHittingSet implements AutoCloseable {
                 part.seeded = true;
             }
             Node node = part.open.peek();
-            if (node == null) {
-                part.lower = part.cost;
-                current++;
-                return false;
-            }
             long chosen = node.chosen, excluded = node.excluded;
             BigInteger cost = node.cost;
             boolean dead = false;
@@ -175,9 +261,19 @@ final class CountHittingSet implements AutoCloseable {
             }
             part.lower = part.cost;
             for (Node pending : part.open) part.lower = part.lower.min(pending.bound);
+            // The lower bound is the minimum over the remaining tree,
+            // capped by the verified incumbent. Equality closes this
+            // component, including when the tree has just become empty.
+            if (part.lower.equals(part.cost) && ++current == components.size()) {
+                optimal = true;
+                return finish("optimal");
+            }
             return false;
         } catch (Stop stopped) {
-            return finish("local_limit");
+            // Completed nodes already contributed a safe lower bound.
+            // A cutoff must not erase equality with a verified incumbent.
+            optimal = ready && !infeasible && lowerBound().equals(cost());
+            return finish(optimal ? "optimal" : "local_limit");
         }
     }
 
@@ -282,6 +378,13 @@ final class CountHittingSet implements AutoCloseable {
         if (!ready || infeasible) return null;
         long chosen = 0;
         for (var part : components) chosen |= part.best;
+        if (representative != null) {
+            var result = new BigInteger[originalWidth];
+            Arrays.fill(result, BigInteger.ZERO);
+            for (long rest = chosen; rest != 0; rest &= rest - 1)
+                result[representative[Long.numberOfTrailingZeros(rest)]] = BigInteger.ONE;
+            return result;
+        }
         var result = new BigInteger[weights.length];
         for (int i = 0; i < result.length; i++) result[i] = (chosen & 1L << i) == 0 ? BigInteger.ZERO : BigInteger.ONE;
         return result;

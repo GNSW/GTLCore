@@ -8,6 +8,7 @@ import java.util.*;
 
 /** Bounded resource-weight pricing. Only an exact full-catalog check publishes a certificate. */
 final class QuantityPotential<K> implements AutoCloseable {
+    private final PlanningBudget.Charges charges = new PlanningBudget.Charges();
     private static final int MAX_COLUMNS = 384, MAX_ROUNDS = 32;
     private static final class Stop extends RuntimeException {
         Stop() { super(null, null, false, false); }
@@ -24,7 +25,7 @@ final class QuantityPotential<K> implements AutoCloseable {
     private BigInteger[] objective, costs;
     private List<ExactLinearProgram.Constraint> rows;
     private List<Integer> rowIds;
-    private int[] columns, inverse;
+    private int[] columns, inverse, priorColumns;
     private CountNumericRelaxation.Result candidate;
     private Map<K, BigInteger> proposed, certificate = Map.of();
     private int phase, index, rounds, precision;
@@ -50,7 +51,7 @@ final class QuantityPotential<K> implements AutoCloseable {
 
     boolean step() {
         if (phase == 6) return true;
-        visit = budget.threadWork();
+        visit = budget.threadTicks();
         try {
             check();
             return advance();
@@ -60,7 +61,7 @@ final class QuantityPotential<K> implements AutoCloseable {
             close();
             throw failure;
         } finally {
-            work += budget.threadWork() - visit;
+            work += charges.add(budget, visit);
         }
     }
 
@@ -124,12 +125,22 @@ final class QuantityPotential<K> implements AutoCloseable {
                 if (rows.size() > 2048) return finish();
             }
             if (index < full.size()) return false;
+            rows = List.copyOf(rows);
+            if (priorColumns != null) {
+                // Selected columns only grow. The numeric session verifies
+                // every retained term and bound before using this mapping.
+                for (int i = 0; i < priorColumns.length; i++) {
+                    check();
+                    priorColumns[i] = inverse[priorColumns[i]];
+                }
+            }
             phase = 2;
         }
         if (phase == 2) {
-            long remaining = allowance - work - (budget.threadWork() - visit);
+            long remaining = allowance - work - charges.pending(budget, visit);
             if (remaining < 1024) return finish();
-            candidate = numerical.solve(columns.length, rows, costs, budget, Math.min(16_384, remaining));
+            candidate = numerical.solve(columns.length, rows, costs, budget, Math.min(16_384, remaining), priorColumns);
+            priorColumns = null;
             if (candidate == null) return numerical.pending() ? false : finish();
             precision = 0;
             phase = candidate.phaseOneInfeasible() ? 4 : 3;
@@ -169,7 +180,8 @@ final class QuantityPotential<K> implements AutoCloseable {
             });
             if (improving.isEmpty()) return finish();
             for (int i : improving.subList(0, Math.min(16, improving.size()))) selected.set(i);
-            numerical.close();
+            if (candidate.phaseOneInfeasible()) numerical.close();
+            else priorColumns = columns;
             candidate = null;
             rows = null;
             rowIds = null;
@@ -257,11 +269,16 @@ final class QuantityPotential<K> implements AutoCloseable {
         for (var entry : weights.entrySet()) {
             check();
             if (entry.getValue().signum() < 0 || model.external.contains(entry.getKey())) return false;
-            available = available.add(product(entry.getValue(), model.stock.getOrDefault(entry.getKey(), 0L)));
-            budget.charge((entry.getValue().bitLength() + 63L) / 64);
-            required = required.add(entry.getValue().multiply(model.goal(entry.getKey())));
+            available = available.add(product(entry.getValue(), PlanningInventory.exactAmount(model.stock, entry.getKey())));
+            required = required.add(product(entry.getValue(), model.goal(entry.getKey())));
         }
         return available.compareTo(required) < 0;
+    }
+
+    private BigInteger product(BigInteger weight, BigInteger amount) {
+        long words = Math.max(1L, (amount.bitLength() + 63L) / 64);
+        budget.charge(words * ((weight.bitLength() + 63L) / 64));
+        return weight.multiply(amount);
     }
 
     private BigInteger product(BigInteger weight, long amount) {
@@ -271,13 +288,13 @@ final class QuantityPotential<K> implements AutoCloseable {
 
     private void check() {
         budget.check();
-        if (work + budget.threadWork() - visit >= allowance) throw new Stop();
+        if (work + charges.pending(budget, visit) >= allowance) throw new Stop();
     }
 
     private boolean finish() {
         budget.note("quantity_potential", "certified=" + !certificate.isEmpty() + "; materials=" + certificate.size() +
                 "; selected=" + selected.cardinality() + "; rounds=" + rounds + "; resumes=" + numerical.resumed() +
-                "; work=" + (work + budget.threadWork() - visit));
+                "; work=" + (work + charges.pending(budget, visit)));
         close();
         return true;
     }
@@ -291,7 +308,7 @@ final class QuantityPotential<K> implements AutoCloseable {
         rows = null;
         rowIds = null;
         objective = costs = null;
-        columns = inverse = null;
+        columns = inverse = priorColumns = null;
         candidate = null;
         proposed = null;
         budget.release(memory);

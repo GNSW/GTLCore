@@ -31,7 +31,7 @@ final class CountRecoveryFuel<K> {
     }
 
     private boolean prepare(Collection<GraphRecipe<K>> programs) {
-        long started = budget.threadWork(), allowance = Math.min(65536, budget.remainingWork() / 16);
+        long started = budget.threadTicks(), allowance = Math.min(65536, budget.remainingWork() / 16);
         Set<K> produced = new HashSet<>();
         Map<Map<K, Long>, List<GraphRecipe<K>>> byInputs = new HashMap<>();
         for (var recipe : programs) {
@@ -51,7 +51,7 @@ final class CountRecoveryFuel<K> {
                 long costUnits = inputs.remove(cost);
                 for (var burned : byInputs.getOrDefault(inputs, List.of())) {
                     budget.check();
-                    if (budget.threadWork() - started >= allowance) return false;
+                    if (budget.workSince(started) >= allowance) return false;
                     if (taken.contains(burned.id())) continue;
                     Map<K, Long> difference = new LinkedHashMap<>(returned.outputs());
                     if (burned.outputs().entrySet().stream().anyMatch(e -> !e.getValue().equals(difference.remove(e.getKey()))) || difference.size() != 1) continue;
@@ -193,7 +193,7 @@ final class CountRecoveryFuel<K> {
         long bytes = 4096L + 2048L * n + 512L * recipes.values().stream()
                 .mapToLong(r -> (long) r.inputs().size() + r.outputs().size()).sum();
         if (!budget.tryReserve(bytes)) return null;
-        long started = budget.threadWork();
+        long started = budget.threadTicks();
         try {
             Map<String, BigInteger> counts = plan.patternTimesExact();
             Set<String> variable = new HashSet<>();
@@ -240,7 +240,7 @@ final class CountRecoveryFuel<K> {
             }
             materials.forEach((key, terms) -> rows.add(new ExactLinearProgram.Constraint(terms, available.getOrDefault(key, available(key)))));
             try (var search = new CountLcg(rows, lower, upper, budget, allowance).integerRelaxation()) {
-                while (budget.threadWork() - started < allowance && !search.step()) { /* local witness allocation */ }
+                while (budget.workSince(started) < allowance && !search.step()) { /* local witness allocation */ }
                 var values = search.counts();
                 if (values == null) return null;
                 for (int i = 0; i < values.length; i++) {
@@ -261,7 +261,7 @@ final class CountRecoveryFuel<K> {
                     repaired.put(routes.get(i).id, values[i]);
                     burns.put(routes.get(i).id, values[n + i]);
                 }
-                budget.note("count_recovery_fuel", "joint_account_repair; variables=" + values.length + "; work=" + (budget.threadWork() - started));
+                budget.note("count_recovery_fuel", "joint_account_repair; variables=" + values.length + "; work=" + (budget.workSince(started)));
                 return lift(plan, repaired, burns, retain);
             }
         } finally { budget.release(bytes); }
@@ -322,9 +322,9 @@ final class CountRecoveryFuel<K> {
         List<ExactLinearProgram.Constraint> rows = new ArrayList<>();
         catalysts.forEach((key, terms) -> rows.add(new ExactLinearProgram.Constraint(terms, available.get(key))));
         fuels.forEach((key, terms) -> rows.add(new ExactLinearProgram.Constraint(terms, need.get(key).negate())));
-        long started = budget.threadWork(), allowance = Math.min(131072, budget.remainingWork() / 32);
+        long started = budget.threadTicks(), allowance = Math.min(131072, budget.remainingWork() / 32);
         try (var work = new CountQuickSolve(rows, lower, upper, budget, false, false, allowance / 2)) {
-            while (budget.threadWork() - started < allowance && !work.step()) { /* bounded optional allocation */ }
+            while (budget.workSince(started) < allowance && !work.step()) { /* bounded optional allocation */ }
             BigInteger[] values = work.counts();
             if (values == null) return null; // Even a local proof applies only to these fixed program counts.
             for (int i = 0; i < values.length; i++) if (values[i].signum() < 0 || values[i].compareTo(upper[i]) > 0) return null;
@@ -335,7 +335,7 @@ final class CountRecoveryFuel<K> {
             }
             Map<String, BigInteger> result = new HashMap<>();
             for (int i = 0; i < values.length; i++) result.put(routes.get(i).id, values[i]);
-            budget.note("count_recovery_fuel", "exact_account_allocation; variables=" + values.length + "; work=" + (budget.threadWork() - started));
+            budget.note("count_recovery_fuel", "exact_account_allocation; variables=" + values.length + "; work=" + (budget.workSince(started)));
             return result;
         }
     }

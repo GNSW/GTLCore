@@ -9,6 +9,7 @@ import java.util.function.LongConsumer;
 
 /** BMC plus k-induction strengthened by a checked nonincreasing token-sum invariant. */
 final class CountInduction<K> implements AutoCloseable {
+    private final PlanningBudget.Charges charges = new PlanningBudget.Charges();
 
     record Problem(List<BigInteger> initial, List<BigInteger> goal,
                    List<List<BigInteger>> inputs, List<List<BigInteger>> outputs) {
@@ -71,7 +72,7 @@ final class CountInduction<K> implements AutoCloseable {
 
     boolean step() {
         if (result != null) return true;
-        long before = budget.threadWork();
+        long before = budget.threadTicks();
         try {
             budget.check();
             if (work >= allowance || depth > 6) return finish(BackwardCoverability.Result.UNKNOWN);
@@ -116,8 +117,9 @@ final class CountInduction<K> implements AutoCloseable {
                 induction = true;
             } else if (closed) {
                 proof = new Proof(problem, depth, base, search.certificate());
-                if (verify(proof, Math.max(1, allowance - work), budget::charge) == CountProof.Verdict.VERIFIED) {
-                    if (budget.proofJournal() != null) budget.proofJournal().add(proof);
+                long remaining = allowance - work - charges.pending(budget, before);
+                if (verify(proof, remaining, budget::charge) == CountProof.Verdict.VERIFIED) {
+                    budget.exportProof(sink -> sink.add(proof));
                     return finish(BackwardCoverability.Result.CLOSED);
                 }
                 proof = null;
@@ -134,7 +136,7 @@ final class CountInduction<K> implements AutoCloseable {
             encoding = null;
             return false;
         } finally {
-            work += budget.threadWork() - before;
+            work += charges.add(budget, before);
         }
     }
 
@@ -217,24 +219,31 @@ final class CountInduction<K> implements AutoCloseable {
     }
 
     static CountProof.Verdict verify(Proof proof, long maximumWork, LongConsumer charged) {
-        if (proof == null || proof.depth() < 1 || proof.depth() > 6 || !suitable(proof.problem()) || proof.base() == null || proof.induction() == null ||
-                !proof.base().closed() || !proof.induction().closed() || maximumWork < 1)
-            return CountProof.Verdict.INVALID;
-        long[] used = { 0 };
+        if (maximumWork <= 0) return CountProof.Verdict.INCOMPLETE;
+        if (proof == null || proof.depth() < 1 || proof.depth() > 6 || proof.problem() == null ||
+                !suitable(proof.problem()) || proof.base() == null || proof.induction() == null ||
+                !proof.base().closed() || !proof.induction().closed()) return CountProof.Verdict.INVALID;
+        long[] left = { maximumWork };
         LongConsumer cost = units -> {
-            used[0] += units;
+            CountProof.charge(left, units);
             charged.accept(units);
         };
-        var base = encode(proof.problem(), proof.depth(), true, cost);
-        var step = encode(proof.problem(), proof.depth(), false, cost);
-        if (proof.base().variables() != base.low().length || proof.induction().variables() != step.low().length ||
-                !proof.base().axioms().equals(base.scope()) || !proof.induction().axioms().equals(step.scope()))
+        try {
+            var base = verifyPart(proof.problem(), proof.depth(), true, proof.base(), left, cost);
+            if (base != CountProof.Verdict.VERIFIED) return base;
+            if (left[0] == 0) return CountProof.Verdict.INCOMPLETE;
+            return verifyPart(proof.problem(), proof.depth(), false, proof.induction(), left, cost);
+        } catch (CountProof.CheckLimit limit) {
+            return CountProof.Verdict.INCOMPLETE;
+        }
+    }
+
+    private static CountProof.Verdict verifyPart(Problem problem, int depth, boolean base,
+                                                 CountProof.Certificate proof, long[] left, LongConsumer cost) {
+        var model = encode(problem, depth, base, cost);
+        if (proof.variables() != model.low().length || !proof.axioms().equals(model.scope()))
             return CountProof.Verdict.INVALID;
-        if (used[0] >= maximumWork) return CountProof.Verdict.INCOMPLETE;
-        var first = CountProof.verify(proof.base(), maximumWork - used[0], cost);
-        if (first != CountProof.Verdict.VERIFIED) return first;
-        if (used[0] >= maximumWork) return CountProof.Verdict.INCOMPLETE;
-        return CountProof.verify(proof.induction(), maximumWork - used[0], cost);
+        return CountProof.verify(proof, left[0], cost);
     }
 
     private boolean finish(BackwardCoverability.Result value) {

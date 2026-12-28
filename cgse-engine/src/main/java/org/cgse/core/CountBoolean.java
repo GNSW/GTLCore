@@ -12,7 +12,7 @@ import java.util.*;
  * backjump over unrelated choices. Trial fixed counts and local cutoffs never
  * become infeasibility proofs for the parent integer model.
  */
-final class CountBoolean implements CountContinuation {
+final class CountBoolean implements CountContinuation.WithProof {
 
     private record Row(int[] variables, BigInteger[] coefficients, BigInteger upper, Integer cardinality) {
 
@@ -312,7 +312,8 @@ final class CountBoolean implements CountContinuation {
                 if (learned.size() < 128) learned.add(conflict);
                 if (proofScope != null) proofSteps.add(conflict);
             } else if (proofScope != null) {
-                budget.proofJournal().markIncomplete();
+                budget.exportProof(sink -> sink.markIncomplete());
+                proofScope = null;
             }
         }
         if (explanation.isEmpty()) {
@@ -383,7 +384,7 @@ final class CountBoolean implements CountContinuation {
 
     private boolean finish(String detail) {
         if (!complete && proofScope != null) {
-            budget.proofJournal().add(CountProof.certificate("boolean_domain:" + detail, values.length, proofScope, proofSteps, null, infeasible));
+            budget.exportProof(sink -> sink.addCertificate("boolean_domain:" + detail, values.length, proofScope, proofSteps, null, infeasible));
         }
         complete = true;
         budget.note("count_boolean", detail + "; variables=" + values.length + "; rows=" + original.size() +
@@ -400,7 +401,8 @@ final class CountBoolean implements CountContinuation {
         return List.copyOf(learned);
     }
 
-    boolean infeasible() {
+    @Override
+    public boolean infeasible() {
         return complete && infeasible;
     }
 

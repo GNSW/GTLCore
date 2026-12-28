@@ -25,6 +25,12 @@ final class CountScheduleReady<K> implements AutoCloseable {
     private int epoch;
     private BigInteger available, period;
     private int sampled = -1;
+    private K lastDebit;
+    private BigInteger firstOutstanding;
+    // During a partial pass, already dispatched rows have left the
+    // wait index. Link just these slots in dispatch order. A negative
+    // link encodes ~next for a row sharing a material with a peer.
+    private int start, tail, unseen = -1, replay;
     private BitSet singleResource;
 
     private static final class Lot {
@@ -158,6 +164,8 @@ final class CountScheduleReady<K> implements AutoCloseable {
         ready.clear();
         unread = -1;
         waiting.clear();
+        unseen = -1;
+        replay = 0;
         current = -1;
         live = 0;
         previous = sampled = -1;
@@ -192,6 +200,11 @@ final class CountScheduleReady<K> implements AutoCloseable {
         while (live == 0) {
             if (current + 1 >= head.length) return -1;
             budget.check();
+            lastDebit = null;
+            firstOutstanding = null;
+            boolean covered = unseen == 0;
+            unseen = -1;
+            replay = 0;
             divisor = BigInteger.ZERO;
             period = null;
             int first = head[++current];
@@ -206,7 +219,7 @@ final class CountScheduleReady<K> implements AutoCloseable {
                 }
                 continue;
             }
-            boolean retry = current == previous && current != sampled && budget.nextEnabled();
+            boolean retry = current == previous && current != sampled;
             BigInteger smallest = null;
             for (int i = first; i >= 0; i = next[i]) {
                 budget.check();
@@ -224,6 +237,17 @@ final class CountScheduleReady<K> implements AutoCloseable {
                 period = smallest;
             }
             if (!multi || orderedLot()) { divisor = BigInteger.ONE; period = null; }
+            else if (preferComplete && period != null) {
+                divisor = BigInteger.ONE;
+                if (covered && exactConsumers(remaining)) {
+                    // residualLot already clips whole actions here. Recheck
+                    // the observed order before spending a starter's returns.
+                    complete = false;
+                    divisor = period;
+                    unread = start;
+                    replay = live;
+                }
+            } else if (preferComplete && current != previous && !divisor.equals(BigInteger.ONE)) unseen = live;
         }
         scan: while (unread >= 0 || !ready.isEmpty() || deferred) {
             // Scattered initial stock can enable a partial lot everywhere.
@@ -241,7 +265,11 @@ final class CountScheduleReady<K> implements AutoCloseable {
             if (!ready.isEmpty()) id = ready.remove();
             else {
                 id = unread;
-                unread = next[id];
+                if (replay == 0) unread = next[id];
+                else {
+                    int link = blocked[id];
+                    unread = --replay == 0 ? -1 : (link < 0 ? ~link : link);
+                }
             }
             if (remaining[id].signum() == 0 || visited.get(id)) continue;
             available = remaining[id];
@@ -261,6 +289,20 @@ final class CountScheduleReady<K> implements AutoCloseable {
                     continue scan;
                 }
                 available = limit;
+            }
+            // A whole action could spend several lots. Keep ordinary
+            // sharing throughout that pass even if partial actions follow.
+            if (complete) {
+                divisor = BigInteger.ONE;
+                unseen = -1;
+            } else if (unseen > 0) {
+                // The caller visits each selected action once per pass.
+                // Its wait link is free until the next scan reads it.
+                if (unseen == live) start = id;
+                else blocked[tail] = blocked[tail] < 0 ? ~id : id;
+                tail = id;
+                blocked[tail] = 0;
+                unseen--;
             }
             return id;
         }
@@ -309,6 +351,50 @@ final class CountScheduleReady<K> implements AutoCloseable {
         return q.limit(runs, original[recipe], left);
     }
 
+    // No active action was omitted or completed. Complemented links
+    // mark the rows where roundLimit applied. One starter's tail can
+    // break the global gcd while all competing rows still divide exactly.
+    private boolean exactConsumers(BigInteger[] remaining) {
+        boolean marked = false;
+        int id = start;
+        for (int i = 0; i < live; i++) {
+            budget.check();
+            int link = blocked[id];
+            if (link < 0) {
+                var left = remaining[id];
+                budget.operation(PlanningBudget.Operation.INTEGER, left.bitLength());
+                if (left.remainder(period).signum() != 0) return false;
+                marked = true;
+            }
+            id = link < 0 ? ~link : link;
+        }
+        return marked;
+    }
+
+    // Only the balanced, partial scan shares a freshly made output by
+    // integral rounds. A prepaid key can shift credit across rounds.
+    BigInteger roundLimit(K key, BigInteger maximum, BigInteger share, BigInteger left,
+                          BigInteger stock, BigInteger outstanding, BigInteger delta) {
+        if (!preferComplete || divisor.equals(BigInteger.ONE)) return maximum.min(share);
+        budget.operations(PlanningBudget.Operation.INTEGER, outstanding.bitLength(), 2);
+        if (outstanding.equals(delta.negate().multiply(left))) return maximum.min(share); // no local peer
+        if (unseen >= 0) blocked[tail] = -1;
+        // C decreases during this scan. Its earlier value for the same
+        // key gives a stronger bound even if sampled partway through.
+        if (!key.equals(lastDebit)) { lastDebit = key; firstOutstanding = outstanding; }
+        var lot = maximum.min(left.divide(divisor));
+        if (lot.compareTo(share) <= 0) return lot;
+
+        // All consumers of this key start with d lots and draw at most
+        // one this pass. If S is one round's net debit, C still due includes
+        // d-1 intact rounds and S >= ceil(C/d). Only waive the second
+        // proportional cut on a strict surplus. Gross input checks still apply.
+        budget.operations(PlanningBudget.Operation.INTEGER, firstOutstanding.bitLength(), 4);
+        var later = divisor.subtract(BigInteger.ONE);
+        var least = firstOutstanding.add(later).divide(divisor);
+        return stock.compareTo(outstanding.subtract(least.multiply(later))) > 0 ? lot : share;
+    }
+
     void changed(K key) {
         var first = waiting.remove(key);
         if (first == null) return;
@@ -318,7 +404,9 @@ final class CountScheduleReady<K> implements AutoCloseable {
         }
     }
 
-    void consumed(BigInteger left) { if (left.signum() == 0) live--; }
+    void consumed(BigInteger left) {
+        if (left.signum() == 0) { live--; unseen = -1; }
+    }
 
     @Override public void close() { budget.release(memory); memory = 0; }
 }

@@ -36,7 +36,7 @@ final class CountStride implements AutoCloseable {
         if (!proof.hasStrides()) return null;
         long allowance = Math.min(32768, budget.remainingWork() / 64);
         if (allowance < 1024) return null;
-        long started = budget.threadWork();
+        long started = budget.threadTicks();
         long terms = source.stream().mapToLong(row -> row.terms().size()).sum();
         long bytes = 2048L + 512L * proof.variables() + 384L * terms + 256L * source.size();
         if (!budget.tryReserve(bytes)) return null;
@@ -49,7 +49,7 @@ final class CountStride implements AutoCloseable {
             int changed = 0;
             for (int i = 0; i < low.length; i++) {
                 budget.check();
-                if (budget.threadWork() - started >= allowance) return null;
+                if (budget.workSince(started) >= allowance) return null;
                 shift[i] = low[i].add(residue[i].subtract(low[i]).mod(step[i]));
                 if (shift[i].bitLength() > 1024 || high[i] != null && shift[i].compareTo(high[i]) > 0) return null;
                 BigInteger bound = high[i] == null ? null : high[i].subtract(shift[i]).divide(step[i]);
@@ -66,7 +66,7 @@ final class CountStride implements AutoCloseable {
                 BigInteger rhs = row.upper();
                 for (var term : row.terms().entrySet()) {
                     budget.check();
-                    if (budget.threadWork() - started >= allowance) return null;
+                    if (budget.workSince(started) >= allowance) return null;
                     int i = term.getKey();
                     rhs = rhs.subtract(term.getValue().multiply(shift[i]));
                     if (coordinates[i] >= 0) {

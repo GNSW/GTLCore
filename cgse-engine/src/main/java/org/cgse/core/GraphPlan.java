@@ -19,7 +19,13 @@ public final class GraphPlan<K> {
     private final Map<K, Long> seeds;
     private final Result result;
     private final SeedOptimality seedOptimality;
-    private boolean netProductionVerified;
+    private final RefillOptimality refillOptimality;
+    private volatile boolean netProductionVerified;
+    private volatile boolean netPrefixVerified, targetAdvanceVerified;
+    // This instance only. Never read from a save, inherited by a copy,
+    // or inferred from the planner's net production or refill proofs.
+    private volatile boolean fundingChecked;
+    private volatile boolean allBindingsUsed;
     private MissingSource defaultMissingSource = MissingSource.UNASSESSED;
     private Map<K, MissingSource> missingSources = Map.of();
     private java.util.List<java.util.List<GraphRecipe<K>>> refillCycles = java.util.List.of();
@@ -28,13 +34,35 @@ public final class GraphPlan<K> {
     private volatile Map<String, BigInteger> exactTimes;
     private volatile ExecutionDependencies<K> executionDependencies;
     private volatile JitExecutionGraph<K> jitGraph;
+    private volatile JitExecutionGraph.Shape shape;
+
+    JitExecutionGraph.Shape executionShape() { return shape; }
 
     /** Existing, immutable first-use index. Callers with sliced work must
      * build a missing index cooperatively instead of blocking here. */
     Map<String, BigInteger> knownPatternTimes() { return exactTimes; }
 
+    // Positive occurrences only. Other binding tables may include
+    // dormant recipes. Do not build a missing index for this query.
+    java.util.Set<String> activeBindings() {
+        var counts = exactTimes;
+        return counts != null ? counts.keySet() : allBindingsUsed ? recipes.keySet() : null;
+    }
+
+    void retainBatches(SummaryComputation<K> fold) {
+        retainBatches(fold, recipes);
+    }
+
+    /** The creating owner passes the same bindings it just froze into
+     * this plan. Never import a sibling word's counts or graph shape. */
+    void retainBatches(SummaryComputation<K> fold, Map<String, GraphRecipe<K>> frozenFrom) {
+        if (!fold.indexes(steps, frozenFrom)) return;
+        exactTimes = fold.batchCounts();
+        shape = fold.executionShape();
+    }
+
     void retainCounts(PlanCountComputation counts) {
-        exactTimes = counts.result();
+        if (counts.counts(steps)) exactTimes = counts.result();
     }
 
     JitExecutionGraph<K> executionGraph() {
@@ -45,7 +73,7 @@ public final class GraphPlan<K> {
 
     /** Prepare only the selected plan. A cache miss cannot discard a verified answer. */
     void prepareExecutionGraph(PlanningBudget budget) {
-        if (jitGraph != null || !feasible() || !budget.nextEnabled()) return;
+        if (jitGraph != null || !feasible()) return;
         long reserved = 0;
         try {
             if (exactTimes == null) {
@@ -147,6 +175,14 @@ public final class GraphPlan<K> {
 
     /** Only on unpublished copies retaining the same deficit keys and planning scope. */
     GraphPlan<K> withMissingSourcesFrom(GraphPlan<K> original) {
+        if (defaultMissingSource == original.defaultMissingSource && missingSources == original.missingSources &&
+                refillCycles == original.refillCycles) return this;
+        return new GraphPlan<>(this).initializeSources(original);
+    }
+
+    // Only called on unpublished instances constructed here. Older snapshots
+    // may still refer to the source plan while diagnostics are being attached.
+    private GraphPlan<K> initializeSources(GraphPlan<K> original) {
         defaultMissingSource = original.defaultMissingSource;
         missingSources = original.missingSources;
         refillCycles = original.refillCycles;
@@ -158,16 +194,30 @@ public final class GraphPlan<K> {
     }
 
     private GraphPlan(GraphPlan<K> original, SeedOptimality proof) {
+        this(original, proof, original.result, original.searchNodes, original.planningNanos);
+    }
+
+    private GraphPlan(GraphPlan<K> original, SeedOptimality proof, Result status, long work, long nanos) {
+        this(original, proof, original.refillOptimality, status, work, nanos);
+    }
+
+    private GraphPlan(GraphPlan<K> original, SeedOptimality proof, RefillOptimality refill, Result status,
+                      long work, long nanos) {
+        refillOptimality = refill;
         target = original.target; amount = original.amount; preserveSeeds = original.preserveSeeds;
         steps = original.steps; recipes = original.recipes; initial = original.initial;
-        seeds = original.seeds; missing = original.missing; result = original.result;
-        searchNodes = original.searchNodes; planningNanos = original.planningNanos;
+        seeds = original.seeds; missing = original.missing; result = status;
+        searchNodes = work; planningNanos = nanos;
         seedOptimality = proof; alternatives = original.alternatives;
         netProductionVerified = original.netProductionVerified;
+        netPrefixVerified = original.netPrefixVerified;
+        targetAdvanceVerified = original.targetAdvanceVerified;
         initialView = original.initialView; missingView = original.missingView; exactTimes = original.exactTimes;
+        shape = original.shape;
+        allBindingsUsed = original.allBindingsUsed;
         executionDependencies = original.executionDependencies;
         jitGraph = original.jitGraph;
-        withMissingSourcesFrom(original);
+        initializeSources(original);
     }
 
     /** Bounded compatibility views; accounting uses initialExact/missingExact. */
@@ -189,6 +239,23 @@ public final class GraphPlan<K> {
 
     public Result result() {
         return result;
+    }
+
+    /** Number of distinct purchased keys, and nondominance under componentwise
+     * comparison. Neither flag asserts a sum or a common unit for unlike keys. */
+    public record RefillOptimality(boolean cardinalityProven, boolean quantitiesParetoProven) {}
+
+    public RefillOptimality refillOptimality() { return refillOptimality; }
+
+    GraphPlan<K> withRefillOptimality(RefillOptimality proof) {
+        if (proof == null || proof.equals(refillOptimality)) return this;
+        if (missing.isEmpty()) throw new IllegalStateException("Empty refill objective");
+        if (refillOptimality != null) {
+            proof = new RefillOptimality(proof.cardinalityProven() || refillOptimality.cardinalityProven(),
+                    proof.quantitiesParetoProven() || refillOptimality.quantitiesParetoProven());
+            if (proof.equals(refillOptimality)) return this;
+        }
+        return new GraphPlan<>(this, seedOptimality, proof, result, searchNodes, planningNanos);
     }
 
     /** Other material/operation objectives may remain unproven even when this is certified. */
@@ -229,7 +296,7 @@ public final class GraphPlan<K> {
     GraphPlan<K> restrictedChoice() {
         return ownedRefill(this, steps, recipes, initial, missing,
                 feasible() ? Result.FEASIBLE_NOT_PROVEN_OPTIMAL : Result.INCOMPLETE_MODEL, searchNodes)
-                .withMissingSourcesFrom(this);
+                .initializeSources(this);
     }
 
     public long searchNodes() {
@@ -274,6 +341,7 @@ public final class GraphPlan<K> {
         this.missing = ExactAmounts.copy(missing);
         this.result = result;
         this.seedOptimality = null;
+        this.refillOptimality = null;
         this.searchNodes = searchNodes;
         this.planningNanos = planningNanos;
     }
@@ -294,11 +362,34 @@ public final class GraphPlan<K> {
     static <K> GraphPlan<K> ownedRefill(GraphPlan<K> original, PlanStep steps,
                                       Map<String, GraphRecipe<K>> recipes, Map<K, BigInteger> initial,
                                       Map<K, BigInteger> missing, Result result, long searchNodes) {
-        return new GraphPlan<>(original, steps, recipes, initial, missing, result, searchNodes);
+        return new GraphPlan<>(original, steps, recipes, initial, missing, result, searchNodes, original.planningNanos);
+    }
+
+    /** Same word and bindings after a fresh stock, seed, startup and force
+     * check. Keep immutable execution indices only. A prior order's supply
+     * boundaries, options and optimality claims have no authority here. */
+    GraphPlan<K> replayed(PlanVerification<K> verification, long work, long nanos) {
+        if (!verification.verified(this)) throw new IllegalStateException("Missing replay verification");
+        var copy = new GraphPlan<>(this, steps, recipes, initial, Map.of(),
+                Result.FEASIBLE_NOT_PROVEN_OPTIMAL, work, nanos);
+        copy.netProductionVerified = verification.verifiedDelta(target).compareTo(BigInteger.valueOf(amount)) >= 0;
+        return copy;
+    }
+
+    /** Publish the same validated physical word with request-level statistics.
+     * The caller owns the result scope, alternatives and optimality claim. */
+    GraphPlan<K> reported(Result result, long work, long nanos) {
+        return new GraphPlan<>(this, steps, recipes, initial, missing, result, work, nanos).initializeSources(this);
+    }
+
+    /** Only the status and counters change. A narrower domain must use
+     *  reported/restrictedChoice and establish its own proof and alternative scope. */
+    GraphPlan<K> reportedInDomain(Result status, long work, long nanos) {
+        return new GraphPlan<>(this, seedOptimality, status, work, nanos);
     }
 
     private GraphPlan(GraphPlan<K> original, PlanStep steps, Map<String, GraphRecipe<K>> recipes,
-                      Map<K, BigInteger> initial, Map<K, BigInteger> missing, Result result, long searchNodes) {
+                      Map<K, BigInteger> initial, Map<K, BigInteger> missing, Result result, long searchNodes, long nanos) {
         this.target = original.target;
         this.amount = original.amount;
         this.preserveSeeds = original.preserveSeeds;
@@ -306,23 +397,68 @@ public final class GraphPlan<K> {
         this.recipes = recipes == original.recipes ? recipes : Collections.unmodifiableMap(recipes);
         this.initial = initial == original.initial ? initial : Collections.unmodifiableMap(initial);
         this.seeds = original.seeds;
-        this.missing = Collections.unmodifiableMap(missing);
+        this.missing = missing == original.missing ? missing : Collections.unmodifiableMap(missing);
         this.result = result;
         this.seedOptimality = null;
+        this.refillOptimality = null;
         this.searchNodes = searchNodes;
-        this.planningNanos = original.planningNanos;
+        this.planningNanos = nanos;
         // Only a pure result/deficit annotation keeps the physical proof.
         // A changed word, bindings or funded prefix must be checked anew.
-        this.netProductionVerified = original.netProductionVerified && steps == original.steps &&
-                recipes == original.recipes && initial == original.initial;
+        boolean sameProgram = steps == original.steps && recipes == original.recipes && initial == original.initial;
+        this.netProductionVerified = sameProgram && original.netProductionVerified;
+        this.netPrefixVerified = sameProgram && original.netPrefixVerified;
+        this.targetAdvanceVerified = sameProgram && original.targetAdvanceVerified;
         if (steps == original.steps) {
             exactTimes = original.exactTimes;
-            if (recipes == original.recipes) jitGraph = original.jitGraph;
+            if (recipes == original.recipes) {
+                executionDependencies = original.executionDependencies;
+                jitGraph = original.jitGraph;
+                shape = original.shape;
+                allBindingsUsed = original.allBindingsUsed;
+            }
         }
     }
 
     /** Owner-only certificate after funded physical/startup verification and
      * summary.delta(target) >= amount. It certifies this main word, not options. */
+    // Unlike a net delta from assembly this also covers every inventory
+    // prefix, delivery and retained seed. It says nothing about whether
+    // the current request can supply the initial stock or use these bindings.
+    void retainNetPrefix(PlanVerification<K> replay) {
+        if (replay.provesNetPrefix(this)) {
+            netPrefixVerified = true;
+            if (replay.exactTarget()) targetAdvanceVerified = true;
+        }
+    }
+
+    boolean netPrefixVerified() { return netPrefixVerified; }
+
+    // A target advance must equal max(prefix, final goal - gain). Mere
+    // feasibility tolerates surplus inventory and cannot authorize a debt.
+    boolean targetAdvanceVerified() { return targetAdvanceVerified; }
+
+    void markNetProductionVerified(PlanVerification<K> paid) {
+        if (!paid.provesNetPrefix(this)) return;
+        netProductionVerified = true;
+        if (paid.exactTarget()) targetAdvanceVerified = true;
+    }
+
+    void retainNetAssembly(AllocationSearch.Candidate<K> paid) {
+        // This assembly priced every input from the exact same summary.
+        if (paid.proposed != this || paid.witness != steps)
+            throw new IllegalArgumentException("Different physical assembly");
+        allBindingsUsed = paid.allBindingsUsed();
+        if (paid.summary.delta(target).compareTo(BigInteger.valueOf(amount)) >= 0)
+            netProductionVerified = targetAdvanceVerified = true;
+    }
+
+    void verifyFunding(boolean allowReuse) {
+        if (allowReuse && fundingChecked) return;
+        PlanVerifier.checkFunding(this);
+        fundingChecked = true;
+    }
+
     void markNetProductionVerified() { netProductionVerified = true; }
     boolean netProductionVerified() { return netProductionVerified; }
 

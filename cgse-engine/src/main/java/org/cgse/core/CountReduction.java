@@ -29,7 +29,7 @@ final class CountReduction implements AutoCloseable {
     private int[] representatives;
     private long memory, work, allowance;
     private int cursor, saturatedPairs;
-    private boolean complete, changed, saturated, implicationsDone;
+    private boolean complete, changed, saturated, implicationsDone, infeasible;
     private CountImplications implications;
     private CountResiduePresolve residues;
     private CountStride stride;
@@ -91,6 +91,27 @@ final class CountReduction implements AutoCloseable {
         capacityStrengthening = true;
     }
 
+    boolean infeasible() { return infeasible; }
+
+    // A proved constant failure closes this domain independently of the
+    // optional storage for other cuts. Preserve an explicit contradictory row
+    // for consumers which inspect the compiled system directly.
+    private boolean contradiction() {
+        infeasible = true;
+        var row = new ExactLinearProgram.Constraint(Map.of(), BigInteger.ONE.negate());
+        if (compiled) rows.add(row);
+        else {
+            source.add(row);
+            identity();
+        }
+        return complete = true;
+    }
+
+    private static boolean contradictory(List<ExactLinearProgram.Constraint> cuts) {
+        for (var row : cuts) if (row.terms().isEmpty() && row.upper().signum() < 0) return true;
+        return false;
+    }
+
     boolean step() {
         if (complete) return true;
         budget.check();
@@ -103,6 +124,7 @@ final class CountReduction implements AutoCloseable {
                 if (hall == null) hall = new CountHall(rows, lower, upper, budget);
                 if (!hall.step()) return false;
                 var extra = hall.cuts();
+                if (contradictory(extra)) return contradiction();
                 long bytes = 192L * extra.size() + 192L * extra.stream().mapToLong(r -> r.terms().size()).sum();
                 if (!extra.isEmpty() && budget.tryReserve(bytes)) {
                     memory += bytes;
@@ -120,23 +142,40 @@ final class CountReduction implements AutoCloseable {
                 if (hermite == null) hermite = new CountHermite(rows, lower.length, budget);
                 if (!hermite.step()) return false;
                 var extra = hermite.cuts();
+                boolean projected = hermite.projected();
+                boolean impossible = contradictory(extra) ||
+                        projected && !extra.isEmpty() && !hermite.intersect(lower, upper);
+                // The cut list is independent of the elimination workspace.
+                // Drop matrix storage before admitting the propagation queue.
+                hermite.close();
+                hermite = null;
+                hermiteDone = true;
+                if (impossible) return contradiction();
                 long bytes = 192L * extra.size() + 192L * extra.stream().mapToLong(r -> r.terms().size()).sum();
                 if (!extra.isEmpty() && budget.tryReserve(bytes)) {
                     memory += bytes;
                     rows.addAll(extra);
-                    finalBounds = new CountBounds(lower.length, rows, budget);
+                    if (!projected) finalBounds = CountBounds.propagateInto(lower, upper, rows, budget);
                 }
-                hermite.close();
-                hermite = null;
-                hermiteDone = true;
+                if (!projected && !extra.isEmpty() && (finalBounds == null || finalBounds.declined())) {
+                    // These unit cuts were verified before the optional
+                    // storage/propagation attempt. Keep their endpoints.
+                    for (var row : extra) {
+                        budget.check();
+                        if (row.terms().size() != 1) continue;
+                        var term = row.terms().entrySet().iterator().next();
+                        int i = term.getKey();
+                        if (term.getValue().equals(BigInteger.ONE))
+                            upper[i] = upper[i] == null ? row.upper() : upper[i].min(row.upper());
+                        else if (term.getValue().equals(BigInteger.ONE.negate()))
+                            lower[i] = lower[i].max(row.upper().negate());
+                        if (upper[i] != null && lower[i].compareTo(upper[i]) > 0) return contradiction();
+                    }
+                }
             }
             if (finalBounds != null) {
                 if (!finalBounds.step()) return false;
-                if (finalBounds.blocked()) rows.add(new ExactLinearProgram.Constraint(Map.of(), BigInteger.ONE.negate()));
-                else {
-                    lower = finalBounds.lowerBounds();
-                    upper = finalBounds.upperBounds();
-                }
+                if (finalBounds.blocked()) return contradiction();
                 finalBounds.close();
                 finalBounds = null;
             }
@@ -147,6 +186,7 @@ final class CountReduction implements AutoCloseable {
             if (residues == null) residues = new CountResiduePresolve(source, sourceLower, sourceUpper, budget);
             if (!residues.step()) return false;
             var extra = residues.cuts();
+            if (contradictory(extra)) return contradiction();
             long bytes = 384L * extra.size();
             if (!extra.isEmpty() && budget.tryReserve(bytes)) {
                 memory += bytes;
@@ -171,6 +211,7 @@ final class CountReduction implements AutoCloseable {
         if (!implicationsDone) {
             if (implications == null) implications = new CountImplications(source, sourceLower, sourceUpper, budget);
             if (!implications.step()) return false;
+            if (implications.infeasible()) return contradiction();
             var extra = implications.cuts();
             if (!extra.isEmpty() && budget.tryReserve(384L * extra.size())) {
                 memory += 384L * extra.size();
@@ -643,20 +684,27 @@ final class CountReduction implements AutoCloseable {
         Map<Integer, BigInteger> terms = new LinkedHashMap<>();
         BigInteger divisor = gcd;
         row.terms().forEach((key, value) -> terms.put(key, value.divide(divisor)));
-        BigInteger[] divided = row.upper().divideAndRemainder(divisor);
-        return new ExactLinearProgram.Constraint(terms, divided[1].signum() < 0 ? divided[0].subtract(BigInteger.ONE) : divided[0]);
+        return new ExactLinearProgram.Constraint(terms, IntegerBounds.floor(row.upper(), divisor));
     }
 
     private void finish() {
         representatives = Arrays.stream(root).filter(id -> id >= 0).distinct().sorted().toArray();
         Map<Integer, Integer> ids = new HashMap<>();
         for (int i = 0; i < representatives.length; i++) ids.put(representatives[i], i);
-        rows = new ArrayList<>();
+        var screened = (known.size() > 1024 || strengthening && representatives.length > 96)
+                && known.size() <= 8192 ? new CountEqualityPairs.Compiled() : null;
+        rows = screened != null ? screened : new ArrayList<>();
         for (var row : known.values()) {
             Map<Integer, BigInteger> terms = new LinkedHashMap<>();
-            row.terms().forEach((key, value) -> terms.put(ids.get(key), value));
+            row.terms().forEach((key, value) -> {
+                Integer id = ids.get(key);
+                if (screened != null && terms.isEmpty() && row.terms().size() >= 2)
+                    screened.lead(id, row.terms().size(), value.signum());
+                terms.put(id, value);
+            });
             rows.add(new ExactLinearProgram.Constraint(terms, row.upper()));
         }
+        if (screened != null) screened.seal();
         lower = new BigInteger[representatives.length];
         upper = new BigInteger[representatives.length];
         // Surviving coordinates are original variables. Preserve their exact
@@ -665,14 +713,7 @@ final class CountReduction implements AutoCloseable {
         for (int i = 0; i < lower.length; i++) lower[i] = sourceLower[representatives[i]];
         for (int i = 0; i < root.length; i++) if (root[i] >= 0) {
             int id = ids.get(root[i]);
-            boolean positive = factor[i].signum() > 0;
-            BigInteger magnitude = factor[i].abs();
-            BigInteger low = positive ? ceil(sourceLower[i].subtract(offset[i]), magnitude) :
-                    sourceUpper[i] == null ? null : ceil(offset[i].subtract(sourceUpper[i]), magnitude);
-            BigInteger high = positive ? sourceUpper[i] == null ? null : floor(sourceUpper[i].subtract(offset[i]), magnitude) :
-                    floor(offset[i].subtract(sourceLower[i]), magnitude);
-            if (low != null) lower[id] = lower[id].max(low);
-            if (high != null) upper[id] = upper[id] == null ? high : upper[id].min(high);
+            IntegerBounds.intersect(lower, upper, id, factor[i], offset[i], sourceLower[i], sourceUpper[i], budget);
         }
         compiled = true;
         budget.note("count_compile", "variables=" + root.length + "->" + representatives.length +
@@ -771,15 +812,6 @@ final class CountReduction implements AutoCloseable {
         return new Coordinates(Arrays.stream(root).boxed().toList(), List.of(factor), List.of(offset));
     }
 
-    private static BigInteger floor(BigInteger numerator, BigInteger denominator) {
-        BigInteger[] qr = numerator.divideAndRemainder(denominator);
-        return qr[1].signum() < 0 ? qr[0].subtract(BigInteger.ONE) : qr[0];
-    }
-
-    private static BigInteger ceil(BigInteger numerator, BigInteger denominator) {
-        return floor(numerator.negate(), denominator).negate();
-    }
-
     List<ExactLinearProgram.Constraint> rows() {
         return rows;
     }
@@ -794,6 +826,12 @@ final class CountReduction implements AutoCloseable {
 
     List<Equality> proof() {
         return List.copyOf(proof);
+    }
+
+    /** A completed exact substitution with no remaining free coordinate
+     * represents just its offset. No expansion or new search work is needed. */
+    boolean fixes(BigInteger[] point) {
+        return complete && !infeasible && representatives.length == 0 && Arrays.equals(offset, point);
     }
 
     int variables() {

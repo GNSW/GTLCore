@@ -5,6 +5,7 @@ package org.cgse.core;
 
 import java.math.BigInteger;
 import java.util.*;
+import java.util.function.IntPredicate;
 
 import static java.math.BigInteger.*;
 
@@ -22,7 +23,7 @@ import static java.math.BigInteger.*;
  */
 final class CountLotExchange<K> implements AutoCloseable {
     private enum Phase {
-        PERIOD, ALIGN, SCAN, SLOTS, GROUPS, INDEX, BINDINGS, BALANCE, GOAL, PREFER, SOLVE, LIFT, DONE
+        PERIOD, ALIGN, SCAN, SLOTS, GROUPS, INDEX, BINDINGS, BALANCE, REOPEN, GOAL, PREFER, SOLVE, LIFT, DONE
     }
 
     private static final class Ends {
@@ -58,6 +59,8 @@ final class CountLotExchange<K> implements AutoCloseable {
     private final BitSet optional = new BitSet();
     private int choices;
     private boolean competing, privateChoice, touched, reverse;
+    private IntPredicate fractional;
+    private BalancedFlow.Material<K> deficit;
 
     CountLotExchange(List<BalancedFlow.Material<K>> rows, List<BalancedFlow.Material<K>> slots,
                      Map<K, Long> stock, BigInteger amount, Map<K, BigInteger> credits,
@@ -90,9 +93,10 @@ final class CountLotExchange<K> implements AutoCloseable {
 
     // Only a suspended pricing point may realign boundaries. A proposal
     // made after a scheduling rejection must retain its bindings.
-    void alignPeriod() { alignPeriod(false); }
+    void alignPeriod() { alignPeriod(false, null); }
 
-    void alignPeriod(boolean separated) {
+    void alignPeriod(boolean separated, IntPredicate fractional) {
+        this.fractional = fractional;
         sparse = separated;
         if (phase == Phase.SCAN && amount.compareTo(ONE) > 0) phase = Phase.PERIOD;
     }
@@ -175,6 +179,7 @@ final class CountLotExchange<K> implements AutoCloseable {
                 case INDEX -> index();
                 case BINDINGS -> bind();
                 case BALANCE -> balance();
+                case REOPEN -> reopen();
                 case GOAL -> goal();
                 case PREFER -> prefer();
                 case SOLVE -> {
@@ -385,9 +390,46 @@ final class CountLotExchange<K> implements AutoCloseable {
                 arc = m.terms.entrySet().iterator();
                 return;
             }
-        } else if (balance.signum() < 0 || m.key == null && balance.signum() != 0) phase = Phase.DONE;
+        } else if (balance.signum() < 0 || m.key == null && balance.signum() != 0) {
+            // No variable can pay this row. Check the frozen quantities
+            // before abandoning a separated or period-aligned proposal.
+            if (fractional != null && m.key != null && (aligned != null || sparse)) {
+                deficit = m;
+                arc = m.terms.entrySet().iterator();
+                phase = Phase.REOPEN;
+                return;
+            }
+            phase = Phase.DONE;
+        }
         arc = null;
         at++;
+    }
+
+    // Flooring a split can lose a whole batch. Reopen the fractional
+    // columns together with all routes for the stranded material, including
+    // inactive suppliers. Retain slot bindings and the suspended master.
+    private void reopen() {
+        if (arc != null) {
+            if (!arc.hasNext()) { phase = Phase.DONE; return; }
+            int j = arc.next().getKey();
+            if (locked.get(j) || !fractional.test(j)) return;
+            tableau.close();
+            tableau = null;
+            at = 0;
+            arc = null;
+            return;
+        }
+        int i = at++;
+        if (index[i] == 0 && !locked.get(i) && (fractional.test(i) || deficit.terms.containsKey(i))) {
+            index[i] = ++size;
+            factor[i] = aligned == null ? ONE : unit;
+            flexible.set(i);
+        }
+        if (at == point.length) {
+            fractional = null; // at most one rebuild for this relaxation
+            at = -1;
+            phase = Phase.BINDINGS;
+        }
     }
 
     // On an unfilled lot or after separation, avoid copying its penalty

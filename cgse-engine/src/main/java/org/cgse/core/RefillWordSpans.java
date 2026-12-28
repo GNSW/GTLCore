@@ -7,12 +7,10 @@ import java.util.*;
 /** Expose equal nonoverlapping spans as individual units, preserving intervening
  * steps in place. Recognition does not remove anything; the refill verifier and
  * backward requirements decide whether a particular occurrence is dispensable. */
-final class RefillWordSpans implements AutoCloseable {
+final class RefillWordSpans extends RefillWordScan {
     private enum Phase { FIND, MATCH, PREFIX, BODY, EMIT_FIRST, GAP, EMIT_SECOND, TAIL, OUTPUT, DONE }
     private record BatchKey(String recipe, long runs) {}
     private final List<PlanStep> reverse, groups = new ArrayList<>(), output = new ArrayList<>();
-    private final PlanningBudget budget;
-    private final long started, allowance;
     private Map<BatchKey, Integer> batches = new HashMap<>();
     private Map<PlanStep, Integer> composites = new IdentityHashMap<>();
     private List<PlanStep> body, previousBody;
@@ -23,14 +21,14 @@ final class RefillWordSpans implements AutoCloseable {
     private boolean allocated, changed, reuseSpan;
 
     RefillWordSpans(List<PlanStep> reverse, PlanningBudget budget, long allowance) {
-        this.reverse = reverse; this.budget = budget; this.allowance = allowance; started = budget.nodes();
+        super(budget, allowance);
+        this.reverse = reverse;
     }
-    boolean step() {
-        budget.checkpoint();
+    @Override boolean scan() {
         if (phase == Phase.DONE) return true;
         if (!allocated) { reserve(384); allocated = true; }
         for (int i = 0; i < 64; i++) {
-            if (budget.nodes() - started >= allowance) { phase = Phase.DONE; return true; }
+            if (remaining() == 0) { phase = Phase.DONE; return true; }
             budget.check();
             switch (phase) {
                 case FIND -> {

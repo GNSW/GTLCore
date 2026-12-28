@@ -28,7 +28,7 @@ final class GraphSupplyView<K> implements AutoCloseable {
     private GraphSupplyView(GraphCompiler<K> source, Set<K> supplied, PlanningBudget budget, long maximumWork) {
         this.budget = budget;
         allowance = maximumWork;
-        started = allowance == Long.MAX_VALUE ? 0 : budget.threadWork();
+        started = allowance == Long.MAX_VALUE ? 0 : budget.threadTicks();
         try {
             requireRoom();
             long bytes = 1024L + 256L * source.catalog().size();
@@ -63,7 +63,7 @@ final class GraphSupplyView<K> implements AutoCloseable {
         } catch (RuntimeException | Error failure) { close(); throw failure; }
     }
     private void requireRoom() {
-        if (allowance != Long.MAX_VALUE && budget.threadWork() - started >= allowance) {
+        if (allowance != Long.MAX_VALUE && budget.workSince(started) >= allowance) {
             budget.checkpoint();
             throw new LocalLimit();
         }

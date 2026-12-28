@@ -11,17 +11,18 @@ import java.util.*;
  * An unfinished check declines this proposal; it is never a negative proof.
  */
 final class CapturedStartupVerification<K> implements AutoCloseable {
-    private static final int MAX_VARIANTS = 2048, MAX_SOURCES = 256, MAX_PORTS = 32768;
     private final List<CapturedCatalog.Entry<K>> entries;
     private final Map<K, List<Integer>> producers;
     private final GraphPlan<K> plan;
     private final Map<K, Long> stock;
     private final Set<K> external;
     private final PlanningBudget budget;
-    private final long started, allowance;
+    private final long allowance;
+    private final PlanningBudget.Meter service = new PlanningBudget.Meter();
     private final SummaryComputation<K> computation;
     private record StateUse<K>(int entry, int slot, StateFamily<K> family) {}
     private final boolean stateFamilies;
+    private final java.util.function.IntFunction<GraphRecipe<K>> fixed;
     private final Set<K> known = new LinkedHashSet<>();
     private final Set<K> ordinaryProducts = new LinkedHashSet<>();
     private final List<StateUse<K>> uses = new ArrayList<>();
@@ -58,28 +59,32 @@ final class CapturedStartupVerification<K> implements AutoCloseable {
     private SequenceSummary<K> summary;
     private Iterator<K> roots;
     private List<Integer> sources = List.of();
-    private int source, variants, phase;
-    private long ports;
+    private int source, phase;
     private CapturedRecipeDomain<K> domain;
     private CapturedCatalog.Entry<K> entry;
     private Iterator<K> dependencies;
     private SeedStartupGuard<K> guard;
     private long memory;
     private boolean done, accepted;
+    private boolean accounted = true;
     private boolean targetChecked;
     private String reason = "unfinished";
 
     CapturedStartupVerification(List<CapturedCatalog.Entry<K>> entries, Map<K, List<Integer>> producers,
             GraphPlan<K> plan, Map<K, Long> stock, Set<K> external, PlanningBudget budget, boolean stateFamilies) {
+        this(entries, producers, plan, stock, external, budget, stateFamilies, null);
+    }
+
+    CapturedStartupVerification(List<CapturedCatalog.Entry<K>> entries, Map<K, List<Integer>> producers,
+            GraphPlan<K> plan, Map<K, Long> stock, Set<K> external, PlanningBudget budget, boolean stateFamilies,
+            java.util.function.IntFunction<GraphRecipe<K>> fixed) {
+        this.fixed = stateFamilies ? null : fixed;
         this.entries = entries; this.producers = producers; this.plan = plan;
         this.stock = stock; this.external = external; this.budget = budget;
         this.stateFamilies = stateFamilies;
-        started = budget.nodes();
-        // NEXT visits finite ancestor edges, including alternative returns.
-        // Charge the order for those edges and keep room for another trial.
-        long remaining = budget.remainingWork() / 2;
-        allowance = budget.nextEnabled() ? remaining : Math.min(131072, remaining);
-        computation = new SummaryComputation<>(plan.steps(), plan.recipes(), budget);
+        // Keep room for another trial if this word cannot start.
+        allowance = budget.remainingWork() / 2;
+        computation = SummaryComputation.borrowed(plan.steps(), plan.recipes(), budget);
         if (stateFamilies) { stockKeys = stock.keySet().iterator(); wordRecipes = plan.recipes().values().iterator(); phase = -2; }
         if (!plan.preserveSeeds()) { accepted = done = true; reason = "ordinary_order"; }
     }
@@ -87,8 +92,16 @@ final class CapturedStartupVerification<K> implements AutoCloseable {
     boolean step() {
         if (done) return true;
         budget.checkpoint();
-        if (budget.nodes() - started >= allowance) return decline("local_work_limit");
-        try {
+        // The local allowance was taken from remaining search work.
+        // Domain scans consume the independently bounded compilation grant,
+        // regardless of whether the word needs a conditional invoice.
+        if (service.search() >= allowance) return decline("local_work_limit");
+        try (var measured = service.enter(budget)) {
+            if (phase == 7) {
+                budget.compilationScan();
+                inspectFixedSource();
+                return done;
+            }
             budget.check();
             if (phase == -2) prepareStates();
             else if (phase == -1) expandStates();
@@ -98,6 +111,11 @@ final class CapturedStartupVerification<K> implements AutoCloseable {
             } else if (phase == 1) {
                 if (roots.hasNext()) {
                     K key = roots.next();
+                    // A borrowed starter with no net loss must appear in the
+                    // seed vector, even if its stock already covered the loan.
+                    if (!external.contains(key) && summary.delta(key).signum() >= 0 &&
+                            summary.required(key).compareTo(BigInteger.valueOf(plan.seeds().getOrDefault(key, 0L))) > 0)
+                        accounted = false;
                     if (SeedStartupGuard.spendsAfterDelivery(summary, key, plan.target(), plan.amount()) && !external.contains(key)) root(key);
                 } else if (!targetChecked) {
                     targetChecked = true;
@@ -133,7 +151,7 @@ final class CapturedStartupVerification<K> implements AutoCloseable {
         } catch (PlanningBudget.Exhausted exhausted) {
             if (exhausted.limit() != PlanningBudget.Limit.MEMORY_LIMIT) throw exhausted;
             return decline("workspace_declined");
-        } catch (ArithmeticException unrepresentable) {
+        } catch (ArithmeticException | ExactRational.PrecisionLimit unrepresentable) {
             return decline("unrepresentable_domain");
         }
         return done;
@@ -152,9 +170,21 @@ final class CapturedStartupVerification<K> implements AutoCloseable {
         consumed.add(key);
     }
 
-    /** Every possible one-firing input demand is bounded independently per
-     * slot, then summed within its recipe. Retaining this exact physical key
-     * covers all startup thresholds without enumerating alternative products. */
+    /**
+     * A one-firing spare covers an implicit state entity, but cannot
+     * certify a producer network. Several paid firings might have to
+     * contribute to the same batch. Check those ancestors as a group.
+     */
+    private void requireAncestors() {
+        if (stateFamilies && stateClosure == null) {
+            stateClosure = new CapturedStateReturnClosure<>(states, budget);
+            phase = 5;
+        } else if (use < uses.size()) {
+            afterExpansion = 2;
+            phase = -1;
+        } else phase = 2;
+    }
+
     private void checkRetained() {
         if (thresholdRoot == consumed.size()) { accepted = done = true; reason = "retained_physical_startup"; return; }
         K key = consumed.get(thresholdRoot);
@@ -170,8 +200,16 @@ final class CapturedStartupVerification<K> implements AutoCloseable {
                 if (family.accepts(key)) { produced = true; break; }
             }
             if (!produced) { thresholdRoot++; return; }
-            thresholdFinal = PlanningInventory.exactAmount(stock, key).max(plan.initialExact().getOrDefault(key, BigInteger.ZERO)).add(summary.delta(key));
-            if (key.equals(plan.target())) thresholdFinal = thresholdFinal.subtract(BigInteger.valueOf(plan.amount()));
+            if (!stateFamilies) {
+                if (fixed == null) requireAncestors();
+                else {
+                    sources = producers.get(key);
+                    source = 0;
+                    phase = 7;
+                }
+                return;
+            }
+            thresholdFinal = summary.remaining(key, plan.target(), plan.amount(), stock, plan.seeds());
         }
         if (thresholdEntry == entries.size()) {
             thresholdRoot++; thresholdEntry = thresholdInput = thresholdCandidate = 0;
@@ -179,15 +217,9 @@ final class CapturedStartupVerification<K> implements AutoCloseable {
         }
         var recipe = entries.get(thresholdEntry).recipe();
         if (thresholdInput == recipe.inputs().size()) {
-            if (thresholdRecipe.compareTo(thresholdFinal) > 0) {
-                if (stateFamilies && stateClosure == null) {
-                    stateClosure = new CapturedStateReturnClosure<>(states, budget); phase = 5;
-                } else if (use < uses.size()) {
-                    // A manufactured, repaired or otherwise connected state
-                    // still requires every physical candidate and return edge.
-                    afterExpansion = 2;
-                    phase = -1;
-                } else phase = 2;
+            if (thresholdRecipe.compareTo(thresholdFinal) > 0 ||
+                    thresholdRecipe.signum() != 0 && producers.containsKey(key)) {
+                requireAncestors();
                 return;
             }
             thresholdEntry++; thresholdInput = thresholdCandidate = 0;
@@ -204,9 +236,30 @@ final class CapturedStartupVerification<K> implements AutoCloseable {
         }
     }
 
+    // A concrete source entirely paid in raw materials can replenish
+    // this debit even if it has cyclic alternatives. Visit exactly one
+    // index/port per turn. Failure still requires the full ancestor check.
+    private void inspectFixedSource() {
+        if (dependencies != null) {
+            if (dependencies.hasNext()) {
+                K input = dependencies.next();
+                if (producers.containsKey(input) && !external.contains(input)) dependencies = null;
+            } else {
+                dependencies = null;
+                thresholdRoot++;
+                phase = 4;
+            }
+        } else if (source < sources.size()) {
+            var action = fixed.apply(sources.get(source++));
+            if (action != null && action.configurationInputs().isEmpty() &&
+                    action.outputs().getOrDefault(consumed.get(thresholdRoot), 0L) > 0)
+                dependencies = action.inputs().keySet().iterator();
+        } else requireAncestors();
+    }
+
     private void remember(K key) {
         if (key == null || known.contains(key)) return;
-        if (!budget.nextEnabled() && known.size() == MAX_PORTS || !reserve(96)) { decline("state_boundary_limit"); return; }
+            if (!reserve(96)) { decline("state_boundary_limit"); return; }
         known.add(key);
     }
 
@@ -310,11 +363,9 @@ final class CapturedStartupVerification<K> implements AutoCloseable {
         } else if (domain != null) {
             // NEXT handles all multi-choice ancestors as slot domains below.
             if (domain.hasNext()) {
-                if (!budget.nextEnabled() && ++variants > MAX_VARIANTS) { decline("variant_limit"); return; }
                 BigInteger ordinal = domain.coveredPrefix();
                 var value = domain.next();
-                ports += value.slots().size() + value.outputs().size();
-                if (!budget.nextEnabled() && ports > MAX_PORTS || !reserve(256L + 64L * (value.slots().size() + value.outputs().size()))) {
+                if (!reserve(256L + 64L * (value.slots().size() + value.outputs().size()))) {
                     decline("port_limit"); return;
                 }
                 var recipe = new GraphRecipe<>(entry.id() + "#startup#" + ordinal, entry.binding(), value.slots(), value.outputs());
@@ -325,8 +376,13 @@ final class CapturedStartupVerification<K> implements AutoCloseable {
             int index = sources.get(source++);
             if (!selected.add(index)) return;
             if (!reserve(96)) return;
-            if (!budget.nextEnabled() && selected.size() > MAX_SOURCES) {
-                decline("source_limit"); return;
+            // Fixed sources in this request already own their complete
+            // physical binding. Keep the request's original memory charge.
+            var bound = fixed == null ? null : fixed.apply(index);
+            if (bound != null) {
+                available.add(bound);
+                dependencies = bound.inputs().keySet().iterator();
+                return;
             }
             entry = entries.get(index);
             var captured = entry.recipe();
@@ -342,7 +398,7 @@ final class CapturedStartupVerification<K> implements AutoCloseable {
                 }
                 captured = new CapturedRecipe<>(inputs, captured.outputs(), captured.external(), true);
             }
-            if (budget.nextEnabled() && captured.size() > 1) {
+            if (captured.size() > 1) {
                 // Discover even inaccessible choices. Omitting an alternative
                 // producer here could classify a spent seed as raw supply.
                 long edges = captured.outputs().size();
@@ -351,16 +407,12 @@ final class CapturedStartupVerification<K> implements AutoCloseable {
                     edges += input.candidates().size();
                 }
                 if (!reserve(256L + 96L * edges)) return;
-                ports += edges;
                 alternatives.add(captured);
                 dependencies = captured.candidateDependencies();
                 entry = null;
                 return;
             }
             domain = captured.domain(budget); retained.add(domain);
-            if (!budget.nextEnabled() && domain.size().compareTo(BigInteger.valueOf(MAX_VARIANTS - variants)) > 0) {
-                decline("variant_limit"); return;
-            }
         } else if (wearBoundary != null) {
             if (!wearBoundary.step()) return;
             boolean safe = wearBoundary.certified(); wearBoundary.close(); wearBoundary = null;
@@ -404,7 +456,7 @@ final class CapturedStartupVerification<K> implements AutoCloseable {
                 guard = new SeedStartupGuard<>(available, summary, stock, plan.seeds(), external,
                         plan.target(), plan.amount(), budget);
             } else {
-                closure = new CapturedStartupClosure<>(alternatives, available, consumed, plan, summary, stock, external, budget);
+                closure = new CapturedStartupClosure<>(alternatives, available, consumed, seen, plan, summary, stock, external, budget);
             }
             phase = 3;
         }
@@ -417,6 +469,7 @@ final class CapturedStartupVerification<K> implements AutoCloseable {
 
     private boolean decline(String why) { done = true; accepted = false; reason = why; return true; }
     boolean accepted() { return done && accepted; }
+    boolean seedsAccounted() { return accepted() && summary != null && accounted; }
     String reason() { return reason; }
 
     @Override public void close() {

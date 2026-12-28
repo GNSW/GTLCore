@@ -32,7 +32,7 @@ final class CountScheduleTopology<K> implements AutoCloseable {
                           boolean allowExternalConfiguration) {
         this.model = model; this.counts = counts; this.budget = budget;
         if (!allowExternalConfiguration) {
-            if (model.recipes.stream().anyMatch(GraphRecipe::batchSensitiveInputs)) { done = true; return; }
+            if (model.batchSensitive(counts)) { done = true; return; }
         } else {
             // Unused recipes and unlimited configuration supplies introduce no
             // finite per-push resource constraint in this proposed multiset.
@@ -66,7 +66,7 @@ final class CountScheduleTopology<K> implements AutoCloseable {
     /** Only the ordering heuristic can ignore fully funded dependencies.
      * Cycle and seed analysis require the original physical graph. */
     CountScheduleTopology<K> forOrdering() {
-        if (done || slack != null || !budget.nextEnabled() || model.graphMode != GraphMode.FULL ||
+        if (done || slack != null || model.graphMode != GraphMode.FULL ||
                 model.stock.isEmpty()) return this;
         long bytes = 64L + 16L * next.length;
         try {
@@ -209,7 +209,7 @@ final class CountScheduleTopology<K> implements AutoCloseable {
             recipeGroup[id] = recipeGroups;
         } else dimensions++;
         if (id == closing) {
-            if (members > 1 && dimensions == 1 && budget.nextEnabled()) {
+            if (members > 1 && dimensions == 1) {
                 if (singleResource == null) singleResource = new BitSet();
                 singleResource.set(recipeGroups);
             }

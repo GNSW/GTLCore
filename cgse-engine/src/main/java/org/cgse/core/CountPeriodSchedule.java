@@ -8,6 +8,7 @@ import java.util.*;
 /** Positive-only unit-firing beam over one primitive cyclic multiset.
  * Failure leaves the ordinary fixed-count scheduler and its proof space intact. */
 final class CountPeriodSchedule<K> implements AutoCloseable {
+    private final PlanningBudget.Charges charges = new PlanningBudget.Charges();
     private static final int WIDTH = 16, MAX_PERIOD = 8192, MAX_RECIPES = 512;
     // This optional candidate targets sparse cycles. Bound the indivisible
     // score/materialization work too, not just the number of beam expansions.
@@ -42,8 +43,9 @@ final class CountPeriodSchedule<K> implements AutoCloseable {
     private CountPeriodWindow<K> window;
     private long incidences, pendingPorts, programBytes;
     private String windowOnly;
-    private final boolean skipWindow;
+    private boolean skipWindow, blockedEndpoint;
     private SummaryComputation<K> summary;
+    private Map<String, GraphRecipe<K>> bindings;
     private Iterator<Map.Entry<K, BigInteger>> requirements;
 
     CountPeriodSchedule(CountScheduleInput<K> model, BigInteger[] counts, PlanningBudget budget) {
@@ -54,7 +56,10 @@ final class CountPeriodSchedule<K> implements AutoCloseable {
         this.model = model; this.counts = counts; this.budget = budget;
         this.skipWindow = skipWindow;
         allowance = Math.min(20_000_000, budget.remainingWork() / 4);
-        if (model.graphMode != GraphMode.FULL || counts.length > 1024 || allowance < 4096) {
+        // Both entries first index the same active multiplicities. A small
+        // connected component can close in much less than a whole beam.
+        // Later phases already yield against the actual work of this state.
+        if (model.graphMode != GraphMode.FULL || counts.length > 1024 || allowance < 2L * counts.length) {
             complete = true; return;
         }
         long ports = 0;
@@ -66,8 +71,8 @@ final class CountPeriodSchedule<K> implements AutoCloseable {
         }
         // A repeated-window probe owns a separate port index. Admit
         // our SCC/summary workspace once the proposal releases its own.
-        pendingPorts = budget.nextEnabled() ? 512L * ports : 0;
-        long initial = 4096L + 256L * counts.length + (512L * ports - pendingPorts);
+        pendingPorts = 512L * ports;
+        long initial = 4096L + 256L * counts.length;
         if (ports > MAX_PORTS || !reserve(initial)) {
             complete = true; return;
         }
@@ -77,19 +82,19 @@ final class CountPeriodSchedule<K> implements AutoCloseable {
 
     boolean step() {
         if (complete) return true;
-        stepStart = budget.threadWork();
+        stepStart = budget.threadTicks();
         try {
             budget.check();
             if (work >= allowance && !checkingOrder()) return stop("local_work_limit");
             return advance();
-        } finally { work += budget.threadWork() - stepStart; }
+        } finally { work += charges.add(budget, stepStart); }
     }
 
     // Local slices choose which orders to discover. A full trace still
     // pays for reconstruction and stock checks under the request limits.
     // Neither a partial beam nor a component prefix is a complete trace.
     boolean checkingOrder() {
-        return !complete && budget.nextEnabled() && (phase == 5 || candidate != null);
+        return !complete && (phase == 5 || candidate != null);
     }
 
     private boolean admitPorts() {
@@ -100,8 +105,16 @@ final class CountPeriodSchedule<K> implements AutoCloseable {
     }
 
     private boolean advance() {
-        if (phase == 1 && window != null) {
-            if (!window.step()) return false;
+        if (window != null) {
+            // Keep the physical frontier hot across adjacent port updates.
+            // Charge every visit and yield before widening the period, where
+            // the parent may want to suspend the primitive recovery instead.
+            int turns = 0;
+            while (!window.step()) {
+                long spent = charges.pending(budget, stepStart);
+                if (++turns >= 32 || spent >= 256 || spent >= allowance - work || window.widening()) return false;
+                budget.check();
+            }
             candidate = window.result();
             if (candidate != null) {
                 programBytes = window.takeProgram();
@@ -110,12 +123,14 @@ final class CountPeriodSchedule<K> implements AutoCloseable {
                 window = null;
                 if (!admitPorts()) return stop("summary_workspace");
                 budget.note("count_schedule_window", "assembled; work=" + work);
-                summary = new SummaryComputation<>(candidate, bindings(), budget);
+                summary = SummaryComputation.borrowed(candidate, bindings(), budget);
                 phase = 6;
                 return false;
             }
+            blockedEndpoint = window.blockedEndpoint();
             window.close();
             window = null;
+            if (blockedEndpoint) return stop("blocked_endpoint");
             if (windowOnly != null) return stop(windowOnly);
         }
         if (phase == 0) {
@@ -133,9 +148,9 @@ final class CountPeriodSchedule<K> implements AutoCloseable {
                 summarize(new PlanStep.Batch(model.recipes.get(members[0]).id(), 1));
             } else if (prefix != null) {
                 checkingPrefix = true;
-                summary = new SummaryComputation<>(prefix, bindings(), budget);
+                summary = SummaryComputation.borrowed(prefix, bindings(), budget);
                 phase = 6;
-            } else if (budget.nextEnabled()) reverse = UniqueRegionPeriod.fixed(model, members, counts, null, budget);
+            } else reverse = UniqueRegionPeriod.fixed(model, members, counts, null, budget);
             return false;
         }
         if (reverse != null) {
@@ -185,8 +200,8 @@ final class CountPeriodSchedule<K> implements AutoCloseable {
             return false;
         }
         if (phase == 3) {
-            long start = budget.threadWork();
-            for (int turn = 0; turn < 32 && budget.threadWork() - start < 256; turn++) {
+            long start = budget.threadTicks();
+            for (int turn = 0; turn < 32 && budget.workSince(start) < 256; turn++) {
                 if (parent == beamSize) { phase = 4; materializing = 0; return false; }
                 State state = beam[parent];
                 int r = action++;
@@ -223,14 +238,14 @@ final class CountPeriodSchedule<K> implements AutoCloseable {
         if (phase == 6) {
             if (!summary.step()) return false;
             requirements = summary.result().required().entrySet().iterator(); phase = 7;
-            return false;
+            if (requirements.hasNext()) return false;
         }
         if (requirements.hasNext()) {
             var need = requirements.next();
             if (!model.external.contains(need.getKey()) &&
                     need.getValue().compareTo(PlanningInventory.exactAmount(model.stock, need.getKey())) > 0)
                 return stop(checkingPrefix ? "unfunded_prefix" : "complete_repeat_unfunded");
-            return false;
+            if (requirements.hasNext()) return false;
         }
         if (checkingPrefix) {
             // The prefix runs once and may spend competing inputs. Start the
@@ -252,7 +267,7 @@ final class CountPeriodSchedule<K> implements AutoCloseable {
         program.add(PlanStep.repeat(period, repetitions));
         for (int id : tail) { budget.check(); program.add(PlanStep.batch(model.recipes.get(id).id(), counts[id])); }
         candidate = new PlanStep.Sequence(program);
-        if (prefixSummary == null) summary = new SummaryComputation<>(candidate, bindings(), budget);
+        if (prefixSummary == null) summary = SummaryComputation.borrowed(candidate, bindings(), budget);
         else {
             var known = new IdentityHashMap<PlanStep, SequenceSummary<K>>();
             known.put(prefix, prefixSummary);
@@ -261,29 +276,42 @@ final class CountPeriodSchedule<K> implements AutoCloseable {
         phase = 6;
     }
 
+    CountSchedule.Fold<K> fold() {
+        return witness == null ? null : new CountSchedule.Fold<>(witness, bindings, summary.result(), null);
+    }
+
     private Map<String, GraphRecipe<K>> bindings() {
+        if (bindings != null) return bindings;
         var recipes = new LinkedHashMap<String, GraphRecipe<K>>();
         for (int i = 0; i < counts.length; i++) if (counts[i].signum() > 0) {
             budget.check(); recipes.put(model.recipes.get(i).id(), model.recipes.get(i));
         }
-        return recipes;
+        return bindings = Collections.unmodifiableMap(recipes);
     }
 
     private boolean openWindow(BigInteger minimumRepeat) {
-        if (skipWindow || !budget.nextEnabled() || counts.length <= 1) return false;
+        if (skipWindow || counts.length <= 1) return false;
         window = CountPeriodWindow.create(model, counts, incidences, MAX_PERIOD, minimumRepeat, budget);
         return window != null;
     }
 
-    /** A stalled scan can try a whole repeated word without another SCC pass. */
-    boolean repeatedWindow() {
-        if (complete || !openWindow(BigInteger.TWO)) return false;
+    /** Try a word without a component search. The caller owns the suspended scan. */
+    boolean probeWindow(BigInteger minimumRepeat) {
+        if (complete || !openWindow(minimumRepeat)) return false;
         phase = 1;
-        windowOnly = "repeated_word_unavailable";
+        windowOnly = "word_unavailable";
         return true;
     }
 
+    // Keep phase zero: an unsuccessful word falls through to the normal
+    // component analysis with the same local allowance and no second probe.
+    void beforeComponents() {
+        if (!complete && openWindow(BigInteger.ONE)) skipWindow = true;
+    }
+
     boolean widening() { return window != null && window.widening(); }
+
+    boolean blockedEndpoint() { return blockedEndpoint; }
 
     boolean windowWitness() { return programBytes != 0 && witness != null; }
 
@@ -321,7 +349,6 @@ final class CountPeriodSchedule<K> implements AutoCloseable {
         for (int i = 0; i < counts.length; i++) if (counts[i].signum() > 0) {
             budget.check();
             if (components[i] < cyclic) {
-                if (!budget.nextEnabled()) { stop("upstream_prefix"); return false; }
                 before.add(i);
             } else if (components[i] == cyclic) { cycle.add(i); repetitions = repetitions.gcd(counts[i]); }
             else after.add(i);
@@ -514,7 +541,7 @@ final class CountPeriodSchedule<K> implements AutoCloseable {
     private boolean stop(String why) {
         reason = why; complete = true;
         budget.note("count_period_schedule", why + "; candidates=" + candidates + "; layers=" + layer +
-                "; work=" + (work + budget.threadWork() - stepStart));
+                "; work=" + (work + charges.pending(budget, stepStart)));
         return true;
     }
     PlanStep witness() { return witness; }
@@ -526,7 +553,7 @@ final class CountPeriodSchedule<K> implements AutoCloseable {
         if (reverse != null) { reverse.close(); reverse = null; }
         if (summary != null) { summary.close(); summary = null; }
         budget.release(memory); memory = 0;
-        prefix = null; prefixSummary = null; requirements = null;
+        bindings = null; prefix = null; prefixSummary = null; requirements = null;
         beam = nextBeam = null; actions = null; affected = consumers = null;
         parents = moves = links = heads = traceParents = traceActions = null;
         keyIds.clear(); minima.clear();

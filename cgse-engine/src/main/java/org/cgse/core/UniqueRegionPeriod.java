@@ -15,6 +15,7 @@ import static java.math.BigInteger.*;
  * Boundary inputs remain visible to upstream planning in the forward fold.
  */
 final class UniqueRegionPeriod<K> implements AutoCloseable {
+    private final PlanningBudget.Charges charges = new PlanningBudget.Charges();
     private enum Phase { INDEX, INPUTS, RETURNS, RATE, PROPAGATE, GCD, END_STOCK, UNDO, REPLAY, SEEDS, CHECK, DONE }
     private Phase phase = Phase.INDEX;
     private final List<GraphRecipe<K>> recipes;
@@ -36,6 +37,27 @@ final class UniqueRegionPeriod<K> implements AutoCloseable {
     private BigInteger[] remaining, deficit, held, outputSize;
     private boolean cyclic, ratesOnly, stocked, multipleUnits;
     private RegionGainCycle<K> rate;
+    private int parallelism = 1;
+    private Map<K, Long> catalystStock;
+
+    UniqueRegionPeriod<K> parallel(CatalystPolicy policy, Map<K, Long> available) {
+        parallelism = (int) Math.min(policy.parallelism(), amount);
+        catalystStock = available;
+        return this;
+    }
+
+    // Only the real initial endowment can start a wider lap. A synthetic
+    // top-up or a retained final demand cannot provide extra working copies.
+    private BigInteger workingStock(int i) {
+        K key = output(i);
+        var free = held[i];
+        if (preserve) {
+            var retained = demand.getOrDefault(key, ZERO);
+            if (force && key.equals(target)) retained = retained.subtract(valueOf(amount)).max(ZERO);
+            free = free.subtract(retained);
+        }
+        return free.min(PlanningInventory.exactAmount(catalystStock, key)).min(ExactAmounts.LONG_MAX);
+    }
 
     UniqueRegionPeriod<K> ratesOnly(boolean only) {
         ratesOnly = only;
@@ -71,7 +93,7 @@ final class UniqueRegionPeriod<K> implements AutoCloseable {
         allowance = Math.min(1L << 20, budget.remainingWork() / 8);
         // A short repeated component often needs just one pass per stage.
         // Size admission by the actual width, keeping the same work share.
-        if (!budget.nextEnabled() || n < 2 || n > 1024 || allowance < 4L * n || !reserve(4096L + 2048L * n)) {
+        if (n < 2 || n > 1024 || allowance < 4L * n || !reserve(4096L + 2048L * n)) {
             phase = Phase.DONE;
             return;
         }
@@ -133,10 +155,10 @@ final class UniqueRegionPeriod<K> implements AutoCloseable {
 
     boolean step() {
         if (phase == Phase.DONE) return true;
-        long start = budget.threadWork();
+        long start = budget.threadTicks();
         try {
             for (int i = 0; i < 16 && phase != Phase.DONE; i++) {
-                if (work + (budget.threadWork() - start) >= allowance || budget.remainingWork() < 1024) {
+                if (work + charges.pending(budget, start) >= allowance || budget.remainingWork() < 1024) {
                     finish("quota");
                     break;
                 }
@@ -146,7 +168,7 @@ final class UniqueRegionPeriod<K> implements AutoCloseable {
             }
             return phase == Phase.DONE;
         } finally {
-            work += budget.threadWork() - start;
+            work += charges.add(budget, start);
         }
     }
 
@@ -169,8 +191,9 @@ final class UniqueRegionPeriod<K> implements AutoCloseable {
                     cursor = 0;
                     if (cyclic && !fixed && stocked && multipleUnits && (preserve || !ready.isEmpty())
                             && reserve(1024L + 1024L * recipes.size())) {
+                        int width = parallelism > 1 && reserve(512L * recipes.size()) ? parallelism : 1;
                         rate = new RegionGainCycle<>(recipes, producer, held, outputSize,
-                                minimumRuns, this::gap, budget);
+                                minimumRuns, this::gap, budget, width, this::workingStock);
                         phase = Phase.RATE;
                     } else if (ratesOnly) finish("skip");
                     else phase = Phase.PROPAGATE;
@@ -201,7 +224,7 @@ final class UniqueRegionPeriod<K> implements AutoCloseable {
                 body = shared.result();
                 if (body == null) { finish("coupled"); return; }
                 repeats = ONE;
-                replay = new SummaryComputation<>(body, bindings, budget);
+                replay = SummaryComputation.borrowed(body, bindings, budget);
                 phase = Phase.REPLAY;
             }
             case RATE -> {
@@ -210,7 +233,7 @@ final class UniqueRegionPeriod<K> implements AutoCloseable {
                 rate = null;
                 if (body != null) {
                     repeats = ONE;
-                    replay = new SummaryComputation<>(body, bindings, budget);
+                    replay = SummaryComputation.borrowed(body, bindings, budget);
                     phase = Phase.REPLAY;
                     budget.note("gain_cycle", "length=" + recipes.size());
                 } else if (ratesOnly) finish("skip");
@@ -246,7 +269,7 @@ final class UniqueRegionPeriod<K> implements AutoCloseable {
                     budget.operations(PlanningBudget.Operation.SCAN, 0, reverse.size());
                     Collections.reverse(reverse);
                     body = new PlanStep.Sequence(reverse);
-                    replay = new SummaryComputation<>(body, bindings, budget);
+                    replay = SummaryComputation.borrowed(body, bindings, budget);
                     phase = Phase.REPLAY;
                 }
             }
@@ -280,7 +303,7 @@ final class UniqueRegionPeriod<K> implements AutoCloseable {
                         if (phase == Phase.DONE) return;
                     }
                 } else {
-                    choice = new RegionSelection.Choice<>(body, replay.result(), repeats, Map.copyOf(seeds));
+                    choice = new RegionSelection.Choice<>(body, replay.result(), repeats, PlanningInventory.orderedCopy(seeds));
                     finish("proposed");
                 }
             }

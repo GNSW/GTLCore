@@ -8,20 +8,22 @@ import java.util.*;
 
 /** Retained Boolean LP/LCG search with its own reversible coordinate snapshot. */
 final class CountLpSearch implements AutoCloseable {
+    private final PlanningBudget.Charges charges = new PlanningBudget.Charges();
 
     private final PlanningBudget budget;
     private final CountCanonicalModel canonical;
     private final CountLcg search;
     private final CountReduction.Coordinates coordinates;
-    private final int[] representatives;
+    private final int[] column;
+    private BigInteger[] counts;
     private long memory, work, until, sliceStarted;
-    private boolean complete;
+    private boolean complete, coreInfeasible;
     private final long progressLimit;
     private long lastCuts;
     private int idleProgressTurns;
     private boolean progressFinished;
     private CountModelViews.View sharingView;
-    private int publishedCuts;
+    private CountFactCursor publishedCuts = new CountFactCursor();
     private CountLpProximity proximity;
     private boolean proximityTried;
     private boolean pricedProximityTried;
@@ -36,7 +38,20 @@ final class CountLpSearch implements AutoCloseable {
         this.canonical = canonical;
         this.search = search;
         this.coordinates = coordinates;
-        this.representatives = representatives;
+        // Compile the two permutations once. The cost of lifting one
+        // Boolean point belongs to the scout, not to the result reader.
+        int[] order = canonical.order();
+        int[] inverse = new int[order.length];
+        for (int j = 0; j < order.length; j++) {
+            budget.operation(PlanningBudget.Operation.SCAN, 0);
+            inverse[order[j]] = j;
+        }
+        column = new int[coordinates.roots().size()];
+        for (int i = 0; i < column.length; i++) {
+            budget.check();
+            int root = coordinates.roots().get(i);
+            column[i] = root < 0 ? -1 : inverse[Arrays.binarySearch(representatives, root)];
+        }
         this.memory = memory;
         long remaining = budget.remainingWork();
         // This is the first visit, not ownership of the root search budget.
@@ -54,7 +69,7 @@ final class CountLpSearch implements AutoCloseable {
         int variables = reduction.variables();
         var original = reduction.rows();
         if (variables < 2 || variables > 128 || original.size() > 512 || originalVariables < variables) return null;
-        long preparationStarted = budget.threadWork();
+        long preparationStarted = budget.threadTicks();
         long preparationLimit = Math.min(65536, budget.remainingWork() / 16);
         if (preparationLimit < 1024) return null;
         long bytes = 4096L + 256L * variables + 128L * original.size() + 96L * originalVariables;
@@ -76,7 +91,7 @@ final class CountLpSearch implements AutoCloseable {
                 int free = 0;
                 boolean rowWeighted = false;
                 for (var term : row.terms().entrySet()) {
-                    if (budget.threadWork() - preparationStarted >= preparationLimit) return null;
+                    if (budget.workSince(preparationStarted) >= preparationLimit) return null;
                     budget.check();
                     int id = term.getKey();
                     if (term.getValue().bitLength() > 1024) return null;
@@ -102,6 +117,7 @@ final class CountLpSearch implements AutoCloseable {
             // structure and isolated rows retain the cheaper existing solvers.
             if (!weighted || overlap < 2 || budget.remainingWork() < Math.max(16384L, 8 * estimate)) return null;
             canonical = CountCanonicalModel.create(source, lower, upper, budget);
+            if (canonical == null) canonical = CountCanonicalModel.unchanged(source, lower, upper, budget);
             if (canonical == null) return null;
             var coordinates = reduction.coordinates();
             if (coordinates.roots().size() != originalVariables) throw new IllegalArgumentException("Coordinate length mismatch");
@@ -123,16 +139,16 @@ final class CountLpSearch implements AutoCloseable {
 
     boolean step() {
         if (complete || work >= until) return true;
-        long before = budget.threadWork();
+        long before = budget.threadTicks();
         boolean proximityVisit = false;
         try {
             if (proximity != null && (!pricedProximityTried || work >= pricedAfter)) {
                 proximityVisit = true;
                 if (!proximity.step()) return false;
-                var candidate = proximity.counts();
+                accept(proximity.counts());
                 proximity.close();
                 proximity = null;
-                if (search.offerCandidate(candidate)) return complete = true;
+                if (counts != null) return complete = true;
                 // Only the owner of the original request-wide scout may extend
                 // it. Preserve the shallow opportunity before trying the LP
                 // aggregate's cheaper, deeper changes; never regrant on resume.
@@ -151,10 +167,11 @@ final class CountLpSearch implements AutoCloseable {
             if (core != null && work >= coreAfter) {
                 proximityVisit = true;
                 if (!core.step()) return false;
-                var candidate = core.counts();
+                accept(core.counts());
+                coreInfeasible = core.infeasible();
                 core.close();
                 core = null;
-                if (search.offerCandidate(candidate)) return complete = true;
+                if (coreInfeasible || counts != null) return complete = true;
                 return false;
             }
             if (!proximityTried && search.relaxationPoint() != null) {
@@ -174,28 +191,38 @@ final class CountLpSearch implements AutoCloseable {
                 coreAfter = until;
                 return false;
             }
-            if (search.paused()) search.resume(Math.min(262144, until - work));
-            if (!search.step()) return false;
+            if (!search.stepWithin(until - work)) return false;
             complete = !search.paused();
-            return complete || work + budget.threadWork() - before >= until;
+            if (complete) accept(search.counts());
+            return true;
         } finally {
-            long spent = budget.threadWork() - before;
+            long spent = charges.add(budget, before);
             work += spent;
             if (proximityVisit) proximityWork += spent;
         }
     }
 
-    /** Extend a completed sample only while it is producing certified new cuts. */
-    boolean continueOnCuts() {
+    private long progressRemaining() {
         // The candidate scout has its own small request-wide cap. Its work is
         // charged globally and in every visit, but must not also consume the
         // productive LP frontier's separate preferential-search allowance.
-        long searchWork = work - proximityWork;
-        if (progressFinished || !retained() || searchWork >= progressLimit) return false;
-        // Finish at most one bounded root neighborhood. This is retained work,
-        // not a fresh grant on each resume or a claimed cut/proof improvement.
-        if (proximity != null && !proximity.complete() || core != null && !core.complete()) {
-            resume(Math.min(262144, progressLimit - searchWork));
+        return progressFinished ? 0 : progressLimit - (work - proximityWork);
+    }
+
+    /** Extend a completed sample only while it is producing certified new cuts. */
+    boolean continueOnCuts() {
+        long remaining = progressRemaining();
+        if (!retained() || remaining <= 0) return false;
+        if (search.paused() && search.relaxationMinimum() > remaining) {
+            progressFinished = true;
+            return false;
+        }
+        // Finish the root and its bounded neighborhoods. A pending child
+        // keeps its basis on ordinary rotation, but only useful cuts can
+        // earn it preferential service.
+        if (search.pendingRootRelaxation() || proximity != null && !proximity.complete() ||
+                core != null && !core.complete()) {
+            resumePriority(remaining);
             return true;
         }
         long cuts = search.cutProgress();
@@ -208,9 +235,13 @@ final class CountLpSearch implements AutoCloseable {
             progressFinished = true;
             return false;
         }
-        resume(Math.min(262144, progressLimit - searchWork));
+        resumePriority(remaining);
         return true;
     }
+
+    // Protect the initial sample and its cut-driven continuation. Only
+    // compare cumulative service when ordinary alternation has taken over.
+    long ordinaryService() { return progressRemaining() <= 0 ? work : 0; }
 
     boolean retained() {
         return !complete;
@@ -225,19 +256,32 @@ final class CountLpSearch implements AutoCloseable {
         search.shareRows();
     }
 
+    // Keep the solver's own inverse. Its writer and any blocked cut
+    // belong only to the old view pool, even for equal-looking domains.
+    void detachView() {
+        sharingView = null;
+        publishedCuts = null;
+    }
+
     void publishCuts(CountModelViews models, CountReduction reduction) {
-        if (models == null) return;
+        if (models == null || publishedCuts == null) return;
         var cuts = search.sharedRows();
-        if (publishedCuts >= cuts.size()) return;
+        if (!publishedCuts.ready(cuts.size(), budget)) return;
         if (sharingView == null) sharingView = models.registerLp(reduction, canonical);
         models.publishCuts(sharingView, cuts, publishedCuts, this);
-        publishedCuts = cuts.size();
     }
 
     void resume(long allowance) {
         if (!retained() || allowance <= 0) throw new IllegalStateException("No retained LP search");
         sliceStarted = work;
-        until = work + Math.min(allowance, budget.remainingWork());
+        // A replacement before the first visit sets the initial grant.
+        long previous = work == 0 && !search.paused() ? 0 : until;
+        until = CountPortfolioPolicy.extendTurn(previous, work, allowance, budget.remainingWork());
+    }
+
+    private void resumePriority(long remaining) {
+        resume(262144);
+        until = work + Math.min(until - work, remaining);
     }
 
     /** Owned effort since the last handoff, excluding work in other frontiers. */
@@ -246,19 +290,25 @@ final class CountLpSearch implements AutoCloseable {
     }
 
     boolean infeasible() {
-        return search.infeasible();
+        return coreInfeasible || search.infeasible();
+    }
+
+    // All three private searches check this exact canonical domain.
+    // The LCG arm exports consequences but imports no restrictions.
+    // Its siblings need not pay for a second LCG pass over the rows.
+    // A count assignment still requires physical scheduling and replay.
+    private void accept(BigInteger[] point) {
+        if (point == null) return;
+        var result = coordinates.offsets().toArray(BigInteger[]::new);
+        for (int i = 0; i < column.length; i++) {
+            int j = column[i];
+            if (j >= 0 && point[j].signum() != 0) result[i] = result[i].add(coordinates.factors().get(i));
+        }
+        counts = result;
     }
 
     BigInteger[] counts() {
-        var values = canonical.restore(search.counts());
-        if (values == null) return null;
-        var result = coordinates.offsets().toArray(BigInteger[]::new);
-        for (int i = 0; i < result.length; i++) {
-            budget.check();
-            int root = coordinates.roots().get(i);
-            if (root >= 0) result[i] = result[i].add(values[Arrays.binarySearch(representatives, root)].multiply(coordinates.factors().get(i)));
-        }
-        return result;
+        return counts == null ? null : counts.clone();
     }
 
     @Override

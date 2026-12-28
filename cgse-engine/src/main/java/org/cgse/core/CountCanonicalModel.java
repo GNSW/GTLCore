@@ -13,10 +13,28 @@ final class CountCanonicalModel implements AutoCloseable {
     private static final long MAX_WORK = 262144;
 
     private final PlanningBudget budget;
-    private List<ExactLinearProgram.Constraint> rows;
+    private List<ExactLinearProgram.Constraint> rows, premises;
     private BigInteger[] lower, upper;
     private int[] order;
     private long memory;
+
+    // The LP may drop redundant rows but cannot introduce an assumption
+    // when its conclusions are exported back to the original model.
+    boolean projectedFrom(CountReduction reduction) {
+        if (order == null || reduction.variables() != order.length) return false;
+        BigInteger[] low = reduction.lower(), high = reduction.upper();
+        for (int i = 0; i < order.length; i++) {
+            budget.operation(PlanningBudget.Operation.SCAN, 0);
+            if (!lower[i].equals(low[order[i]]) || !Objects.equals(upper[i], high[order[i]])) return false;
+        }
+        int index = 0;
+        for (var row : reduction.rows()) {
+            if (index == premises.size()) break;
+            budget.operation(PlanningBudget.Operation.SCAN, 0);
+            if (premises.get(index) == row) index++;
+        }
+        return index == premises.size();
+    }
 
     CountMapping substitution() {
         int[] inverse = new int[order.length];
@@ -27,14 +45,37 @@ final class CountCanonicalModel implements AutoCloseable {
         return CountMapping.representatives(inverse);
     }
 
-    private CountCanonicalModel(List<ExactLinearProgram.Constraint> rows, BigInteger[] lower,
+    private CountCanonicalModel(List<ExactLinearProgram.Constraint> source,
+                                List<ExactLinearProgram.Constraint> rows, BigInteger[] lower,
                                 BigInteger[] upper, int[] order, PlanningBudget budget, long memory) {
+        this.premises = List.copyOf(source);
         this.rows = rows;
         this.lower = lower;
         this.upper = upper;
         this.order = order;
         this.budget = budget;
         this.memory = memory;
+    }
+
+    // The LP owner has already checked every row and the literal box.
+    // A permutation is optional. Reuse the immutable terms and the
+    // original row identities for proof scope, with no rebuilt matrix.
+    static CountCanonicalModel unchanged(List<ExactLinearProgram.Constraint> source,
+                                         BigInteger[] lower, BigInteger[] upper, PlanningBudget budget) {
+        int n = lower.length;
+        long bytes = 192L + 32L * n + 16L * source.size();
+        int scans = 3 * n + source.size();
+        if (budget.remainingWork() < PlanningBudget.units((long) scans * PlanningBudget.Operation.SCAN.ticks) ||
+                !budget.tryReserveSpare(bytes)) return null;
+        try {
+            budget.wordOperations(0, scans);
+            int[] order = new int[n];
+            for (int i = 0; i < n; i++) order[i] = i;
+            var rows = List.copyOf(source);
+            var result = new CountCanonicalModel(rows, rows, lower.clone(), upper.clone(), order, budget, bytes);
+            bytes = 0;
+            return result;
+        } finally { budget.release(bytes); }
     }
 
     /** Null declines only this optional representation; it never means infeasible. */
@@ -92,7 +133,7 @@ final class CountCanonicalModel implements AutoCloseable {
             }
 
             // Reserve both construction maps and immutable constraint copies.
-            long retained = 256L + 64L * n + 128L * source.size() + 128L * entries;
+            long retained = 288L + 64L * n + 136L * source.size() + 128L * entries;
             work.reserve(2 * retained);
             List<ExactLinearProgram.Constraint> mapped = new ArrayList<>(source.size());
             for (var row : source) {
@@ -115,7 +156,7 @@ final class CountCanonicalModel implements AutoCloseable {
                 work.integer(a.upper(), b.upper());
                 return a.upper().compareTo(b.upper());
             });
-            var result = new CountCanonicalModel(List.copyOf(mapped), lo, hi, order, budget, retained);
+            var result = new CountCanonicalModel(source, List.copyOf(mapped), lo, hi, order, budget, retained);
             work.transfer(retained);
             return result;
         } catch (Declined ignored) {
@@ -148,14 +189,15 @@ final class CountCanonicalModel implements AutoCloseable {
                 if (tied[term.getKey()]) tiedTerms++;
             }
             if (tiedTerms == 0) continue;
-            // UTF-16 strings, joined keys, append/sort arrays, row-shape scratch.
+            // One shape per row. Each incident column retains a coefficient
+            // string and references to the same shape, without a joined key.
             temporary += 256 + 8 * shape + 32L * row.terms().size();
             for (var term : row.terms().entrySet()) if (tied[term.getKey()])
-                temporary += 128 + 8 * (shape + characters(term.getValue()) + 1);
+                temporary += 128 + 8 * (characters(term.getValue()) + 1);
         }
         work.reserve(temporary);
         try {
-            List<List<String>> signatures = new ArrayList<>(n);
+            List<List<Part>> signatures = new ArrayList<>(n);
             for (int i = 0; i < n; i++) signatures.add(tied[i] ? new ArrayList<>() : null);
             for (var row : rows) {
                 work.scan();
@@ -173,24 +215,31 @@ final class CountCanonicalModel implements AutoCloseable {
                 long length = characters(row.upper()) + 3;
                 for (var value : values) length += characters(value) + 2;
                 work.text(length);
-                String shape = row.upper() + ":" + values;
+                String bound = row.upper() + ":";
+                String shape = values.toString();
                 for (var term : row.terms().entrySet()) if (tied[term.getKey()]) {
-                    work.text(shape.length() + characters(term.getValue()) + 1);
-                    signatures.get(term.getKey()).add(term.getValue() + ":" + shape);
+                    work.text(characters(term.getValue()) + 1);
+                    signatures.get(term.getKey()).add(new Part(term.getValue() + ":", bound, shape));
                 }
             }
-            String[] keys = new String[n];
-            for (int i = 0; i < n; i++) if (tied[i]) {
-                var signature = signatures.get(i);
-                signature.sort((a, b) -> compareText(a, b, work));
-                long length = 2;
-                for (String part : signature) length += part.length() + 2;
-                work.text(length);
-                keys[i] = signature.toString();
-            }
+            Comparator<Part> byPart = (a, b) -> {
+                int c = compareText(a.coefficient, b.coefficient, work);
+                if (c == 0) c = compareText(a.bound, b.bound, work);
+                return c != 0 ? c : compareText(a.shape, b.shape, work);
+            };
+            for (var signature : signatures) if (signature != null) signature.sort(byPart);
             Arrays.sort(sorted, (a, b) -> {
-                int result = costOrder.compare(a, b);
-                return result != 0 ? result : compareText(keys[a], keys[b], work);
+                int c = costOrder.compare(a, b);
+                if (c != 0 || a.equals(b)) return c;
+                var x = signatures.get(a);
+                var y = signatures.get(b);
+                for (int j = 0; j < Math.min(x.size(), y.size()); j++) {
+                    c = byPart.compare(x.get(j), y.get(j));
+                    if (c != 0) return c;
+                }
+                // Preserve the old List.toString lexicographic order: on a
+                // shared prefix, ']' follows both ',' and any first digit.
+                return Integer.compare(y.size(), x.size());
             });
             int[] result = new int[n];
             for (int i = 0; i < n; i++) result[i] = sorted[i];
@@ -199,6 +248,10 @@ final class CountCanonicalModel implements AutoCloseable {
             work.release(temporary);
         }
     }
+
+    // Delimiters ensure that no distinct fields are prefixes of one
+    // another. A row's bound and coefficient list are shared by all terms.
+    private record Part(String coefficient, String bound, String shape) {}
 
     private static int compareText(String a, String b, Workspace work) {
         if (a == b) {
@@ -244,7 +297,7 @@ final class CountCanonicalModel implements AutoCloseable {
 
     @Override
     public void close() {
-        rows = List.of();
+        premises = rows = List.of();
         lower = upper = null;
         order = null;
         budget.release(memory);
@@ -292,7 +345,7 @@ final class CountCanonicalModel implements AutoCloseable {
         }
 
         void reserve(long bytes) {
-            if (!budget.tryReserve(bytes)) throw new Declined();
+            if (!budget.tryReserveSpare(bytes)) throw new Declined();
             memory += bytes;
         }
 

@@ -27,7 +27,18 @@ public final class CheckedAmounts {
         return a == Long.MIN_VALUE ? BigInteger.ONE.shiftLeft(63) : BigInteger.valueOf(Math.abs(a));
     }
 
-    /** Exact division by a positive known factor. */
+    /** Cross-cancellation often leaves a unit. The sum of the bit
+     * lengths bounds the magnitude even for negative powers of two. */
+    static BigInteger product(BigInteger x, BigInteger y) {
+        if (y.equals(BigInteger.ONE)) return x;
+        if (x.equals(BigInteger.ONE)) return y;
+        if (x.bitLength() <= 62 - y.bitLength()) return BigInteger.valueOf(x.longValue() * y.longValue());
+        if (y.bitLength() == 0) return y.signum() == 0 ? BigInteger.ZERO : x.negate();
+        if (x.bitLength() == 0) return x.signum() == 0 ? BigInteger.ZERO : y.negate();
+        return x.multiply(y);
+    }
+
+    /** Integer division by a positive divisor, truncating toward zero. */
     static BigInteger quotient(BigInteger value, BigInteger divisor) {
         if (divisor.equals(BigInteger.ONE)) return value;
         if (value.equals(divisor)) return BigInteger.ONE;
@@ -35,6 +46,16 @@ public final class CheckedAmounts {
         if (value.bitLength() <= 63 && divisor.bitLength() <= 63)
             return BigInteger.valueOf(value.longValue() / divisor.longValue());
         return value.divide(divisor);
+    }
+
+    // Signed numerator, strictly positive divisor. Unlike divide(), a
+    // negative nonmultiple must round toward minus infinity.
+    static BigInteger floorDiv(BigInteger value, BigInteger positive) {
+        if (value.signum() >= 0 || positive.equals(BigInteger.ONE)) return quotient(value, positive);
+        if (value.bitLength() <= 63 && positive.bitLength() <= 63)
+            return BigInteger.valueOf(Math.floorDiv(value.longValue(), positive.longValue()));
+        var qr = value.divideAndRemainder(positive);
+        return qr[1].signum() == 0 ? qr[0] : qr[0].subtract(BigInteger.ONE);
     }
 
     public static long nonNegative(long value) {

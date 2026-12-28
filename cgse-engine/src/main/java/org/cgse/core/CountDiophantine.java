@@ -8,6 +8,11 @@ import java.util.*;
 
 /** Integer equation candidates: coupled affine lattices and bounded low-dimensional faces. */
 final class CountDiophantine implements CountContinuation {
+    private final PlanningBudget.Charges charges = new PlanningBudget.Charges();
+
+    static boolean supportsSize(long columns, long rows) {
+        return columns <= 256 && rows <= 512;
+    }
 
     private final List<ExactLinearProgram.Constraint> rows;
     private final BigInteger[] lower, upper;
@@ -31,7 +36,7 @@ final class CountDiophantine implements CountContinuation {
      * A miss leaves the complete domain available to the normal portfolio. */
     static CountDiophantine wideBalanceScout(CountReduction reduction, PlanningBudget budget) {
         int n = reduction.variables();
-        if (!budget.nextEnabled() || n < 2 || n > 256 || reduction.rows().size() > (n > 3 ? 3 * n : 2 * n + 2) ||
+        if (n < 2 || n > 256 || reduction.rows().size() > (n > 3 ? 3 * n : 2 * n + 2) ||
                 budget.remainingWork() < CountPortfolioPolicy.MAX_QUANTUM) return null;
         var low = reduction.lower();
         var high = reduction.upper();
@@ -78,8 +83,8 @@ final class CountDiophantine implements CountContinuation {
         this.lower = lower;
         this.upper = upper;
         this.budget = budget;
-        allowance = Math.min(maximumWork, Math.min(131_072, budget.remainingWork() / 32));
-        if (lower.length > 256 || rows.size() > 512 || allowance < 256) {
+        allowance = CountContinuation.firstGrant(Math.min(131_072, budget.remainingWork() / 32), maximumWork, 256);
+        if (!supportsSize(lower.length, rows.size()) || allowance <= 0) {
             complete = true;
             return;
         }
@@ -151,11 +156,11 @@ final class CountDiophantine implements CountContinuation {
         BigInteger min = a.multiply(a.signum() > 0 ? lower[x] : upper[x]).add(b.multiply(b.signum() > 0 ? lower[y] : upper[y]));
         BigInteger max = a.multiply(a.signum() > 0 ? upper[x] : lower[x]).add(b.multiply(b.signum() > 0 ? upper[y] : lower[y]));
         if (c.signum() > 0) {
-            next = next.max(ceil(rhs.subtract(max), c));
-            end = end.min(floor(rhs.subtract(min), c));
+            next = next.max(IntegerBounds.ceil(rhs.subtract(max), c));
+            end = end.min(IntegerBounds.floor(rhs.subtract(min), c));
         } else {
-            next = next.max(ceil(rhs.subtract(min), c));
-            end = end.min(floor(rhs.subtract(max), c));
+            next = next.max(IntegerBounds.ceil(rhs.subtract(min), c));
+            end = end.min(IntegerBounds.floor(rhs.subtract(max), c));
         }
         BigInteger divisor = c.gcd(g);
         if (rhs.mod(divisor).signum() != 0) {
@@ -176,9 +181,9 @@ final class CountDiophantine implements CountContinuation {
             if (retaining) return paused = true;
             return complete = true;
         }
-        long before = budget.threadWork();
+        long before = budget.threadTicks();
         try { return advance(before); }
-        finally { work += budget.threadWork() - before; }
+        finally { work += charges.add(budget, before); }
     }
 
     private boolean advance(long started) {
@@ -191,7 +196,7 @@ final class CountDiophantine implements CountContinuation {
             prepared = true;
             if (freeVariables.size() > 3) {
                 affine = new CountAffineLattice(rows, lower, upper, budget,
-                        retaining ? Math.max(1024, allowance - work) : allowance - work);
+                        retaining ? Math.max(1, allowance - work) : allowance - work);
                 if (retaining) affine.retained();
             } else prepareEquation(freeVariables);
             return complete;
@@ -202,7 +207,7 @@ final class CountDiophantine implements CountContinuation {
                 // The owner may have yielded before the child reached its old
                 // deadline. Spend only this owner's still-unused grant instead
                 // of reporting an empty paused batch after the next resume.
-                long remaining = allowance - work - (budget.threadWork() - started);
+                long remaining = allowance - work - charges.pending(budget, started);
                 if (remaining > 0) { affine.resume(remaining); return false; }
                 return paused = true;
             }
@@ -257,10 +262,10 @@ final class CountDiophantine implements CountContinuation {
             }
             BigInteger limit = row.upper().subtract(constant);
             if (slope.signum() > 0) {
-                var bound = floor(limit, slope);
+                var bound = IntegerBounds.floor(limit, slope);
                 high = high == null ? bound : high.min(bound);
             } else if (slope.signum() < 0) {
-                var bound = ceil(limit, slope);
+                var bound = IntegerBounds.ceil(limit, slope);
                 low = low == null ? bound : low.max(bound);
             } else if (limit.signum() < 0) {
                 valid = false;
@@ -361,12 +366,12 @@ final class CountDiophantine implements CountContinuation {
                 hi[id] = upper[id];
             }
             face = new CountDiophantine(rows, lo, hi, budget,
-                    retaining ? Math.max(256, allowance - work) : allowance - work);
+                    retaining ? Math.max(1, allowance - work) : allowance - work);
             if (retaining) face.retained();
         }
         if (!face.step()) return false;
         if (face.paused()) {
-            long remaining = allowance - work - (budget.threadWork() - started);
+            long remaining = allowance - work - charges.pending(budget, started);
             if (remaining > 0) { face.resume(remaining); return false; }
             return paused = true;
         }
@@ -383,15 +388,6 @@ final class CountDiophantine implements CountContinuation {
 
     private void charge() {
         budget.check();
-    }
-
-    static BigInteger floor(BigInteger a, BigInteger b) {
-        var qr = a.divideAndRemainder(b);
-        return qr[1].signum() != 0 && a.signum() != b.signum() ? qr[0].subtract(BigInteger.ONE) : qr[0];
-    }
-
-    static BigInteger ceil(BigInteger a, BigInteger b) {
-        return floor(a.negate(), b).negate();
     }
 
     @Override public BigInteger[] counts() {

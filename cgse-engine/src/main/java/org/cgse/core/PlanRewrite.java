@@ -5,6 +5,7 @@ package org.cgse.core;
 
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.IdentityHashMap;
 import java.util.Objects;
 import java.util.function.Function;
@@ -38,7 +39,35 @@ final class PlanRewrite {
 
     /** Transfer successful result reservations to the owning strategy's lifetime. */
     static PlanStep batches(PlanStep root, Function<PlanStep.Batch, PlanStep> replace, PlanningBudget budget, LongConsumer retain) {
-        var memo = new IdentityHashMap<PlanStep, PlanStep>();
+        return batches(root, replace, budget, retain, false);
+    }
+
+    // Non-leaf identity is essential: hashing a shared sequence by value
+    // could visit an exponential number of occurrences. For a pure expansion
+    // each equal leaf can instead use one row of the same rewrite workspace.
+    private static final class Memo {
+        final IdentityHashMap<PlanStep, PlanStep> nodes = new IdentityHashMap<>();
+        final HashMap<PlanStep.Batch, PlanStep> leaves;
+
+        Memo(boolean share) { leaves = share ? new HashMap<>() : null; }
+
+        PlanStep get(PlanStep step) {
+            if (leaves == null || !(step instanceof PlanStep.Batch batch)) return nodes.get(step);
+            var mapped = leaves.get(batch);
+            // The parent's copy-on-change check needs the original reference.
+            return batch.equals(mapped) ? batch : mapped;
+        }
+
+        void put(PlanStep key, PlanStep value) {
+            if (leaves != null && key instanceof PlanStep.Batch batch) leaves.put(batch, value);
+            else nodes.put(key, value);
+        }
+    }
+
+    /** Opt in only when a replacement depends exclusively on the recipe id and exact batch count. */
+    static PlanStep batches(PlanStep root, Function<PlanStep.Batch, PlanStep> replace, PlanningBudget budget,
+                            LongConsumer retain, boolean share) {
+        var memo = new Memo(share);
         var stack = new ArrayDeque<Frame>();
         long workspace = 0, retained = 0;
         boolean complete = false;
@@ -51,7 +80,7 @@ final class PlanRewrite {
                 Frame frame = stack.peek();
                 PlanStep child = frame.child();
                 if (child != null) {
-                    if (!memo.containsKey(child)) {
+                    if (memo.get(child) == null) {
                         budget.reserve(128);
                         workspace += 128;
                         stack.push(new Frame(child));

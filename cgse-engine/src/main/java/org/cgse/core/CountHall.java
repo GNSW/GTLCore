@@ -402,7 +402,7 @@ final class CountHall implements AutoCloseable {
             budget.charge(checks);
             work += checks;
             if (CountProof.verify(proof, checks) != CountProof.Verdict.VERIFIED) return;
-            if (budget.proofJournal() != null) budget.proofJournal().add(proof);
+            budget.exportProof(sink -> sink.add(proof));
             int resourceId = capacities.size();
             capacities.add(axioms.size());
             axioms.add(proof.consequence());
@@ -474,7 +474,7 @@ final class CountHall implements AutoCloseable {
         work += checks;
         if (CountProof.verify(proof, checks) != CountProof.Verdict.VERIFIED) return;
         cuts.add(cut);
-        if (budget.proofJournal() != null) budget.proofJournal().add(proof);
+        budget.exportProof(sink -> sink.add(proof));
     }
 
     private void charge() {

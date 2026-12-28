@@ -20,13 +20,15 @@ final class RefillSourceSearch<K> implements AutoCloseable {
     private final Set<String> excluded;
     private final boolean force, ignoreTargetStock, reallocate, joint, borrowedOrder;
     private final PlanningBudget budget;
-    private final long started, allowance, scanAllowance;
+    private final PlanningBudget.Meter service = new PlanningBudget.Meter();
+    private final long allowance, scanAllowance;
     private final String retainedFailure;
     private GraphPlan<K> result, boundary, candidate;
     private Phase phase = Phase.BINDINGS;
     private final Set<K> seen = new HashSet<>();
     private final List<Choice<K>> choices = new ArrayList<>(), local = new ArrayList<>();
     private final Map<K, String> preferred = new LinkedHashMap<>();
+    private Map<K, String> anchors;
     private final int[] groupStart = new int[MAX_CHOICES], groupEnd = new int[MAX_CHOICES], groupAt = new int[MAX_CHOICES];
     private int groups;
     private boolean combinationsStarted;
@@ -36,7 +38,7 @@ final class RefillSourceSearch<K> implements AutoCloseable {
     private Iterator<? extends Map.Entry<K, ? extends Number>> entries;
     private GraphRecipe<K> recipe;
     private K key;
-    private boolean outputs, multihop;
+    private boolean outputs, multihop, competing;
     private boolean scanComplete, boundChoicesSeen, declined, singleSourceReplacement;
     private int boundSources;
     private int jointSources, pairFirst, pairSecond = 1;
@@ -91,9 +93,9 @@ final class RefillSourceSearch<K> implements AutoCloseable {
             PlanningBudget budget, boolean reallocate, boolean joint, RefillProducerOrder<K> completedOrder) {
         this.compiler = compiler; this.original = result = original; this.stock = stock;
         this.external = external; this.excluded = excluded; this.force = force; this.ignoreTargetStock = ignoreTargetStock;
-        this.budget = budget; started = budget.nodes(); retainedFailure = budget.failureDetail();
+        this.budget = budget; retainedFailure = budget.failureDetail();
         this.reallocate = reallocate; this.joint = joint; order = completedOrder; borrowedOrder = completedOrder != null;
-        refillInput = budget.nextEnabled() && !reallocate && !joint && original.missingExact().size() == 1 ?
+        refillInput = !reallocate && !joint && original.missingExact().size() == 1 ?
                 original.missingExact().keySet().iterator().next() : null;
         ranked = borrowedOrder;
         // Long unused routes owe the same original/candidate verification as
@@ -107,15 +109,15 @@ final class RefillSourceSearch<K> implements AutoCloseable {
     }
 
     boolean step() {
-        try {
+        try (var visit = service.enter(budget)) {
             budget.checkpoint();
             if (phase == Phase.DONE) return true;
-            if (!normalizing && budget.nodes() - started >= allowance) return finish();
+            if (!normalizing && service.work() >= allowance) return finish();
             if (!allocated) { reserve(1024); allocated = true; }
             // Each child owns its slice. Never append a child to a full scan.
             if (phase == Phase.ORIGINAL) {
                 if (!verification.step()) return false;
-                credit = force ? verification.summary().delta(original.target()) : BigInteger.ZERO;
+                credit = force ? verification.verifiedDelta(original.target()) : BigInteger.ZERO;
                 verification.close(); verification = null;
                 // Net production cannot certify a low-net forced-craft proof.
                 // Keep that existing witness rather than weakening its contract.
@@ -139,6 +141,13 @@ final class RefillSourceSearch<K> implements AutoCloseable {
                 if (!expansion.step()) return false;
                 candidate = expansion.result();
                 if (candidate == null || force && expansion.prefixProduction().compareTo(credit) < 0) { endTrial(false); return false; }
+                if (candidate.feasible()) {
+                    result = candidate;
+                    accepted++;
+                    memory += expansion.takeResultCharge();
+                    expansion.close(); expansion = null;
+                    return finish();
+                }
                 comparison = new RefillFrontier.Comparison<>(candidate, result, budget);
                 phase = Phase.COMPARE; return false;
             }
@@ -151,7 +160,7 @@ final class RefillSourceSearch<K> implements AutoCloseable {
             }
             for (int i = 0; i < 64; i++) {
                 budget.check();
-                if (phase.ordinal() <= Phase.INPUTS.ordinal() && budget.nodes() - started >= scanAllowance) {
+                if (phase.ordinal() <= Phase.INPUTS.ordinal() && service.work() >= scanAllowance) {
                     return beginTrials();
                 }
                 if (advance()) return true;
@@ -194,6 +203,21 @@ final class RefillSourceSearch<K> implements AutoCloseable {
             }
             case SOURCES -> {
                 if (!sources.hasNext()) {
+                    // A multi-hop goal may have only one incumbent source
+                    // for an intermediate. Its unbound competitors are still
+                    // considered by default and can displace that source when
+                    // the goal recipe changes. Retain the incumbent hint
+                    // without creating another independent decision axis.
+                    if (reallocate && multihop && local.size() == 1 &&
+                            (anchors == null || anchors.size() < MAX_CHOICES) && budget.tryReserve(96)) {
+                        memory += 96;
+                        if (anchors == null) anchors = new LinkedHashMap<>();
+                        anchors.put(key, local.get(0).source().id());
+                    }
+                    // The first pass collects unbound sources separately from
+                    // those paid by the incumbent. A mixed optimum can need
+                    // both even when neither group has two recipes by itself.
+                    if (!joint && !reallocate && multihop && boundSources + local.size() >= 2) competing = true;
                     boundChoicesSeen |= multihop && boundSources >= 2;
                     jointChoicesSeen |= jointSources >= 2;
                     if ((joint ? local.size() >= 2 : !reallocate || multihop && local.size() >= 2)) for (var option : local) {
@@ -321,7 +345,7 @@ final class RefillSourceSearch<K> implements AutoCloseable {
         if (choices.isEmpty() && !stockChoice) return finish();
         normalizing = ordinaryWord && !reallocate && !joint;
         reserve(1024);
-        if (budget.nextEnabled() && original.netProductionVerified()) {
+        if (original.netProductionVerified()) {
             // A replacement owes the requested amount, so the already
             // verified net lower bound is all the original credit we need.
             prepareGoals();
@@ -358,7 +382,6 @@ final class RefillSourceSearch<K> implements AutoCloseable {
 
     private boolean redundantTrial() {
         startedTrial = true;
-        if (!budget.nextEnabled()) return false;
         expansion.requireImprovement(this);
         // A different normalization or target policy changes the expansion
         // even at identical preferences. Never use a conflict across them.
@@ -441,6 +464,12 @@ final class RefillSourceSearch<K> implements AutoCloseable {
             if (group < 0) return false;
         }
         preferred.clear();
+        if (anchors != null) for (int i = 0; i < groups; i++) {
+            var inputs = choices.get(groupAt[i]).source().inputs();
+            anchors.forEach((material, source) -> {
+                if (inputs.containsKey(material)) preferred.put(material, source);
+            });
+        }
         for (int group = 0; group < groups; group++) {
             var selected = choices.get(groupAt[group]); preferred.put(selected.key(), selected.source().id());
         }
@@ -464,7 +493,7 @@ final class RefillSourceSearch<K> implements AutoCloseable {
     private boolean finish() {
         phase = Phase.DONE;
         if (!choices.isEmpty()) budget.note(joint ? "refill_joint_sources" : reallocate ? "refill_reallocate" : "refill_sources", "trials=" + next + "; accepted=" + accepted +
-                "; work=" + (budget.nodes() - started) + (repeated == 0 ? "" : "; repeated=" + repeated));
+                "; work=" + service.work() + (repeated == 0 ? "" : "; repeated=" + repeated));
         return true;
     }
     GraphPlan<K> result() { return result; }
@@ -491,6 +520,7 @@ final class RefillSourceSearch<K> implements AutoCloseable {
     boolean mayReallocate() {
         return !declined && (!scanComplete || boundChoicesSeen || accepted > 0 && !singleSourceReplacement);
     }
+    boolean mayMix() { return competing; }
     boolean mayJoint() { return !declined && jointChoicesSeen; }
     RefillProducerOrder<K> completedOrder() { return ranked ? order : null; }
     private void reserve(long bytes) { budget.reserve(bytes); memory += bytes; }

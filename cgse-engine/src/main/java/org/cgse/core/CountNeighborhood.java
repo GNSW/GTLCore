@@ -13,6 +13,7 @@ import java.util.*;
  * escape; failure of a restricted neighborhood proves nothing about the order.
  */
 final class CountNeighborhood implements AutoCloseable {
+    private final PlanningBudget.Charges charges = new PlanningBudget.Charges();
 
     private final List<ExactLinearProgram.Constraint> rows;
     private final BigInteger[] lower, upper;
@@ -25,7 +26,7 @@ final class CountNeighborhood implements AutoCloseable {
     private CountLcg relaxedSearch;
     private CountFeasibilityPump pump;
     private CountDomainSearch incumbentSearch;
-    private CountSoftSearch softSearch;
+    private ExactLinearProgram.Constraint improvement;
     private BigInteger[] incumbent, operationCosts;
     private int incumbentAttempt;
     private long memory, work;
@@ -46,7 +47,7 @@ final class CountNeighborhood implements AutoCloseable {
     /** Candidate-only neighborhoods of a failed executable ordering, in the caller's coordinates. */
     CountNeighborhood failureRegion(BitSet region) {
         if (complete) return this;
-        long before = budget.threadWork();
+        long before = budget.threadTicks();
         try {
             failureRegion = (BitSet) region.clone();
             failureRegion.clear(lower.length, Math.max(lower.length, failureRegion.length()));
@@ -65,7 +66,7 @@ final class CountNeighborhood implements AutoCloseable {
             close();
             throw failure;
         } finally {
-            work += budget.threadWork() - before;
+            work += charges.add(budget, before);
         }
     }
 
@@ -91,6 +92,7 @@ final class CountNeighborhood implements AutoCloseable {
 
     CountNeighborhood incumbent(BigInteger[] values, BigInteger[] costs) {
         if (values != null && values.length == lower.length) {
+            improvement = null;
             incumbent = values.clone();
             operationCosts = costs.clone();
         }
@@ -116,7 +118,7 @@ final class CountNeighborhood implements AutoCloseable {
             return;
         }
         memory = bytes;
-        long before = budget.threadWork();
+        long before = budget.threadTicks();
         try {
             int[] connections = new int[lower.length];
             for (var row : rows) {
@@ -144,14 +146,14 @@ final class CountNeighborhood implements AutoCloseable {
             close();
             throw failure;
         } finally {
-            work += budget.threadWork() - before;
+            work += charges.add(budget, before);
         }
     }
 
     private boolean initializeStep(long started) {
         // Building a dense neighborhood is part of its local allowance, not
         // free preprocessing before the first cooperative search step.
-        if (budget.threadWork() - started >= allowance) {
+        if (budget.workSince(started) >= allowance) {
             complete = true;
             return false;
         }
@@ -162,7 +164,7 @@ final class CountNeighborhood implements AutoCloseable {
     boolean step() {
         if (complete) return true;
         boolean completedStep = false;
-        long before = budget.threadWork();
+        long before = budget.threadTicks();
         try {
             budget.check();
             if (work >= allowance) return finish("neighborhoods_unresolved");
@@ -182,7 +184,7 @@ final class CountNeighborhood implements AutoCloseable {
             completedStep = true;
             return complete;
         } finally {
-            long spent = budget.threadWork() - before;
+            long spent = charges.add(budget, before);
             work += spent;
             if (activeArm != null) {
                 sliceWork += spent;
@@ -199,7 +201,7 @@ final class CountNeighborhood implements AutoCloseable {
 
     private boolean repairFailure() {
         if (failureSearch == null) {
-            long started = budget.threadWork();
+            long started = budget.threadTicks();
             if (repairMove >= Math.min(16, repairMoves.size()) || repairCandidates >= 4 || allowance - work < 1024)
                 return finish("failure_region_unresolved; moves=" + repairMove);
             BigInteger[] low = lower.clone(), high = upper.clone();
@@ -221,7 +223,7 @@ final class CountNeighborhood implements AutoCloseable {
             int released = CountRepairDomains.widen(rows, lower, upper, low, high, fixed, budget,
                     Math.min(8192, Math.max(0, allowance - work) / 8));
             if (released != 0) budget.note("count_repair_domains", "released=" + released + "; scope=restricted_candidate");
-            long remaining = allowance - work - (budget.threadWork() - started);
+            long remaining = allowance - work - charges.pending(budget, started);
             if (remaining < 1024) return finish("failure_region_repair_limit");
             failureSearch = new CountLcg(rows, low, high, budget, Math.min(8192, remaining));
         }
@@ -328,46 +330,65 @@ final class CountNeighborhood implements AutoCloseable {
     }
 
     private boolean improveIncumbent() {
-        if (incumbentSearch == null && softSearch == null) {
+        if (incumbentSearch == null) {
             var constraints = new ArrayList<>(rows);
-            var objective = new LinkedHashMap<Integer, BigInteger>();
-            BigInteger old = BigInteger.ZERO;
+            var objective = improvement == null ? new LinkedHashMap<Integer, BigInteger>() : null;
+            BigInteger bound = BigInteger.ONE.negate();
+            BigInteger minimum = BigInteger.ZERO;
             BigInteger[] low = lower.clone(), high = upper.clone();
             Set<Integer> free = new HashSet<>(release.subList(0, Math.min(8, release.size())));
             for (int i = 0; i < low.length; i++) {
                 budget.check();
-                if (operationCosts[i].signum() != 0) objective.put(i, operationCosts[i]);
-                old = old.add(operationCosts[i].multiply(incumbent[i]));
+                if (objective != null && operationCosts[i].signum() != 0) {
+                    objective.put(i, operationCosts[i]);
+                    bound = bound.add(operationCosts[i].multiply(incumbent[i]));
+                }
                 // Open-ended counts get a local, explicitly speculative domain.
                 if (high[i] == null) high[i] = low[i].max(incumbent[i]).add(BigInteger.valueOf(32));
                 boolean fix = incumbentAttempt == 0 ? point[i].integral() && point[i].numerator().equals(incumbent[i]) : incumbentAttempt == 1 && !free.contains(i);
                 if (fix && incumbent[i].compareTo(low[i]) >= 0 && incumbent[i].compareTo(high[i]) <= 0) low[i] = high[i] = incumbent[i];
+                var c = operationCosts[i];
+                var base = c.signum() < 0 ? high[i] : low[i];
+                if (base.signum() != 0) minimum = minimum.add(c.multiply(base));
             }
-            constraints.add(new ExactLinearProgram.Constraint(objective, old.subtract(BigInteger.ONE)));
-            if (incumbentAttempt < 2) incumbentSearch = new CountDomainSearch(constraints, low, high, budget, Math.min(16384, allowance - work));
-            else {
-                List<CountSoftSearch.Soft> preferences = new ArrayList<>();
-                for (int i = 0; i < low.length; i++) {
-                    preferences.add(new CountSoftSearch.Soft(new ExactLinearProgram.Constraint(Map.of(i, BigInteger.ONE), incumbent[i]), BigInteger.ONE));
-                    preferences.add(new CountSoftSearch.Soft(new ExactLinearProgram.Constraint(Map.of(i, BigInteger.ONE.negate()), incumbent[i].negate()), BigInteger.ONE));
+            // A strict improvement can spend at most slack above the
+            // cheapest corner. Tighten each individual range before expanding
+            // its integer values to threshold literals. The budget is local
+            // to this neighborhood, including any fixed coordinates.
+            if (improvement == null) improvement = new ExactLinearProgram.Constraint(objective, bound);
+            var slack = improvement.upper().subtract(minimum);
+            if (slack.signum() < 0) {
+                incumbentAttempt++;
+                return false;
+            }
+            for (int i = 0; i < low.length; i++) {
+                budget.check();
+                var c = operationCosts[i];
+                if (c.signum() == 0 || low[i].equals(high[i])) continue;
+                if (c.abs().compareTo(slack) > 0) {
+                    if (c.signum() > 0) high[i] = low[i];
+                    else low[i] = high[i];
+                } else if (high[i].subtract(low[i]).compareTo(BigInteger.ONE) > 0) {
+                    var extent = slack.divide(c.abs());
+                    if (c.signum() > 0) high[i] = high[i].min(low[i].add(extent));
+                    else low[i] = low[i].max(high[i].subtract(extent));
                 }
-                softSearch = new CountSoftSearch(constraints, low, high, preferences, budget, Math.min(32768, allowance - work));
             }
+            constraints.add(improvement);
+            // The strict bound accepts any improving witness. In the last
+            // neighborhood no column is fixed to the incumbent. Each optional
+            // distance literal can then be satisfied by paying its full weight:
+            // existentially eliminating all of them leaves exactly the hard rows.
+            long grant = incumbentAttempt < 2 ? 16384 : 32768;
+            incumbentSearch = new CountDomainSearch(constraints, low, high, budget, Math.min(grant, allowance - work));
         }
-        if (incumbentSearch != null) {
-            if (!incumbentSearch.step()) return false;
-            counts = incumbentSearch.counts();
-            incumbentSearch.close();
-            incumbentSearch = null;
-        } else {
-            if (!softSearch.step()) return false;
-            counts = softSearch.counts();
-            softSearch.close();
-            softSearch = null;
-        }
+        if (!incumbentSearch.step()) return false;
+        counts = incumbentSearch.counts();
+        incumbentSearch.close();
+        incumbentSearch = null;
         incumbentAttempt++;
         if (counts != null) return finish("verified_incumbent_neighborhood; stage=" + incumbentAttempt);
-        // UNSAT here concerns only a RINS/LNS/soft neighborhood, never the order.
+        // UNSAT concerns only the bounded neighborhood, never the order.
         return false;
     }
 
@@ -386,9 +407,7 @@ final class CountNeighborhood implements AutoCloseable {
         if (failureSearch != null) failureSearch.close();
         failureSearch = null;
         if (incumbentSearch != null) incumbentSearch.close();
-        if (softSearch != null) softSearch.close();
         incumbentSearch = null;
-        softSearch = null;
         if (search != null) search.close();
         if (relaxedSearch != null) relaxedSearch.close();
         relaxedSearch = null;

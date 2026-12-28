@@ -15,6 +15,7 @@ final class OrderProofs<K> implements AutoCloseable {
     private final List<Map<K, Integer>> sourceCores = new ArrayList<>();
     private final Map<String, Integer> ids = new HashMap<>();
     private long jumps, imported, propagated, memory;
+    private boolean rootBlocked;
     private long prefixRevision = -1;
     private List<CountConflict> prefixConflicts = List.of();
 
@@ -33,25 +34,95 @@ final class OrderProofs<K> implements AutoCloseable {
     void publish(RecipeCountModel<K> from, Collection<CountConflict> learned) {
         if (learned.isEmpty()) return;
         if (!compatible(from)) return;
+        recordRoot(learned);
         Collection<CountConflict> mapped = from == model ? learned : translate(learned, from, ids);
         imported += mapped.size();
         conflicts.add(mapped);
     }
 
+    // An unconditional contradiction in the all-source count model is
+    // durable even if no optional pool entry fits. An empty source core
+    // alone says nothing about mixtures of sources.
+    private void recordRoot(Collection<CountConflict> learned) {
+        for (var conflict : learned) if (conflict.assumptions().isEmpty()) {
+            rootBlocked = true;
+            return;
+        }
+    }
+
+    boolean rootBlocked() { return rootBlocked; }
+
     List<CountConflict> forModel(RecipeCountModel<K> to) {
         if (conflicts.isEmpty()) return List.of();
         if (!compatible(to)) return List.of();
         if (to == model) return conflicts.snapshot();
+        return translate(conflicts.snapshot(), model, positions(to));
+    }
+
+    private Map<String, Integer> positions(RecipeCountModel<K> to) {
         Map<String, Integer> positions = new HashMap<>();
         for (int i = 0; i < to.recipes.size(); i++) positions.put(to.recipes.get(i).id(), i);
-        return translate(conflicts.snapshot(), model, positions);
+        return positions;
+    }
+
+    /** Two independent directions. A pause with no new publication is
+     * constant cost even if the active solver numbers columns differently. */
+    final class Exchange {
+        private final RecipeCountModel<K> local;
+        private final CountConflictPool pool;
+        private final Delivery incoming = new Delivery(), outgoing = new Delivery();
+
+        private Exchange(RecipeCountModel<K> local, CountConflictPool pool) {
+            this.local = local;
+            this.pool = pool;
+        }
+
+        boolean closesModel() { return rootBlocked && compatible(local); }
+
+        void receive() { incoming.transfer(conflicts, pool); }
+        void publish() { outgoing.transfer(pool, conflicts); }
+
+        private final class Delivery {
+            long seen, evictions, retry, attempted;
+
+            void transfer(CountConflictPool source, CountConflictPool destination) {
+                budget.checkpoint();
+                if (source.isEmpty()) return;
+                long revision = source.revision();
+                boolean lost = evictions != destination.evictions();
+                if (!lost && (seen == revision || attempted == revision && retry > budget.availableBytes())) return;
+                if (!compatible(local)) return;
+                var rows = source.since(lost ? 0 : seen);
+                if (local != model) {
+                    if (source == pool) rows = translate(rows, local, ids);
+                    else rows = translate(rows, model, positions(local));
+                }
+                if (source == pool) {
+                    recordRoot(rows);
+                    imported += rows.size();
+                }
+                retry = destination.admit(rows);
+                attempted = revision;
+                // No advance on a partial import. A later withdrawal by
+                // another publisher reopens the complete resident snapshot.
+                if (retry == 0) {
+                    seen = revision;
+                    evictions = destination.evictions();
+                }
+            }
+        }
+    }
+
+    Exchange connect(RecipeCountModel<K> owner, CountConflictPool pool) {
+        adopt(owner);
+        return new Exchange(owner, pool);
     }
 
     private boolean compatible(RecipeCountModel<K> other) {
         // A smaller recipe catalog, a changed target or newly funded inventory
         // invalidates general count clauses. In particular, bootstrap/preview
         // requests never inherit their parent's proofs.
-        return model != null && (model == other || PlanningInventory.sameAmounts(model.stock, other.stock) && model.goals.equals(other.goals) &&
+        return model != null && (model == other || model.graphMode == other.graphMode && PlanningInventory.sameAmounts(model.stock, other.stock) && model.goals.equals(other.goals) &&
                 model.productionGoals.equals(other.productionGoals) && model.external.equals(other.external) &&
                 model.recipes.size() == other.recipes.size() && new HashSet<>(model.recipes).equals(new HashSet<>(other.recipes)));
     }

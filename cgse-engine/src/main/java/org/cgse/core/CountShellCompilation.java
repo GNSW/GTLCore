@@ -41,7 +41,7 @@ final class CountShellCompilation<K> implements AutoCloseable {
     private CountShellCompilation(RecipeCountModel<K> model, long bytes, long entries) {
         budget = model.budget;
         this.entries = entries;
-        started = budget.threadWork();
+        started = budget.threadTicks();
         allowance = Math.min(131072, budget.remainingWork() / 32);
         fixed = new BigInteger[model.recipes.size()];
         memory = bytes;
@@ -74,7 +74,7 @@ final class CountShellCompilation<K> implements AutoCloseable {
     private void compile(RecipeCountModel<K> model, K target) {
         Map<K, Integer> producer = new HashMap<>(), consumers = new HashMap<>();
         Map<K, BigInteger> demand = new HashMap<>(model.goals);
-        boolean cycles = model.graphMode == GraphMode.FULL && budget.nextEnabled();
+        boolean cycles = model.graphMode == GraphMode.FULL;
         for (int i = 0; i < model.recipes.size(); i++) {
             var recipe = model.recipes.get(i);
             if (cycles) {
@@ -150,7 +150,7 @@ final class CountShellCompilation<K> implements AutoCloseable {
 
     private void check() {
         budget.check();
-        if (budget.threadWork() - started >= allowance) throw new Stop();
+        if (budget.workSince(started) >= allowance) throw new Stop();
     }
 
     private void bounded(BigInteger value) {

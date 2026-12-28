@@ -196,7 +196,7 @@ final class CountRatioForest {
             if (!gcd.equals(ONE)) {
                 a = a.divide(gcd);
                 b = b.divide(gcd);
-                c = floor(c, gcd);
+                c = IntegerBounds.floor(c, gcd);
             }
         }
         var key = new Form(x, y, a, b);
@@ -269,10 +269,6 @@ final class CountRatioForest {
     private boolean impossible() {
         blocked = true;
         return false;
-    }
-
-    private static BigInteger floor(BigInteger value, BigInteger divisor) {
-        return value.signum() < 0 ? CheckedAmounts.ceilDiv(value.negate(), divisor).negate() : value.divide(divisor);
     }
 
     private boolean join(Edge e) {
@@ -364,7 +360,7 @@ final class CountRatioForest {
         if (slope.signum() < 0) {
             if (c.signum() < 0) first[root] = first[root].max(CheckedAmounts.ceilDiv(c.negate(), slope.negate()));
         } else {
-            var stop = floor(c, slope);
+            var stop = IntegerBounds.floor(c, slope);
             last[root] = last[root] == null ? stop : last[root].min(stop);
         }
         return last[root] == null || first[root].compareTo(last[root]) <= 0 || impossible();

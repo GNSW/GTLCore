@@ -11,6 +11,19 @@ import java.util.*;
 
 /** Exact, globally valid row explanations suggested by a bounded numerical relaxation. */
 final class CountLpLearning {
+    // Capacity of one compact numerical kernel, independent of the
+    // dimensions of the model in which its rows were found.
+    static final int MAX_COLUMNS = 128, MAX_ROWS = 512, MAX_BITS = 1024;
+    static final long MIN_VISIT = 1024;
+
+    static boolean supports(int columns, int rows) {
+        return columns >= 2 && columns <= MAX_COLUMNS && rows <= MAX_ROWS;
+    }
+
+    static boolean bounded(BigInteger low, BigInteger high) {
+        return high != null && low.compareTo(high) <= 0 && low.bitLength() <= MAX_BITS && high.bitLength() <= MAX_BITS;
+    }
+
 
     record Cut(ExactLinearProgram.Constraint row, Map<Integer, BigInteger> parents, BigInteger divisor) {
         Cut {
@@ -61,7 +74,9 @@ final class CountLpLearning {
                 helper.integerDomains = integerDomains;
                 if (projection != null) {
                     if (projection.matches(rows, lower, upper, helper)) {
-                        long bytes = projectionMemory;
+                        // A suspended tableau owns the projected matrix. Only the
+                    // dual weights, exact row sum and lifted point need scratch.
+                    long bytes = 4096L + 1024L * lower.length + 640L * rows.size();
                         if (!budget.tryReserve(bytes)) {
                             numerical.close();
                             clearProjection();
@@ -81,8 +96,8 @@ final class CountLpLearning {
                     numerical.close();
                     clearProjection();
                 }
-                if (!integerDomains && lower.length >= 2 && lower.length <= 128 && upper.length == lower.length &&
-                        rows.size() <= 512 && maximumWork >= 1024) {
+                if (!integerDomains && supports(lower.length, rows.size()) &&
+                    upper.length == lower.length && maximumWork >= MIN_VISIT) {
                     if (structure != null && structure.matches(rows, lower.length, helper::check)) structureHits++;
                     else {
                         clearStructure();
@@ -93,7 +108,7 @@ final class CountLpLearning {
                 var result = CountLpLearning.solve(rows, lower, upper, budget,
                         maximumWork - helper.spent(), numerical, structure, integerDomains, this);
                 if (!pending()) clearProjection();
-                if (result == null) {
+                if (result == null && !pending()) {
                     if (!retainCold) numerical.close();
                     if (structure != null) {
                         // Cached metadata is optional. Release it before the
@@ -134,17 +149,23 @@ final class CountLpLearning {
         boolean pending() { return numerical.pending() || ready != null; }
         long continuationWork() { return continuationWork; }
 
-        private void retainProjection(Projection next) {
-            if (!retainCold || projection != null) return;
-            long terms = 0;
-            for (var row : next.reduced()) terms += row.terms().size();
-            long bytes = 4096L + 512L * next.map().length + 640L * next.reduced().size() + 512L * terms;
-            if (!budget.tryReserve(bytes)) {
-                numerical.close();
-                return;
+        private void retainProjection(Projection next, CountNumericRelaxation.Result proposal) {
+            if (!retainCold) return;
+            if (projection == null) {
+                // The numerical session holds and accounts for the immutable
+                // reduced rows while a pivot sequence is unfinished. The
+                // exact proposal needs only the inverse map and its scope.
+                long bytes = 4096L + 768L * next.map().length + 128L * next.rows().size();
+                if (!budget.tryReserve(bytes)) {
+                    numerical.close();
+                    return;
+                }
+                projectionMemory = bytes;
+                projection = next.snapshot(proposal == null);
+            } else if (proposal != null && ready == null) {
+                projection = projection.withoutMatrix();
             }
-            projectionMemory = bytes;
-            projection = next.snapshot();
+            ready = proposal;
         }
 
         private void clearProjection() {
@@ -192,9 +213,13 @@ final class CountLpLearning {
     private record Projection(List<ExactLinearProgram.Constraint> rows, BigInteger[] low, BigInteger[] high,
                               int[] map, List<ExactLinearProgram.Constraint> reduced, List<Integer> source,
                               BigInteger[] cost, int objective, int originals) {
-        Projection snapshot() {
+        Projection snapshot(boolean keepRows) {
             return new Projection(List.copyOf(rows), low.clone(), high.clone(), map,
-                    List.copyOf(reduced), List.copyOf(source), cost, objective, originals);
+                    keepRows ? List.copyOf(reduced) : List.of(), List.copyOf(source), cost, objective, originals);
+        }
+
+        Projection withoutMatrix() {
+            return new Projection(rows, low, high, map, List.of(), source, cost, objective, originals);
         }
 
         boolean matches(List<ExactLinearProgram.Constraint> next, BigInteger[] lower, BigInteger[] upper,
@@ -264,7 +289,7 @@ final class CountLpLearning {
 
     private CountLpLearning(PlanningBudget budget, long allowance) {
         this.budget = budget;
-        started = budget.threadWork();
+        started = budget.threadTicks();
         this.allowance = allowance;
     }
 
@@ -276,7 +301,7 @@ final class CountLpLearning {
     private static Result solve(List<ExactLinearProgram.Constraint> rows, BigInteger[] lower, BigInteger[] upper,
                                 PlanningBudget budget, long maximumWork, CountNumericRelaxation.Session numerical,
                                 CountLpStructure structure, boolean integerDomains, Session owner) {
-        if (lower.length < 2 || lower.length > 128 || upper.length != lower.length || rows.size() > 512 || maximumWork < 1024) return null;
+        if (!supports(lower.length, rows.size()) || upper.length != lower.length || maximumWork < MIN_VISIT) return null;
         long bytes = 0;
         try {
             var helper = new CountLpLearning(budget, Math.min(maximumWork, budget.remainingWork()));
@@ -285,11 +310,11 @@ final class CountLpLearning {
             if (structure == null) {
                 for (var row : rows) {
                     helper.check();
-                    if (row.upper().bitLength() > 1024) return null;
+                    if (row.upper().bitLength() > MAX_BITS) return null;
                     terms += row.terms().size();
                     for (var coefficient : row.terms().values()) {
                         helper.check();
-                        if (coefficient.bitLength() > 1024) return null;
+                        if (coefficient.bitLength() > MAX_BITS) return null;
                     }
                 }
             }
@@ -321,8 +346,8 @@ final class CountLpLearning {
         boolean unfixed = false;
         for (int i = 0; i < variables; i++) {
             check();
-            if (high[i] == null || low[i].compareTo(high[i]) > 0 || low[i].bitLength() > 1024 || high[i].bitLength() > 1024 ||
-                    !integerDomains && (low[i].signum() < 0 || high[i].compareTo(BigInteger.ONE) > 0))
+            if (!bounded(low[i], high[i]) ||
+                    !integerDomains && !IntegerBounds.binary(low[i], high[i]))
                 return null;
             unfixed |= !low[i].equals(high[i]);
             if (!low[i].equals(high[i])) {
@@ -347,7 +372,7 @@ final class CountLpLearning {
                     objective = r;
             }
             BigInteger bound = row.upper(), maximum = BigInteger.ZERO;
-            Map<Integer, BigInteger> terms = new LinkedHashMap<>();
+            var terms = new ExactLinearProgram.RowBuilder();
             if (structure == null) {
                 for (var term : row.terms().entrySet()) {
                     check();
@@ -358,7 +383,7 @@ final class CountLpLearning {
                     if (low[id].signum() != 0) bound = subtract(bound,
                             integerDomains ? multiply(coefficient, low[id]) : coefficient);
                     if (map[id] >= 0) {
-                        terms.put(map[id], coefficient);
+                        terms.add(map[id], coefficient);
                         if (coefficient.signum() > 0) maximum = add(maximum,
                                 integerDomains ? multiply(coefficient, subtract(high[id], low[id])) : coefficient);
                     }
@@ -370,7 +395,7 @@ final class CountLpLearning {
                     int id = structure.columns[p];
                     var coefficient = structure.coefficients[p];
                     if (low[id].signum() != 0) bound = subtract(bound, coefficient);
-                    if (map[id] >= 0) terms.put(map[id], coefficient);
+                    if (map[id] >= 0) terms.add(map[id], coefficient);
                     else if (coefficient.signum() > 0) maximum = subtract(maximum, coefficient);
                 }
             }
@@ -379,7 +404,7 @@ final class CountLpLearning {
             // Forcing fixed columns and trivial rows to remain changes the
             // numerical suggestions that guide the integer search.
             if (bound.compareTo(maximum) >= 0) continue;
-            reduced.add(new ExactLinearProgram.Constraint(terms, bound));
+            reduced.add(terms.build(bound));
             source.add(r);
         }
         int originals = reduced.size();
@@ -402,9 +427,6 @@ final class CountLpLearning {
 
     private Result solveProjected(List<ExactLinearProgram.Constraint> rows, BigInteger[] low, BigInteger[] high,
                                   long bytes, CountNumericRelaxation.Session session, Projection projection, Session owner) {
-        int variables = low.length, originals = projection.originals(), objective = projection.objective();
-        int[] map = projection.map();
-        var source = projection.source();
         var reduced = projection.reduced();
         var cost = projection.cost();
         long numericalAllowance = Math.max(1, allowance - spent());
@@ -412,16 +434,26 @@ final class CountLpLearning {
                 session == null ? CountNumericRelaxation.solve(cost.length, reduced, cost, budget, numericalAllowance) :
                 session.solve(cost.length, reduced, cost, budget, numericalAllowance);
         if (numerical == null) {
-            if (owner != null && session.pending()) owner.retainProjection(projection);
+            if (owner != null && session.pending()) owner.retainProjection(projection, null);
             return null;
         }
-        // Completing the floating tableau near the end of a visit must not
-        // discard its proposal while exact coordinate lifting/cut checks pause.
-        // This state is still only a proposal and shares the projection's scope.
-        if (owner != null && owner.retainCold) {
-            owner.retainProjection(projection);
-            if (owner.projection != null) owner.ready = numerical;
+        try {
+            var result = lift(rows, low, high, bytes, projection, numerical);
+            if (owner != null) owner.ready = null;
+            return result;
+        } catch (Stop stopped) {
+            // Snapshot only an interrupted lift, never every completed pivot
+            // sequence. The proposal is not a witness or an exact cut.
+            if (stopped.workExhausted && owner != null) owner.retainProjection(projection, numerical);
+            throw stopped;
         }
+    }
+
+    private Result lift(List<ExactLinearProgram.Constraint> rows, BigInteger[] low, BigInteger[] high, long bytes,
+                        Projection projection, CountNumericRelaxation.Result numerical) {
+        int variables = low.length, originals = projection.originals(), objective = projection.objective();
+        int[] map = projection.map();
+        var source = projection.source();
         double[] point = null;
         BigInteger[] integerPoint = null;
         if (numerical.point() != null) {
@@ -477,7 +509,6 @@ final class CountLpLearning {
                 if (cut != null) break;
             }
         }
-        if (owner != null) owner.ready = null;
         return new Result(point, cut, numerical.phaseOneInfeasible(), numerical.work(), budget, bytes, integerPoint);
     }
 
@@ -564,7 +595,7 @@ final class CountLpLearning {
             return value.divide(common);
         });
         integer(Math.max(bound.bitLength(), divisor.bitLength()));
-        bound = floor(bound, divisor);
+        bound = IntegerBounds.floor(bound, divisor);
         var consequence = new ExactLinearProgram.Constraint(terms, bound);
         BigInteger minimum = BigInteger.ZERO;
         for (var term : terms.entrySet()) {
@@ -590,7 +621,7 @@ final class CountLpLearning {
     }
 
     private BigInteger multiply(BigInteger a, BigInteger b) {
-        if (a.bitLength() + b.bitLength() > 1024) throw new Stop();
+        if (a.bitLength() + b.bitLength() > MAX_BITS) throw new Stop();
         integer(Math.max(a.bitLength(), b.bitLength()));
         return a.multiply(b);
     }
@@ -616,11 +647,7 @@ final class CountLpLearning {
     }
 
     private long spent() {
-        return budget.threadWork() - started;
+        return budget.workSince(started);
     }
 
-    private static BigInteger floor(BigInteger value, BigInteger divisor) {
-        var qr = value.divideAndRemainder(divisor);
-        return qr[1].signum() < 0 ? qr[0].subtract(BigInteger.ONE) : qr[0];
-    }
 }

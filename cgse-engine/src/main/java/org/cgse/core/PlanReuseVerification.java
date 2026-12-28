@@ -18,6 +18,7 @@ final class PlanReuseVerification<K> implements AutoCloseable {
     private final long amount;
     private final Map<K, Long> stock, requiredSeeds;
     private final Set<K> external;
+    private final Set<String> excluded;
     private final boolean preserve, forceCraft;
     private final PlanningBudget budget;
     private final long started;
@@ -37,6 +38,13 @@ final class PlanReuseVerification<K> implements AutoCloseable {
     PlanReuseVerification(GraphPlan<K> proposed, GraphCompiler<K> compiler, K target, long amount,
                           Map<K, Long> stock, Set<K> external, Map<K, Long> requiredSeeds,
                           boolean preserve, boolean forceCraft, PlanningBudget budget, long started) {
+        this(proposed, compiler, target, amount, stock, external, requiredSeeds, preserve, forceCraft, budget, started, Set.of());
+    }
+
+    PlanReuseVerification(GraphPlan<K> proposed, GraphCompiler<K> compiler, K target, long amount,
+                          Map<K, Long> stock, Set<K> external, Map<K, Long> requiredSeeds,
+                          boolean preserve, boolean forceCraft, PlanningBudget budget, long started, Set<String> excluded) {
+        this.excluded = Set.copyOf(excluded);
         this.proposed = proposed;
         this.compiler = compiler;
         this.target = target;
@@ -51,21 +59,21 @@ final class PlanReuseVerification<K> implements AutoCloseable {
     }
 
     boolean step() {
-        if (phase == 0 && !complete && observation == null) observation = budget.observeCandidate(PlanningBudget.CandidateOrigin.PLAN_REUSE);
+        if (complete) { budget.checkCancellation(); return true; }
+        if (phase == 0 && observation == null) observation = budget.observeCandidate(PlanningBudget.CandidateOrigin.PLAN_REUSE);
         var observing = observation;
-        long work = observing == null ? 0 : budget.threadWork();
+        long work = observing == null ? 0 : budget.threadTicks();
         long nanos = observing == null ? 0 : System.nanoTime();
         try (var costs = budget.trace(PlanningCostTrace.Origin.PLAN_REUSE, PlanningCostTrace.Stage.VERIFY)) {
             budget.check();
             budget.phase(PlanningBudget.Phase.VERIFY);
-            if (complete) return true;
             switch (phase) {
                 case 0 -> {
                     if (!proposed.feasible() || !proposed.missingExact().isEmpty() ||
                             !target.equals(proposed.target()) || amount != proposed.amount() ||
                             preserve != proposed.preserveSeeds()) return reject("request_semantics");
-                    // The witness belongs to the caller. Account for our matching
-                    // workspace and the copied result maps, not another search cache.
+                    // Charge matching and replay workspace. The accepted word
+                    // reuses immutable maps and does not retain a search cache.
                     long bytes = 512L + 128L * proposed.recipes().size() +
                             192L * (proposed.initialExact().size() + (long) proposed.seeds().size());
                     if (!budget.tryReserve(bytes)) return reject("memory_admission");
@@ -100,18 +108,20 @@ final class PlanReuseVerification<K> implements AutoCloseable {
                         var recipe = catalog.next();
                         var previous = proposed.recipes().get(recipe.id());
                         if (previous == null) continue;
+                        if (excluded.contains(recipe.id())) return reject("recipe_excluded");
                         if (!previous.equals(recipe)) return reject("recipe_semantics");
                         matched.add(recipe.id());
                     }
                     if (catalog.hasNext()) return false;
                     if (matched.size() != proposed.recipes().size()) return reject("recipe_removed");
-                    verification = new PlanVerification<>(proposed, budget);
+                    verification = PlanVerification.delivery(proposed, budget, forceCraft);
                     phase = 4;
                 }
                 case 4 -> {
                     if (!verification.step()) return false;
-                    if (forceCraft && !external.contains(target)) {
+                    if (forceCraft) {
                         production = new ForceCraftProof<>(proposed, verification, requiredSeeds, budget);
+                        if (production.proved()) return checkStartup();
                         phase = 5;
                     } else return checkStartup();
                 }
@@ -142,7 +152,7 @@ final class PlanReuseVerification<K> implements AutoCloseable {
             close();
             throw failure;
         } finally {
-            if (observing != null) observing.step(work, nanos);
+            if (observing != null) observing.visit(work, nanos);
         }
     }
 
@@ -150,16 +160,14 @@ final class PlanReuseVerification<K> implements AutoCloseable {
         if (!preserve) return accept();
         // An old PRESERVE flag and an empty seed map are not evidence that
         // the current inventory can restart the plan's consumed cycles.
-        startup = new SeedStartupGuard<>(compiler.verificationCatalog(), verification.summary(), stock, proposed.seeds(),
+        startup = new SeedStartupGuard<>(compiler.verificationCatalog(), excluded, verification.summary(), stock, proposed.seeds(),
                 external, target, amount, budget);
         phase = 6;
         return false;
     }
 
     private boolean accept() {
-        result = new GraphPlan<>(target, amount, preserve, proposed.steps(), proposed.recipes(),
-                proposed.initialExact(), proposed.seeds(), Map.of(), GraphPlan.Result.FEASIBLE_NOT_PROVEN_OPTIMAL,
-                budget.nodes(), System.nanoTime() - started);
+        result = proposed.replayed(verification, budget.nodes(), System.nanoTime() - started);
         budget.note("plan_reuse", "accepted; recipes=" + proposed.recipes().size() +
                 "; initial_keys=" + proposed.initialExact().size());
         complete = true;

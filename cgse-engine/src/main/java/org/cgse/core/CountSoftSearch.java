@@ -8,6 +8,7 @@ import java.util.*;
 
 /** Weighted soft linear constraints: exact selector relaxation and bounded objective search. */
 final class CountSoftSearch implements AutoCloseable {
+    private final PlanningBudget.Charges charges = new PlanningBudget.Charges();
 
     record Soft(ExactLinearProgram.Constraint condition, BigInteger weight) {
 
@@ -89,9 +90,14 @@ final class CountSoftSearch implements AutoCloseable {
         }
     }
 
-    boolean step() {
+    boolean step() { return step(false); }
+
+    /** The caller accepts a checked hard solution without a soft score. */
+    boolean stepForWitness() { return step(true); }
+
+    private boolean step(boolean firstWitness) {
         if (complete) return true;
-        long before = budget.threadWork();
+        long before = budget.threadTicks();
         try {
             budget.check();
             if (work >= allowance) return finish(false);
@@ -99,10 +105,17 @@ final class CountSoftSearch implements AutoCloseable {
             if (!coreAttempted) {
                 if (cores == null) cores = new CountCoreSoft(hard, Arrays.copyOf(low, originalVariables), Arrays.copyOf(high, originalVariables),
                         soft, budget, Math.min(65536, allowance / 3));
-                if (!cores.step()) return false;
+                try {
+                    if (!cores.step(firstWitness)) return false;
+                } catch (PlanningBudget.Exhausted limit) {
+                    var witness = cores.counts();
+                    if (witness != null) unscored(witness);
+                    throw limit;
+                }
                 lower = lower.max(cores.lowerBound());
-                if (cores.counts() != null) {
-                    best = cores.counts();
+                best = cores.counts();
+                if (best != null) {
+                    if (firstWitness) return unscored(best);
                     upper = cores.cost();
                 }
                 boolean solved = cores.optimal();
@@ -122,8 +135,16 @@ final class CountSoftSearch implements AutoCloseable {
                 }
                 if (!fixing.step()) return false;
                 boolean closed = fixing.infeasible();
-                encoded.addAll(fixing.cuts());
-                if (fixing.objectiveLower() != null) lower = lower.max(fixing.objectiveLower());
+                var optimum = fixing.optimum();
+                if (optimum != null) {
+                    // Every selector is integral and positively priced.
+                    // At an optimum only violated preferences contribute.
+                    best = Arrays.copyOf(optimum, originalVariables);
+                    lower = upper = fixing.objectiveLower();
+                } else {
+                    if (fixing.objectiveLower() != null) lower = lower.max(fixing.objectiveLower());
+                    if (!closed && lower.compareTo(upper) < 0) encoded.addAll(fixing.cuts());
+                }
                 fixing.close();
                 fixing = null;
                 fixed = true;
@@ -142,9 +163,20 @@ final class CountSoftSearch implements AutoCloseable {
             search.close();
             search = null;
             if (candidate != null) {
-                best = Arrays.copyOf(candidate, originalVariables);
-                upper = cost(best);
-                return false;
+                var next = Arrays.copyOf(candidate, originalVariables);
+                // DomainSearch has checked every encoded row, including
+                // the original hard rows. Dropping selectors preserves them.
+                if (firstWitness) return unscored(next);
+                try {
+                    upper = cost(next);
+                } catch (PlanningBudget.Exhausted limit) {
+                    // Preserve the hard solution without claiming an exact
+                    // score or an optimality proof for this vector.
+                    unscored(next);
+                    throw limit;
+                }
+                best = next;
+                return upper.equals(lower) && finish(true);
             }
             if (!closed) return finish(false);
             if (best == null) {
@@ -152,10 +184,16 @@ final class CountSoftSearch implements AutoCloseable {
                 return finish(true);
             }
             lower = trial.add(BigInteger.ONE);
-            return false;
+            return upper.equals(lower) && finish(true);
         } finally {
-            work += budget.threadWork() - before;
+            work += charges.add(budget, before);
         }
+    }
+
+    private boolean unscored(BigInteger[] witness) {
+        best = witness;
+        upper = null;
+        return complete = true;
     }
 
     private BigInteger cost(BigInteger[] candidate) {

@@ -58,7 +58,9 @@ final class CapturedStackMatching<K> implements AutoCloseable {
     private final ArrayDeque<List<Row<K>>> components = new ArrayDeque<>();
     private CapturedEdgeCounts<K> counts, previous;
     private boolean stockUnresolved;
-    private final long started, work;
+    private final long work;
+    private final PlanningBudget.Meter parent;
+    private PlanningBudget.Meter mixed;
     record Offer(BigInteger price, BigInteger units, BigInteger width) {
         boolean cheaperThan(Offer other) {
             return other == null || price.multiply(other.units).compareTo(other.price.multiply(units)) < 0;
@@ -70,15 +72,24 @@ final class CapturedStackMatching<K> implements AutoCloseable {
     private long allowance, memory, indexBytes;
     private long componentLimit = -1;
     private String declined;
+    private java.util.function.IntUnaryOperator stockSlot;
+    private List<Integer> deficit;
 
     CapturedStackMatching(Map<K, BigInteger> left, PlanningBudget budget) {
-        this(left, budget, budget.nodes(), budget.remainingWork() / 8);
+        this(left, budget, null, budget.remainingWork() / 8);
     }
 
     CapturedStackMatching(Map<K, BigInteger> left, PlanningBudget budget, long started, long work) {
+        // Debit any setup already billed by the caller once. A suspended
+        // component must never retain a global start as its service clock.
+        this(left, budget, null, work - (budget.nodes() - started));
+        allowance = work;
+    }
+
+    CapturedStackMatching(Map<K, BigInteger> left, PlanningBudget budget, PlanningBudget.Meter parent, long work) {
         this.left = left;
         this.budget = budget;
-        this.started = started;
+        this.parent = parent;
         this.work = allowance = work;
     }
 
@@ -91,6 +102,7 @@ final class CapturedStackMatching<K> implements AutoCloseable {
         if (need.signum() == 0) return true;
         if (choices.isEmpty() || size.signum() <= 0 || need.signum() < 0) throw new IllegalArgumentException("Invalid stack row");
         if (byKey == null && (quantities != null || !rows.isEmpty() && !rows.get(0).size.equals(size))) {
+            if (parent == null) mixed = new PlanningBudget.Meter();
             byKey = new HashMap<>();
             for (var row : rows) if (!index(row)) return false;
         }
@@ -100,6 +112,10 @@ final class CapturedStackMatching<K> implements AutoCloseable {
     }
 
     private boolean index(Row<K> row) {
+        try (var turn = mixed == null ? null : mixed.enter(budget)) { return link(row); }
+    }
+
+    private boolean link(Row<K> row) {
         for (K key : row.choices) {
             budget.compilationCheck();
             var other = byKey.get(key);
@@ -131,16 +147,47 @@ final class CapturedStackMatching<K> implements AutoCloseable {
         indexBytes = 0;
     }
 
+    // Only a fixed number of interchangeable, normalized whole copies.
+    // A depleted key has no priced continuation in this mode.
+    void requireStock(java.util.function.IntUnaryOperator slot) {
+        if (next != 0 || prices != null || byKey != null || rows.isEmpty() ||
+                !BigInteger.ONE.equals(rows.get(0).size)) throw new IllegalStateException();
+        stockSlot = Objects.requireNonNull(slot);
+    }
+
+    List<Integer> deficit() { return deficit; }
+
+    private BigInteger balance(K key) {
+        return stockSlot == null ? left.get(key) : left.getOrDefault(key, BigInteger.ZERO);
+    }
+
+    boolean step(long remaining) {
+        allowance = Math.min(allowance, remaining);
+        return step();
+    }
+
+    long remainingWork() { return allowance; }
+
     boolean step() {
-        if (declined != null) return true;
+        try (var turn = mixed == null ? null : mixed.enter(budget)) { return advance(); }
+    }
+
+    private boolean advance() {
+        if (declined != null || deficit != null) return true;
         if (byKey != null) partition();
         if (counts == null && !components.isEmpty()) {
-            long remaining = work - (budget.nodes() - started);
+            // The terminal owner includes its own source scan and all previous
+            // components. Standalone mixed stacks meter indexing and steps here.
+            long remaining = work - (parent == null ? mixed : parent).work();
             var group = components.removeFirst();
             if (componentLimit < 0) componentLimit = remaining / 2;
             // Do not geometrically shrink the slice for later components.
-            long slice = budget.nextEnabled() ? Math.min(componentLimit, remaining) : remaining / 2;
+            long slice = Math.min(componentLimit, remaining);
             counts = new CapturedEdgeCounts<>(group, left, budget, slice);
+            // No other consumer can spend the terminal owner's unused share.
+            // Nested matching still uses its caller's local allowance.
+            if (parent != null && components.isEmpty() && next == rows.size())
+                counts.allowStockWork(remaining - slice);
         }
         if (counts != null) {
             boolean done = counts.step(previous);
@@ -149,7 +196,7 @@ final class CapturedStackMatching<K> implements AutoCloseable {
             declined = counts.declined();
             stockUnresolved |= counts.stockUnresolved();
             memory += counts.transferAssignments();
-            if (budget.nextEnabled() && declined == null && !components.isEmpty() && counts.settled()) {
+            if (declined == null && !components.isEmpty() && counts.settled()) {
                 previous = counts;
             } else counts.close();
             counts = null;
@@ -162,7 +209,7 @@ final class CapturedStackMatching<K> implements AutoCloseable {
         while (start.direct.hasNext()) {
             if (!charge()) return true;
             K key = start.direct.next();
-            var available = left.get(key);
+            var available = balance(key);
             if (available.compareTo(start.size) < 0) continue;
             var take = start.need.min(available.divide(start.size));
             if (!assign(start, key, take)) return true;
@@ -170,7 +217,7 @@ final class CapturedStackMatching<K> implements AutoCloseable {
             return false;
         }
         augment(start);
-        return declined != null;
+        return declined != null || deficit != null;
     }
 
     private void spend(Row<K> start, K key, BigInteger take) {
@@ -195,7 +242,7 @@ final class CapturedStackMatching<K> implements AutoCloseable {
             for (K key : row.choices) {
                 if (!charge()) return;
                 if (incoming.putIfAbsent(key, row) != null) continue;
-                var balance = left.get(key);
+                var balance = balance(key);
                 var available = balance.max(BigInteger.ZERO);
                 if (prices != null && balance.signum() <= 0) {
                     var offer = prices.apply(key, balance.negate());
@@ -216,6 +263,19 @@ final class CapturedStackMatching<K> implements AutoCloseable {
                     if (owner != start && previous.putIfAbsent(owner, key) == null) queue.addLast(owner);
                 }
             }
+        }
+        if (stockSlot != null && best.signum() <= 0) {
+            // No augmenting path. Every reached key is exhausted, and
+            // all its assigned copies belong to reached rows. Report the
+            // original slot labels only after finishing the entire scan.
+            var cut = new ArrayList<Integer>();
+            for (int i = 0; i < rows.size(); i++) {
+                if (!charge()) return;
+                var row = rows.get(i);
+                if (row == start || previous.containsKey(row)) cut.add(stockSlot.applyAsInt(i));
+            }
+            deficit = cut;
+            return;
         }
         if (best.signum() > 0 && best.compareTo(start.size) < 0 && incoming.get(end) == start &&
                 start.need.compareTo(BigInteger.ONE) > 0) {

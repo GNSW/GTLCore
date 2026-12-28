@@ -258,15 +258,15 @@ final class CountEquationPeel implements AutoCloseable {
         BigInteger dx = sx.equals(BigInteger.ONE) ? BigInteger.ZERO :
                 error.divide(g).multiply(a.divide(g).mod(sx).modInverse(sx)).mod(sx);
         BigInteger dy = error.subtract(a.multiply(dx)).divide(b);
-        BigInteger left = CountDiophantine.ceil(initialX.negate().subtract(dx), sx);
-        BigInteger right = CountDiophantine.floor(maximumX.subtract(initialX).subtract(dx), sx);
+        BigInteger left = IntegerBounds.ceil(initialX.negate().subtract(dx), sx);
+        BigInteger right = IntegerBounds.floor(maximumX.subtract(initialX).subtract(dx), sx);
         BigInteger bottom = initialY.negate().subtract(dy), top = bottom.add(maximumY);
-        left = left.max(CountDiophantine.ceil(sy.signum() > 0 ? bottom : top, sy));
-        right = right.min(CountDiophantine.floor(sy.signum() > 0 ? top : bottom, sy));
+        left = left.max(IntegerBounds.ceil(sy.signum() > 0 ? bottom : top, sy));
+        right = right.min(IntegerBounds.floor(sy.signum() > 0 ? top : bottom, sy));
         if (left.compareTo(right) > 0) return null;
         BigInteger norm = sx.multiply(sx).add(sy.multiply(sy));
         BigInteger dot = sx.multiply(dx).add(sy.multiply(dy));
-        BigInteger t = CountDiophantine.floor(norm.shiftRight(1).subtract(dot), norm).max(left).min(right);
+        BigInteger t = IntegerBounds.floor(norm.shiftRight(1).subtract(dot), norm).max(left).min(right);
         dx = dx.add(sx.multiply(t));
         dy = dy.add(sy.multiply(t));
         return new Move(x, y, dx, dy, dx.multiply(dx).add(dy.multiply(dy)));

@@ -21,6 +21,8 @@ final class CountPackingExchange implements AutoCloseable {
     private final long[] masks, minimum, maximum, spread, stricter;
     private final int[] order, from, to, left, right, building, querying;
     private final Subsets subsets;
+    private final CountPackingPartition partition = new CountPackingPartition();
+    private boolean measured;
     private int cursor, phase, nodes = 1, builds, queries;
     private long memory, assignment, rightMask;
     private boolean complete, feasible;
@@ -78,14 +80,15 @@ final class CountPackingExchange implements AutoCloseable {
             int copies = combinations(split, 1, leftFree, budget);
             if (copies <= 65536 - combinations) extra = copies;
         }
-        boolean compact = CountPackingValues.canPack(a, 0, split, budget);
-        boolean extendedCompact = compact && (extra == 0 ||
-                CountPackingValues.canPack(a, 0, Long.numberOfTrailingZeros(movable) + 1, budget));
-        long bytes = workspace(combinations + extra, extendedCompact);
+        var baseWidth = CountPackingValues.width(a, 0, split, budget);
+        var width = extra == 0 || baseWidth == CountPackingValues.Width.LONG ? baseWidth :
+                CountPackingValues.width(a, 0, Long.numberOfTrailingZeros(movable) + 1, budget);
+        long bytes = workspace(combinations + extra, width);
         boolean reserved = budget.tryReserve(bytes);
         if (extra != 0 && !reserved) {
             extra = 0;
-            bytes = workspace(combinations, compact);
+            width = baseWidth;
+            bytes = workspace(combinations, width);
             reserved = budget.tryReserve(bytes);
         }
         transfer = extra == 0 ? 0 : Long.lowestOneBit(movable);
@@ -145,7 +148,7 @@ final class CountPackingExchange implements AutoCloseable {
                 budget.operations(PlanningBudget.Operation.INTEGER, 64, rightRadius + 1);
                 for (long value : best) leftLimit[r] -= value;
             }
-            vectors = new CountPackingValues(points * dimensions, transfer == 0 ? compact : extendedCompact);
+            vectors = new CountPackingValues(points * dimensions, width);
             masks = new long[points];
             order = new int[points];
             minimum = new long[capacity * dimensions];
@@ -177,8 +180,8 @@ final class CountPackingExchange implements AutoCloseable {
         return 2 * leaves;
     }
 
-    private long workspace(int count, boolean compact) {
-        return 8192L + count * (16L + (compact ? 4L : 8L) * dimensions) +
+    private long workspace(int count, CountPackingValues.Width width) {
+        return 8192L + count * (16L + width.bytes * dimensions) +
                 capacity(count) * (28L + 8L * dimensions) + 32L * size * dimensions;
     }
 
@@ -292,46 +295,53 @@ final class CountPackingExchange implements AutoCloseable {
         }
     }
 
+    // Width over the unfiltered domain. Free flips are independent; in
+    // each direction the best paid flips are the radius largest gains.
+    // A transferred flip can accompany just one paid left flip. Filtering
+    // may shrink these widths, so only the layout can consult this scale.
+    private void measure() {
+        long[] up = new long[subsets.radius], down = new long[subsets.radius];
+        for (int r = 0; r < dimensions; r++) {
+            long span = 0;
+            budget.operations(PlanningBudget.Operation.SCAN, 0, 2 * subsets.radius + split);
+            budget.operations(PlanningBudget.Operation.INTEGER, 64, split * (subsets.radius + 1) + 2 * subsets.radius);
+            java.util.Arrays.fill(up, 0);
+            java.util.Arrays.fill(down, 0);
+            for (int i = 0; i < split; i++) {
+                long value = seedChange[r * size + i];
+                if ((subsets.flexible & (1L << i)) != 0) span += Math.abs(value);
+                else keep(value > 0 ? up : down, Math.abs(value));
+            }
+            if (transfer != 0) {
+                budget.operations(PlanningBudget.Operation.INTEGER, 64, 3);
+                long value = seedChange[r * size + Long.numberOfTrailingZeros(transfer)];
+                keep(value > 0 ? up : down, Math.abs(value));
+            }
+            for (int i = 0; i < subsets.radius; i++) span += up[i] + down[i];
+            spread[r] = span;
+        }
+    }
+
+    private static void keep(long[] best, long gain) {
+        for (int i = 0; i < best.length; i++) if (gain > best[i]) {
+            long old = best[i];
+            best[i] = gain;
+            gain = old;
+        }
+    }
+
     private void build(int node) {
         int begin = from[node], end = to[node], first = order[begin] * dimensions;
-        if (node == 0) {
-            budget.operations(PlanningBudget.Operation.SCAN, 0, 2 * dimensions);
-            vectors.copy(first, query, 0, dimensions);
-            vectors.copy(first, maximum, 0, dimensions);
-            for (int p = begin + 1; p < end; p++) {
-                budget.operations(PlanningBudget.Operation.INTEGER, 64, 2 * dimensions);
-                int id = order[p] * dimensions;
-                for (int r = 0; r < dimensions; r++) {
-                    query[r] = Math.min(query[r], vectors.get(id + r));
-                    maximum[r] = Math.max(maximum[r], vectors.get(id + r));
-                }
-            }
-            budget.operations(PlanningBudget.Operation.INTEGER, 64, dimensions);
-            for (int r = 0; r < dimensions; r++) spread[r] = maximum[r] - query[r];
+        if (node == 0 && end - begin > leafSize && !measured) {
+            measure();
+            measured = true;
         }
         if (end - begin > leafSize) {
-            // Samples choose a partition axis only; they never become query bounds.
-            if (node != 0) {
-                budget.operations(PlanningBudget.Operation.SCAN, 0, 2 * dimensions);
-                vectors.copy(first, query, 0, dimensions);
-                vectors.copy(first, maximum, 0, dimensions);
-                for (int sample = 1; sample < 8; sample++) {
-                    int id = order[begin + sample * (end - begin - 1) / 7] * dimensions;
-                    budget.operations(PlanningBudget.Operation.INTEGER, 64, 2 * dimensions);
-                    for (int r = 0; r < dimensions; r++) {
-                        query[r] = Math.min(query[r], vectors.get(id + r));
-                        maximum[r] = Math.max(maximum[r], vectors.get(id + r));
-                    }
-                }
-            }
-            int axis = 0; double widest = -1;
-            for (int r = 0; r < dimensions; r++) {
-                budget.operation(PlanningBudget.Operation.SCAN, 0);
-                double relative = (double) (maximum[r] - query[r]) / Math.max(1, spread[r]);
-                if (relative > widest) { widest = relative; axis = r; }
+            if (!partition.step(vectors, order, begin, end, spread, query, maximum, node == 0, budget)) {
+                building[builds++] = node;
+                return;
             }
             int middle = (begin + end) >>> 1;
-            partition(begin, end, middle, axis);
             int a = nodes++, b = nodes++;
             left[node] = a; right[node] = b;
             from[a] = begin; to[a] = middle; from[b] = middle; to[b] = end;
@@ -349,33 +359,6 @@ final class CountPackingExchange implements AutoCloseable {
 
     private void join(int node) {
         CountPackingQuery.join(minimum, stricter, dimensions, node, left[node], right[node], budget);
-    }
-
-    private void partition(int begin, int end, int middle, int axis) {
-        int low = begin, high = end - 1;
-        while (low < high) {
-            int pivot = order[(low + high) >>> 1], i = low, j = high;
-            while (i <= j) {
-                while (compare(order[i], pivot, axis) < 0) i++;
-                while (compare(order[j], pivot, axis) > 0) j--;
-                if (i <= j) {
-                    int t = order[i];
-                    order[i++] = order[j];
-                    order[j--] = t;
-                }
-
-            }
-
-            if (middle <= j) high = j;
-            else if (middle >= i) low = i;
-            else break;
-        }
-
-    }
-    private int compare(int a, int b, int axis) {
-        budget.operation(PlanningBudget.Operation.SCAN, 0);
-        int c = Long.compare(vectors.get(a * dimensions + axis), vectors.get(b * dimensions + axis));
-        return c != 0 ? c : Integer.compare(a, b);
     }
 
     boolean feasible() {
@@ -405,15 +388,21 @@ final class CountPackingExchange implements AutoCloseable {
         long result = count << free;
         return (int) Math.min(Integer.MAX_VALUE, result);
     }
-    private static final class Subsets {
+    static final class Subsets {
         int start, end, count, changed;
         final int[] chosen;
         boolean first = true, done;
         final long flexible;
         int radius;
         final int[] costs;
+        private final boolean ranked;
         final PlanningBudget budget;
         Subsets(int start, int end, int radius, long flexible, PlanningBudget budget) {
+            this(start, end, radius, flexible, budget, false);
+        }
+
+        Subsets(int start, int end, int radius, long flexible, PlanningBudget budget, boolean ranked) {
+            this.ranked = ranked;
             this.flexible = flexible; this.radius = radius; this.budget = budget;
             chosen = new int[flexible == 0 ? radius : 32]; costs = new int[33];
             reset(start, end);
@@ -422,32 +411,60 @@ final class CountPackingExchange implements AutoCloseable {
         void reset(int start, int end) {
             this.start = start;
             this.end = end;
+            // The indexed half is completed before probing. On the
+            // streamed half keep half the free prefix as outer branches.
+            // Inside each branch visit suffix sets by increasing largest
+            // changed rank, so increasing the radius need not push every
+            // low-rank combination behind newly admitted expensive flips.
+            reverse = ranked && start > 0
+                    ? start + Long.numberOfTrailingZeros(~(flexible >>> start)) / 2 : end;
             count = 0;
             changed = 0;
+            previous = 0;
+            skip = false;
             first = true;
             done = false;
         }
 
+        private int reverse;
+        private long previous;
+        private boolean skip;
+
+        void skipChildren() { skip = true; }
+
         private long nextFlexible() {
-            // Enumerate subsets with unit-cost ordinary bits and zero-cost
-            // flexible bits. Retain the changed prefix for exact activity reuse.
+            // Siblings always advance in increasing rank. A suffix child
+            // takes a smaller rank than its parent, never the same bit.
+            // Popping still invalidates exactly the changed prefix.
             changed = count;
-            int next = count == 0 ? start : chosen[count - 1] + 1, scans = 0;
+            int parent = count == 0 ? start - 1 : chosen[count - 1];
+            int next = skip ? end : parent < reverse ? parent + 1 : reverse;
+            int scans = 0;
+            skip = false;
             for (;;) {
-                while (next < end) {
+                int limit = count > 0 && chosen[count - 1] >= reverse ? chosen[count - 1] : end;
+                while (next < limit) {
                     scans++;
-                    int cost = (flexible & (1L << next)) == 0 ? 1 : 0;
-                    if (costs[count] + cost <= radius) {
-                        chosen[count] = next; costs[count + 1] = costs[count] + cost; count++;
-                        long mask = 0;
-                        for (int j = 0; j < count; j++) mask |= 1L << chosen[j];
-                        budget.operations(PlanningBudget.Operation.SCAN, 0, scans + count);
-                        return mask;
+                    int cost = ranked ? next - start + 1 : 1;
+                    if (ranked) scans++;
+                    if (costs[count] + cost > radius) {
+                        // No ordinary flips remain. Jump directly to the next free bit.
+                        next = Long.numberOfTrailingZeros(flexible & (-1L << next));
+                        scans += 2;
+                        if (next >= limit) break;
                     }
-                    next++;
+                    long bit = 1L << next;
+                    if ((flexible & bit) != 0) cost = 0;
+                    chosen[count] = next; costs[count + 1] = costs[count] + cost; count++;
+                    previous |= bit;
+                    budget.operations(PlanningBudget.Operation.SCAN, 0, scans + 3);
+                    return previous;
                 }
                 if (count == 0) { done = true; budget.operations(PlanningBudget.Operation.SCAN, 0, scans); return -1L; }
-                count--; changed = count; next = chosen[count] + 1;
+                changed = --count;
+                previous &= ~(1L << chosen[count]);
+                next = chosen[count] + 1;
+                scans++;
             }
         }
         long next() {

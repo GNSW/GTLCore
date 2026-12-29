@@ -21,8 +21,8 @@ final class CapturedPlanReuse<K> implements AutoCloseable {
     private final CapturedBounds.Order<K> order;
     private final boolean preserve;
     private final PlanningBudget budget;
-    private final long started, search, compilation;
-    private final PlanningBudget.Meter meter = new PlanningBudget.Meter();
+    private final long started;
+    private final boolean allowRebind;
     private final Map<String, Source> sources = new LinkedHashMap<>();
     private final PlanningBudget.CandidateObservation observation;
 
@@ -31,6 +31,10 @@ final class CapturedPlanReuse<K> implements AutoCloseable {
     private Iterator<Map.Entry<String, GraphRecipe<K>>> recipes;
     private Iterator<Integer> providers;
     private GraphRecipe<K> expected;
+    private boolean repair;
+    private final Map<String, GraphRecipe<K>> bindings = new LinkedHashMap<>();
+    private final Map<String, String> renamed = new LinkedHashMap<>();
+    private PlanRewrite.Cursor rewrite;
     private String source;
     private BigInteger ordinal;
     private GraphPlan<K> word, result;
@@ -42,6 +46,12 @@ final class CapturedPlanReuse<K> implements AutoCloseable {
 
     CapturedPlanReuse(GraphPlan<K> previous, List<CapturedCatalog.Entry<K>> entries, Map<K, List<Integer>> producers,
                       CapturedBounds.Order<K> order, boolean preserve, PlanningBudget budget, long started) {
+        this(previous, entries, producers, order, preserve, budget, started, false);
+    }
+
+    CapturedPlanReuse(GraphPlan<K> previous, List<CapturedCatalog.Entry<K>> entries, Map<K, List<Integer>> producers,
+                      CapturedBounds.Order<K> order, boolean preserve, PlanningBudget budget, long started, boolean allowRebind) {
+        this.allowRebind = allowRebind;
         this.previous = previous;
         this.entries = entries;
         this.producers = producers;
@@ -49,20 +59,14 @@ final class CapturedPlanReuse<K> implements AutoCloseable {
         this.preserve = preserve;
         this.budget = budget;
         this.started = started;
-        // Leave most of each ledger for discovery even if the stale word is very long.
-        search = Math.min(32768, budget.remainingWork() / 8);
-        compilation = Math.min(32768, budget.remainingCompilationWork() / 8);
         observation = budget.observeCandidate(PlanningBudget.CandidateOrigin.PLAN_REUSE);
     }
 
     boolean step() {
         long work = observation == null ? 0 : budget.threadTicks();
         long nanos = observation == null ? 0 : System.nanoTime();
-        try (var visit = meter.enter(budget);
-             var costs = budget.trace(PlanningCostTrace.Origin.PLAN_REUSE, PlanningCostTrace.Stage.VERIFY)) {
+        try (var costs = budget.trace(PlanningCostTrace.Origin.PLAN_REUSE, PlanningCostTrace.Stage.VERIFY)) {
             budget.phase(PlanningBudget.Phase.VERIFY);
-            if (search < 32 || compilation < 8 || meter.search() >= search || meter.compilation() >= compilation)
-                return decline("local_work_limit", true);
             budget.check();
             switch (phase) {
                 case 0 -> {
@@ -70,7 +74,6 @@ final class CapturedPlanReuse<K> implements AutoCloseable {
                             !order.target().equals(previous.target()) || order.amount() != previous.amount() ||
                             preserve != previous.preserveSeeds()) return decline("request_semantics", false);
                     long keys = previous.initialExact().size() + (long) previous.seeds().size();
-                    if (keys + previous.recipes().size() > search) return decline("local_work_limit", true);
                     long bytes = 2048L + 640L * previous.recipes().size() + 192L * keys;
                     if (!budget.tryReserveSpare(bytes)) return decline("memory_admission", true);
                     memory = bytes;
@@ -104,11 +107,18 @@ final class CapturedPlanReuse<K> implements AutoCloseable {
                         ordinal = new BigInteger(id.substring(split + 1));
                         if (ordinal.signum() < 0 || !id.equals(source + "#" + ordinal)) return decline("recipe_id", false);
                         K product = expected.executionOutputs().keySet().iterator().next();
+                        repair = false;
                         providers = producers.getOrDefault(product, List.of()).iterator();
                     } else {
                         // All immutable recipes now equal freshly decoded bindings.
                         // Drop old proof flags, counts, alternative plans and execution caches.
-                        word = new GraphPlan<>(order.target(), order.amount(), preserve, previous.steps(), previous.recipes(),
+                        var steps = previous.steps();
+                        if (!renamed.isEmpty()) {
+                            if (rewrite == null) rewrite = ReplanProposal.rename(steps, renamed, budget);
+                            if (!rewrite.step()) return false;
+                            steps = rewrite.take(bytes -> memory += bytes);
+                        }
+                        word = new GraphPlan<>(order.target(), order.amount(), preserve, steps, bindings,
                                 previous.initialExact(), previous.seeds(), Map.of(),
                                 GraphPlan.Result.FEASIBLE_NOT_PROVEN_OPTIMAL, 0, 0);
                         verification = PlanVerification.delivery(word, budget, order.force());
@@ -148,48 +158,44 @@ final class CapturedPlanReuse<K> implements AutoCloseable {
 
     private boolean match() {
         // Enumerate only providers of an actual machine output, including container returns.
-        if (!providers.hasNext()) return decline("recipe_removed", false);
+        if (!providers.hasNext()) {
+            if (!allowRebind || repair) return decline("recipe_removed", false);
+            repair = true;
+            K product = expected.executionOutputs().keySet().iterator().next();
+            providers = producers.getOrDefault(product, List.of()).iterator();
+            return false;
+        }
         var entry = entries.get(providers.next());
-        if (!source.equals(entry.id())) return false;
-        if (!expected.binding().equals(entry.binding())) return decline("recipe_binding", false);
-        if (!fits(entry.recipe())) return decline("domain_work_limit", true);
+        if (!repair && !source.equals(entry.id())) return false;
+        if (!repair && !expected.binding().equals(entry.binding()))
+            return allowRebind ? false : decline("recipe_binding", false);
         try (var domain = entry.recipe().domain(budget)) {
-            if (ordinal.compareTo(domain.size()) >= 0 ||
-                    !expected.equals(domain.bind(ordinal, expected.id(), entry.binding())))
-                return decline("recipe_semantics", false);
+            // Retain the selected alternative. A single-choice replacement
+            // has only the zero ordinal. Never enumerate a Cartesian domain.
+            var selected = repair && domain.size().equals(BigInteger.ONE) ? BigInteger.ZERO : ordinal;
+            if (selected.compareTo(domain.size()) >= 0)
+                return allowRebind ? false : decline("recipe_semantics", false);
+            var current = domain.bind(selected, entry.id() + "#" + selected, entry.binding());
+            if (repair ? !ReplanProposal.sameContract(expected, current) : !expected.equals(current))
+                return allowRebind ? false : decline("recipe_semantics", false);
+            if (!current.id().equals(expected.id())) renamed.put(expected.id(), current.id());
+            if (bindings.putIfAbsent(current.id(), current) != null) {
+                providers = null;
+                return false;
+            }
             // The sparse receipt outlives the temporary domain. Include wide
             // ordinals and cardinalities in addition to the per-recipe records.
-            long digits = (ordinal.bitLength() + 7L) / 8;
-            if (!sources.containsKey(source)) digits += (domain.size().bitLength() + 7L) / 8;
+            long digits = (selected.bitLength() + 7L) / 8;
+            if (!sources.containsKey(entry.id())) digits += (domain.size().bitLength() + 7L) / 8;
             if (digits > 128) {
                 if (!budget.tryReserveSpare(digits)) return decline("memory_admission", true);
                 memory += digits;
             }
             sources.computeIfAbsent(entry.id(), key -> new Source(key, domain.size(), domain.captureComplete(),
-                    new ArrayList<>())).ordinals().add(ordinal);
+                    new ArrayList<>())).ordinals().add(selected);
         }
         providers = null;
         return false;
-    }
-
-    // Domain construction and a single bind are atomic. Bound their checks before
-    // starting, including the tails computed by mixed-stack binary unranking.
-    private boolean fits(CapturedRecipe<K> recipe) {
-        long room = compilation - meter.compilation() - 1 - recipe.outputs().size() - 4L * recipe.inputs().size();
-        if (room < 0) return false;
-        for (var input : recipe.inputs()) {
-            budget.compilationCheck();
-            int choices = input.candidates().size();
-            if (choices <= 1 || !recipe.mixed(input)) continue;
-            long terms = Math.min(choices - 1L, input.multiplier());
-            if (terms <= 0 || (room -= terms) < 0) return false;
-            if (input.multiplier() <= 1 || ordinal.compareTo(BigInteger.valueOf(choices)) < 0) continue;
-            long bits = Long.SIZE - Long.numberOfLeadingZeros(input.multiplier());
-            long perChoice = (terms + 2) * (bits + 4);
-            if (perChoice > room / choices) return false;
-            room -= choices * perChoice;
-        }
-        return true;
     }
 
     private boolean checkStartup() {
@@ -222,6 +228,7 @@ final class CapturedPlanReuse<K> implements AutoCloseable {
 
     @Override public void close() {
         if (observation != null) observation.finish(PlanningBudget.CandidateOutcome.ABANDONED);
+        if (rewrite != null) rewrite.close();
         if (startup != null) startup.close();
         if (production != null) production.close();
         if (verification != null) verification.close();

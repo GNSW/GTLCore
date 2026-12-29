@@ -3802,7 +3802,7 @@ public final class GraphPlanningWork<K> implements PlanningScheduler.Work<GraphP
                 recipes.putAll(tail.recipes());
                 prefix.add(tail.steps());
                 assembly = new PlanAssembly<>(target, amount, preserve, new PlanStep.Sequence(prefix), recipes,
-                        tail.seeds(), stock, external, graph, budget, started, catalystPolicy, graphMode, false).startupCatalog(compiler.mode() == GraphMode.FULL ? compiler.verificationCatalog() : compiler.catalog(), excluded);
+                        tail.seeds(), stock, external, graph, budget, started, catalystPolicy, graphMode).startupCatalog(compiler.mode() == GraphMode.FULL ? compiler.verificationCatalog() : compiler.catalog(), excluded);
                 return false;
             }
             if (summary != null) {
@@ -3866,7 +3866,7 @@ public final class GraphPlanningWork<K> implements PlanningScheduler.Work<GraphP
                     // concatenation instead; any deficit retains the paid plan.
                     prefix.add(original.steps());
                     assembly = new PlanAssembly<>(target, amount, preserve, new PlanStep.Sequence(prefix), recipes,
-                            original.seeds(), stock, external, graph, budget, started, catalystPolicy, graphMode, false)
+                            original.seeds(), stock, external, graph, budget, started, catalystPolicy, graphMode)
                             .startupCatalog(compiler.verificationCatalog(), excluded);
                     return false;
                 }

@@ -50,7 +50,6 @@ final class GraphSolve<K> implements AutoCloseable {
     private GraphPlan<K> result;
     private SequenceSummary<K> assembled;
     private boolean forcedInputs;
-    private boolean orderedBatches = true;
 
     boolean forcedInputs() { return forcedInputs; }
     private Map<K, Long> startupLoans = Map.of();
@@ -193,7 +192,6 @@ final class GraphSolve<K> implements AutoCloseable {
         }
         if (selection != null) {
             if (!selection.step()) return false;
-            orderedBatches = false;
             selected = selection.result();
             selection.close();
             selection = null;
@@ -239,9 +237,10 @@ final class GraphSolve<K> implements AutoCloseable {
             result = failure(GraphPlan.Result.UNKNOWN);
         } else {
             Collections.reverse(reversed);
-            assembly = new PlanAssembly<>(target, amount, preserve, new PlanStep.Sequence(reversed), graph.recipes(),
-                    seeds, stock, external, graph, budget, started, catalystPolicy, mode,
-                    orderedBatches && reversed.size() > 1).startupCatalog(startupRecipes, startupExcluded)
+            PlanStep program = new PlanStep.Sequence(reversed);
+            assembly = new PlanAssembly<>(target, amount, preserve, program, graph.recipes(),
+                    seeds, stock, external, graph, budget, started, catalystPolicy, mode)
+                    .startupCatalog(startupRecipes, startupExcluded)
                     .deferMissingStartup(deferMissingStartup);
         }
         return result != null;
@@ -277,7 +276,6 @@ final class GraphSolve<K> implements AutoCloseable {
         } else {
             if (ordinary.outputs().containsKey(target)) targetProduced = true;
             var step = PlanStep.batch(ordinary.id(), ordinaryCount);
-            orderedBatches &= ordinary.outputs().size() == 1 && step instanceof PlanStep.Batch;
             reversed.add(step);
             ordinary = null;
         }

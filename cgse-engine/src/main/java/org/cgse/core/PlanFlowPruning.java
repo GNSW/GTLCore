@@ -42,16 +42,6 @@ final class PlanFlowPruning<K> {
     }
 
     static <K> PlanStep optimize(PlanStep original, Map<String, GraphRecipe<K>> recipes, PlanningBudget budget) {
-        return optimize(original, recipes, budget, null, 0, Map.of(), false);
-    }
-
-    static <K> PlanStep optimize(PlanStep original, Map<String, GraphRecipe<K>> recipes, PlanningBudget budget,
-                                K target, long amount, Map<K, Long> seeds, boolean preserve) {
-        return optimize(original, recipes, budget, target, amount, seeds, preserve, GraphMode.FULL);
-    }
-
-    static <K> PlanStep optimize(PlanStep original, Map<String, GraphRecipe<K>> recipes, PlanningBudget budget,
-                                K target, long amount, Map<K, Long> seeds, boolean preserve, GraphMode mode) {
         if (original instanceof PlanStep.Batch || budget.remainingWork() < 16_384) return original;
         var pruning = new PlanFlowPruning<>(recipes, budget);
         PlanStep result = original;
@@ -61,7 +51,7 @@ final class PlanFlowPruning<K> {
         finally {
             budget.release(pruning.memory);
         }
-        return mode == GraphMode.FULL ? PlanSourceCycles.optimize(result, recipes, budget, target, amount, seeds, preserve) : result;
+        return result;
     }
 
     /** Batches are immutable atoms. Only compound nodes can change or be

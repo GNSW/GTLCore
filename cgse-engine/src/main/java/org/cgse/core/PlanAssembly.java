@@ -11,7 +11,8 @@ import java.util.LinkedHashSet;
 import java.util.Map;
 import java.util.Set;
 
-/** Derives exact initial inventory and diagnostics from a concrete witness. */
+/** Derive inventory and commitments for exactly the supplied program.
+ * Source, count, batch and ordering choices belong to the search owner. */
 final class PlanAssembly<K> implements AutoCloseable {
 
     private final K target;
@@ -46,21 +47,18 @@ final class PlanAssembly<K> implements AutoCloseable {
 
     PlanAssembly(K target, long amount, boolean preserve, PlanStep steps, Map<String, GraphRecipe<K>> recipes,
                  Map<K, Long> seeds, Map<K, Long> stock, Set<K> external, GraphCompiler.Compiled<K> graph, PlanningBudget budget, long started, CatalystPolicy catalystPolicy) {
-        this(target, amount, preserve, steps, recipes, seeds, stock, external, graph, budget, started, catalystPolicy, GraphMode.FULL, false);
+        this(target, amount, preserve, steps, recipes, seeds, stock, external, graph, budget, started, catalystPolicy, GraphMode.FULL);
     }
 
     PlanAssembly(K target, long amount, boolean preserve, PlanStep steps, Map<String, GraphRecipe<K>> recipes,
-                 Map<K, Long> seeds, Map<K, Long> stock, Set<K> external, GraphCompiler.Compiled<K> graph, PlanningBudget budget, long started, CatalystPolicy catalystPolicy, GraphMode mode, boolean orderedBatches) {
+                 Map<K, Long> seeds, Map<K, Long> stock, Set<K> external, GraphCompiler.Compiled<K> graph, PlanningBudget budget, long started, CatalystPolicy catalystPolicy, GraphMode mode) {
         try (var costs = budget.trace(PlanningCostTrace.Stage.ASSEMBLE)) {
             this.mode = mode;
             forcedInputs = mode == GraphMode.FULL;
             this.target = target;
             this.amount = amount;
             this.preserve = preserve;
-            // One direct batch per singleton, single-output DAG region is
-            // already ordered. There are no repeated atoms or backward reads.
-            this.steps = orderedBatches ? steps : PlanFlowPruning.optimize(PlanEGraph.optimize(steps, budget), recipes, budget,
-                    target, amount, seeds, preserve, mode);
+            this.steps = steps;
             this.recipes = recipes;
             startupRecipes = recipes.values();
             this.seeds = new LinkedHashMap<>(seeds);

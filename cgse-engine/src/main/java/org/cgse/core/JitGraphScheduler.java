@@ -45,6 +45,7 @@ final class JitGraphScheduler<K> {
     private boolean preferFork = true;
     private final JitFlowQueue flow = new JitFlowQueue();
     private final JitShadowPlanner shadow;
+    private boolean preferShadow;
     private final JitExecutionGraph<K> graph;
     private final Map<K, K> releasing = new HashMap<>();
     private int acceptedNode = -1, secondSlot = -1;
@@ -189,11 +190,23 @@ final class JitGraphScheduler<K> {
                             java.util.function.Predicate<Runnable> continuation) {
         if (offered != null) return false;
         long generation = shadow == null ? 0 : shadow.generation();
+        // A long stream of new templates must not starve feedback from
+        // live machines. Alternate only when the feedback pass has work.
+        boolean feedback = preferShadow && shadow != null && advanced && timing.enabled() && !shadow.idle();
+        if (feedback) {
+            preferShadow = false;
+            long rejected = shadow.rejected;
+            if (shadow.pump(executor, continuation, lastPoll, true)) return true;
+            if (shadow.generation() != generation || shadow.rejected != rejected) return false;
+        }
         boolean submitted = optimizer.request(executor, lastPoll, advanced, legacy, continuation);
         // Submission may synchronously pause or retire this owner.
         if (shadow == null || shadow.generation() != generation) return submitted;
         if (!advanced || !timing.enabled()) disableShadow();
-        else if (shadow.pump(executor, continuation, lastPoll, !submitted)) return true;
+        else {
+            preferShadow = submitted;
+            if (!feedback && shadow.pump(executor, continuation, lastPoll, !submitted)) return true;
+        }
         return submitted;
     }
 
@@ -203,6 +216,7 @@ final class JitGraphScheduler<K> {
     }
 
     void disableShadow() {
+        preferShadow = false;
         if (shadow != null) shadow.disable();
     }
 
@@ -1323,6 +1337,11 @@ final class JitGraphScheduler<K> {
 
     void freeSpace(Set<K> spent, java.util.function.Predicate<K> fits, ToLongFunction<K> owned) {
         for (K key : spent) material.freeSpace(key, fits, id -> activate(materialNodes.get(id), owned));
+    }
+
+    void roomReleased(K key, java.util.function.Predicate<K> fits, ToLongFunction<K> owned) {
+        if (waiting.hasCapacityWaiters()) wake(key, true);
+        if (waitingForSpace()) material.freeSpace(key, fits, id -> activate(materialNodes.get(id), owned));
     }
 
     private void waitFor(K missing, boolean capacity) {

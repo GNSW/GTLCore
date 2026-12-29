@@ -184,21 +184,22 @@ final class JitMaterialFrontier<K> {
     private final class Wave {
         final JitOptimizer.Slot<K> slot;
         final long turns;
-        int remaining;
         long suggested;
         boolean started;
 
-        Wave(JitOptimizer.Slot<K> slot, long turns, long suggested, int remaining) {
+        Wave(JitOptimizer.Slot<K> slot, long turns, long suggested) {
             this.slot = slot;
             this.turns = turns;
             this.suggested = suggested;
-            this.remaining = remaining;
         }
 
         long size(ToLongFunction<K> forecast, long ceiling) {
             if (!started) {
                 if (slot.proof != null) suggested = slot.proof.limit(turns, forecast, ceiling);
                 started = true;
+                // The scalar width is now fixed, including on partial grants.
+                // No later proof or restart can affect this wave.
+                optimizer.retire(slot);
             }
             return suggested;
         }
@@ -381,7 +382,7 @@ final class JitMaterialFrontier<K> {
             }
             supplied.addAll(recipe.executionOutputs().keySet());
         }
-        var wave = new Wave(optimizer.register(body, turns), turns, width, ids.size());
+        var wave = new Wave(optimizer.register(body, turns), turns, width);
         for (String id : ids) waves.put(id, wave);
     }
 
@@ -489,10 +490,7 @@ final class JitMaterialFrontier<K> {
     }
 
     void accepted(String id, long runs, boolean finished, Consumer<String> wake) {
-        if (finished) {
-            var wave = waves.remove(id);
-            if (wave != null && --wave.remaining == 0) optimizer.retire(wave.slot);
-        }
+        if (finished) waves.remove(id);
         var binding = bindings.get(id);
         binding.paid.credit(runs, 1);
         hasPayments = true;

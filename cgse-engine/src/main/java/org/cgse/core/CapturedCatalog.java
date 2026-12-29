@@ -252,6 +252,7 @@ public final class CapturedCatalog<K> {
         private CatalogIndex<K> indexing;
         private GraphPlanningWork<K> solving;
         private GraphPlan<K> reuseCandidate;
+        private boolean allowRebind;
         private CapturedPlanReuse<K> replay;
         private boolean inventoryProof;
         private CapturedCertification<K> certification;
@@ -326,8 +327,13 @@ public final class CapturedCatalog<K> {
         public Coverage coverage() { return coverage; }
 
         Work reuseCandidate(GraphPlan<K> previous) {
+            return reuseCandidate(previous, false);
+        }
+
+        Work reuseCandidate(GraphPlan<K> previous, boolean allowRebind) {
             requireConfigurable();
             reuseCandidate = previous;
+            this.allowRebind = allowRebind;
             return this;
         }
 
@@ -599,7 +605,7 @@ public final class CapturedCatalog<K> {
                 if (reuseCandidate != null) {
                     // Dynamic state plans do not carry stable capture ordinals.
                     if (!stateFamilies && graphMode == GraphMode.FULL)
-                        replay = new CapturedPlanReuse<>(reuseCandidate, entries, producers, order(), preserve, budget, started);
+                        replay = new CapturedPlanReuse<>(reuseCandidate, entries, producers, order(), preserve, budget, started, allowRebind);
                     else budget.note("plan_reuse", "declined; reason=captured_scope");
                     reuseCandidate = null;
                 }

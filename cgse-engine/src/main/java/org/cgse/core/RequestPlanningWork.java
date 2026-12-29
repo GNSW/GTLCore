@@ -105,7 +105,9 @@ public final class RequestPlanningWork<K> implements PlanningScheduler.Work<Grap
     private boolean currentIncomplete, selectedIncomplete;
     private GraphPlan<K> reuseCandidate;
     private ReuseScope<K> candidateScope;
-    private boolean reuseAttempted;
+    private boolean reuseAttempted, preparedSuffix, localRebind;
+    private ReplanProposal<K> suffix;
+    private final boolean productionOrder;
     private volatile boolean completed;
     private boolean partialSearch, tryEstimate, tryNeighbor;
     private boolean fallbackAttempted, fallbackMode;
@@ -157,6 +159,11 @@ public final class RequestPlanningWork<K> implements PlanningScheduler.Work<Grap
         this.target = target;
         this.amount = amount;
         this.outcomes = new PlanChannel<>(amount);
+        productionOrder = checkpoint != null && checkpoint.previous() != null && checkpoint.previous().producingTarget();
+        if (productionOrder && emitable.contains(target)) {
+            emitable = new java.util.LinkedHashSet<>(emitable);
+            emitable.remove(target);
+        }
         this.emitable = Set.copyOf(emitable);
         this.checkpoint = checkpoint;
         this.preserve = preserve;
@@ -176,7 +183,11 @@ public final class RequestPlanningWork<K> implements PlanningScheduler.Work<Grap
         // directly. Preserve it from the very same capture as all inputs.
         var network = checkpoint == null ? PlanningInventory.snapshot(stock) : stock;
         capturedTargetStock = checkpoint == null ? PlanningInventory.exactAmount(network, target) : java.math.BigInteger.ZERO;
-        available = PlanningInventory.availability(network, checkpoint == null ? Map.of() : checkpoint.forecast(),
+        // An already dispatched target can satisfy the outstanding delivery.
+        // The network's own target must not replace the customer's order.
+        available = checkpoint != null && checkpoint.inventory() != null
+                ? checkpoint.inventory().availability(network, productionOrder ? target : null)
+                : PlanningInventory.availability(network, checkpoint == null ? Map.of() : checkpoint.forecast(),
                 directEmission && checkpoint == null ? target : null);
         recoverySeeds = PlanningInventory.snapshot(checkpoint == null ? Map.of() : checkpoint.recoverySeeds());
         updateReuseScope();
@@ -358,6 +369,23 @@ public final class RequestPlanningWork<K> implements PlanningScheduler.Work<Grap
     }
 
     private boolean advancePrimary(PlanningScheduler.Slice slice) {
+        if (!preparedSuffix) {
+            if (checkpoint != null && checkpoint.previous() != null && reuseCandidate == null && firstMode == GraphMode.FULL) {
+                if (suffix == null) suffix = new ReplanProposal<>(checkpoint, capturedCatalog == null ? compiler : null,
+                        available, emitable, catalysts, budget);
+                do {
+                    if (suffix.step()) {
+                        reuseCandidate = suffix.result();
+                        localRebind = reuseCandidate != null;
+                        suffix.close();
+                        suffix = null;
+                        break;
+                    }
+                } while (slice != null && slice.nextUncharged());
+                if (suffix != null) return false;
+            }
+            preparedSuffix = true;
+        }
         if (current == null) current = calculation(amount);
         if (!current.advance(slice)) return false;
         GraphPlan<K> candidate = scopedPreview(current.result(), currentIncomplete);
@@ -425,13 +453,13 @@ public final class RequestPlanningWork<K> implements PlanningScheduler.Work<Grap
         budget.note("request", "target=" + target + "; amount=" + count + "; strategy=" + strategy + "; preserve_seeds=" + preserve);
         currentIncomplete = boundedAlternatives || firstMode == GraphMode.ACYCLIC;
         if (firstMode == GraphMode.ACYCLIC) return acyclicCalculation(count, budget);
-        CatalystPolicy policy = checkpoint != null || craftLess ? CatalystPolicy.MINIMAL : catalysts;
+        CatalystPolicy policy = craftLess ? CatalystPolicy.MINIMAL : catalysts;
         if (capturedCatalog != null) {
             var captured = capturedCatalog.begin(target, count, available, emitable, recoverySeeds,
                     preserve, checkpoint == null && !directEmission, budget).catalysts(policy).conditionalPreviews(true);
             if (!reuseAttempted) {
                 reuseAttempted = true;
-                captured.reuseCandidate(reuseCandidate);
+                captured.reuseCandidate(reuseCandidate, localRebind);
                 reuseCandidate = null;
             }
             // This owner decides the completeness of the captured domain.
@@ -768,6 +796,7 @@ public final class RequestPlanningWork<K> implements PlanningScheduler.Work<Grap
     public void close() {
         outcomes.retire();
         closed = true;
+        if (suffix != null) { suffix.close(); suffix = null; }
         var retiring = current;
         current = null;
         try {

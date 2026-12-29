@@ -606,7 +606,7 @@ final class AllocationSearch<K> {
 
         Candidate<K> fromSchedule(CountSchedule.Fold<K> fold) {
             if (stage != 0 || scheduleFold != null) throw new IllegalStateException("Assembly already started");
-            // Flow pruning and program optimization may change the word.
+            // A fold is a receipt for precisely one physical word.
             if (fold != null && witness == fold.word() && budget.tryReserve(fold.bytes())) {
                 scheduleFold = fold;
                 foldBytes = fold.bytes();
@@ -644,8 +644,7 @@ final class AllocationSearch<K> {
                   PlanningBudget budget, long started, GraphMode mode) {
             try (var costs = budget.trace(PlanningCostTrace.Stage.ASSEMBLE)) {
                 this.mode = mode;
-                this.witness = PlanFlowPruning.optimize(PlanEGraph.optimize(witness, budget), relevant, budget,
-                        target, amount, requiredSeeds, preserve, mode);
+                this.witness = witness;
                 this.relevant = relevant;
                 startupRecipes = relevant.values();
                 this.target = target;

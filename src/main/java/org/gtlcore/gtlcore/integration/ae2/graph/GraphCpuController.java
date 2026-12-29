@@ -43,8 +43,10 @@ import org.cgse.core.PlanningInventory;
 import org.cgse.core.ReplanCoordinator;
 import org.jetbrains.annotations.Nullable;
 
+import java.math.BigInteger;
 import java.util.*;
 import java.util.function.BiConsumer;
+import java.util.function.Predicate;
 
 /** AE CPU compatibility shell; it never hands an executing graph task to legacy logic. */
 public final class GraphCpuController {
@@ -107,7 +109,7 @@ public final class GraphCpuController {
     private boolean restoring;
     private String replanOrigin = "";
     private GraphPlan<AEKey> supplyPlan;
-    private List<AEKey> wideSupply = List.of();
+    private List<AEKey> supplyInputs = List.of();
     private int supplyCursor;
     private final Map<UUID, DeferredVirtualReturn> deferredVirtualReturns = new LinkedHashMap<>();
     private final LinkedHashSet<UUID> retiredVirtualReturnTickets = new LinkedHashSet<>();
@@ -244,6 +246,7 @@ public final class GraphCpuController {
         // A retired emitter can be replaced by real stock. Freeze the
         // remaining physical charge once for both simulation and intake.
         var emissions = view.providerEmissions();
+        Map<AEKey, BigInteger> consent = allowMissing ? new LinkedHashMap<>() : Map.of();
         Map<AEKey, java.math.BigInteger> partial = emissions.isEmpty() ? Map.of() : new LinkedHashMap<>();
         for (var entry : emissions.entrySet()) {
             var key = entry.getKey();
@@ -272,6 +275,10 @@ public final class GraphCpuController {
             if (window > 0) waiting.put(entry.getKey(), window);
             java.math.BigInteger later = owed.subtract(java.math.BigInteger.valueOf(window));
             if (later.signum() > 0) deferred.put(entry.getKey(), later);
+            if (allowMissing) {
+                var unpaid = partial.getOrDefault(entry.getKey(), entry.getValue()).subtract(BigInteger.valueOf(extracted));
+                if (unpaid.signum() > 0) consent.put(entry.getKey(), unpaid);
+            }
         }
         if (!host.active() || host.grid() != grid) return CraftingSubmitResult.CPU_OFFLINE;
         if (intake.cancelled) return CraftingSubmitResult.INCOMPLETE_PLAN;
@@ -283,12 +290,16 @@ public final class GraphCpuController {
             preparedAdapter.services(service, grid.getEnergyService());
             if (!validateSubmission(view, preparedAdapter, service)) return CraftingSubmitResult.INCOMPLETE_PLAN;
         }
-        if (!allowMissing) for (var key : partial.keySet())
+        for (var key : partial.keySet())
             if (!service.canEmitFor(key)) return CraftingSubmitResult.INCOMPLETE_PLAN;
         if (!host.active() || host.grid() != grid) return CraftingSubmitResult.CPU_OFFLINE;
         if (intake.cancelled) return CraftingSubmitResult.INCOMPLETE_PLAN;
-        runtime = new GraphJobRuntime<>(plan, taken, waiting, deferred,
-                view.useJit() ? GraphJobRuntime.Backend.JIT_GRAPH : GraphJobRuntime.Backend.GRAPH);
+        var backend = view.useJit() ? GraphJobRuntime.Backend.JIT_GRAPH : GraphJobRuntime.Backend.GRAPH;
+        try {
+            runtime = new GraphJobRuntime<>(plan, taken, waiting, deferred, backend, consent);
+        } catch (NoSuchMethodError olderEngine) {
+            runtime = new GraphJobRuntime<>(plan, taken, waiting, deferred, backend);
+        }
         acquiring = null;
         link = cpuLink;
         adapter = preparedAdapter;
@@ -407,21 +418,30 @@ public final class GraphCpuController {
         if (runtime.state() != GraphJobRuntime.State.RUNNING || runtime.suspended()) return;
         if (supplyPlan != runtime.plan()) {
             supplyPlan = runtime.plan();
-            wideSupply = supplyPlan.initialExact().entrySet().stream()
-                    .filter(entry -> entry.getValue().compareTo(ExactAmounts.LONG_MAX) > 0)
-                    .map(Map.Entry::getKey).toList();
+            var keys = new LinkedHashSet<AEKey>();
+            supplyPlan.initialExact().forEach((key, amount) -> {
+                if (amount.compareTo(ExactAmounts.LONG_MAX) > 0) keys.add(key);
+            });
+            // A stock arrival between capture and subscription is not an AE
+            // insertion event. Pull only inputs the owner agreed to wait for.
+            try {
+                keys.addAll(runtime.supplyKeys());
+            } catch (NoSuchMethodError olderEngine) {
+                // No consent metadata in early 0.5 jobs.
+            }
+            supplyInputs = List.copyOf(keys);
             supplyCursor = 0;
         }
-        if (wideSupply.isEmpty()) return;
+        if (supplyInputs.isEmpty()) return;
         var grid = host.grid();
         if (grid == null) return;
         var storage = grid.getStorageService().getInventory();
         long deadline = System.nanoTime() + 1_000_000;
-        for (int i = 0; i < Math.min(8, wideSupply.size()); i++) {
+        for (int i = 0; i < Math.min(8, supplyInputs.size()); i++) {
             if (deferredBreak != null || runtime.state() != GraphJobRuntime.State.RUNNING || runtime.suspended()) break;
             if (i > 0 && System.nanoTime() - deadline >= 0) break;
-            AEKey key = wideSupply.get(supplyCursor++ % wideSupply.size());
-            if (supplyCursor == wideSupply.size()) supplyCursor = 0;
+            AEKey key = supplyInputs.get(supplyCursor++ % supplyInputs.size());
+            if (supplyCursor == supplyInputs.size()) supplyCursor = 0;
             long wanted = Math.min(runtime.externalWaiting(key), runtime.receivable(key));
             if (wanted <= 0) continue;
             long extracted = storage.extract(key, wanted, Actionable.MODULATE, host.source());
@@ -755,7 +775,7 @@ public final class GraphCpuController {
         optimization = null;
         runtime = null;
         supplyPlan = null;
-        wideSupply = List.of();
+        supplyInputs = List.of();
         supplyCursor = 0;
         adapter = null;
         jobService = null;
@@ -835,7 +855,7 @@ public final class GraphCpuController {
         optimization = null;
         tickNanos = tickCalls = 0;
         supplyPlan = null;
-        wideSupply = List.of();
+        supplyInputs = List.of();
         supplyCursor = 0;
         deferredVirtualReturns.clear();
         retiredVirtualReturnTickets.clear();
@@ -1258,39 +1278,73 @@ public final class GraphCpuController {
         })) clearReplan();
     }
 
-    private boolean installReplan(AeGraphPlan selected) {
-        GraphPlan<AEKey> replacement = selected.graph();
+    private record SuffixPayment(Map<AEKey, Long> wanted, Map<AEKey, BigInteger> required,
+                                 Predicate<Map<AEKey, Long>> commit) {}
+
+    private static SuffixPayment payment(GraphJobRuntime<AEKey> job, long epoch, GraphPlan<AEKey> replacement,
+                                         Map<AEKey, BigInteger> emissions) {
         try {
+            var quote = job.quoteSuffix(epoch, replacement, emissions);
+            return new SuffixPayment(quote.wanted(), quote.minimumExact(), taken -> job.replaceSuffix(quote, taken));
+        } catch (NoSuchMethodError | NoClassDefFoundError olderEngine) {
+            // A separately selected older engine has a bounded, single-window API.
             PlanVerifier.verifyRuntimeInventory(replacement);
-        } catch (ArithmeticException e) {
+            var payment = PlanningInventory.requirements(replacement.initial(), job.forecastInventory(),
+                    ExactAmounts.longView(emissions));
+            return new SuffixPayment(payment.needed(), ExactAmounts.copy(payment.needed()),
+                    taken -> job.replaceSuffix(epoch, replacement, taken, payment.emitted()));
+        }
+    }
+
+    private boolean installReplan(AeGraphPlan selected) {
+        var job = runtime;
+        var grid = host.grid();
+        if (grid == null || !host.active()) return false;
+        var service = (CraftingService) grid.getCraftingService();
+        if (!validateSubmission(selected, adapter, service)) return false;
+        var replacement = selected.graph();
+        Map<AEKey, BigInteger> emissions = new LinkedHashMap<>();
+        selected.providerEmissions().forEach((key, amount) -> {
+            if (service.canEmitFor(key)) emissions.put(key, amount);
+        });
+        SuffixPayment funding;
+        try {
+            PlanVerifier.verify(replacement);
+            funding = payment(job, replanning.checkpoint().epoch(), replacement, emissions);
+        } catch (ArithmeticException unrepresentable) {
             return false;
         }
-        for (String id : replacement.patternTimes().keySet()) if (!adapter.hasProvider(replacement.recipes().get(id))) return false;
-        var funding = PlanningInventory.requirements(replacement.initial(), runtime.forecastInventory(), selected.emitted());
-        Map<AEKey, Long> needed = funding.needed(), emitted = funding.emitted();
-        var storage = host.grid().getStorageService().getInventory();
-        for (var entry : needed.entrySet())
-            if (storage.extract(entry.getKey(), entry.getValue(), Actionable.SIMULATE, host.source()) < entry.getValue()) return false;
+        var storage = grid.getStorageService().getInventory();
+        if (checkStock(storage, host.source(), new Intake(), funding.required(), Map.of()) != null) return false;
         Map<AEKey, Long> taken = new LinkedHashMap<>();
         boolean committed = false;
         try {
-            for (var entry : needed.entrySet()) {
+            for (var entry : funding.wanted().entrySet()) {
+                if (runtime != job || host.grid() != grid || deferredBreak != null) return false;
                 long actual = storage.extract(entry.getKey(), entry.getValue(), Actionable.MODULATE, host.source());
                 if (actual < 0 || actual > entry.getValue()) throw new IllegalStateException("Invalid replan extraction");
                 if (actual > 0) taken.put(entry.getKey(), actual);
-                if (actual != entry.getValue()) return false;
             }
-            committed = runtime.replaceSuffix(replanning.checkpoint().epoch(), replacement, taken, emitted);
+            // Storage extraction may deliver a receipt, remount a provider or dismantle the CPU.
+            if (runtime != job || host.grid() != grid || !host.active() || deferredBreak != null ||
+                    grid.getStorageService().getInventory() != storage || grid.getCraftingService() != service ||
+                    !validateSubmission(selected, adapter, service)) return false;
+            for (var key : emissions.keySet()) if (!service.canEmitFor(key)) return false;
+            committed = funding.commit().test(taken);
             if (committed) {
+                supplyPlan = null;
                 tracker = new ElapsedTimeTracker();
                 var time = (ElapsedTimeTrackerAccessor) tracker;
-                runtime.expected().forEach((key, amount) -> time.invokeAddMaxItems(amount, key.getType()));
-                runtime.pendingKeys().forEach(key -> time.invokeAddMaxItems(runtime.pendingOutput(key), key.getType()));
+                job.expected().forEach((key, amount) -> time.invokeAddMaxItems(amount, key.getType()));
+                job.pendingKeys().forEach(key -> time.invokeAddMaxItems(job.pendingOutput(key), key.getType()));
             }
             return committed;
         } finally {
             if (!committed) {
-                taken.forEach((key, amount) -> host.orphanInventory().insert(key, amount, Actionable.MODULATE));
+                taken.forEach((key, amount) -> {
+                    if (deferredBreak != null) deferredBreak.accept(key, amount);
+                    else host.orphanInventory().insert(key, amount, Actionable.MODULATE);
+                });
                 host.dirty();
             }
         }

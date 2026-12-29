@@ -19,7 +19,8 @@ final class PlanRewrite {
     private static final class Frame {
 
         final PlanStep step;
-        int next;
+        int next, copied;
+        ArrayList<PlanStep> children;
 
         Frame(PlanStep step) {
             this.step = step;
@@ -67,60 +68,84 @@ final class PlanRewrite {
     /** Opt in only when a replacement depends exclusively on the recipe id and exact batch count. */
     static PlanStep batches(PlanStep root, Function<PlanStep.Batch, PlanStep> replace, PlanningBudget budget,
                             LongConsumer retain, boolean share) {
-        var memo = new Memo(share);
-        var stack = new ArrayDeque<Frame>();
-        long workspace = 0, retained = 0;
-        boolean complete = false;
-        try {
+        try (var cursor = new Cursor(root, replace, budget, share)) {
+            while (!cursor.step()) { /* deterministic macro expansion */ }
+            return cursor.take(retain);
+        }
+    }
+
+    /** At most one DAG edge, node replacement or child copy per visit. */
+    static final class Cursor implements AutoCloseable {
+        private final PlanStep root;
+        private final Function<PlanStep.Batch, PlanStep> replace;
+        private final PlanningBudget budget;
+        private final Memo memo;
+        private final ArrayDeque<Frame> stack = new ArrayDeque<>();
+        private long workspace, retained;
+
+        Cursor(PlanStep root, Function<PlanStep.Batch, PlanStep> replace, PlanningBudget budget, boolean share) {
+            this.root = root;
+            this.replace = replace;
+            this.budget = budget;
+            memo = new Memo(share);
+            push(root);
+        }
+
+        private void push(PlanStep node) {
             budget.reserve(128);
             workspace += 128;
-            stack.push(new Frame(root));
-            while (!stack.isEmpty()) {
-                budget.check();
-                Frame frame = stack.peek();
-                PlanStep child = frame.child();
-                if (child != null) {
-                    if (memo.get(child) == null) {
-                        budget.reserve(128);
-                        workspace += 128;
-                        stack.push(new Frame(child));
-                    }
-                    continue;
-                }
-                PlanStep result = frame.step;
-                if (frame.step instanceof PlanStep.Batch batch) result = Objects.requireNonNull(replace.apply(batch));
-                else if (frame.step instanceof PlanStep.Repeat repeat) {
-                    PlanStep body = memo.get(repeat.body());
-                    if (body != repeat.body()) {
-                        budget.reserve(64);
-                        retained += 64;
-                        result = new PlanStep.Repeat(body, repeat.times());
-                    }
-                } else if (frame.step instanceof PlanStep.Sequence sequence) {
-                    ArrayList<PlanStep> children = null;
-                    for (int i = 0; i < sequence.children().size(); i++) {
-                        budget.check();
-                        PlanStep original = sequence.children().get(i), replacement = memo.get(original);
-                        if (children == null && original != replacement) {
-                            long bytes = 64L + 8L * sequence.children().size();
-                            budget.reserve(bytes);
-                            retained += bytes;
-                            children = new ArrayList<>(sequence.children().size());
-                            children.addAll(sequence.children().subList(0, i));
-                        }
-                        if (children != null) children.add(replacement);
-                    }
-                    if (children != null) result = new PlanStep.Sequence(children);
-                }
-                memo.put(frame.step, result);
-                stack.pop();
+            stack.push(new Frame(node));
+        }
+
+        boolean step() {
+            if (stack.isEmpty()) return true;
+            budget.check();
+            Frame frame = stack.peek();
+            PlanStep child = frame.child();
+            if (child != null) {
+                if (memo.get(child) == null) push(child);
+                return false;
             }
+            PlanStep result = frame.step;
+            if (frame.step instanceof PlanStep.Batch batch) result = Objects.requireNonNull(replace.apply(batch));
+            else if (frame.step instanceof PlanStep.Repeat repeat) {
+                PlanStep body = memo.get(repeat.body());
+                if (body != repeat.body()) {
+                    budget.reserve(64);
+                    retained += 64;
+                    result = new PlanStep.Repeat(body, repeat.times());
+                }
+            } else if (frame.step instanceof PlanStep.Sequence sequence) {
+                if (frame.copied < sequence.children().size()) {
+                    int i = frame.copied++;
+                    PlanStep original = sequence.children().get(i), replacement = memo.get(original);
+                    if (frame.children == null && original != replacement) {
+                        long bytes = 64L + 8L * sequence.children().size();
+                        budget.reserve(bytes);
+                        retained += bytes;
+                        frame.children = new ArrayList<>(sequence.children().size());
+                        frame.children.addAll(sequence.children().subList(0, i));
+                    }
+                    if (frame.children != null) frame.children.add(replacement);
+                    return false;
+                }
+                if (frame.children != null) result = FrozenPlanSteps.owned(frame.children);
+            }
+            memo.put(frame.step, result);
+            stack.pop();
+            return stack.isEmpty();
+        }
+
+        PlanStep take(LongConsumer retain) {
+            if (!stack.isEmpty()) throw new IllegalStateException("Rewrite incomplete");
             retain.accept(retained);
-            complete = true;
+            retained = 0;
             return memo.get(root);
-        } finally {
-            budget.release(workspace);
-            if (!complete) budget.release(retained);
+        }
+
+        @Override public void close() {
+            budget.release(workspace + retained);
+            workspace = retained = 0;
         }
     }
 }

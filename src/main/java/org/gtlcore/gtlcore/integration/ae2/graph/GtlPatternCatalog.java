@@ -5,6 +5,7 @@ import org.gtlcore.gtlcore.integration.ae2.InventorySnapshot;
 import org.gtlcore.gtlcore.integration.ae2.InventorySnapshotVersion;
 import org.gtlcore.gtlcore.integration.ae2.crafting.ManualCraftingInventoryLock;
 import org.gtlcore.gtlcore.integration.ae2.storage.TerminalCraftables;
+import org.gtlcore.gtlcore.integration.ae2.storagegraph.StorageReadCheck;
 
 import com.gregtechceu.gtceu.api.item.IGTTool;
 
@@ -20,14 +21,18 @@ import appeng.api.stacks.AEItemKey;
 import appeng.api.stacks.AEKey;
 import appeng.api.stacks.GenericStack;
 import appeng.api.stacks.KeyCounter;
+import appeng.crafting.pattern.AEProcessingPattern;
 import appeng.me.service.CraftingService;
 import org.cgse.core.CapturedRecipe;
 import org.cgse.core.GraphPlan;
 import org.cgse.core.PlanningBudget;
 import org.cgse.core.PlanningFailure;
 import org.cgse.core.PlanningInventory;
+import org.cgse.core.StateReturn;
 
+import java.lang.ref.WeakReference;
 import java.util.*;
+import java.util.function.LongConsumer;
 
 /** Snapshot creation and pattern methods run on the server thread, never the solver thread. */
 public final class GtlPatternCatalog {
@@ -41,6 +46,11 @@ public final class GtlPatternCatalog {
 
     /** Server-thread retention boundary. Active requests keep their immutable snapshots. */
     static void trimRetainedCaches() {
+        long limit = ConfigHolder.INSTANCE.ae.ae2GraphCacheMemoryMiB * (1L << 20);
+        if (limit <= 0) {
+            for (var owner : CATALOGS) owner.clearRetention();
+            return;
+        }
         record Cached(GtlPatternCatalog owner, Roots roots, Structure structure) {}
         List<Cached> entries = new ArrayList<>();
         long bytes = 0;
@@ -48,7 +58,6 @@ public final class GtlPatternCatalog {
             entries.add(new Cached(owner, entry.getKey(), entry.getValue()));
             bytes += entry.getValue().catalog().retainedBytes() + 128L * entry.getValue().resources().size();
         }
-        long limit = ConfigHolder.INSTANCE.ae.ae2GraphCacheMemoryMiB * (1L << 20);
         if (bytes <= limit) return;
         entries.sort(Comparator.comparingLong(entry -> entry.structure().catalog().lastAccess()));
         for (var entry : entries) {
@@ -63,26 +72,36 @@ public final class GtlPatternCatalog {
     public record Signature(PatternFingerprint.Values values, int priority) {}
 
     private final Map<Roots, Structure> cache = new LinkedHashMap<>(16, 0.75f, true);
+    private final Map<Roots, Object> writers = new HashMap<>();
+    private final Set<CapturedPatternCatalog> published = Collections.newSetFromMap(new WeakHashMap<>());
+    private long bindingRevision;
     private Object recipeManager;
+    private CraftingService registry;
     private static long dataGeneration;
     private long cachedDataGeneration = -1;
     private ByproductPatternIndex byproducts;
     private long byproductRevision = -1;
 
+    private void clearRetention() {
+        cache.clear();
+        writers.clear();
+        byproducts = null;
+    }
+
     /** A failed execution preflight disproves the cached catalog, even without a provider event. */
     public void invalidateBinding(String binding) {
-        cache.values().removeIf(structure -> {
-            if (!structure.catalog().mayContainBinding(binding)) return false;
-            structure.catalog().invalidate();
-            return true;
-        });
+        bindingRevision++;
+        // Active requests may still hold a catalog evicted by the shared LRU.
+        for (var catalog : published) if (catalog.mayContainBinding(binding)) catalog.invalidate();
+        cache.values().removeIf(structure -> structure.catalog().stale());
         byproducts = null;
     }
 
     public Snapshot capture(IGrid grid, CraftingService service, Level level, IActionSource source, AEKey target, PlanningBudget budget) {
-        Capture capture = begin(grid, service, level, source, target, budget);
-        while (!capture.step()) { /* Explicit synchronous utility; production uses the tick-budgeted queue. */ }
-        return capture.result();
+        try (var capture = begin(grid, service, level, source, target, budget)) {
+            while (!capture.step()) { /* Explicit synchronous utility; production uses the tick-budgeted queue. */ }
+            return capture.result();
+        }
     }
 
     public static void dataReloaded() {
@@ -118,11 +137,12 @@ public final class GtlPatternCatalog {
     }
 
     /** World access is split between ticks; each request keeps its frontier and captured bindings. */
-    public final class Capture {
+    public final class Capture implements GraphSnapshots.Task, AutoCloseable {
 
         private final Set<AEKey> discoveryOnly;
         private Attempt attempt;
         private int retries;
+        private boolean closed;
 
         Capture(IGrid grid, CraftingService service, Level level, IActionSource source, Roots roots, PlanningBudget budget,
                 Set<AEKey> discoveryOnly) {
@@ -136,13 +156,15 @@ public final class GtlPatternCatalog {
             return step(Long.MAX_VALUE);
         }
 
+        @Override
         public boolean step(long deadline) {
+            if (closed) throw new IllegalStateException("Closed graph capture");
             Attempt current = attempt;
             return current.inventoryContext.callWithOwner(() -> {
                 try {
                     return current.stepWithInventoryOwner(deadline);
                 } catch (RuntimeException | Error failure) {
-                    current.releaseFamilyScans();
+                    current.close();
                     if (!(failure instanceof GraphSnapshotChanged changed) || retries >= 2)
                         throw failure;
                     current.budget.note("snapshot_retry", "attempt=" + ++retries + "; reason=" + changed.getMessage());
@@ -153,12 +175,21 @@ public final class GtlPatternCatalog {
             });
         }
 
+        @Override
         public Snapshot result() {
             return attempt.result();
         }
 
-        String progress() {
+        @Override
+        public String progress() {
             return attempt.progress() + "; retries=" + retries;
+        }
+
+        @Override
+        public void close() {
+            if (closed) return;
+            closed = true;
+            attempt.close();
         }
     }
 
@@ -171,6 +202,9 @@ public final class GtlPatternCatalog {
         private final IActionSource source;
         private final Roots roots;
         private final PlanningBudget budget;
+        private final long bindingStart = bindingRevision;
+        private final Object writer = new Object();
+        private long transientBytes, capturedBytes;
         private final ManualCraftingInventoryLock.AvailabilityContext inventoryContext;
         private KeyCounter available;
         private final InventorySnapshot discoveryInventory;
@@ -252,25 +286,54 @@ public final class GtlPatternCatalog {
             checkedInventory = discoveryInventory;
             revision = ((GraphRequestTracker) service).gtlcore$graphPlanningGeneration();
             dataRevision = dataGeneration;
-            if (recipeManager != level.getRecipeManager() || cachedDataGeneration != dataRevision) {
-                cache.clear();
-                byproducts = null;
+            boolean retain = ConfigHolder.INSTANCE.ae.ae2GraphCacheMemoryMiB > 0;
+            if (!retain || registry != service || recipeManager != level.getRecipeManager() || cachedDataGeneration != dataRevision) {
+                clearRetention();
+                registry = service;
                 recipeManager = level.getRecipeManager();
                 cachedDataGeneration = dataRevision;
             }
-            structure = cache.get(roots);
-            if (structure != null) structure.catalog().touch();
+            structure = retain ? cache.get(roots) : null;
             if (structure != null) {
+                sourceIndex = ((GraphRequestTracker) service).gtlcore$patternSources();
+                // A new provider index may reuse the previous generation number.
+                if (structure.catalog().registry() != (sourceIndex == null ? null : sourceIndex.changes)) {
+                    cache.remove(roots);
+                    structure = null;
+                }
+            }
+            if (structure != null) {
+                structure.catalog().touch();
                 hit = true;
                 for (AEKey template : structure.inputTemplates()) flexible.add(template.getPrimaryKey());
-                if (structure.providerRevision() != revision) keys = structure.dependencies().keySet().iterator();
-                else {
+                if (structure.providerRevision() == revision || unchangedSources(sourceIndex, structure.providerRevision(), revision)) {
                     phase = 2;
                     keys = structure.inputTemplates().iterator();
+                } else {
+                    keys = structure.dependencies().keySet().iterator();
+                    if (!flexible.isEmpty()) emitterCandidates = terminalCandidates();
                 }
             } else resetBuild();
-            if (hit && !flexible.isEmpty() && structure.providerRevision() != revision)
-                emitterCandidates = terminalCandidates();
+            if (retain) writers.put(roots, writer);
+        }
+
+        private boolean unchangedSources(ByproductPatternIndex index, long previous, long current) {
+            return index != null && index.changes != null &&
+                    !index.changes.mayAffect(previous, current, structure.resources(), flexible);
+        }
+
+        private boolean sameBucket(ByproductPatternIndex index, long previous, long current) {
+            if (!CapturedPatternCatalog.sameMembers(versions, structure.dependencies().get(key))) return false;
+            for (var signature : versions) {
+                if (signature.values().type().equals(AEProcessingPattern.class.getName())) continue;
+                // A custom input can keep getPossibleInputs() unchanged and
+                // alter isValid() or the return rule for an undeclared key.
+                // An edit to this bucket must recapture that domain.
+                Object family = key.getPrimaryKey();
+                return index.changes != null && !index.changes.mayAffect(previous, current, Set.of(key),
+                        flexible.contains(family) ? Set.of(family) : Set.of());
+            }
+            return true;
         }
 
         private boolean stepWithInventoryOwner(long deadline) {
@@ -279,7 +342,7 @@ public final class GtlPatternCatalog {
             budget.phase(PlanningBudget.Phase.SNAPSHOT);
             if (!prepareSources()) return false;
             if (discoveryKeys.hasNext()) {
-                budget.reserve(96);
+                reserveTemporary(96);
                 additionalDiscovery.add(discoveryKeys.next(), 1);
                 return false;
             }
@@ -290,7 +353,7 @@ public final class GtlPatternCatalog {
                         if (phase == 7) checkCoverage(candidate);
                         else if (!hit) offerPotential(candidate);
                         else {
-                            budget.reserve(96);
+                            reserveTemporary(96);
                             additionalDiscovery.add(candidate, 1);
                         }
                     }
@@ -308,7 +371,7 @@ public final class GtlPatternCatalog {
                     }
                     if (patterns != null) {
                         patterns = null;
-                        if (!versions.equals(structure.dependencies().get(key))) {
+                        if (!sameBucket(sourceIndex, structure.providerRevision(), revision)) {
                             resetBuild();
                             return false;
                         }
@@ -348,8 +411,9 @@ public final class GtlPatternCatalog {
                         Signature signature = signature(pattern);
                         versions.add(signature);
                         if (!seenPatterns.add(pattern)) return false;
-                        budget.reserve(64);
-                        normalizing = new CandidateCapture(pattern, signature.values(), potential, level, budget);
+                        reserveCaptured(64);
+                        normalizing = new CandidateCapture(pattern, signature.values(), potential, level, budget,
+                                this::reserveCaptured, this::reserveTemporary);
                         captures.put(pattern, normalizing);
                         capturedSignatures.put(pattern, signature);
                         captureOrder.add(pattern);
@@ -381,7 +445,7 @@ public final class GtlPatternCatalog {
                     key = pending.removeFirst();
                     if (!seen.add(key)) return false;
                     if (seen.size() > 100_000) throw new PlanningBudget.Exhausted(PlanningBudget.Limit.GRAPH_LIMIT);
-                    budget.reserve(96);
+                    reserveCaptured(96);
                     Object family = key.getPrimaryKey();
                     if (flexible.contains(family) && !expandedFamilies.add(family)) return false;
                     searchedFamilies.computeIfAbsent(family, ignored -> new ArrayList<>()).add(key);
@@ -426,9 +490,11 @@ public final class GtlPatternCatalog {
                         // these collections after graph discovery; later phases
                         // only validate their contents. Avoid rebuilding a large
                         // hash table in one unsliceable server-thread operation.
-                        structure = new Structure(new CapturedPatternCatalog(entries, recipeCount), Collections.unmodifiableSet(seen),
+                        structure = new Structure(new CapturedPatternCatalog(entries, recipeCount, sourceIndex.changes), Collections.unmodifiableSet(seen),
                                 Set.copyOf(templates.values()), Collections.unmodifiableSet(fuzzy), bounded,
                                 Collections.unmodifiableMap(dependencies), revision);
+                        published.add(structure.catalog());
+                        if (bindingStart != bindingRevision) structure.catalog().invalidate();
                     } else if (structure.providerRevision() != revision) structure = new Structure(structure.catalog(),
                             structure.resources(), structure.inputTemplates(), structure.fuzzyKeys(), structure.boundedAlternatives(),
                             structure.dependencies(), revision);
@@ -488,8 +554,10 @@ public final class GtlPatternCatalog {
                     }
                     if (!keys.hasNext()) {
                         if (dataRevision != dataGeneration) throw new GraphSnapshotChanged("GRAPH_DATA_CHANGED_DURING_SNAPSHOT");
-                        structure.catalog().checkValid();
+                        if (grid.getCraftingService() != service || grid.getStorageService() != storage || registry != service)
+                            throw new GraphSnapshotChanged("GRAPH_NETWORK_CHANGED_DURING_SNAPSHOT");
                         long latest = ((GraphRequestTracker) service).gtlcore$graphPlanningGeneration();
+                        if (revision != latest && unchangedSources(sourceIndex, revision, latest)) revision = latest;
                         if (!dependenciesValidated && revision != latest) {
                             // Check edits during validation, including previously empty buckets.
                             providerPasses++;
@@ -522,22 +590,17 @@ public final class GtlPatternCatalog {
                         }
                         if (structure.providerRevision() != revision) structure = new Structure(structure.catalog(), structure.resources(),
                                 structure.inputTemplates(), structure.fuzzyKeys(), structure.boundedAlternatives(), structure.dependencies(), revision);
-                        Structure newer = cache.get(roots);
-                        if (newer == null || newer.providerRevision() <= structure.providerRevision()) cache.put(roots, structure);
-                        trimRetainedCaches();
-                        long weight = cache.values().stream().mapToLong(value -> value.resources().size() + value.catalog().size()).sum();
-                        // One catalog is already bounded by the request's graph/memory
-                        // limits. Keep the newest alone if it exceeds the shared weight
-                        // allowance; otherwise large orders immediately evict themselves.
-                        while (cache.size() > 1 && (cache.size() > 32 || weight > 65_536)) {
-                            Structure removed = cache.remove(cache.keySet().iterator().next());
-                            weight -= removed.resources().size() + removed.catalog().size();
-                        }
+                        retainStructure();
                         // Phase 4 is terminal; no mutable owner escapes alongside
                         // these read-only views. Subsequent requests own new maps.
+                        StorageReadCheck check = source != null && storage instanceof InventorySnapshotVersion versions ?
+                                versions.gtlcore$physicalCheck() : StorageReadCheck.NONE;
                         result = new Snapshot(structure, PlanningInventory.exactSnapshot(stock), Collections.unmodifiableSet(emitted),
                                 revision, hit, Set.copyOf(impreciseStock), new ReadSet(dataRevision, discoveryInventory, Collections.unmodifiableSet(flexible),
-                                        source != null, source != null && ManualCraftingInventoryLock.hasReservations(storage.getInventory())));
+                                        source != null, source != null && ManualCraftingInventoryLock.hasReservations(storage.getInventory()),
+                                        new WeakReference<>(storage), Collections.unmodifiableSet(providerEmitted),
+                                        requiresProbe(check, structure, flexible, true),
+                                        !flexible.isEmpty() && requiresProbe(check, structure, flexible, false)));
                         budget.note("snapshot_next", "cache_hit=" + hit + "; checked_keys=" + (source == null ? 0 : structure.resources().size()) +
                                 "; covered_variants=" + structure.fuzzyKeys().size() + "; provider_passes=" + providerPasses +
                                 "; inventory_passes=" + inventoryPasses + "; registry=" + revision);
@@ -551,7 +614,7 @@ public final class GtlPatternCatalog {
                     }
                     if (patterns != null) {
                         patterns = null;
-                        if (!sameDefinitions(versions, structure.dependencies().get(key)))
+                        if (!sameBucket(validationIndex, revision, validationRevision))
                             throw new GraphSnapshotChanged("GRAPH_PATTERN_CHANGED_DURING_SNAPSHOT: " + key);
                     }
                     if (keys.hasNext()) {
@@ -604,6 +667,51 @@ public final class GtlPatternCatalog {
             return ((TerminalCraftables) service).gtlcore$emittableSnapshot().iterator();
         }
 
+        private void reserveCaptured(long bytes) {
+            budget.reserve(bytes);
+            capturedBytes += bytes;
+        }
+
+        private void reserveTemporary(long bytes) {
+            budget.reserve(bytes);
+            transientBytes += bytes;
+        }
+
+        private void retainStructure() {
+            if (ConfigHolder.INSTANCE.ae.ae2GraphCacheMemoryMiB <= 0) {
+                clearRetention();
+                return;
+            }
+            // Same-target captures can finish out of order. Only the latest
+            // can publish, even if its entry has already been evicted.
+            if (!writers.remove(roots, writer) || structure.catalog().stale()) return;
+            cache.put(roots, structure);
+            trimRetainedCaches();
+            long weight = cache.values().stream().mapToLong(value -> value.resources().size() + value.catalog().size()).sum();
+            // The newest alone may exceed the per-network weight target.
+            while (cache.size() > 1 && (cache.size() > 32 || weight > 65_536)) {
+                Structure removed = cache.remove(cache.keySet().iterator().next());
+                weight -= removed.resources().size() + removed.catalog().size();
+            }
+        }
+
+        private void close() {
+            writers.remove(roots, writer);
+            releaseFamilyScans();
+            if (indexing != null) {
+                indexing.close();
+                indexing = null;
+            }
+            if (exactInventory != null) {
+                exactInventory.close();
+                exactInventory = null;
+            }
+            // Only the completed immutable snapshot survives the attempt.
+            long release = transientBytes + (result == null ? capturedBytes : 0);
+            transientBytes = capturedBytes = 0;
+            if (release != 0) budget.release(release);
+        }
+
         private void releaseFamilyScans() {
             if (inventoryFamilies != null) {
                 inventoryFamilies.release(budget::release);
@@ -636,7 +744,6 @@ public final class GtlPatternCatalog {
 
         private boolean prepareSources() {
             if (dataRevision != dataGeneration) throw new GraphSnapshotChanged("GRAPH_DATA_CHANGED_DURING_SNAPSHOT");
-            if (structure != null) structure.catalog().checkValid();
             // Pin the request's immutable registry view. Looking up a fresh view
             // every step couples unrelated provider edits to this request.
             if (sourceIndex != null) return true;
@@ -646,7 +753,7 @@ public final class GtlPatternCatalog {
                 return true;
             }
             long latest = ((GraphRequestTracker) service).gtlcore$graphProviderGeneration();
-            if (byproducts != null && byproductRevision == latest) {
+            if (byproducts != null && byproductRevision == latest && ConfigHolder.INSTANCE.ae.ae2GraphCacheMemoryMiB > 0) {
                 sourceIndex = byproducts;
                 if (indexing != null) indexing.close();
                 indexing = null;
@@ -660,9 +767,12 @@ public final class GtlPatternCatalog {
                 indexing = new ByproductPatternIndex.Build(((GraphRequestTracker) service).gtlcore$registeredGraphPatterns());
             }
             if (!indexing.step(budget)) return false;
-            sourceIndex = byproducts = indexing.result();
-            byproductRevision = latest;
-            indexing = null;
+            sourceIndex = indexing.result();
+            if (writers.get(roots) == writer && ConfigHolder.INSTANCE.ae.ae2GraphCacheMemoryMiB > 0) {
+                byproducts = sourceIndex;
+                byproductRevision = latest;
+            }
+            // Keep the index charged until this attempt stops using it.
             return true;
         }
 
@@ -715,7 +825,7 @@ public final class GtlPatternCatalog {
         private void offerPotential(AEKey key) {
             if (potential.get(key) > 0) return;
             // Only reachable resources and admitted slot candidates consume graph limits.
-            budget.reserve(96);
+            reserveTemporary(96);
             potentialCount++;
             potential.add(key, 1);
             for (IPatternDetails pattern : watchers.getOrDefault(key.getPrimaryKey(), List.of())) {
@@ -836,23 +946,6 @@ public final class GtlPatternCatalog {
         }
     }
 
-    private static boolean sameDefinitions(List<Signature> actual, List<Signature> expected) {
-        if (actual.equals(expected)) return true;
-        if (expected == null || actual.size() != expected.size()) return false;
-        // Equal-priority provider refreshes can reorder handles without changing
-        // any usable recipe. Keep strict ordering for cache reuse (phase 0), but
-        // do not invalidate a completed request solely for this permutation.
-        var counts = new HashMap<Signature, Integer>();
-        for (var signature : expected) counts.merge(signature, 1, Integer::sum);
-        for (var signature : actual) {
-            Integer remaining = counts.get(signature);
-            if (remaining == null) return false;
-            if (remaining == 1) counts.remove(signature);
-            else counts.put(signature, remaining - 1);
-        }
-        return counts.isEmpty();
-    }
-
     static final class CandidateCapture {
 
         final IPatternDetails pattern;
@@ -860,6 +953,7 @@ public final class GtlPatternCatalog {
         final KeyCounter available;
         final Level level;
         final PlanningBudget budget;
+        private final LongConsumer capture, temporary;
         final IPatternDetails.IInput[] inputs;
         final boolean[] exactInputs;
         final InputDomain[] domains;
@@ -870,14 +964,21 @@ public final class GtlPatternCatalog {
         CapturedPattern result;
 
         CandidateCapture(IPatternDetails pattern, PatternFingerprint.Values values, KeyCounter available, Level level, PlanningBudget budget) {
+            this(pattern, values, available, level, budget, budget::reserve, budget::reserve);
+        }
+
+        private CandidateCapture(IPatternDetails pattern, PatternFingerprint.Values values, KeyCounter available, Level level,
+                                 PlanningBudget budget, LongConsumer capture, LongConsumer temporary) {
             this.pattern = pattern;
             this.values = values;
             this.available = available;
             this.level = level;
             this.budget = budget;
+            this.capture = capture;
+            this.temporary = temporary;
             inputs = pattern.getInputs();
             if (inputs.length > 256 || values.outputs().size() > 256) throw new PlanningBudget.Exhausted(PlanningBudget.Limit.GRAPH_LIMIT);
-            budget.reserve(96L + 40L * (inputs.length + values.outputs().size()));
+            capture.accept(96L + 40L * (inputs.length + values.outputs().size()));
             exactInputs = new boolean[inputs.length];
             domains = new InputDomain[inputs.length];
             for (int slot = 0; slot < inputs.length; slot++)
@@ -927,12 +1028,18 @@ public final class GtlPatternCatalog {
             if (!done) throw new IllegalStateException("Candidate capture incomplete");
             if (result == null) {
                 List<CapturedPattern.Input> captured = new ArrayList<>();
+                Map<Integer, Map<AEKey, StateReturn<AEKey>>> additionalReturns = null;
                 for (int slot = 0; slot < domains.length; slot++) {
                     InputDomain domain = domains[slot];
                     captured.add(new CapturedPattern.Input(values.inputs().get(slot).multiplier(),
                             new ArrayList<>(domain.candidates.values()), mode));
+                    if (domain.additionalReturns != null) {
+                        if (additionalReturns == null) additionalReturns = new HashMap<>();
+                        additionalReturns.put(slot, Map.copyOf(domain.additionalReturns));
+                    }
                 }
-                result = new CapturedPattern(captured, values.outputs(), values.external(), bounded);
+                result = new CapturedPattern(captured, values.outputs(), values.external(), bounded,
+                        additionalReturns == null ? Map.of() : additionalReturns);
             }
             return result;
         }
@@ -943,9 +1050,13 @@ public final class GtlPatternCatalog {
             final IPatternDetails.IInput input;
             final Map<Object, GenericStack> families = new LinkedHashMap<>();
             final Map<AEKey, PatternFingerprint.Choice> declared = new HashMap<>();
+            // Allocated only for declarations with conflicting unit weights.
+            Set<Object> ambiguousFamilies;
+            Set<AEKey> ambiguousKeys;
             final Set<AEKey> offered = new HashSet<>();
             final Deque<GenericStack> pending = new ArrayDeque<>();
             final Map<AEKey, CapturedPattern.Candidate> candidates = new LinkedHashMap<>();
+            Map<AEKey, StateReturn<AEKey>> additionalReturns;
             final Iterator<PatternFingerprint.Choice> choices;
             Iterator<GenericStack> templates;
             Iterator<? extends it.unimi.dsi.fastutil.objects.Object2LongMap.Entry<AEKey>> fuzzy;
@@ -959,6 +1070,7 @@ public final class GtlPatternCatalog {
             }
 
             boolean offer(AEKey key) {
+                if (ambiguousFamilies != null && ambiguousFamilies.contains(key.getPrimaryKey())) return false;
                 GenericStack family = families.get(key.getPrimaryKey());
                 return family != null && enqueue(new GenericStack(key, family.amount()));
             }
@@ -967,7 +1079,7 @@ public final class GtlPatternCatalog {
                 if (offered.contains(stack.what())) return false;
                 if (offered.size() >= MAX_CAPTURE_STATES)
                     throw new PlanningBudget.Exhausted(PlanningBudget.Limit.GRAPH_LIMIT, "incomplete_input_candidates");
-                budget.reserve(96);
+                temporary.accept(96);
                 offered.add(stack.what());
                 pending.addLast(stack);
                 return true;
@@ -985,11 +1097,21 @@ public final class GtlPatternCatalog {
                 if (!seeded) {
                     if (choices.hasNext()) {
                         var choice = choices.next();
-                        declared.putIfAbsent(choice.stack().what(), choice);
-                        GenericStack previous = families.putIfAbsent(choice.stack().what().getPrimaryKey(), choice.stack());
-                        // The API gives no amount for an undeclared key when one
-                        // family has several weights. Keep that uncertainty visible.
-                        if (previous != null && previous.amount() != choice.stack().amount() && !exactInputs[slot]) bounded = true;
+                        var key = choice.stack().what();
+                        var prior = declared.putIfAbsent(key, choice);
+                        if (prior != null && prior.stack().amount() != choice.stack().amount()) {
+                            if (ambiguousKeys == null) ambiguousKeys = new HashSet<>();
+                            ambiguousKeys.add(key);
+                            bounded = true;
+                        }
+                        GenericStack previous = families.putIfAbsent(key.getPrimaryKey(), choice.stack());
+                        // A third, undeclared variant cannot inherit a weight
+                        // from the first of two differently weighted templates.
+                        if (previous != null && previous.amount() != choice.stack().amount() && !exactInputs[slot]) {
+                            if (ambiguousFamilies == null) ambiguousFamilies = new HashSet<>();
+                            ambiguousFamilies.add(key.getPrimaryKey());
+                            bounded = true;
+                        }
                         enqueue(choice.stack());
                         return false;
                     }
@@ -1003,6 +1125,8 @@ public final class GtlPatternCatalog {
                         if (templates == null) templates = families.values().iterator();
                         if (templates.hasNext()) {
                             template = templates.next();
+                            if (ambiguousFamilies != null && ambiguousFamilies.contains(template.what().getPrimaryKey()))
+                                return false;
                             fuzzy = available.findFuzzy(template.what(), FuzzyMode.IGNORE_ALL).iterator();
                             return false;
                         }
@@ -1011,7 +1135,14 @@ public final class GtlPatternCatalog {
                 }
                 if (pending.isEmpty()) return true;
                 GenericStack candidate = pending.removeFirst();
-                capture(candidate, declared.get(candidate.what()));
+                if (ambiguousKeys != null && ambiguousKeys.contains(candidate.what())) return false;
+                // An output discovery can offer this key before the slot's
+                // own declaration is read. Never let a template override it.
+                var declaration = declared.get(candidate.what());
+                if (declaration != null) candidate = declaration.stack();
+                else if (ambiguousFamilies != null && ambiguousFamilies.contains(candidate.what().getPrimaryKey()))
+                    return false;
+                capture(candidate, declaration);
                 return false;
             }
 
@@ -1025,7 +1156,15 @@ public final class GtlPatternCatalog {
                 if (values.external() && mode == CapturedRecipe.InputMode.LEGACY &&
                         values.inputs().get(slot).multiplier() > 1 && candidates.size() > 0)
                     bounded = true;
-                budget.reserve(64);
+                capture.accept(64);
+                // Declared contracts live in the fingerprint. An accepted
+                // fuzzy key can have a different tool rule and outcomes not
+                // represented by its nominal one-use return.
+                if (declaration == null && !GtlStateReturns.STATIC.equals(returned.contract().semantics())) {
+                    capture.accept(128L + 112L * returned.contract().outcomes().size());
+                    if (additionalReturns == null) additionalReturns = new HashMap<>();
+                    additionalReturns.put(candidate.what(), returned.contract());
+                }
                 var stateFamily = GtlStateReturns.family(pattern, input, candidate.what());
                 candidates.put(candidate.what(), new CapturedPattern.Candidate(candidate, returned.nominal(),
                         values.external() && GtlDispatchPolicy.configuration(candidate.what()),
@@ -1058,9 +1197,26 @@ public final class GtlPatternCatalog {
         }
     }
 
+    private static boolean relevant(AEKey key, Structure structure, Set<Object> families, boolean quantities) {
+        return (quantities && structure.resources().contains(key)) ||
+                (families.contains(key.getPrimaryKey()) && !structure.fuzzyKeys().contains(key));
+    }
+
+    private static boolean requiresProbe(StorageReadCheck check, Structure structure, Set<Object> families, boolean quantities) {
+        if (check.incomplete() || check.keys().size() > 512) return true;
+        for (AEKey key : check.keys()) if (relevant(key, structure, families, quantities)) return true;
+        return false;
+    }
+
     /** Server-side validity evidence for this request only. Never stored with a reusable structure. */
     public record ReadSet(long data, InventorySnapshot inventory, Set<Object> families,
-                          boolean physical, boolean reserved) {}
+                          boolean physical, boolean reserved, WeakReference<IStorageService> storage,
+                          Set<AEKey> providerEmitted, boolean requiresProbe, boolean requiresSourceProbe) {
+
+        public ReadSet(long data, InventorySnapshot inventory, Set<Object> families, boolean physical, boolean reserved) {
+            this(data, inventory, families, physical, reserved, null, Set.of(), false, false);
+        }
+    }
 
     public record Snapshot(Structure structure, Map<AEKey, Long> stock, Set<AEKey> emitable, long epoch, boolean cacheHit,
                            Set<AEKey> impreciseStock, ReadSet readSet) {
@@ -1070,43 +1226,58 @@ public final class GtlPatternCatalog {
             this(structure, stock, emitable, epoch, cacheHit, impreciseStock, null);
         }
 
+        /** A storage generator is not evidence of an AE emitter. */
+        public Set<AEKey> providerEmitted() {
+            return readSet == null ? Set.of() : readSet.providerEmitted();
+        }
+
         /** Only the server thread may compare world versions. New sources include formerly empty buckets. */
         boolean needsReview(IGrid grid, CraftingService service) {
+            return needsReview(grid, service, true);
+        }
+
+        /** A conditional bill can outlive a quantity change, but not a new input domain. */
+        boolean sourcesNeedReview(IGrid grid, CraftingService service) {
+            return needsReview(grid, service, false);
+        }
+
+        private boolean needsReview(IGrid grid, CraftingService service, boolean quantities) {
             // Binding invalidation alone need not increment the provider revision.
-            try {
-                structure.catalog().checkValid();
-            } catch (GraphSnapshotChanged changed) {
-                return true;
-            }
+            if (structure.catalog().stale()) return true;
             if (readSet == null) return false;
-            if (readSet.data() != dataGeneration || ((GraphRequestTracker) service).gtlcore$graphPlanningGeneration() != epoch)
-                return true;
-            if (!readSet.physical()) return false;
+            if (readSet.data() != dataGeneration || grid.getCraftingService() != service) return true;
+            var tracker = (GraphRequestTracker) service;
+            long current = tracker.gtlcore$graphPlanningGeneration();
+            if (structure.catalog().registry() != null) {
+                var index = tracker.gtlcore$patternSources();
+                if (index == null || index.changes != structure.catalog().registry() ||
+                        (epoch != current && index.changes.mayAffect(epoch, current, structure.resources(), readSet.families()))) return true;
+            } else if (current != epoch) return true;
+            if (!readSet.physical() || (!quantities && readSet.families().isEmpty())) return false;
             IStorageService storage = grid.getStorageService();
+            if (readSet.storage() != null && readSet.storage().get() != storage) return true;
             if (!(storage instanceof InventorySnapshotVersion versions)) return true;
-            if (readSet.reserved() || versions.gtlcore$physicalCheck().any() ||
-                    ManualCraftingInventoryLock.hasReservations(storage.getInventory()) || !impreciseStock.isEmpty())
-                return true;
+            if (quantities && (readSet.reserved() || !impreciseStock.isEmpty() ||
+                    ManualCraftingInventoryLock.hasReservations(storage.getInventory()))) return true;
+            if ((quantities ? readSet.requiresProbe() : readSet.requiresSourceProbe()) ||
+                    requiresProbe(versions.gtlcore$physicalCheck(), structure, readSet.families(), quantities)) return true;
             return versions.gtlcore$inventorySnapshot().mayHaveChangesSince(readSet.inventory(),
-                    key -> structure.resources().contains(key) ||
-                            (readSet.families().contains(key.getPrimaryKey()) && !structure.fuzzyKeys().contains(key)));
+                    key -> relevant(key, structure, readSet.families(), quantities));
         }
 
         boolean sameSources(Snapshot other) {
-            return structure.catalog() == other.structure.catalog() && emitable.equals(other.emitable) &&
-                    (readSet == null || other.readSet == null || readSet.data() == other.readSet.data());
+            if (!emitable.equals(other.emitable) || !providerEmitted().equals(other.providerEmitted())) return false;
+            // Generation and registry identity trigger a fresh observation.
+            // Once both have been captured, compare the actual domains.
+            return structure.boundedAlternatives() == other.structure.boundedAlternatives() &&
+                    structure.resources().equals(other.structure.resources()) &&
+                    structure.catalog().sameSources(other.structure.catalog());
         }
 
         /** A previously unfunded alternative can become usable even if its key was already present. */
         boolean affectsPreview(Snapshot other, GraphPlan<AEKey> plan) {
-            return affectsPreview(other, plan, true);
-        }
-
-        boolean affectsPreview(Snapshot other, GraphPlan<AEKey> plan, boolean considerAlternatives) {
             if (plan == null || plan.result() == GraphPlan.Result.INFEASIBLE) return !sameStock(other);
-            if (considerAlternatives && gainedSupply(other)) return true;
-            // A last review still checks the extraction that funds this bill.
-            // A change outside that extraction cannot invalidate its amounts.
+            if (gainedSupply(other)) return true;
             for (var input : plan.initialExact().entrySet()) {
                 AEKey key = input.getKey();
                 if (emitable.contains(key)) continue;
@@ -1136,7 +1307,7 @@ public final class GtlPatternCatalog {
             return false;
         }
 
-        private boolean sameStock(Snapshot other) {
+        boolean sameStock(Snapshot other) {
             if (!impreciseStock.equals(other.impreciseStock) || !stock.equals(other.stock)) return false;
             if (!PlanningInventory.hasWideAmounts(stock) && !PlanningInventory.hasWideAmounts(other.stock)) return true;
             for (AEKey key : stock.keySet()) {

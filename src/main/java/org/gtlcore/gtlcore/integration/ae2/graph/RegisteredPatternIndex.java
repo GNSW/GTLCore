@@ -19,6 +19,75 @@ public final class RegisteredPatternIndex {
     private final PatternIndexMap<Object, List<IPatternDetails>> primaryFamilies = new PatternIndexMap<>(), allFamilies = new PatternIndexMap<>();
     private long retainedBytes;
     private ByproductPatternIndex view;
+    private final Changes changes = new Changes();
+
+    /**
+     * Membership alone misses priority, emitter and duplicate-provider edits.
+     * Read the previous registration before AE unmounts it, including secondary
+     * outputs that a mutable pattern may no longer declare. Unknown or very
+     * large edits simply force the ordinary dependency check.
+     */
+    public List<AEKey> planningKeys(GraphProviderSnapshot state) {
+        if (!changes.observed || state == null) return null;
+        var patterns = state.gtlcore$planningPatterns();
+        var emitters = state.gtlcore$planningEmitables();
+        if ((long) patterns.size() + emitters.size() > Changes.CAPACITY) return null;
+        var keys = new ArrayList<>(emitters);
+        for (var pattern : patterns) {
+            var declared = declarations.get(pattern);
+            if (declared == null || declared.outputs().isEmpty() ||
+                    declared.outputs().size() > Changes.CAPACITY - keys.size()) return null;
+            keys.addAll(declared.outputs());
+        }
+        return List.copyOf(keys);
+    }
+
+    public void planningChanged(long revision, List<AEKey> before, List<AEKey> after) {
+        changes.record(revision, before, after);
+    }
+
+    /** Server-only, bounded like an inventory delta. No live provider handles. */
+    static final class Changes {
+
+        private static final int CAPACITY = 512;
+        private record Edit(long revision, List<AEKey> keys) {}
+
+        private final Deque<Edit> recent = new ArrayDeque<>();
+        private boolean observed;
+        private int count;
+        private long floor, latest;
+
+        private void record(long revision, List<AEKey> before, List<AEKey> after) {
+            if (revision != latest + 1 || before == null || after == null ||
+                    before.size() + after.size() > CAPACITY) {
+                recent.clear();
+                count = 0;
+                floor = latest = revision;
+                return;
+            }
+            latest = revision;
+            count += before.size() + after.size();
+            while (count > CAPACITY) {
+                Edit old = recent.removeFirst();
+                floor = old.revision();
+                count -= old.keys().size();
+            }
+            if (!before.isEmpty()) recent.addLast(new Edit(revision, before));
+            if (!after.isEmpty()) recent.addLast(new Edit(revision, after));
+        }
+
+        boolean mayAffect(long previous, long current, Set<AEKey> resources, Set<Object> families) {
+            if (previous < floor || previous > current || current != latest) return true;
+            for (var it = recent.descendingIterator(); it.hasNext();) {
+                Edit edit = it.next();
+                if (edit.revision() <= previous) break;
+                for (AEKey key : edit.keys()) {
+                    if (resources.contains(key) || families.contains(key.getPrimaryKey())) return true;
+                }
+            }
+            return false;
+        }
+    }
 
     /** Coalesce unmount/remount within a provider refresh, including equal pattern objects. */
     public void changed(IPatternDetails pattern, boolean present) {
@@ -91,8 +160,9 @@ public final class RegisteredPatternIndex {
         }
         removals.clear();
         if (!oversized.isEmpty()) throw new PlanningBudget.Exhausted(PlanningBudget.Limit.GRAPH_LIMIT, "byproduct_index_size");
+        changes.observed = true;
         if (view == null) view = new ByproductPatternIndex(primary.snapshot(), secondary.snapshot(),
-                primaryFamilies.snapshot(), allFamilies.snapshot());
+                primaryFamilies.snapshot(), allFamilies.snapshot(), changes);
         return view;
     }
 

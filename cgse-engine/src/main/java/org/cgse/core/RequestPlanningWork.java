@@ -104,6 +104,7 @@ public final class RequestPlanningWork<K> implements PlanningScheduler.Work<Grap
     private GraphPlan<K> selected;
     private boolean currentIncomplete, selectedIncomplete;
     private GraphPlan<K> reuseCandidate;
+    private ReuseScope<K> candidateScope;
     private boolean reuseAttempted;
     private volatile boolean completed;
     private boolean partialSearch, tryEstimate, tryNeighbor;
@@ -188,6 +189,12 @@ public final class RequestPlanningWork<K> implements PlanningScheduler.Work<Grap
         requestScope = new ReuseScope<>(target, amount, preserve, craftLess, strategy, catalysts,
                 checkpoint == null && !directEmission, checkpoint != null, fallbackEnabled, boundedAlternatives, firstMode,
                 this.emitable, recoverySeeds);
+        // A later catalog can change direct emission into a forced order.
+        if (candidateScope != null && !candidateScope.equals(requestScope)) {
+            reuseCandidate = null;
+            candidateScope = null;
+            budget.note("plan_reuse", "declined; reason=request_configuration");
+        }
     }
 
     /** Compatibility with existing adapters. Separate fallback caps no longer apply. */
@@ -228,6 +235,7 @@ public final class RequestPlanningWork<K> implements PlanningScheduler.Work<Grap
     /** An explicit witness for this refresh; every current obligation is revalidated. */
     public RequestPlanningWork<K> reuseCandidate(GraphPlan<K> previous) {
         requireConfigurable();
+        candidateScope = null;
         reuseCandidate = previous;
         return this;
     }
@@ -236,6 +244,7 @@ public final class RequestPlanningWork<K> implements PlanningScheduler.Work<Grap
     public RequestPlanningWork<K> reuseCandidate(ReuseCandidate<K> previous) {
         requireConfigurable();
         reuseCandidate = previous != null && previous.scope.equals(reuseScope()) ? previous.plan : null;
+        candidateScope = reuseCandidate == null ? null : requestScope;
         if (previous != null && reuseCandidate == null) budget.note("plan_reuse", "declined; reason=request_configuration");
         return this;
     }
@@ -244,6 +253,26 @@ public final class RequestPlanningWork<K> implements PlanningScheduler.Work<Grap
     public ReuseCandidate<K> reuseCandidate() {
         return completed && selected != null && selected.feasible() && selected.amount() == amount ?
                 new ReuseCandidate<>(selected, reuseScope()) : null;
+    }
+
+    /**
+     * Optional retry after the caller observed new stock from the same sources.
+     * Only the new request can fund and verify this proposal. The old preview
+     * and its receipts remain attached to their original inventory.
+     */
+    public ReuseCandidate<K> retryCandidate(Map<K, Long> freshStock) {
+        if (!completed || firstMode != GraphMode.FULL || fallbackAttempted || partialSearch ||
+                selected == null || selected.feasible() || selected.amount() != amount ||
+                !verifiedRefill(selected, selectedIncomplete) || selected.missingExact().isEmpty()) return null;
+        // This prefilter runs outside search. Bound the number of lookups and
+        // never scan the network or credit a prior checkpoint's forecast.
+        if (selected.initialExact().size() > 1024) return null;
+        for (var input : selected.initialExact().entrySet()) {
+            K key = input.getKey();
+            if (!emitable.contains(key) && input.getValue().compareTo(PlanningInventory.exactAmount(freshStock, key)) > 0)
+                return null;
+        }
+        return new ReuseCandidate<>(selected.fundedForVerification(), reuseScope());
     }
 
     private ReuseScope<K> reuseScope() {
@@ -398,14 +427,13 @@ public final class RequestPlanningWork<K> implements PlanningScheduler.Work<Grap
         if (firstMode == GraphMode.ACYCLIC) return acyclicCalculation(count, budget);
         CatalystPolicy policy = checkpoint != null || craftLess ? CatalystPolicy.MINIMAL : catalysts;
         if (capturedCatalog != null) {
-            // The concrete compiler's identities/coverage cannot establish a
-            // witness in a different candidate domain. Scoped catalog reuse can
-            // be added separately; ordinary requests retain their existing reuse.
-            if (reuseCandidate != null) budget.note("plan_reuse", "declined; reason=captured_domain");
-            reuseAttempted = true;
-            reuseCandidate = null;
             var captured = capturedCatalog.begin(target, count, available, emitable, recoverySeeds,
                     preserve, checkpoint == null && !directEmission, budget).catalysts(policy).conditionalPreviews(true);
+            if (!reuseAttempted) {
+                reuseAttempted = true;
+                captured.reuseCandidate(reuseCandidate);
+                reuseCandidate = null;
+            }
             // This owner decides the completeness of the captured domain.
             captured.forward(outcomes, PlanChannel.Scope.EXACT);
             return new PlanningScheduler.Work<>() {

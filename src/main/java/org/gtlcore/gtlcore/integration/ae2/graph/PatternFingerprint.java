@@ -29,6 +29,15 @@ public final class PatternFingerprint {
         return new Context().of(pattern);
     }
 
+    /** Old saves encoded candidates in declaration order. Slot order never changes. */
+    static boolean matchesLegacy(IPatternDetails pattern, String binding) {
+        for (var input : pattern.getInputs()) {
+            if (input.getPossibleInputs().length > 1)
+                return new Context().encode(capture(pattern), false).equals(binding);
+        }
+        return false;
+    }
+
     /** Copy callback results on the server thread; workers only encode these values. */
     public static Values capture(IPatternDetails pattern) {
         var inputs = new ArrayList<Input>();
@@ -106,42 +115,41 @@ public final class PatternFingerprint {
         }
 
         public String of(IPatternDetails pattern) {
-            StringBuilder text = new StringBuilder(pattern.getClass().getName());
-            // Encoded pattern NBT is normally unique and can have highly colliding
-            // hashes (adjacent input/output variants). Do not fill the reusable
-            // material-key LRU with definitions that are serialized only once.
-            text.append('|');
-            canonical(pattern.getDefinition().toTagGeneric(), text);
-            text.append('|').append(pattern.supportsPushInputsToExternalInventory());
-            for (var input : pattern.getInputs()) {
-                text.append(";i:").append(input.getMultiplier());
-                for (var possible : input.getPossibleInputs()) {
-                    text.append('|').append(key(possible.what())).append(':').append(possible.amount());
-                    var returned = GtlStateReturns.capture(pattern, input, possible.what());
-                    AEKey remaining = returned.nominal();
-                    text.append('>').append(remaining == null ? "-" : key(remaining));
-                    returns(returned.contract(), text);
-                }
-            }
-            for (var output : pattern.getOutputs()) text.append(";o:").append(key(output.what())).append(':').append(output.amount());
-            return hash(text.toString());
+            return of(capture(pattern));
         }
 
         public String of(Values pattern) {
+            return encode(pattern, true);
+        }
+
+        private String encode(Values pattern, boolean canonicalChoices) {
             StringBuilder text = new StringBuilder(pattern.type());
             text.append('|');
+            // A definition is normally unique. Keep it out of the material-key LRU.
             canonical(pattern.definition().toTagGeneric(), text);
             text.append('|').append(pattern.external());
             for (var input : pattern.inputs()) {
                 text.append(";i:").append(input.multiplier());
-                for (var choice : input.choices()) {
-                    text.append('|').append(key(choice.stack().what())).append(':').append(choice.stack().amount());
-                    text.append('>').append(choice.remaining() == null ? "-" : key(choice.remaining()));
-                    returns(choice.contract(), text);
+                if (canonicalChoices && input.choices().size() > 1) {
+                    // Sort the complete choice, including its own unit amount
+                    // and return contract. Equal declarations retain multiplicity.
+                    var choices = new ArrayList<String>(input.choices().size());
+                    for (var choice : input.choices()) choices.add(append(new StringBuilder(), choice).toString());
+                    choices.sort(String::compareTo);
+                    choices.forEach(text::append);
+                } else {
+                    for (var choice : input.choices()) append(text, choice);
                 }
             }
             for (var output : pattern.outputs()) text.append(";o:").append(key(output.what())).append(':').append(output.amount());
             return hash(text.toString());
+        }
+
+        private StringBuilder append(StringBuilder text, Choice choice) {
+            text.append('|').append(key(choice.stack().what())).append(':').append(choice.stack().amount());
+            text.append('>').append(choice.remaining() == null ? "-" : key(choice.remaining()));
+            returns(choice.contract(), text);
+            return text;
         }
 
         private void returns(StateReturn<AEKey> contract, StringBuilder text) {

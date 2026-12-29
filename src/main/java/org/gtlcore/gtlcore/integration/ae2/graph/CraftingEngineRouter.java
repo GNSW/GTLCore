@@ -12,6 +12,7 @@ import net.minecraftforge.event.server.ServerStoppedEvent;
 import net.minecraftforge.eventbus.api.SubscribeEvent;
 import net.minecraftforge.fml.common.Mod;
 
+import appeng.api.crafting.IPatternDetails;
 import appeng.api.networking.IGrid;
 import appeng.api.networking.crafting.CalculationStrategy;
 import appeng.api.networking.crafting.ICraftingPlan;
@@ -249,7 +250,7 @@ public final class CraftingEngineRouter {
         var work = new RequestWork(grid, snapshot, target, amount, strategy, budget, checkpoint, preserve, result, reuseCandidate);
         var server = level.getServer();
         if (server != null && checkpoint == null) {
-            work.publicationCheck = (basis, review) -> server.execute(() -> {
+            work.publicationCheck = (basis, selected, bindings, account, lastReview, review) -> server.execute(() -> {
                 if (review.isDone() || result.isDone()) {
                     review.cancel(false);
                     return;
@@ -261,11 +262,33 @@ public final class CraftingEngineRouter {
                         review.complete(basis);
                         return;
                     }
-                    // Never access providers from the worker. Reuse the initial owner, work account
-                    // and tick queue. A cache hit still samples real extractability for this request.
-                    PlanningBudget account = work.reviewBudget;
-                    var task = inventoryContext.callWithOwner(() -> catalog.begin(grid, service, level, source, target,
-                            Set.of(), account, Set.of()));
+                    boolean stockOnly = (RequestWork.preview(selected) || work.previousPreview != null)
+                            && !basis.sourcesNeedReview(grid, service);
+                    if (stockOnly && lastReview && RequestWork.preview(selected)) {
+                        // This bill belongs to a single captured inventory. Keep
+                        // its original amounts, including the funded quantities.
+                        // An improving producer may already have changed the
+                        // optimum, so make no claim about today's shortage.
+                        work.witnessOnly = true;
+                        work.recordSnapshot(reviewStarted, System.nanoTime() - reviewStarted, GraphSnapshots.Timing.EMPTY);
+                        review.complete(basis);
+                        return;
+                    }
+                    // A fresh inventory is optional for an existing bill. A
+                    // limit while collecting it must not erase that bill.
+                    work.stockOnlyReview = stockOnly;
+                    // Use the same owner and tick queue. Only a negative answer
+                    // depends on the absence of alternative producers.
+                    java.util.function.Supplier<GraphSnapshots.Task> refresh = () -> inventoryContext.callWithOwner(
+                            () -> catalog.begin(grid, service, level, source, target, Set.of(), account, Set.of()));
+                    GraphSnapshots.Task task;
+                    if (selected != null && selected.feasible()) {
+                        task = new GraphPublicationReview(grid, service, level, source, inventoryContext, account,
+                                basis, selected, bindings, refresh);
+                        // Published to the worker by the review future. The
+                        // selected word is checked, its old global optimum isn't.
+                        work.witnessOnly = true;
+                    } else task = refresh.get();
                     long preparationNanos = System.nanoTime() - reviewStarted;
                     GraphSnapshots.enqueue(task, account, review, timing -> {
                         work.recordSnapshot(reviewStarted, preparationNanos, timing);
@@ -313,6 +336,13 @@ public final class CraftingEngineRouter {
         return result;
     }
 
+    private interface PublicationCheck {
+
+        void start(GtlPatternCatalog.Snapshot basis, GraphPlan<AEKey> plan,
+                   Map<String, IPatternDetails> bindings, PlanningBudget account, boolean lastReview,
+                   CompletableFuture<GtlPatternCatalog.Snapshot> review);
+    }
+
     private static final class RequestWork implements PlanningScheduler.Work<ICraftingPlan> {
 
         private final IGrid grid;
@@ -328,13 +358,13 @@ public final class CraftingEngineRouter {
         private final boolean fallbackEnabled;
         private final boolean useJit;
         private final RequestPlanningWork.FallbackLimits fallbackLimits;
-        private final RequestPlanningWork.ReuseCandidate<AEKey> reuseCandidate;
+        private RequestPlanningWork.ReuseCandidate<AEKey> reuseCandidate;
         private GtlPatternCatalog.Snapshot snapshot;
-        private java.util.function.BiConsumer<GtlPatternCatalog.Snapshot, CompletableFuture<GtlPatternCatalog.Snapshot>> publicationCheck;
-        private PlanningBudget reviewBudget;
+        private PublicationCheck publicationCheck;
         private CompletableFuture<GtlPatternCatalog.Snapshot> review;
         private int publicationRetries;
-        private boolean allowRetry;
+        private boolean allowRetry, witnessOnly, stockOnlyReview;
+        private AeGraphPlan previousPreview;
         private PlanningFailure pendingProof;
         private CapturedPatternCatalog.Build preparing;
         private CapturedPatternCatalog.Prepared prepared;
@@ -374,8 +404,7 @@ public final class CraftingEngineRouter {
                 preparing = snapshot.structure().catalog().build(budget);
                 catalogPreparationStarted = System.nanoTime();
             }
-            snapshot.structure().catalog().checkValid();
-            if (planning == null) {
+            if (preparing != null) {
                 long started = System.nanoTime();
                 boolean ready = preparing.advance(slice);
                 catalogPreparationNanos += System.nanoTime() - started;
@@ -384,6 +413,8 @@ public final class CraftingEngineRouter {
                 catalogPreparationElapsed = System.nanoTime() - catalogPreparationStarted;
                 compiler = prepared.compiler();
                 preparing = null;
+            }
+            if (planning == null) {
                 request.dependencies(snapshot.structure().resources());
                 planning = new RequestPlanningWork<>(compiler, prepared.candidates(), target, amount, snapshot.stock(), snapshot.emitable(),
                         checkpoint, preserve, strategy == CalculationStrategy.CRAFT_LESS, strategy.toString(), catalysts,
@@ -392,7 +423,7 @@ public final class CraftingEngineRouter {
                                     "[Graph Crafting] fallback target={} amount={} trigger={} cycle_solving=false result={} work={} elapsed_ms={}",
                                     report.target(), report.amount(), report.trigger(), report.result(), report.nodes(), report.elapsedNanos() / 1_000_000.0);
                         }).fallbackLimits(fallbackLimits);
-                if (publicationRetries == 0) planning.reuseCandidate(reuseCandidate);
+                planning.reuseCandidate(reuseCandidate);
                 budget.note("catalog", "bindings=" + prepared.bindings().size() + "; symbolic=" + (compiler == null) +
                         "; stock_keys=" + planning.availability().size() + "; target_stock=" + planning.availability().getOrDefault(target, 0L) +
                         "; external=" + snapshot.emitable().size() + "; cache_hit=" + snapshot.cacheHit() +
@@ -401,17 +432,18 @@ public final class CraftingEngineRouter {
             try {
                 if (!planning.advance(slice)) return false;
             } catch (PlanningFailure failure) {
+                if (previousPreview != null && switch (failure.result()) {
+                    case SEARCH_LIMIT, MEMORY_LIMIT, TIMEOUT, GRAPH_LIMIT, UNKNOWN, INCOMPLETE_MODEL -> true;
+                    default -> false;
+                }) return restorePreview();
                 if (publicationCheck == null || failure.result() != GraphPlan.Result.INFEASIBLE) throw failure;
                 pendingProof = failure;
-                return beginReview();
+                return beginReview(null);
             }
-            // A plan with physical inputs is checked again on submission. A negative answer
-            // must also cover sources that were absent when the planner started.
             GraphPlan<AEKey> outcome = planning.result();
-            if (publicationCheck != null && !outcome.feasible() &&
-                    (outcome.result() == GraphPlan.Result.INFEASIBLE || !outcome.missingExact().isEmpty())) {
-                return beginReview();
-            }
+            if (publicationCheck != null && (outcome.feasible() ||
+                    outcome.result() == GraphPlan.Result.INFEASIBLE || !outcome.missingExact().isEmpty()))
+                return beginReview(outcome);
             return finish();
         }
 
@@ -423,27 +455,43 @@ public final class CraftingEngineRouter {
             snapshotTiming = snapshotTiming.plus(timing);
         }
 
-        private boolean beginReview() {
-            // A shortfall can benefit from one fresher sample within this request's
-            // existing budget. Never require the live network to stop changing.
+        private boolean beginReview(GraphPlan<AEKey> plan) {
+            // Only a real conflict can start another search in this account.
+            // Materialize the selected count index on the worker, never on the server.
+            if (plan != null && plan.feasible()) plan.patternTimesExact();
             allowRetry = publicationRetries == 0 && !planning.fallbackMode() && planning.costs().fallback() == null;
+            stockOnlyReview = false;
             review = new CompletableFuture<>();
             // Switching domains stopped the FULL workers. Continue on the same
             // account as the result, with its remaining work and cancellation.
-            reviewBudget = planning.activeBudget();
-            publicationCheck.accept(snapshot, review);
+            publicationCheck.start(snapshot, plan, prepared.bindings(), planning.activeBudget(), !allowRetry, review);
             return false;
+        }
+
+        private static boolean preview(GraphPlan<AEKey> plan) {
+            return plan != null && (plan.conditionalPreview() ||
+                    plan.result() == GraphPlan.Result.MISSING_INPUT || plan.result() == GraphPlan.Result.MISSING_SEED)
+                    && !plan.missingExact().isEmpty();
         }
 
         private boolean completeReview() {
             if (!review.isDone()) return false;
             var updated = review.join();
+            var selected = pendingProof == null ? planning.result() : null;
             boolean sameSources = snapshot == updated || snapshot.sameSources(updated);
-            if (snapshot == updated || sameSources && !snapshot.affectsPreview(updated,
-                    pendingProof == null ? planning.result() : null, allowRetry)) {
-                // Keep the result and its exact inventory together. Submission
-                // checks actual extraction, including locks and reservations.
-                snapshot.structure().catalog().checkValid();
+            // A replacement for a positive answer exists only after an actual
+            // binding or funding failure. Never reaccept the stale word by
+            // merely comparing catalog signatures or saturated stock counts.
+            boolean historical = !allowRetry && preview(selected);
+            // The second solve can prove a shortage before it reaches
+            // another physical bill. Keep the first checked word instead
+            // of sending a proof about inventory which has already moved.
+            if (sameSources && previousPreview != null &&
+                    (pendingProof != null || selected.result() == GraphPlan.Result.INFEASIBLE)) return restorePreview();
+            if (snapshot == updated || sameSources && (historical ||
+                    (selected == null || !selected.feasible()) && !snapshot.affectsPreview(updated, selected))) {
+                if (historical && snapshot != updated && !snapshot.sameStock(updated)) witnessOnly = true;
+                if (historical && witnessOnly) budget.note("snapshot_publication", "historical_supply_preview");
                 review = null;
                 if (pendingProof != null) throw pendingProof;
                 return finish();
@@ -453,28 +501,43 @@ public final class CraftingEngineRouter {
             pendingProof = null;
             publicationRetries++;
             budget.note("snapshot_publication", "inputs_changed; replan=" + publicationRetries);
+            if (sameSources && preview(selected)) {
+                // Pin the selected word only. Do not retain the compiler, the
+                // full catalog or its alternative bindings as a second order.
+                try {
+                    previousPreview = assemble(physicalWord(selected), null);
+                } catch (GraphPlanningFailure precision) {
+                    if (!GraphPlanningFailure.INVENTORY_PRECISION_LIMIT.equals(precision.detail())) throw precision;
+                }
+            }
+            reuseCandidate = planning.reuseCandidate();
+            if (previousPreview != null) {
+                // Rebind and replay in the new request. Funding this particular
+                // bill is a hint, never a permission to bypass verification.
+                try {
+                    reuseCandidate = planning.retryCandidate(updated.stock());
+                } catch (NoSuchMethodError previousEngine) {
+                    // Earlier external engines can still plan from the fresh snapshot.
+                }
+            }
             planning.close();
             planning = null;
-            optional("catalog_retention", snapshot.structure().catalog()::refreshRetainedBytes);
-            snapshot = updated;
-            prepared = null;
-            compiler = null;
             review = null;
-            preparing = updated.structure().catalog().build(budget);
-            catalogPreparationStarted = System.nanoTime();
+            witnessOnly = false;
+            if (snapshot.structure().catalog() != updated.structure().catalog()) {
+                optional("catalog_retention", snapshot.structure().catalog()::refreshRetainedBytes);
+                prepared = null;
+                compiler = null;
+                preparing = updated.structure().catalog().build(budget);
+                catalogPreparationStarted = System.nanoTime();
+            }
+            snapshot = updated;
             return false;
         }
 
         private void deliver(ICraftingPlan plan, Throwable failure) {
-            // Invalidation can arrive after the server replied, including during
-            // assembly or cleanup. Only read the captured volatile flag here.
-            if (snapshot != null && (failure == null || failure == pendingProof)) {
-                try {
-                    snapshot.structure().catalog().checkValid();
-                } catch (Throwable invalid) {
-                    failure = invalid;
-                }
-            }
+            // Publication refers to the reviewed snapshot. A subsequent
+            // cache eviction cannot retract it. Intake checks actual supply.
             if (failure == null) request.complete(plan);
             else if (request.completeExceptionally(failure)) {
                 // The requester sees the original failure even if formatting it fails.
@@ -543,14 +606,38 @@ public final class CraftingEngineRouter {
         }
 
         private boolean finish() {
-            GraphPlan<AEKey> selected = planning.result();
-            Map<AEKey, Long> extractionStock = planning.availability();
+            GraphPlan<AEKey> selected = witnessOnly ? physicalWord(planning.result()) : planning.result();
             long assemblyStarted = System.nanoTime();
-            result = new AeGraphPlan(selected, prepared.bindings(), snapshot.emitable(), extractionStock,
-                    planning.fallbackMode(), planning.reuseCandidate(), snapshot.impreciseStock(), useJit);
+            result = assemble(selected, planning.reuseCandidate());
+            previousPreview = null;
             long assemblyNanos = System.nanoTime() - assemblyStarted;
             optional("plan_diagnostics", () -> logPlan(selected, assemblyNanos));
             return true;
+        }
+
+        private AeGraphPlan assemble(GraphPlan<AEKey> selected, RequestPlanningWork.ReuseCandidate<AEKey> candidate) {
+            return new AeGraphPlan(selected, prepared.bindings(), snapshot.emitable(), planning.availability(),
+                    planning.fallbackMode(), candidate, snapshot.impreciseStock(), useJit, snapshot.providerEmitted());
+        }
+
+        private boolean restorePreview() {
+            result = previousPreview;
+            previousPreview = null;
+            pendingProof = null;
+            budget.note("snapshot_publication", "kept_verified_preview");
+            return true;
+        }
+
+        private static GraphPlan<AEKey> physicalWord(GraphPlan<AEKey> plan) {
+            try {
+                return plan.witnessOnly();
+            } catch (NoSuchMethodError previousEngine) {
+                // An external 0.5.4 engine can take precedence over the embedded one.
+                return new GraphPlan<>(plan.target(), plan.amount(), plan.preserveSeeds(), plan.steps(), plan.recipes(),
+                        plan.initialExact(), plan.seeds(), plan.missingExact(), plan.feasible() ?
+                                GraphPlan.Result.FEASIBLE_NOT_PROVEN_OPTIMAL : GraphPlan.Result.INCOMPLETE_MODEL,
+                        plan.searchNodes(), plan.planningNanos());
+            }
         }
 
         private void logPlan(GraphPlan<AEKey> selected, long assemblyNanos) {
@@ -609,9 +696,30 @@ public final class CraftingEngineRouter {
         public ICraftingPlan limited(PlanningBudget.Exhausted limit) {
             // A cancelled AE future has no consumer for another attempt.
             // Keep the scheduler's original limit at this synchronous boundary.
-            if (planning == null || review != null || request.isCancelled()) throw limit;
+            if (request.isCancelled()) throw limit;
             if (result != null) return result;
-            planning.limited(limit);
+            if (review != null) {
+                if (!review.isDone() || !stockOnlyReview) throw limit;
+                if (preview(planning.result()))
+                    return assemble(physicalWord(planning.result()), null);
+                if (previousPreview == null) throw limit;
+                restorePreview();
+                return result;
+            }
+            try {
+                if (planning == null) throw limit;
+                planning.limited(limit);
+            } catch (PlanningFailure failure) {
+                if (previousPreview == null || failure.result() != GraphPlan.Result.INFEASIBLE) throw failure;
+                restorePreview();
+                return result;
+            } catch (PlanningBudget.Exhausted exhausted) {
+                if (previousPreview == null) throw exhausted;
+                restorePreview();
+                return result;
+            }
+            // No server review can start after the worker has retired.
+            witnessOnly = publicationCheck != null;
             finish();
             return result;
         }

@@ -11,10 +11,20 @@ public final class ByproductPatternIndex {
 
     private final Map<AEKey, List<IPatternDetails>> primaryOutputs, outputs;
     private final Map<Object, List<IPatternDetails>> fuzzyPrimary, fuzzyAll;
+    // The buckets are immutable. Only server-side validation consults this
+    // bounded history, shared by successive views of the same registry.
+    final RegisteredPatternIndex.Changes changes;
 
     ByproductPatternIndex(Map<AEKey, List<IPatternDetails>> primaryOutputs, Map<AEKey, List<IPatternDetails>> outputs,
                           Map<Object, List<IPatternDetails>> fuzzyPrimary,
                           Map<Object, List<IPatternDetails>> fuzzyAll) {
+        this(primaryOutputs, outputs, fuzzyPrimary, fuzzyAll, null);
+    }
+
+    ByproductPatternIndex(Map<AEKey, List<IPatternDetails>> primaryOutputs, Map<AEKey, List<IPatternDetails>> outputs,
+                          Map<Object, List<IPatternDetails>> fuzzyPrimary,
+                          Map<Object, List<IPatternDetails>> fuzzyAll, RegisteredPatternIndex.Changes changes) {
+        this.changes = changes;
         this.primaryOutputs = Collections.unmodifiableMap(primaryOutputs);
         this.outputs = Collections.unmodifiableMap(outputs);
         this.fuzzyPrimary = Collections.unmodifiableMap(fuzzyPrimary);

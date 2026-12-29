@@ -9,11 +9,9 @@ import appeng.api.crafting.IPatternDetails;
 import appeng.api.networking.crafting.ICraftingProvider;
 import appeng.api.networking.energy.IEnergyService;
 import appeng.api.stacks.AEKey;
-import appeng.api.stacks.GenericStack;
 import appeng.api.stacks.KeyCounter;
 import appeng.crafting.CraftingLink;
 import appeng.crafting.execution.CraftingCpuHelper;
-import appeng.crafting.pattern.AEProcessingPattern;
 import appeng.me.service.CraftingService;
 import org.cgse.core.*;
 import org.jetbrains.annotations.Nullable;
@@ -24,7 +22,6 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.Iterator;
-import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -143,8 +140,7 @@ public final class GtlExecutionAdapter implements GraphJobRuntime.Adapter<AEKey>
     private long selectedBatch;
     private List<OutputObligations.ReturnChoice<AEKey>> selectedReturns = List.of();
     private String reason = "";
-    private String bindingFailure = "";
-    private String bindingDetail = "";
+    private final GraphSubmitCheck binding = new GraphSubmitCheck(profile);
     private GraphRecipe<AEKey> unavailable;
 
     public GtlExecutionAdapter(GraphCpuHost host, CraftingLink link) {
@@ -194,7 +190,7 @@ public final class GtlExecutionAdapter implements GraphJobRuntime.Adapter<AEKey>
         IPatternDetails pattern = resolve(recipe);
         if (pattern == null) return false;
         if (service.getProviders(pattern).iterator().hasNext()) return true;
-        return mismatch("NO_REGISTERED_PROVIDER", recipe.id());
+        return binding.mismatch("NO_REGISTERED_PROVIDER", recipe.id());
     }
 
     public String reason() {
@@ -267,11 +263,11 @@ public final class GtlExecutionAdapter implements GraphJobRuntime.Adapter<AEKey>
     }
 
     public String bindingFailure() {
-        return bindingFailure;
+        return binding.failure;
     }
 
     public String bindingDetail() {
-        return bindingDetail;
+        return binding.detail;
     }
 
     public String blockedDetails() {
@@ -293,7 +289,7 @@ public final class GtlExecutionAdapter implements GraphJobRuntime.Adapter<AEKey>
             if (recipe.executionOutputs().keySet().stream().noneMatch(expected::containsKey)) continue;
             IPatternDetails pattern = resolve(recipe);
             if (pattern == null) {
-                details.add(bindingFailure + ": " + bindingDetail);
+                details.add(binding.failure + ": " + binding.detail);
                 continue;
             }
             int providers = 0;
@@ -312,167 +308,24 @@ public final class GtlExecutionAdapter implements GraphJobRuntime.Adapter<AEKey>
     }
 
     public IPatternDetails resolve(GraphRecipe<AEKey> recipe, IPatternDetails captured) {
-        bindingFailure = "NO_REGISTERED_PATTERN";
-        bindingDetail = "";
+        binding.reset();
         IPatternDetails existing = bindings.get(recipe.binding());
-        if (existing != null && matches(existing, recipe, true)) return existing;
+        if (existing != null && binding.matches(host.level(), existing, recipe, true)) return existing;
         if (existing != null) {
             forget(recipe.binding());
-            if (profile != null) profile.invalidate(bindingFailure);
+            if (profile != null) profile.invalidate(binding.failure);
         }
         bindings.remove(recipe.binding());
-        List<IPatternDetails> candidates = new ArrayList<>();
-        Set<IPatternDetails> seen = null;
-        for (AEKey key : recipe.executionOutputs().keySet()) {
-            var registered = service.getCraftingFor(key);
-            for (IPatternDetails pattern : registered) {
-                if (seen != null && !seen.add(pattern)) continue;
-                // A sole, still-registered ordinary handle can also win the
-                // equivalent-processing pass below. With no competing binding
-                // to rank, check its live contract directly.
-                boolean sole = pattern == captured && pattern.getClass() == AEProcessingPattern.class &&
-                        registered.size() == 1 && seen == null && uncontested(recipe, key, pattern);
-                if (matches(pattern, recipe, sole)) {
-                    bindings.put(recipe.binding(), pattern);
-                    return pattern;
-                }
-                if (seen == null) {
-                    seen = java.util.Collections.newSetFromMap(new IdentityHashMap<>());
-                    seen.add(pattern);
-                }
-                candidates.add(pattern);
-            }
-        }
-        // A captured secondary-output source can be absent from AE's primary-output
-        // index. Check the provider's current handles, never trust an old handle solely
-        // because its definition still compares equal in AE's provider map.
-        if (captured != null) {
-            for (var provider : service.getProviders(captured)) {
-                for (var pattern : provider.getAvailablePatterns()) {
-                    if (pattern == captured && matches(pattern, recipe, false)) {
-                        bindings.put(recipe.binding(), pattern);
-                        return pattern;
-                    }
-                }
-            }
-        }
-        // Encoding identity is stricter than execution identity for ordinary processing
-        // patterns (e.g. a re-encoded definition or cosmetic NBT). The complete selected
-        // inputs, slot multipliers, remainders and outputs must still match exactly.
-        for (var pattern : candidates) {
-            if (pattern.getClass() == AEProcessingPattern.class && matches(pattern, recipe, true)) {
-                bindings.put(recipe.binding(), pattern);
-                return pattern;
-            }
-        }
-        // Last resort: AE only indexes a pattern under its primary output. A provider
-        // refresh that did not re-index yet, or a primary-output key that went stale,
-        // leaves a still-registered pattern unreachable above; the job would then wait
-        // forever for a dispatch that can never happen. Sweep the live registry once per
-        // binding and provider generation, pruning by primary output first so the
-        // fingerprint comparison only runs for plausible handles.
-        if (scannedBindings.add(recipe.binding())) {
-            for (var pattern : ((GraphRequestTracker) service).gtlcore$registeredGraphPatterns()) {
-                if (pattern == null) continue;
-                var primary = pattern.getPrimaryOutput();
-                if (primary == null || !recipe.executionOutputs().containsKey(primary.what())) continue;
-                if (matches(pattern, recipe, false)) {
-                    bindings.put(recipe.binding(), pattern);
-                    return pattern;
-                }
-            }
-        }
-        return null;
+        var current = binding.find(service, host.level(), recipe, captured, false, scannedBindings);
+        if (current != null) bindings.put(recipe.binding(), current);
+        return current;
     }
 
-    // AE indexes by primary output. A re-encoded alternative may be
-    // registered under a different output of the same job. Give every
-    // such binding the exact match pass before accepting an equivalent.
-    private boolean uncontested(GraphRecipe<AEKey> recipe, AEKey indexed, IPatternDetails captured) {
-        if (recipe.executionOutputs().size() == 1) return true;
-        for (var output : recipe.executionOutputs().keySet()) {
-            if (output.equals(indexed)) continue;
-            for (var pattern : service.getCraftingFor(output)) {
-                if (pattern != captured) return false;
-            }
-        }
+    boolean bindForSubmission(GraphRecipe<AEKey> recipe, @Nullable IPatternDetails captured) {
+        var live = binding.live(service, host.level(), recipe, captured);
+        if (live == null) return false;
+        bindings.put(recipe.binding(), live);
         return true;
-    }
-
-    private String fingerprint(IPatternDetails pattern) {
-        if (profile != null) profile.fingerprints++;
-        return PatternFingerprint.of(pattern);
-    }
-
-    private boolean matches(IPatternDetails pattern, GraphRecipe<AEKey> recipe, boolean equivalentProcessing) {
-        // Only exact registration and custom patterns depend on the encoded identity.
-        // On a warm ordinary processing route, compare the live execution contract
-        // directly. A generation alone never validates mutable inputs or outputs.
-        if (!equivalentProcessing || pattern.getClass() != AEProcessingPattern.class) {
-            String fingerprint = fingerprint(pattern);
-            if (!fingerprint.equals(recipe.binding())) {
-                if (bindingFailure.equals("NO_REGISTERED_PATTERN")) mismatch("PATTERN_FINGERPRINT_CHANGED",
-                        "current=" + fingerprint + " pattern=" + pattern.getClass().getName() + " outputs=" + java.util.Arrays.toString(pattern.getOutputs()));
-                return false;
-            }
-        }
-        long[] selectedMultipliers = new long[pattern.getInputs().length];
-        var outputs = pattern.getOutputs();
-        Map<AEKey, Long> currentOutputs = recipe.executionOutputs();
-        if (pattern.getClass() != AEProcessingPattern.class || !sameOutputs(outputs, currentOutputs)) {
-            currentOutputs = new LinkedHashMap<>();
-            for (var output : outputs) currentOutputs.merge(output.what(), output.amount(), CheckedAmounts::add);
-        }
-        for (int i = 0; i < recipe.slots().size(); i++) {
-            var slot = recipe.slots().get(i);
-            int inputSlot = slot.inputSlot() < 0 ? i : slot.inputSlot();
-            if (inputSlot < 0 || inputSlot >= pattern.getInputs().length) return mismatch("INPUT_SLOT_CHANGED", "slot=" + inputSlot + " current_slots=" + pattern.getInputs().length);
-            var input = pattern.getInputs()[inputSlot];
-            if (slot.configuration() != (pattern.supportsPushInputsToExternalInventory() && GtlDispatchPolicy.configuration(slot.key()))) return mismatch("INPUT_CONFIGURATION_CHANGED", "slot=" + slot);
-            // Reuse implies configuration on both sides of the contract.
-            if (slot.configuration() && slot.reusable() != GtlDispatchPolicy.reusable(slot.key()))
-                return mismatch("INPUT_REUSE_CHANGED", "slot=" + slot);
-            if (!input.isValid(slot.key(), host.level())) return mismatch("INPUT_NOT_VALID", "slot=" + slot);
-            long copies = copies(input, slot);
-            if (copies <= 0) return mismatch("INPUT_AMOUNT_CHANGED", "slot=" + slot);
-            selectedMultipliers[inputSlot] = CheckedAmounts.add(selectedMultipliers[inputSlot], copies);
-            var capturedReturn = GtlStateReturns.capture(pattern, input, slot.key());
-            if (!capturedReturn.contract().complete()) return mismatch("UNSUPPORTED_PATTERN_SEMANTICS",
-                    "slot=" + inputSlot + " semantics=" + capturedReturn.contract().semantics());
-            AEKey returned = capturedReturn.nominal();
-            if (returned != null) {
-                if (currentOutputs == recipe.executionOutputs()) currentOutputs = new LinkedHashMap<>(currentOutputs);
-                currentOutputs.merge(returned, copies, CheckedAmounts::add);
-            }
-        }
-        for (int i = 0; i < selectedMultipliers.length; i++) if (selectedMultipliers[i] != pattern.getInputs()[i].getMultiplier())
-            return mismatch("INPUT_MULTIPLIER_CHANGED", "slot=" + i + " selected=" + selectedMultipliers[i] + " current=" + pattern.getInputs()[i].getMultiplier());
-        if (!currentOutputs.equals(recipe.executionOutputs())) return mismatch("REMAINDER_OR_OUTPUT_CHANGED", "selected=" + recipe.executionOutputs() + " current=" + currentOutputs);
-        bindingFailure = "";
-        bindingDetail = "";
-        return true;
-    }
-
-    // Compare the live condensed outputs on every probe. Reordering, duplicate
-    // keys and extra remainders fall back to the full amount aggregation.
-    private static boolean sameOutputs(GenericStack[] outputs, Map<AEKey, Long> expected) {
-        if (outputs.length != expected.size()) return false;
-        if (outputs.length == 1) {
-            Long amount = expected.get(outputs[0].what());
-            return amount != null && amount == outputs[0].amount();
-        }
-        var keys = expected.keySet().iterator();
-        for (var output : outputs) {
-            var key = keys.next();
-            if (!key.equals(output.what()) || expected.get(key) != output.amount()) return false;
-        }
-        return true;
-    }
-
-    private boolean mismatch(String failure, String detail) {
-        bindingFailure = failure;
-        bindingDetail = detail;
-        return false;
     }
 
     @Override
@@ -622,15 +475,6 @@ public final class GtlExecutionAdapter implements GraphJobRuntime.Adapter<AEKey>
         return current;
     }
 
-    private static long copies(IPatternDetails.IInput input, GraphRecipe.Slot<AEKey> slot) {
-        for (var possible : input.getPossibleInputs()) {
-            if (possible.amount() > 0 && possible.what().getPrimaryKey().equals(slot.key().getPrimaryKey()) &&
-                    slot.amount() % possible.amount() == 0)
-                return slot.amount() / possible.amount();
-        }
-        return 0;
-    }
-
     @Override
     public List<OutputObligations.ReturnChoice<AEKey>> returnChoices(GraphRecipe<AEKey> recipe, long runs) {
         if (selectedPattern == null || selectedBatch != runs) throw new IllegalStateException("Unprepared graph return contract");
@@ -657,7 +501,7 @@ public final class GtlExecutionAdapter implements GraphJobRuntime.Adapter<AEKey>
                 if (value.getValue() != 1L) throw unsupportedReturn(captured, "non_unit_remainder");
                 allowed.add(value.getKey());
             }
-            long copies = copies(inputs[inputSlot], slot);
+            long copies = GraphSubmitCheck.copies(inputs[inputSlot], slot);
             if (copies <= 0) throw unsupportedReturn(captured, "input_amount_changed");
             long amount = CheckedAmounts.multiply(copies, slot.configuration() ? 1 : runs);
             int merged = -1;

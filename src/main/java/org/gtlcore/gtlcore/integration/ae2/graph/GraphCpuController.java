@@ -29,6 +29,7 @@ import appeng.api.stacks.AEItemKey;
 import appeng.api.stacks.AEKey;
 import appeng.api.stacks.GenericStack;
 import appeng.api.stacks.KeyCounter;
+import appeng.api.storage.MEStorage;
 import appeng.core.sync.network.NetworkHandler;
 import appeng.core.sync.packets.CraftingJobStatusPacket;
 import appeng.crafting.CraftingLink;
@@ -157,11 +158,68 @@ public final class GraphCpuController {
         }
     }
 
+    private boolean validateSubmission(AeGraphPlan view, GtlExecutionAdapter preparedAdapter, CraftingService service) {
+        var tracker = (GraphRequestTracker) service;
+        var plan = view.graph();
+        for (String recipe : plan.patternTimesExact().keySet()) {
+            var selected = plan.recipes().get(recipe);
+            var captured = view.bindings().get(selected.binding());
+            if (!preparedAdapter.bindForSubmission(selected, captured)) {
+                // Do not let Retry reproduce a catalog that execution has just rejected.
+                tracker.gtlcore$invalidateGraphBinding(selected.binding());
+                if (ConfigHolder.INSTANCE.diagnostics.ae2GraphDiagnosticLogging) GTLCore.LOGGER.warn(
+                        "[Graph Crafting] submit rejected plan={} target={} amount={} recipe={} binding={} reason={} detail={} provider_revision={} captured_current={} selected_slots={} selected_outputs={} catalog_invalidated=true",
+                        view.id(), plan.target(), plan.amount(), recipe, selected.binding(), preparedAdapter.bindingFailure(), preparedAdapter.bindingDetail(),
+                        tracker.gtlcore$graphProviderGeneration(),
+                        captured == null ? "absent" : PatternFingerprint.of(captured), selected.slots(), selected.executionOutputs());
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static @Nullable ICraftingSubmitResult checkStock(MEStorage storage, IActionSource source, Intake intake,
+                                                             Map<AEKey, java.math.BigInteger> initial,
+                                                             Map<AEKey, java.math.BigInteger> partial) {
+        PlanningBudget budget = null;
+        try {
+            for (var entry : initial.entrySet()) {
+                if (intake.cancelled) return CraftingSubmitResult.INCOMPLETE_PLAN;
+                var key = entry.getKey();
+                var required = partial.getOrDefault(key, entry.getValue());
+                long window = ExactAmounts.capped(required);
+                if (window == 0) continue;
+                long available = storage.extract(key, window, Actionable.SIMULATE, source);
+                if (available < window)
+                    return CraftingSubmitResult.missingIngredient(new GenericStack(key, window - Math.max(0, available)));
+                if (required.compareTo(ExactAmounts.LONG_MAX) <= 0) continue;
+
+                // The physical CPU takes one window, but accepting a wide
+                // order also commits its suffix. MAX alone cannot prove it.
+                if (budget == null) budget = CraftingEngineRouter.planningBudget(1);
+                try (var exact = new ExactInventoryRead(storage, key, source, budget)) {
+                    while (!exact.step()) if (intake.cancelled) return CraftingSubmitResult.INCOMPLETE_PLAN;
+                    if (exact.unlimited() || exact.amount().compareTo(required) >= 0) continue;
+                    if (!exact.exact()) return CraftingSubmitResult.INCOMPLETE_PLAN;
+                    return CraftingSubmitResult.missingIngredient(new GenericStack(key,
+                            ExactAmounts.capped(required.subtract(exact.amount()))));
+                }
+            }
+            return null;
+        } catch (PlanningBudget.Exhausted unavailable) {
+            return CraftingSubmitResult.INCOMPLETE_PLAN;
+        } finally {
+            if (budget != null) budget.closeMemory();
+        }
+    }
+
     private ICraftingSubmitResult acquire(IGrid grid, ICraftingPlan supplied, IActionSource source, ICraftingRequester requester, Intake intake) {
         if (!host.orphanInventory().list.isEmpty()) return CraftingSubmitResult.CPU_BUSY;
         if (!host.active()) return CraftingSubmitResult.CPU_OFFLINE;
-        boolean allowMissing = supplied instanceof MissingCraftingPlan;
-        AeGraphPlan view = (AeGraphPlan) (allowMissing ? ((MissingCraftingPlan) supplied).delegate() : supplied);
+        AeGraphPlan view = (AeGraphPlan) (supplied instanceof MissingCraftingPlan missing ? missing.delegate() : supplied);
+        // Wrapping an ordinary preview must never turn stale inventory into
+        // consent to start an underfunded order.
+        boolean allowMissing = supplied instanceof MissingCraftingPlan && view.simulation() && !view.graph().missingExact().isEmpty();
         if (!view.fitsStorage(host.cpu().getAvailableStorage(), host.unboundedJobStorage()))
             return CraftingSubmitResult.CPU_TOO_SMALL;
         GraphPlan<AEKey> plan = view.graph();
@@ -176,38 +234,32 @@ public final class GraphCpuController {
         UUID id = UUID.randomUUID();
         CraftingLink cpuLink = new CraftingLink(CraftingCpuHelper.generateLinkData(id, requester == null, false), host.cpu());
         GtlExecutionAdapter preparedAdapter = new GtlExecutionAdapter(this, host, cpuLink);
-        preparedAdapter.services((CraftingService) grid.getCraftingService(), grid.getEnergyService());
-        for (String recipe : plan.patternTimesExact().keySet()) {
-            var selected = plan.recipes().get(recipe);
-            var captured = view.bindings().get(selected.binding());
-            if (preparedAdapter.resolve(selected, captured) == null) {
-                // Do not let Retry reproduce a catalog that execution has just rejected.
-                // No inventory has been extracted yet; the current plan remains rejected.
-                ((GraphRequestTracker) grid.getCraftingService()).gtlcore$invalidateGraphBinding(selected.binding());
-                if (ConfigHolder.INSTANCE.diagnostics.ae2GraphDiagnosticLogging) GTLCore.LOGGER.warn(
-                        "[Graph Crafting] submit rejected plan={} target={} amount={} recipe={} binding={} reason={} detail={} provider_revision={} captured_current={} selected_slots={} selected_outputs={} catalog_invalidated=true",
-                        view.id(), plan.target(), plan.amount(), recipe, selected.binding(), preparedAdapter.bindingFailure(), preparedAdapter.bindingDetail(),
-                        ((GraphRequestTracker) grid.getCraftingService()).gtlcore$graphProviderGeneration(),
-                        captured == null ? "absent" : PatternFingerprint.of(captured), selected.slots(), selected.executionOutputs());
-                return CraftingSubmitResult.INCOMPLETE_PLAN;
-            }
-        }
+        var original = (CraftingService) grid.getCraftingService();
+        long generation = ((GraphRequestTracker) original).gtlcore$graphProviderGeneration();
+        preparedAdapter.services(original, grid.getEnergyService());
+        if (!validateSubmission(view, preparedAdapter, original)) return CraftingSubmitResult.INCOMPLETE_PLAN;
         Map<AEKey, Long> taken = intake.taken, waiting = new LinkedHashMap<>();
         Map<AEKey, java.math.BigInteger> deferred = new LinkedHashMap<>();
         var storage = grid.getStorageService().getInventory();
+        // A retired emitter can be replaced by real stock. Freeze the
+        // remaining physical charge once for both simulation and intake.
+        var emissions = view.providerEmissions();
+        Map<AEKey, java.math.BigInteger> partial = emissions.isEmpty() ? Map.of() : new LinkedHashMap<>();
+        for (var entry : emissions.entrySet()) {
+            var key = entry.getKey();
+            var initial = plan.initialExact().get(key);
+            var required = GraphSubmitCheck.requiredStockExact(original, key, initial, entry.getValue());
+            if (required.compareTo(initial) < 0) partial.put(key, required);
+        }
         if (!allowMissing) {
-            for (var entry : view.usedItems()) {
-                if (intake.cancelled) return CraftingSubmitResult.INCOMPLETE_PLAN;
-                long available = storage.extract(entry.getKey(), entry.getLongValue(), Actionable.SIMULATE, source);
-                if (available < entry.getLongValue()) return CraftingSubmitResult.missingIngredient(new GenericStack(entry.getKey(), entry.getLongValue() - available));
-            }
+            var refusal = checkStock(storage, source, intake, plan.initialExact(), partial);
+            if (refusal != null) return refusal;
         }
         if (!host.active() || host.grid() != grid) return CraftingSubmitResult.CPU_OFFLINE;
-        if (intake.cancelled) return CraftingSubmitResult.INCOMPLETE_PLAN;
+        if (intake.cancelled || grid.getStorageService().getInventory() != storage) return CraftingSubmitResult.INCOMPLETE_PLAN;
         for (var entry : plan.initialExact().entrySet()) {
-            long requested = ExactAmounts.capped(entry.getValue().subtract(
-                    view.emittedExact().getOrDefault(entry.getKey(), java.math.BigInteger.ZERO)));
-            long extracted = storage.extract(entry.getKey(), requested, Actionable.MODULATE, source);
+            long requested = ExactAmounts.capped(partial.getOrDefault(entry.getKey(), entry.getValue()));
+            long extracted = requested == 0 ? 0 : storage.extract(entry.getKey(), requested, Actionable.MODULATE, source);
             if (extracted < 0 || extracted > requested) throw new IllegalStateException("Invalid initial extraction");
             if (extracted > 0) taken.put(entry.getKey(), extracted);
             if (intake.cancelled) return CraftingSubmitResult.INCOMPLETE_PLAN;
@@ -221,6 +273,18 @@ public final class GraphCpuController {
             java.math.BigInteger later = owed.subtract(java.math.BigInteger.valueOf(window));
             if (later.signum() > 0) deferred.put(entry.getKey(), later);
         }
+        if (!host.active() || host.grid() != grid) return CraftingSubmitResult.CPU_OFFLINE;
+        if (intake.cancelled) return CraftingSubmitResult.INCOMPLETE_PLAN;
+        // World callbacks may have remounted providers during extraction.
+        // A changed generation is a reason to inspect selected contracts,
+        // never a reason to reject an otherwise funded plan.
+        var service = (CraftingService) grid.getCraftingService();
+        if (original != service || generation != ((GraphRequestTracker) service).gtlcore$graphProviderGeneration()) {
+            preparedAdapter.services(service, grid.getEnergyService());
+            if (!validateSubmission(view, preparedAdapter, service)) return CraftingSubmitResult.INCOMPLETE_PLAN;
+        }
+        if (!allowMissing) for (var key : partial.keySet())
+            if (!service.canEmitFor(key)) return CraftingSubmitResult.INCOMPLETE_PLAN;
         if (!host.active() || host.grid() != grid) return CraftingSubmitResult.CPU_OFFLINE;
         if (intake.cancelled) return CraftingSubmitResult.INCOMPLETE_PLAN;
         runtime = new GraphJobRuntime<>(plan, taken, waiting, deferred,
@@ -262,7 +326,6 @@ public final class GraphCpuController {
         }
         if (requester == null) return CraftingSubmitResult.successful(null);
         CraftingLink requesterLink = new CraftingLink(CraftingCpuHelper.generateLinkData(id, false, true), requester);
-        CraftingService service = (CraftingService) grid.getCraftingService();
         service.addLink(cpuLink);
         service.addLink(requesterLink);
         return CraftingSubmitResult.successful(requesterLink);

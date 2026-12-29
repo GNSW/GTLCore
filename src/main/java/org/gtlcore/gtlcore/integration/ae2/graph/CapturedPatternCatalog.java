@@ -2,12 +2,15 @@ package org.gtlcore.gtlcore.integration.ae2.graph;
 
 import appeng.api.crafting.IPatternDetails;
 import appeng.api.stacks.AEKey;
+import appeng.crafting.pattern.AEProcessingPattern;
 import org.cgse.core.CapturedCatalog;
+import org.cgse.core.CapturedRecipe;
 import org.cgse.core.GraphCompiler;
 import org.cgse.core.GraphRecipe;
 import org.cgse.core.PlanningBudget;
 import org.cgse.core.PlanningScheduler;
 import org.cgse.core.PreparedCatalog;
+import org.cgse.core.StateReturn;
 
 import java.util.*;
 
@@ -29,23 +32,116 @@ public final class CapturedPatternCatalog {
         }
     }
 
-    public record Entry(IPatternDetails handle, PatternFingerprint.Values values, int priority, CapturedPattern pattern) {}
+    public record Entry(IPatternDetails handle, PatternFingerprint.Values values, int priority, CapturedPattern pattern) {
+
+        private Source source() {
+            return new Source(values, pattern.captureBounded(), pattern.slots(), pattern.additionalReturns());
+        }
+    }
+
+    /**
+     * Physical evidence for reviewing a freshly captured domain. Priorities and
+     * enumeration order steer search only. For a native processing pattern
+     * the entire physical contract is encoded in its IO. Unknown pattern
+     * implementations must also keep the same definition.
+     */
+    private record Source(PatternFingerprint.Values values, boolean bounded, List<CapturedRecipe.Input<AEKey>> slots,
+                          Map<Integer, Map<AEKey, StateReturn<AEKey>>> additionalReturns) {
+
+        @Override
+        public int hashCode() {
+            int hash = values.outputs().hashCode();
+            for (var input : slots) {
+                int choices = 0;
+                for (var candidate : input.candidates()) choices += candidate.stack().hashCode();
+                hash = 31 * hash + choices;
+            }
+            return hash;
+        }
+
+        @Override
+        public boolean equals(Object obj) {
+            if (this == obj) return true;
+            if (!(obj instanceof Source other) || bounded != other.bounded || slots.size() != other.slots.size() ||
+                    !additionalReturns.equals(other.additionalReturns) || !values.type().equals(other.values.type()) ||
+                    values.external() != other.values.external() || !values.outputs().equals(other.values.outputs()) ||
+                    values.inputs().size() != other.values.inputs().size()) return false;
+            if (!values.type().equals(AEProcessingPattern.class.getName()) &&
+                    !values.definition().equals(other.values.definition())) return false;
+            for (int i = 0; i < values.inputs().size(); i++) {
+                var a = values.inputs().get(i);
+                var b = other.values.inputs().get(i);
+                if (a.multiplier() != b.multiplier() || !sameMembers(a.choices(), b.choices())) return false;
+            }
+            for (int i = 0; i < slots.size(); i++) {
+                var a = slots.get(i);
+                var b = other.slots.get(i);
+                if (a.multiplier() != b.multiplier() || a.mode() != b.mode() || a.candidates().size() != b.candidates().size()) return false;
+                int first = 0;
+                while (first < a.candidates().size() && sameCandidate(a.candidates().get(first), b.candidates().get(first))) first++;
+                if (first == a.candidates().size()) continue;
+                // InputDomain admits at most one candidate per key.
+                var pending = new HashMap<AEKey, CapturedRecipe.Candidate<AEKey>>();
+                for (var candidate : a.candidates()) pending.put(candidate.stack().what(), candidate);
+                for (var right : b.candidates()) {
+                    var left = pending.remove(right.stack().what());
+                    if (left == null || !sameCandidate(left, right)) return false;
+                }
+            }
+            return true;
+        }
+
+        private static boolean sameCandidate(CapturedRecipe.Candidate<AEKey> left, CapturedRecipe.Candidate<AEKey> right) {
+            if (!left.stack().equals(right.stack()) || !Objects.equals(left.remaining(), right.remaining()) ||
+                    left.configuration() != right.configuration() || left.reusable() != right.reusable()) return false;
+            // GT's ID captures the rule. The exact key fixes initial wear and charge.
+            return left.family() == right.family() ||
+                    (left.family() instanceof GtlToolStateFamily && right.family() instanceof GtlToolStateFamily &&
+                            left.family().id().equals(right.family().id()));
+        }
+    }
+
+    /** A provider refresh may reorder declarations or alternatives. Keep multiplicities exact. */
+    static <T> boolean sameMembers(List<T> actual, List<T> expected) {
+        if (actual.equals(expected)) return true;
+        if (expected == null || actual.size() != expected.size()) return false;
+        var counts = new HashMap<T, Integer>();
+        for (var value : expected) counts.merge(value, 1, Integer::sum);
+        for (var value : actual) {
+            Integer count = counts.get(value);
+            if (count == null) return false;
+            if (count == 1) counts.remove(value);
+            else counts.put(value, count - 1);
+        }
+        return counts.isEmpty();
+    }
 
     /** NEXT keeps multi-choice sources symbolic. A concrete index is only needed for singleton catalogs. */
     public record Prepared(GraphCompiler<AEKey> compiler, Map<String, IPatternDetails> bindings,
                            CapturedCatalog<AEKey> candidates) {}
 
     private volatile List<Entry> entries;
+    private volatile Set<Source> compiledSources;
     private final int size;
+    private final Object registry;
     private volatile Prepared prepared;
     private volatile boolean invalidated;
     private volatile long retainedBytes;
     private long lastAccess = System.nanoTime();
 
     public CapturedPatternCatalog(List<Entry> entries, int size) {
+        this(entries, size, null);
+    }
+
+    CapturedPatternCatalog(List<Entry> entries, int size, Object registry) {
         this.entries = List.copyOf(entries);
         this.size = size;
+        this.registry = registry;
         retainedBytes = 256L * (size + (long) entries.size());
+    }
+
+    Object registry() {
+        return registry;
     }
 
     public int size() {
@@ -61,8 +157,26 @@ public final class CapturedPatternCatalog {
         invalidated = true;
     }
 
-    void checkValid() {
-        if (invalidated) throw new GraphSnapshotChanged("GRAPH_BINDING_INVALIDATED_DURING_SNAPSHOT");
+    boolean stale() {
+        return invalidated;
+    }
+
+    /** Worker-side review, independent of registration order and handle identity. */
+    boolean sameSources(CapturedPatternCatalog other) {
+        if (other.stale()) return false;
+        if (this == other) return true;
+        return sources().equals(other.sources()) && !other.stale();
+    }
+
+    private Set<Source> sources() {
+        // Read the old list first. Its replacement is published only after
+        // the compiler has frozen the normalized inputs for every binding.
+        var pending = entries;
+        var ready = compiledSources;
+        if (ready != null) return ready;
+        var fresh = new HashSet<Source>();
+        for (var entry : pending) fresh.add(entry.source());
+        return fresh;
     }
 
     public Build build(PlanningBudget budget) {
@@ -99,6 +213,7 @@ public final class CapturedPatternCatalog {
         private final List<Entry> capturedEntries;
         private final PatternFingerprint.Context fingerprints = new PatternFingerprint.Context();
         private final Map<String, IPatternDetails> bindings = new LinkedHashMap<>();
+        private final Set<Source> sources = new HashSet<>();
         private final Map<String, Integer> priorities = new HashMap<>();
         private final List<GraphRecipe<AEKey>> recipes = new ArrayList<>();
         private final List<CapturedCatalog.Entry<AEKey>> domains = new ArrayList<>();
@@ -114,7 +229,6 @@ public final class CapturedPatternCatalog {
 
         @Override
         public boolean advance(PlanningScheduler.Slice slice) {
-            checkValid();
             budget.checkpoint();
             if (prepared != null) {
                 result = prepared;
@@ -128,8 +242,10 @@ public final class CapturedPatternCatalog {
                 if (cursor < capturedEntries.size()) {
                     Entry entry = capturedEntries.get(cursor++);
                     String binding = fingerprints.of(entry.values());
-                    if (priorities.put(binding, entry.priority()) == null)
+                    if (priorities.put(binding, entry.priority()) == null) {
                         domains.add(new CapturedCatalog.Entry<>(binding, binding, entry.pattern().core()));
+                        sources.add(entry.source());
+                    }
                     bindings.putIfAbsent(binding, entry.handle());
                     domainRequired |= entry.pattern().bounded() || entry.pattern().size() != 1;
                 } else if (domainRequired) {
@@ -153,12 +269,11 @@ public final class CapturedPatternCatalog {
             Prepared complete = new Prepared(compiler, Collections.unmodifiableMap(new LinkedHashMap<>(bindings)),
                     domainRequired ? new CapturedCatalog<>(domains, true) : null);
             synchronized (CapturedPatternCatalog.this) {
-                checkValid();
                 if (prepared == null) {
+                    compiledSources = sources;
                     prepared = complete;
-                    // The compiled recipes now own their values. Do not retain a
-                    // second set of variant maps for the lifetime of this cache.
-                    // Active builders keep their own immutable list reference.
+                    // Drop the staging wrappers. The source evidence reuses
+                    // the exact immutable slot lists owned by the recipes.
                     entries = List.of();
                 }
                 result = prepared;

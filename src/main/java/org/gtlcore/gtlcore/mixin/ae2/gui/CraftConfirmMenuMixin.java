@@ -330,6 +330,9 @@ public abstract class CraftConfirmMenuMixin extends AEBaseMenu implements IConfi
     private boolean gtlcore$resumingSubmit;
 
     @Unique
+    private @Nullable java.util.UUID gtlcore$claimedSubmit;
+
+    @Unique
     private @Nullable ICraftingPlan gtlcore$providerSubmitPlan;
 
     @Unique
@@ -633,7 +636,8 @@ public abstract class CraftConfirmMenuMixin extends AEBaseMenu implements IConfi
     private void gtlcore$guardPendingSubmission(CallbackInfo ci) {
         // Duplicate clicks belong to the pending confirmation, including a
         // provider check. They must not reset its inventory refresh allowance.
-        if (gtlcore$closed || gtlcore$submitting) {
+        if (gtlcore$closed || gtlcore$submitting ||
+                result instanceof AeGraphPlan graph && graph.id().equals(gtlcore$claimedSubmit)) {
             ci.cancel();
             return;
         }
@@ -677,6 +681,26 @@ public abstract class CraftConfirmMenuMixin extends AEBaseMenu implements IConfi
                                                                       ICraftingCPU target,
                                                                       boolean prioritizePower,
                                                                       IActionSource source) {
+        if (!(plan instanceof AeGraphPlan graph))
+            return gtlcore$submitPlan(craftingService, plan, requester, target, prioritizePower, source);
+        // The CPU protects itself, but a storage callback can reenter a menu
+        // with auto-assignment and select a second CPU for the same click.
+        if (graph.id().equals(gtlcore$claimedSubmit)) return CraftingSubmitResult.INCOMPLETE_PLAN;
+        gtlcore$claimedSubmit = graph.id();
+        boolean accepted = false;
+        try {
+            var response = gtlcore$submitPlan(craftingService, plan, requester, target, prioritizePower, source);
+            accepted = response.successful();
+            return response;
+        } finally {
+            if (!accepted) gtlcore$claimedSubmit = null;
+        }
+    }
+
+    @Unique
+    private ICraftingSubmitResult gtlcore$submitPlan(ICraftingService craftingService, ICraftingPlan plan,
+                                                    ICraftingRequester requester, ICraftingCPU target,
+                                                    boolean prioritizePower, IActionSource source) {
         TransfiniteCraftingCPU missingCraftCpu = ConfigHolder.INSTANCE.ae.enableAe2MissingCrafting && plan.simulation() ?
                 gtlcore$findMissingCraftCpu(plan) : null;
         ICraftingCPU submittedTarget = missingCraftCpu == null ? target : missingCraftCpu;

@@ -299,6 +299,17 @@ public final class GraphPlan<K> {
                 .initializeSources(this);
     }
 
+    /**
+     * Drop global claims and other routes without rebuilding an execution.
+     * The caller must check the selected bindings and funding before use.
+     * A bill and its diagnostics continue to describe the original snapshot,
+     * never a proof of shortage in the new inventory.
+     */
+    public GraphPlan<K> witnessOnly() {
+        if (!PlanRetention.usable(this)) throw new IllegalStateException("No execution witness");
+        return restrictedChoice();
+    }
+
     public long searchNodes() {
         return searchNodes;
     }

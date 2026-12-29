@@ -29,8 +29,24 @@ public final class GraphSnapshots {
 
     private GraphSnapshots() {}
 
+    interface Task {
+
+        boolean step(long deadline);
+
+        GtlPatternCatalog.Snapshot result();
+
+        String progress();
+
+        default void close() {}
+    }
+
     public static void enqueue(GtlPatternCatalog.Capture capture, PlanningBudget budget,
                                CompletableFuture<GtlPatternCatalog.Snapshot> future, Consumer<Timing> timing) {
+        enqueue((Task) capture, budget, future, timing);
+    }
+
+    static void enqueue(Task capture, PlanningBudget budget,
+                        CompletableFuture<GtlPatternCatalog.Snapshot> future, Consumer<Timing> timing) {
         pending.addLast(new Request(capture, budget, future, timing));
         drain();
     }
@@ -83,7 +99,10 @@ public final class GraphSnapshots {
         try {
             while (!pending.isEmpty() && System.nanoTime() - deadline < 0) {
                 Request request = pending.removeFirst();
-                if (request.future.isDone()) continue;
+                if (request.future.isDone()) {
+                    request.capture.close();
+                    continue;
+                }
                 worked = true;
                 long start = System.nanoTime();
                 try (var timing = request.budget.work(PlanningBudget.Phase.SNAPSHOT)) {
@@ -108,9 +127,10 @@ public final class GraphSnapshots {
                     if (complete) {
                         request.timing.accept(new Timing(request.nanos, request.idleNanos, request.tickSlices,
                                 request.idleSlices, request.maxSliceNanos));
-                        request.future.complete(request.capture.result());
+                        var snapshot = request.capture.result();
+                        request.capture.close();
+                        request.future.complete(snapshot);
                     } else {
-                        pending.addLast(request);
                         long now = System.nanoTime();
                         if (ConfigHolder.INSTANCE.diagnostics.ae2GraphDiagnosticLogging && now - request.lastReport >= 10_000_000_000L) {
                             request.lastReport = now;
@@ -118,8 +138,14 @@ public final class GraphSnapshots {
                                     request.capture.progress(), (now - request.started) / 1_000_000.0, request.nanos / 1_000_000.0,
                                     request.steps, request.tickSlices, request.idleSlices, pending.size());
                         }
+                        pending.addLast(request);
                     }
                 } catch (Throwable error) {
+                    try {
+                        request.capture.close();
+                    } catch (Throwable cleanupFailure) {
+                        if (cleanupFailure != error) error.addSuppressed(cleanupFailure);
+                    }
                     try {
                         request.budget.note("snapshot_state", request.capture.progress());
                     } catch (Throwable diagnosticFailure) {
@@ -151,14 +177,17 @@ public final class GraphSnapshots {
 
     @SubscribeEvent
     public static void stop(ServerStoppedEvent event) {
-        for (Request request : pending) request.future.cancel(false);
-        pending.clear();
+        while (!pending.isEmpty()) {
+            var request = pending.removeFirst();
+            request.capture.close();
+            request.future.cancel(false);
+        }
         spentNanos = 0;
     }
 
     private static final class Request {
 
-        final GtlPatternCatalog.Capture capture;
+        final Task capture;
         final PlanningBudget budget;
         final CompletableFuture<GtlPatternCatalog.Snapshot> future;
         final Consumer<Timing> timing;
@@ -167,7 +196,7 @@ public final class GraphSnapshots {
         long lastReport = started, steps;
         int tickSlices, idleSlices;
 
-        Request(GtlPatternCatalog.Capture capture, PlanningBudget budget, CompletableFuture<GtlPatternCatalog.Snapshot> future, Consumer<Timing> timing) {
+        Request(Task capture, PlanningBudget budget, CompletableFuture<GtlPatternCatalog.Snapshot> future, Consumer<Timing> timing) {
             this.capture = capture;
             this.budget = budget;
             this.future = future;

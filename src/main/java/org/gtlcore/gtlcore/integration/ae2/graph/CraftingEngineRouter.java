@@ -118,14 +118,28 @@ public final class CraftingEngineRouter {
     static PlanningBudget planningBudget(int parallelism) {
         var options = ConfigHolder.INSTANCE.ae;
         GLOBAL_MEMORY.limit(options.ae2GraphGlobalMemoryMiB * (1L << 20));
-        long search = PlanningBudget.parallelWorkLimit(options.ae2GraphPlannerMaxSteps,
-                parallelism, options.ae2GraphPlannerParallelWorkBudget);
-        long compilation = options.ae2GraphCompilerMaxSteps == 0 ? search : PlanningBudget.parallelWorkLimit(
-                options.ae2GraphCompilerMaxSteps, parallelism, options.ae2GraphPlannerParallelWorkBudget);
-        // CGSE 0.5.3 defaults to the retired planner on the shorter overload. Request NEXT explicitly.
-        return new PlanningBudget(options.ae2GraphPlannerTimeoutMs, search, compilation,
-                options.ae2GraphCachePreparationMaxSteps, options.ae2GraphPlannerMemoryMiB * (1L << 20),
-                () -> false, System::nanoTime, true).memory(GLOBAL_MEMORY)
+        // Both configured bases fit in int. Use the admitting pool's actual
+        // width even if Forge selected the older engine with a capped multiplier.
+        if (parallelism <= 0) throw new IllegalArgumentException("Invalid planning width");
+        long factor = options.ae2GraphPlannerParallelWorkBudget ? parallelism : 1L;
+        long search = options.ae2GraphPlannerMaxSteps * factor;
+        long compilation = options.ae2GraphCompilerMaxSteps == 0 ? search : options.ae2GraphCompilerMaxSteps * factor;
+        long shared = (long) options.ae2GraphPlannerMemoryMiB << 20;
+        var budget = new PlanningBudget(options.ae2GraphPlannerTimeoutMs, search, compilation,
+                options.ae2GraphCachePreparationMaxSteps, shared, () -> false, System::nanoTime);
+        if (options.ae2GraphPlannerParallelMemoryBudget) {
+            long increment = (long) options.ae2GraphPlannerWorkerMemoryMiB << 20;
+            try {
+                budget.parallelMemory(parallelism, increment);
+            } catch (NoSuchMethodError olderEngine) {
+                // Forge can select a pre-upgrade 0.5.4 jar with the same version.
+                // It has a single pool, so give it the combined ceiling.
+                budget = new PlanningBudget(options.ae2GraphPlannerTimeoutMs, search, compilation,
+                        options.ae2GraphCachePreparationMaxSteps, shared + parallelism * increment, () -> false, System::nanoTime);
+            }
+        }
+        budget.enableMetrics();
+        return budget.memory(GLOBAL_MEMORY)
                 .acyclicUnitFlow(options.ae2CgseNextUnitFlow)
                 .unitCompatibility(CraftingEngineRouter::sameTransferUnit);
     }

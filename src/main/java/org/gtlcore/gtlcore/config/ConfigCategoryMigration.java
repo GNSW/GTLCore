@@ -15,7 +15,7 @@ import java.util.regex.Pattern;
 /** Moves legacy YAML keys before registration, preserving existing category values. */
 final class ConfigCategoryMigration {
 
-    private static final String GRAPH_PLANNER_OPTIONS = "ae2GraphPlannerTimeoutMs ae2GraphPlannerThreads ae2GraphPlannerMaxRequests ae2GraphPlannerMaxSteps ae2GraphCompilerMaxSteps ae2GraphCachePreparationMaxSteps ae2GraphPlannerParallelWorkBudget ae2GraphFallback ae2GraphFallbackTimeoutMs ae2GraphFallbackMaxSteps ae2GraphFallbackMemoryMiB ae2GraphPlannerMemoryMiB ae2GraphGlobalMemoryMiB ae2GraphCacheMemoryMiB ae2GraphSnapshotMicros ae2GraphSliceSteps ae2GraphSliceMicros";
+    private static final String GRAPH_PLANNER_OPTIONS = "ae2GraphPlannerTimeoutMs ae2GraphPlannerThreads ae2GraphPlannerMaxRequests ae2GraphPlannerMaxSteps ae2GraphCompilerMaxSteps ae2GraphCachePreparationMaxSteps ae2GraphPlannerParallelWorkBudget ae2GraphFallback ae2GraphFallbackTimeoutMs ae2GraphFallbackMaxSteps ae2GraphFallbackMemoryMiB ae2GraphPlannerMemoryMiB ae2GraphPlannerParallelMemoryBudget ae2GraphPlannerWorkerMemoryMiB ae2GraphGlobalMemoryMiB ae2GraphCacheMemoryMiB ae2GraphSnapshotMicros ae2GraphSliceSteps ae2GraphSliceMicros";
     private static final Map<String, String> CATEGORIES = Map.ofEntries(
             Map.entry("gameplay", "disableDrift travelStaffCD ftbUltimineRange minimumBlockMiningTicks sendUpdateMessages"),
             Map.entry("content", "enableSkyBlokeMode enablePrimitiveVoidOre oreMultiplier durationMultiplier"),
@@ -90,6 +90,17 @@ final class ConfigCategoryMigration {
                     changed = true;
                 }
             }
+        }
+        // The previous default was a disabled, capped work multiplier.
+        // Install the new defaults once, after merging all old namespaces.
+        // Either memory setting marks the new format, including opt-outs.
+        var ae = categories.get("ae");
+        String work = "ae2GraphPlannerParallelWorkBudget";
+        String memory = "ae2GraphPlannerParallelMemoryBudget";
+        if (ae.containsKey(work) && !ae.containsKey(memory) && !ae.containsKey("ae2GraphPlannerWorkerMemoryMiB")) {
+            ae.put(work, ae.get(work).replaceFirst("(?i)^([^:\\n]+:[ \\t]*)false(?=[ \\t]*(?:#|\\n|$))", "$1true"));
+            ae.put(memory, memory + ": true\n");
+            changed = true;
         }
         String smooth = categories.get("gameplay").remove("enableSmoothAnimations");
         if (smooth != null) {

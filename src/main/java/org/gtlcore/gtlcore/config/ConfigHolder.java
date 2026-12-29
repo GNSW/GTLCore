@@ -394,7 +394,7 @@ public class ConfigHolder {
 
         @Configurable
         @Configurable.Comment("config.gtlcore.option.ae2GraphPlannerParallelWorkBudget.comment")
-        public boolean ae2GraphPlannerParallelWorkBudget = false;
+        public boolean ae2GraphPlannerParallelWorkBudget = true;
 
         @Configurable
         @Configurable.Comment("config.gtlcore.option.ae2GraphFallback.comment")
@@ -419,6 +419,15 @@ public class ConfigHolder {
         @Configurable.Range(min = 16, max = 1024)
         @Configurable.Comment("config.gtlcore.option.ae2GraphPlannerMemoryMiB.comment")
         public int ae2GraphPlannerMemoryMiB = 128;
+
+        @Configurable
+        @Configurable.Comment("config.gtlcore.option.ae2GraphPlannerParallelMemoryBudget.comment")
+        public boolean ae2GraphPlannerParallelMemoryBudget = true;
+
+        @Configurable
+        @Configurable.Range(min = 1, max = 1024)
+        @Configurable.Comment("config.gtlcore.option.ae2GraphPlannerWorkerMemoryMiB.comment")
+        public int ae2GraphPlannerWorkerMemoryMiB = 32;
 
         @Configurable
         @Configurable.Range(min = 16, max = 16384)

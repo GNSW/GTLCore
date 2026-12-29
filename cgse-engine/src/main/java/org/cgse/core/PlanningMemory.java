@@ -60,6 +60,14 @@ public final class PlanningMemory {
 
         synchronized long available() { return closing ? 0 : PlanningMemory.this.available(); }
 
+        // A live limit reduction may put the pool over its new limit.
+        // Clamping available() to zero loses that part of the shortfall.
+        synchronized long shortage(long bytes) {
+            long cap = limit;
+            if (closing || bytes > cap) return Long.MAX_VALUE;
+            return Math.max(0, used.get() - (cap - bytes));
+        }
+
         synchronized void close() {
             if (closing) return;
             closing = true;

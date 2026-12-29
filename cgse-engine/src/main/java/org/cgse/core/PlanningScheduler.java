@@ -64,6 +64,22 @@ public final class PlanningScheduler implements AutoCloseable {
     private final AtomicLong slices = new AtomicLong();
     private final AtomicLong activeNanos = new AtomicLong();
 
+    // The index identifies the actual worker servicing this slice. A resumed
+    // branch never carries its previous thread's spending priority with it.
+    private static final class PlannerThread extends Thread {
+        private final int index;
+
+        PlannerThread(Runnable task, int id, int width) {
+            super(task, "GTL-Graph-Planner-" + id);
+            index = Math.floorMod(id - 1, width);
+            setDaemon(true);
+        }
+    }
+
+    static int workerIndex() {
+        return Thread.currentThread() instanceof PlannerThread t ? t.index : -1;
+    }
+
     public PlanningScheduler(int workers, int maxRequests, int stepsPerSlice, long nanosPerSlice) {
         if (workers <= 0 || maxRequests <= 0 || stepsPerSlice <= 0 || nanosPerSlice <= 0)
             throw new IllegalArgumentException("Invalid scheduling limits");
@@ -73,11 +89,8 @@ public final class PlanningScheduler implements AutoCloseable {
         this.nanosPerSlice = nanosPerSlice;
         var ids = new AtomicInteger();
         executor = new ThreadPoolExecutor(workers, workers, 0, TimeUnit.MILLISECONDS,
-                new ArrayBlockingQueue<>(Math.multiplyExact(maxRequests, workers + 1)), task -> {
-                    Thread thread = new Thread(task, "GTL-Graph-Planner-" + ids.incrementAndGet());
-                    thread.setDaemon(true);
-                    return thread;
-                }, new ThreadPoolExecutor.AbortPolicy());
+                new ArrayBlockingQueue<>(Math.multiplyExact(maxRequests, workers + 1)),
+                task -> new PlannerThread(task, ids.incrementAndGet(), workers), new ThreadPoolExecutor.AbortPolicy());
     }
 
     // Claim built-in state before even a refusal path can close it. A

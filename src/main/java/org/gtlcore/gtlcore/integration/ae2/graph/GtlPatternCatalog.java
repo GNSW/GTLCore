@@ -1115,7 +1115,8 @@ public final class GtlPatternCatalog {
                         .equals(PlanningInventory.exactAmount(other.stock, key).min(need)))
                     return true;
                 if (plan.missingExact().containsKey(key) &&
-                        impreciseStock.contains(key) != other.impreciseStock.contains(key)) return true;
+                        impreciseStock.contains(key) != other.impreciseStock.contains(key))
+                    return true;
             }
             return false;
         }

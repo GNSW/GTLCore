@@ -475,7 +475,8 @@ public final class CraftingEngineRouter {
             Throwable cause = error;
             while (seen.add(cause)) {
                 if (cause instanceof java.util.concurrent.CancellationException ||
-                        cause instanceof Error || cause instanceof GraphSnapshotChanged) break;
+                        cause instanceof Error || cause instanceof GraphSnapshotChanged)
+                    break;
                 Throwable next = cause.getCause();
                 if (next == null) break;
                 cause = next;

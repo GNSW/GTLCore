@@ -130,6 +130,7 @@ public final class GraphCpuController {
     // Reserve it before the first lookup. A failed attempt owns only the
     // amounts actually extracted, even if the CPU broke inside extract().
     private static final class Intake {
+
         final Map<AEKey, Long> taken = new LinkedHashMap<>();
         boolean cancelled;
         BiConsumer<AEKey, Long> destroyed;
@@ -457,7 +458,8 @@ public final class GraphCpuController {
         // A rejection must not have credited even a prefix of the transfer.
         var job = runtime;
         if (enforceQueueCap && deferredVirtualReturns.size() >= MAX_DEFERRED_VIRTUAL_RETURNS &&
-                job.accept(wrapperKey, amount, true) < amount) return false;
+                job.accept(wrapperKey, amount, true) < amount)
+            return false;
         long accepted = job.accept(wrapperKey, amount, false);
         long rem = amount - accepted;
         if (rem > 0) {
@@ -720,7 +722,8 @@ public final class GraphCpuController {
             // is terminal, so one follow-up pass suffices even for a listener
             // that calls cancel again on every notification.
             if (runtime == job && job.version() != observedVersion &&
-                    (finishAfterPublish || job.state() == GraphJobRuntime.State.CANCELLING)) publishSettled(true);
+                    (finishAfterPublish || job.state() == GraphJobRuntime.State.CANCELLING))
+                publishSettled(true);
             if (finishAfterPublish && runtime == job) finish();
         } finally {
             finishAfterPublish = false;
@@ -1168,7 +1171,8 @@ public final class GraphCpuController {
             failedBindings = bindingSignatures(source, keys);
             // Subscribe before validating the interval that began at capture.
             if (before == null || ((InventorySnapshotVersion) storage).gtlcore$inventorySnapshot()
-                    .mayHaveChangesSince(before, keys::contains)) changed.run();
+                    .mayHaveChangesSince(before, keys::contains))
+                changed.run();
             before = null;
         }
 

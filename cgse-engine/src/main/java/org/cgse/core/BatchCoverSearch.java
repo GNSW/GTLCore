@@ -94,7 +94,7 @@ final class BatchCoverSearch implements AutoCloseable {
                 // Two lots need no residue graph. Reuse the Euclidean
                 // reductions from backward expansion. Preserve the single
                 // source on ties, regardless of the minimizing counts.
-                if (input.size() == 2 &&
+                if (input.size() == 2 && budget.nextEnabled() &&
                         reserve(1536L + 8L * (need.bitLength() + (long) single.bitLength()))) {
                     pair = new RefillBatchCounts<>(output.get(0).divide(gcd), input.get(0),
                             output.get(1).divide(gcd), input.get(1), need, budget);

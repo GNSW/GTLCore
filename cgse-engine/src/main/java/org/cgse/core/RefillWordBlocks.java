@@ -9,10 +9,12 @@ import java.util.List;
 import java.util.Map;
 
 /** Exact adjacent tandem blocks in a completed reverse word; no recipe algebra. */
-final class RefillWordBlocks extends RefillWordScan {
+final class RefillWordBlocks implements AutoCloseable {
     private enum Phase { FIND, EXTEND, BODY, EMIT, OUTPUT, DONE }
     static final int MAX_PERIOD = 16;
     private final List<PlanStep> reverse, groups = new ArrayList<>(), output = new ArrayList<>();
+    private final PlanningBudget budget;
+    private final long started, allowance;
     private List<PlanStep> body;
     private PlanStep result;
     private Phase phase = Phase.FIND;
@@ -26,16 +28,16 @@ final class RefillWordBlocks extends RefillWordScan {
     }
 
     RefillWordBlocks(List<PlanStep> reverse, PlanningBudget budget, long allowance, boolean indexed) {
-        super(budget, allowance);
-        this.reverse = reverse;
+        this.reverse = reverse; this.budget = budget; this.allowance = allowance; started = budget.nodes();
         if (indexed && Window.BYTES <= budget.availableBytes() / 16 && budget.tryReserve(Window.BYTES)) window = new Window();
     }
 
-    @Override boolean scan() {
+    boolean step() {
+        budget.checkpoint();
         if (phase == Phase.DONE) return true;
         if (!allocated) { reserve(256); allocated = true; }
         for (int i = 0; i < 64; i++) {
-            if (remaining() == 0) { discardWindow(); phase = Phase.DONE; return true; }
+            if (budget.nodes() - started >= allowance) { discardWindow(); phase = Phase.DONE; return true; }
             budget.check();
             switch (phase) {
                 case FIND -> {

@@ -189,7 +189,20 @@ final class CountResiduePresolve implements AutoCloseable {
                 cuts.add(new ExactLinearProgram.Constraint(Map.of(i, BigInteger.ONE), upper[i]));
         }
         if (!cuts.isEmpty()) {
-            CountProof.exportCuts(budget, "equality_residue_bounds", source, initialLower, initialUpper, cuts, java.util.Set.of());
+            if (budget.proofJournal() != null) {
+                var scope = new ArrayList<>(source);
+                for (int i = 0; i < lower.length; i++) {
+                    scope.add(new ExactLinearProgram.Constraint(Map.of(i, BigInteger.ONE.negate()), initialLower[i].negate()));
+                    if (initialUpper[i] != null) scope.add(new ExactLinearProgram.Constraint(Map.of(i, BigInteger.ONE), initialUpper[i]));
+                }
+                var forbidden = new ArrayList<CountConflict>();
+                for (var cut : cuts) {
+                    Map<Integer, BigInteger> opposite = new LinkedHashMap<>();
+                    cut.terms().forEach((id, coefficient) -> opposite.put(id, coefficient.negate()));
+                    forbidden.add(new CountConflict(List.of(new ExactLinearProgram.Constraint(opposite, cut.upper().negate().subtract(BigInteger.ONE)))));
+                }
+                budget.proofJournal().add(CountProof.certificate("equality_residue_bounds", lower.length, scope, forbidden, null, false));
+            }
             budget.note("count_residue", "equations=" + equations.size() + "; merged=" + merged + "; tightened=" + tightened +
                     "; blocked=" + blocked + "; work=" + work);
         }

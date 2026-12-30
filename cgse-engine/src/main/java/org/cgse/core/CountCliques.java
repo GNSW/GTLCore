@@ -106,7 +106,7 @@ final class CountCliques implements AutoCloseable {
                 throw new IllegalStateException("Invalid resource clique certificate");
             cuts.add(cut);
             proofs.add(proof);
-            budget.exportProof(sink -> sink.add(proof));
+            if (budget.proofJournal() != null) budget.proofJournal().add(proof);
             return false;
         } catch (Stop stop) {
             return finish("work_limit");

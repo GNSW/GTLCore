@@ -8,7 +8,6 @@ import java.util.*;
 /** A small two-sided integer neighborhood of a rejected numerical proposal.
  * Box bounds restrict this positive candidate only; they are never UNSAT evidence. */
 final class CountDemandResidual implements AutoCloseable {
-    private final PlanningBudget.Charges charges = new PlanningBudget.Charges();
     private final PlanningBudget budget;
     private final List<ExactLinearProgram.Constraint> original;
     private final long allowance;
@@ -25,7 +24,7 @@ final class CountDemandResidual implements AutoCloseable {
         if (center == null || center.length == 0 || center.length > 128 || rows.size() > 1024 || allowance < 8192) {
             done = true; return;
         }
-        long start = budget.threadTicks();
+        long start = budget.threadWork();
         try {
             long terms = 0;
             for (var row : rows) { budget.check(); terms += row.terms().size(); }
@@ -55,12 +54,12 @@ final class CountDemandResidual implements AutoCloseable {
             allocation = new CountDemandAllocation(center.length, box, producers, budget);
             budget.note("count_demand_residual", "bounded_neighborhood; variables=" + center.length + "; radius=2");
         } catch (RuntimeException | Error error) { close(); throw error; }
-        finally { work += charges.add(budget, start); }
+        finally { work += budget.threadWork() - start; }
     }
 
     boolean step() {
         if (done) return true;
-        long start = budget.threadTicks();
+        long start = budget.threadWork();
         try {
             budget.checkpoint();
             if (work + atomicBound >= allowance) return done = true;
@@ -68,16 +67,20 @@ final class CountDemandResidual implements AutoCloseable {
                 if (!allocation.step()) return false;
                 candidate = allocation.result();
                 if (candidate == null) return done = true;
-                if (!original.isEmpty()) return false;
+                return false;
             }
             if (validation < original.size()) {
-                if (!CountBounds.holds(original.get(validation), candidate, budget)) return done = true;
-                if (++validation < original.size()) return false;
+                var row = original.get(validation++); BigInteger sum = BigInteger.ZERO;
+                for (var term : row.terms().entrySet()) {
+                    budget.check(); sum = sum.add(term.getValue().multiply(candidate[term.getKey()]));
+                }
+                if (sum.compareTo(row.upper()) > 0) return done = true;
+                return false;
             }
             result = candidate; done = true;
             budget.note("count_demand_residual", "verified; variables=" + result.length + "; work=" + work);
             return true;
-        } finally { work += charges.add(budget, start); }
+        } finally { work += budget.threadWork() - start; }
     }
 
     BigInteger[] result() { return result; }

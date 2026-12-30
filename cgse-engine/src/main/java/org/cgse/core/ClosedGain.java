@@ -26,8 +26,7 @@ final class ClosedGain<K> implements AutoCloseable {
     private Map<K, ExactRational> weights = new LinkedHashMap<>();
     private K key;
     private ExactRational weight = ExactRational.ONE, gain;
-    private GraphRecipe<K> growth, opening;
-    private Iterator<K> ports;
+    private GraphRecipe<K> growth;
     private long lot, memory;
 
     ClosedGain(K root, Set<K> external, Function<K, List<GraphRecipe<K>>> sources, PlanningBudget budget) {
@@ -60,19 +59,6 @@ final class ClosedGain<K> implements AutoCloseable {
     }
 
     private boolean inspect() {
-        if (ports != null) {
-            K input = ports.next();
-            if (!input.equals(root) && weights.containsKey(input)) {
-                opening = null;
-                gain = null;
-                ports = null;
-                return true;
-            }
-            if (ports.hasNext()) return false;
-            growth = opening;
-            ports = null;
-            return true;
-        }
         var producers = sources.apply(key);
         if (producers == null || producers.size() != 1 || external.contains(key) || weights.containsKey(key)) return true;
         var recipe = producers.get(0);
@@ -103,10 +89,12 @@ final class ClosedGain<K> implements AutoCloseable {
                 if (excess.signum() > 0) {
                     // Besides the startup lot, no previously priced
                     // conversion can be spent by the growing action.
-                    opening = recipe;
+                    for (K input : recipe.inputs().keySet()) {
+                        budget.check();
+                        if (!input.equals(root) && weights.containsKey(input)) return true;
+                    }
+                    growth = recipe;
                     gain = excess;
-                    ports = recipe.inputs().keySet().iterator();
-                    return false;
                 }
                 return true;
             }

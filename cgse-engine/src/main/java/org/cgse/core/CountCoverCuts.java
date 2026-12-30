@@ -234,8 +234,8 @@ final class CountCoverCuts implements AutoCloseable {
         ExactRational violation = activity.subtract(ExactRational.of(BigInteger.valueOf(rhs)));
         if (violation.signum() <= 0 || !offer(cut, violation)) return;
         lifted.add(cut);
-        budget.exportProof(sink -> sink.add(new CountProof.Knapsack("sequential_cover_lifting", lower.length,
-                CountProof.row(source), Arrays.asList(lower), Arrays.asList(upper), CountProof.row(cut))));
+        if (budget.proofJournal() != null) budget.proofJournal().add(new CountProof.Knapsack("sequential_cover_lifting", lower.length,
+                CountProof.row(source), Arrays.asList(lower), Arrays.asList(upper), CountProof.row(cut)));
     }
 
     private void charge() {
@@ -275,7 +275,21 @@ final class CountCoverCuts implements AutoCloseable {
     private boolean finish() {
         complete = true;
         if (!cuts.isEmpty()) {
-            CountProof.exportCuts(budget, "knapsack_cover", rows, lower, upper, cuts, lifted);
+            if (budget.proofJournal() != null) {
+                var scope = new ArrayList<>(rows);
+                for (int i = 0; i < lower.length; i++) {
+                    scope.add(new ExactLinearProgram.Constraint(Map.of(i, BigInteger.ONE.negate()), lower[i].negate()));
+                    if (upper[i] != null) scope.add(new ExactLinearProgram.Constraint(Map.of(i, BigInteger.ONE), upper[i]));
+                }
+                List<CountConflict> forbidden = new ArrayList<>();
+                for (var cut : cuts) {
+                    if (lifted.contains(cut)) continue;
+                    Map<Integer, BigInteger> opposite = new LinkedHashMap<>();
+                    cut.terms().forEach((id, value) -> opposite.put(id, value.negate()));
+                    forbidden.add(new CountConflict(List.of(new ExactLinearProgram.Constraint(opposite, cut.upper().negate().subtract(BigInteger.ONE)))));
+                }
+                budget.proofJournal().add(CountProof.certificate("knapsack_cover", lower.length, scope, forbidden, null, false));
+            }
             budget.note("count_cover_cuts", "violated_covers=" + cuts.size() + "; lifted=" + lifted.size() + "; work=" + work);
         }
         return true;

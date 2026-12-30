@@ -114,21 +114,13 @@ final class CountMapping {
 
     static long retain(List<CountConflict> destination, List<CountConflict> source, PlanningBudget budget) {
         long memory = 0;
-        int start = destination.size();
-        try {
-            for (var conflict : source) {
-                if (destination.size() >= 128) break;
-                long bytes = 128 + conflict.assumptions().stream().mapToLong(row -> 128L + 96L * row.terms().size()).sum();
-                if (!budget.tryReserve(bytes)) break;
-                memory += bytes;
-                destination.add(conflict);
-            }
-            return memory;
-        } catch (RuntimeException | Error failure) {
-            // An interrupted copy never returned its ownership to the caller.
-            if (destination.size() != start) destination.subList(start, destination.size()).clear();
-            budget.release(memory);
-            throw failure;
+        for (var conflict : source) {
+            if (destination.size() >= 128) break;
+            long bytes = 128 + conflict.assumptions().stream().mapToLong(row -> 128L + 96L * row.terms().size()).sum();
+            if (!budget.tryReserve(bytes)) break;
+            memory += bytes;
+            destination.add(conflict);
         }
+        return memory;
     }
 }

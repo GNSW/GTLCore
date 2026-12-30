@@ -23,7 +23,7 @@ import java.util.*;
 public final class GraphDomainCompilation<K> implements AutoCloseable {
     private final GraphCompiler<K> compiler;
     private final PlanningBudget budget;
-    private Iterator<K> roots;
+    private final Iterator<K> roots;
     private final Map<K, Integer> order = new LinkedHashMap<>();
     private final Set<String> seenRecipes = new HashSet<>();
     private final List<GraphRecipe<K>> recipes = new ArrayList<>();
@@ -64,50 +64,28 @@ public final class GraphDomainCompilation<K> implements AutoCloseable {
 
     GraphDomainCompilation(GraphCompiler<K> compiler, K target, Set<K> additional,
                            GraphMode mode, PlanningBudget budget) {
-        this(compiler, target, additional, mode, budget, true);
-    }
-
-    private GraphDomainCompilation(GraphCompiler<K> compiler, K target, Set<K> additional,
-                                   GraphMode mode, PlanningBudget budget, boolean copyRoots) {
         this.compiler = Objects.requireNonNull(compiler);
         this.budget = Objects.requireNonNull(budget);
         Objects.requireNonNull(mode);
-        Objects.requireNonNull(additional);
+        // Do not copy an arbitrarily large root set before admitting its memory.
+        roots = new Iterator<>() {
+            boolean first = true;
+            final Iterator<K> rest = additional.iterator();
+            public boolean hasNext() { return first || rest.hasNext(); }
+            public K next() { if (first) { first = false; return target; } return rest.next(); }
+        };
         if (mode == GraphMode.FULL) {
             if (compiler.mode() != GraphMode.FULL)
                 throw new IllegalArgumentException("A restricted compiler cannot recover the FULL search model");
             result = compiler;
-            return;
-        }
-        // Public callers may edit their roots as soon as beginDomain returns.
-        // The request path already owns its immutable, ordered seed map.
-        try {
-            Iterator<K> rest;
-            if (copyRoots) {
-                var snapshot = new ArrayList<K>();
-                for (K key : additional) {
-                    budget.checkpoint();
-                    reserve(snapshot.isEmpty() ? 72 : 8);
-                    snapshot.add(key);
-                }
-                rest = snapshot.iterator();
-            } else rest = additional.iterator();
-            roots = new Iterator<>() {
-                boolean first = true;
-                public boolean hasNext() { return first || rest.hasNext(); }
-                public K next() { if (first) { first = false; return target; } return rest.next(); }
-            };
-        } catch (RuntimeException | Error failure) {
-            close();
-            throw failure;
         }
     }
 
     GraphDomainCompilation(GraphCompiler<K> compiler, K target, long amount, Map<K, Long> stock,
                            Set<K> external, Map<K, Long> requiredSeeds, boolean forceCraft,
                            GraphMode mode, PlanningBudget budget) {
-        this(compiler, target, requiredSeeds.keySet(), mode, budget, false);
-        if (mode == GraphMode.ACYCLIC)
+        this(compiler, target, requiredSeeds.keySet(), mode, budget);
+        if (mode == GraphMode.ACYCLIC && (budget.nextEnabled() || budget.acyclicUnitFlow()))
             request = new Request<>(target, amount, stock, external, requiredSeeds, forceCraft);
     }
 
@@ -185,10 +163,7 @@ public final class GraphDomainCompilation<K> implements AutoCloseable {
     public boolean step() {
         if (closed) throw new IllegalStateException("Domain compilation closed");
         try {
-            if (result != null) {
-                budget.checkpoint();
-                return true;
-            }
+            if (result != null) return true;
             budget.phase(PlanningBudget.Phase.BUILD);
             budget.compilationCheck();
             switch (phase) {
@@ -326,7 +301,7 @@ public final class GraphDomainCompilation<K> implements AutoCloseable {
         // frozen producer map. Never clear that published producer map.
         admitted.clear();
         if (result == null) producers.clear();
-        roots = inputs = outputs = extras = null;
+        inputs = outputs = extras = null;
         freezing = null;
         current = null;
     }

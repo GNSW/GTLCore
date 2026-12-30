@@ -25,23 +25,19 @@ final class CountSlotSupply implements AutoCloseable {
     private java.util.function.BooleanSupplier flow;
     private boolean solved;
     private long memory;
-    private java.util.function.LongSupplier grant;
-
-    private long remaining() {
-        return grant == null ? Long.MAX_VALUE - budget.nodes() : grant.getAsLong();
-    }
+    private long end = Long.MAX_VALUE;
 
     private static final class Exhausted extends RuntimeException {
         private Exhausted() { super(null, null, false, false); }
     }
 
     private void check() {
-        if (grant != null && remaining() <= 0) throw new Exhausted();
+        if (end != Long.MAX_VALUE && budget.nodes() >= end) throw new Exhausted();
         budget.check();
     }
 
     private void charge(long units) {
-        if (units > remaining()) throw new Exhausted();
+        if (units > end - budget.nodes()) throw new Exhausted();
         budget.charge(units);
     }
 
@@ -276,25 +272,14 @@ final class CountSlotSupply implements AutoCloseable {
         }
     }
 
-    private static final int SWEEPS = 3;
-
-    // Before any actual transfers the proposal must index two incidences,
-    // scale and round its seed, then scan the edges for its residuals,
-    // spanning tree (both directions) and closing totals.
-    static long transferFloor(int edges, int positions, int suppliers) {
-        long seed = 2L * edges + SWEEPS * (2L * edges + positions + suppliers);
-        return 2L * edges + seed + 4L * edges + 2L * suppliers;
-    }
-
-    // Each slot has a common weight on all its candidate edges. Transfers
-    // preserve the sum of the stock residuals, including any spare units.
+    // The flow owner already knows which rows represent slots. Tight
+    // stock totals may also be recovered by transfers along a spanning tree.
     static BigInteger[] known(List<ExactLinearProgram.Constraint> rows, int positions, int n,
-                              BigInteger slack, PlanningBudget budget, java.util.function.LongSupplier grant) {
-        long service = grant.getAsLong();
-        if (service < 2L * n) return null;
+                              boolean tight, PlanningBudget budget, long end) {
+        if (end - budget.nodes() < 2L * n) return null;
         try (var a = create(rows, n, null, budget)) {
             if (a == null) return null;
-            a.grant = grant;
+            a.end = end;
             for (int i = 1; i < 2 * positions; i += 2) {
                 for (int j : rows.get(i).terms().keySet()) {
                     a.check();
@@ -310,15 +295,14 @@ final class CountSlotSupply implements AutoCloseable {
                 }
                 if (row.terms().size() > 1) a.suppliers.add(i);
             }
-            if ((slack.signum() == 0 || service >= transferFloor(n, positions, rows.size() - 2 * positions))
-                    && a.recenter(positions, slack)) return a.point;
+            if (tight && a.recenter(positions)) return a.point;
             return a.open() && a.solve() ? a.point : null;
         } catch (Exhausted stop) {
             return null;
         }
     }
 
-    private boolean recenter(int positions, BigInteger slack) {
+    private boolean recenter(int positions) {
         var seed = initial(positions);
         if (seed == null) return false;
         int[] to = new int[slot.length];
@@ -392,40 +376,14 @@ final class CountSlotSupply implements AutoCloseable {
         }
         for (int r : order) {
             check();
-            if (remaining() <= 0) return false;
+            if (budget.nodes() >= end) return false;
             closed[r] = true;
             var residual = available[r];
-            boolean loose = slack.signum() > 0 && residual.signum() != 0;
-            var gcd = ZERO;
-            var excess = residual;
             for (int j : rows.get(r).terms().keySet()) {
                 check();
-                int s = slot[j];
-                total[s] = total[s].subtract(point[j]);
-                if (loose && parent[s] != j && (point[j].signum() != 0 || total[s].signum() != 0)) {
-                    if (!gcd.equals(ONE)) {
-                        charge(1);
-                        gcd = gcd.gcd(cost[j]);
-                    }
-                    if (excess.signum() > 0) {
-                        charge(1);
-                        excess = excess.subtract(total[s].multiply(cost[j]));
-                    }
-                }
+                total[slot[j]] = total[slot[j]].subtract(point[j]);
             }
             if (residual.signum() == 0) continue;
-            if (slack.signum() > 0) {
-                // Open exchanges preserve the residue modulo their gcd.
-                // Reserve only the capacity that cannot be filled, either
-                // by congruence or because too few copies remain open.
-                charge(1);
-                var loss = gcd.signum() == 0 || excess.signum() > 0 ? excess : residual.mod(gcd);
-                if (loss.signum() < 0 || loss.compareTo(slack) > 0) return false;
-                slack = slack.subtract(loss);
-                residual = residual.subtract(loss);
-                available[r] = residual;
-                if (residual.signum() == 0) continue;
-            }
             var moves = new ArrayList<Integer>();
             for (int j : rows.get(r).terms().keySet()) {
                 check();
@@ -459,7 +417,7 @@ final class CountSlotSupply implements AutoCloseable {
             if (!found && (moves.size() <= 2 || !combine(total, closed, moves, to, residual) &&
                     !combineWide(total, closed, moves, to, residual))) return false;
         }
-        return slack.signum() == 0;
+        return true;
     }
 
     // Bounded subset sums by binary splitting. Backtrack near the current
@@ -478,7 +436,7 @@ final class CountSlotSupply implements AutoCloseable {
             long words = 1L + (span.intValue() >>> 6);
             effort += (2 * words + 1) * count.bitLength();
         }
-        if (target.signum() < 0 || target.compareTo(span) > 0 || effort > remaining()) return false;
+        if (target.signum() < 0 || target.compareTo(span) > 0 || effort > end - budget.nodes()) return false;
         long bytes = (256L + span.intValue() / 8) * (moves.size() + 4L);
         if (!budget.tryReserve(bytes)) return false;
         try {
@@ -521,7 +479,7 @@ final class CountSlotSupply implements AutoCloseable {
     // a multiple of its gcd. The following steps must still realize it.
     private boolean combineWide(BigInteger[] total, boolean[] closed, List<Integer> moves, int[] to,
                                 BigInteger residual) {
-        if (remaining() < 26L * moves.size()) return false;
+        if (end - budget.nodes() < 26L * moves.size()) return false;
         var divisor = new BigInteger[moves.size()];
         var pay = new BigInteger[moves.size()];
         var used = ZERO;
@@ -596,7 +554,7 @@ final class CountSlotSupply implements AutoCloseable {
             scale[s] = demand[s] / group.terms().size();
             demand[r] = rows.get(r).upper().doubleValue();
         }
-        for (int sweep = 0; sweep < SWEEPS; sweep++) {
+        for (int sweep = 0; sweep < 3; sweep++) {
             Arrays.fill(sum, 0);
             for (int j = 0; j < slot.length; j++) {
                 check();

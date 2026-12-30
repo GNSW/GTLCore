@@ -150,7 +150,7 @@ public abstract class RecipeLogicMixin implements ILockRecipe, IRecipeStatus {
             }
             return true;
         }
-        return io == IO.OUT && handleRecipeOutput(this.machine, recipe);
+        return handleRecipeInput(this.machine, recipe);
     }
 
     @Unique
@@ -332,9 +332,7 @@ public abstract class RecipeLogicMixin implements ILockRecipe, IRecipeStatus {
         }
         this.machine.afterWorking();
         if (this.lastRecipe != null) {
-            // Respect custom output handling (e.g. the research station
-            // writes its data item directly to the object holder).
-            this.handleRecipeIO(this.lastRecipe, IO.OUT);
+            handleRecipeOutput(this.machine, this.lastRecipe);
             if (this.machine instanceof ISuspendableMachine suspendableMachine && suspendableMachine.gtlcore$isSuspendAfterFinish()) {
                 this.setStatus(RecipeLogic.Status.SUSPEND);
                 suspendableMachine.gtlcore$setSuspendAfterFinish(false);

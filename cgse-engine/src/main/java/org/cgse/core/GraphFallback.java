@@ -15,6 +15,9 @@ public final class GraphFallback {
                                         boolean preserve, boolean forceCraft, PlanningBudget budget) {
         var work = new GraphPlanningWork<>(compiler, target, amount, stock, external, seeds,
                 preserve, forceCraft, budget, GraphMode.ACYCLIC);
-        return PlanRetention.solve(work, budget);
+        try {
+            while (!work.step()) { /* Drive the shared resumable primary solver. */ }
+            return work.result();
+        } finally { work.close(); }
     }
 }

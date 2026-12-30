@@ -21,7 +21,6 @@ import static java.math.BigInteger.*;
  * allowed catalog. A failed proposal says nothing about feasibility.
  */
 final class TerminalPriceProof<K> implements AutoCloseable {
-    private final PlanningBudget.Charges charges = new PlanningBudget.Charges();
     // Fixed-point rounding is always down. Limit the *proposal* precision
     // and magnitude, never the verification arithmetic or request quantities.
     private static final BigInteger UNIT = ONE.shiftLeft(128);
@@ -63,12 +62,7 @@ final class TerminalPriceProof<K> implements AutoCloseable {
         allowance = budget.remainingWork() / 8;
         if (!bills.hasNext() || !budget.tryReserve(1024)) { phase = Phase.DONE; return; }
         memory = 1024;
-        try {
-            add(plan.target());
-        } catch (RuntimeException | Error failure) {
-            close();
-            throw failure;
-        }
+        add(plan.target());
     }
 
     private void add(K k) {
@@ -80,12 +74,12 @@ final class TerminalPriceProof<K> implements AutoCloseable {
     }
 
     boolean step() {
-        long start = budget.threadSearchTicks();
+        long start = budget.threadSearchWork();
         try {
             for (int op = 0; phase != Phase.DONE && op < 32; op++) {
                 // Once we have an adequate price, finish checking that
                 // certificate under the ordinary order budget.
-                if (phase != Phase.CHECK && phase != Phase.NEXT && work + charges.pendingSearch(budget, start) >= allowance) {
+                if (phase != Phase.CHECK && phase != Phase.NEXT && work + budget.threadSearchWork() - start >= allowance) {
                     phase = Phase.DONE;
                     break;
                 }
@@ -103,7 +97,7 @@ final class TerminalPriceProof<K> implements AutoCloseable {
             }
             return phase == Phase.DONE;
         } finally {
-            work += charges.addSearch(budget, start);
+            work += budget.threadSearchWork() - start;
         }
     }
 

@@ -38,12 +38,12 @@ final class CountIntegerCoefficients {
                 if (gcd.compareTo(BigInteger.ONE) <= 0 || term.getValue().remainder(gcd).signum() == 0) continue;
                 if (++probes > 8) break;
                 BigInteger residual = row.upper().subtract(term.getValue().multiply(lower[id]));
-                BigInteger base = IntegerBounds.floor(residual, gcd), coefficient = base.subtract(IntegerBounds.floor(residual.subtract(term.getValue()), gcd));
+                BigInteger base = floor(residual, gcd), coefficient = base.subtract(floor(residual.subtract(term.getValue()), gcd));
                 boolean affine = true;
                 for (int value = 2; value <= span.intValueExact(); value++) {
                     budget.check();
                     BigInteger distance = BigInteger.valueOf(value);
-                    if (!IntegerBounds.floor(residual.subtract(term.getValue().multiply(distance)), gcd).equals(base.subtract(coefficient.multiply(distance)))) {
+                    if (!floor(residual.subtract(term.getValue().multiply(distance)), gcd).equals(base.subtract(coefficient.multiply(distance)))) {
                         affine = false;
                         break;
                     }
@@ -70,4 +70,8 @@ final class CountIntegerCoefficients {
         return a.equals(BigInteger.ONE) || b.equals(BigInteger.ONE) ? BigInteger.ONE : a.gcd(b);
     }
 
+    private static BigInteger floor(BigInteger numerator, BigInteger denominator) {
+        BigInteger[] qr = numerator.divideAndRemainder(denominator);
+        return qr[1].signum() < 0 ? qr[0].subtract(BigInteger.ONE) : qr[0];
+    }
 }

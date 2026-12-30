@@ -288,7 +288,7 @@ final class CountSymmetry implements AutoCloseable {
             complete = true;
             return true;
         }
-        budget.exportProof(sink -> sink.add(proof));
+        if (budget.proofJournal() != null) budget.proofJournal().add(proof);
         var input = new ArrayList<>(rows);
         input.addAll(leaders);
         search = new CountCdcl(input, low, high, budget, allowance);

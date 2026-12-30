@@ -8,7 +8,6 @@ import java.util.*;
 
 /** Checks a completed witness's production obligation; failure only rejects that witness. */
 final class ForceCraftProof<K> implements AutoCloseable {
-    private final PlanningBudget.Charges charges = new PlanningBudget.Charges();
 
     enum Outcome {
         PROVED, NON_PRODUCTIVE, OUTPUT_SHORTFALL, MODEL_LIMIT, BATCH_SEMANTICS,
@@ -33,7 +32,7 @@ final class ForceCraftProof<K> implements AutoCloseable {
             this.budget = budget;
             allowance = Math.min(65536, budget.remainingWork() / 8);
             BigInteger amount = BigInteger.valueOf(plan.amount());
-            BigInteger net = verified.verifiedDelta(plan.target());
+            BigInteger net = verified.summary().delta(plan.target());
             // Net target gain is physical output minus non-reusable target
             // consumption, so it cannot exceed gross physical production.
             // This sufficient proof needs no source-count or output-total pass.
@@ -43,33 +42,12 @@ final class ForceCraftProof<K> implements AutoCloseable {
             }
             // Returned configuration tokens are not physical production. A zero
             // gain loop cannot discharge an ordinary forced crafting request.
-            if (net.signum() <= 0 || verified.physicalProduced(plan.target()).compareTo(amount) < 0) {
+            if (verified.physicalProduced(plan.target()).compareTo(amount) < 0 || net.signum() <= 0) {
                 outcome = net.signum() <= 0 ? Outcome.NON_PRODUCTIVE : Outcome.OUTPUT_SHORTFALL;
                 complete = true;
                 return;
             }
             var counts = verified.patternCounts();
-            // A submultiset with fewer physical outputs has at most amount-1
-            // outputs. It cannot use any firing larger than this cap. If every
-            // remaining positive gain/output ratio is strictly below net/cap,
-            // no mix preserves the gain. change() relaxes configuration debits
-            // for every partition of the same counts into machine pushes.
-            BigInteger cap = amount.subtract(BigInteger.ONE);
-            boolean sufficient = counts.size() <= allowance;
-            for (var id : counts.keySet()) {
-                if (!sufficient) break;
-                budget.check();
-                work++;
-                var recipe = plan.recipes().get(id);
-                long gain = RecipeCountModel.change(recipe, plan.target());
-                long output = recipe.executionOutputs().getOrDefault(plan.target(), 0L);
-                sufficient = gain <= 0 || output >= plan.amount() || BigInteger.valueOf(gain).multiply(cap)
-                        .compareTo(net.multiply(BigInteger.valueOf(output))) < 0;
-            }
-            if (sufficient) {
-                complete = proved = true;
-                return;
-            }
             long terms = counts.keySet().stream().map(plan.recipes()::get).mapToLong(r -> r.inputs().size() + r.outputs().size()).sum();
             if (counts.size() > 96 || terms > 2048 || allowance < 2048 ||
                     counts.keySet().stream().map(plan.recipes()::get).anyMatch(GraphRecipe::batchSensitiveInputs)) {
@@ -84,7 +62,7 @@ final class ForceCraftProof<K> implements AutoCloseable {
                 return;
             }
             memory = bytes;
-            long before = budget.threadTicks();
+            long before = budget.threadWork();
             try {
                 Map<K, Map<Integer, BigInteger>> consumed = new LinkedHashMap<>();
                 Map<Integer, BigInteger> produced = new LinkedHashMap<>();
@@ -124,14 +102,14 @@ final class ForceCraftProof<K> implements AutoCloseable {
                         goal = goal.add(amount).max(plan.initialExact().getOrDefault(plan.target(), BigInteger.ZERO).add(net));
                     rows.add(new ExactLinearProgram.Constraint(entry.getValue(), plan.initialExact().getOrDefault(entry.getKey(), BigInteger.ZERO).subtract(goal)));
                 }
-                rows.add(new ExactLinearProgram.Constraint(produced, cap));
+                rows.add(new ExactLinearProgram.Constraint(produced, amount.subtract(BigInteger.ONE)));
                 for (int i = 0; i < high.length; i++) rows.add(new ExactLinearProgram.Constraint(Map.of(i, BigInteger.ONE), high[i]));
-                propagating = CountBounds.propagateInto(low, high, rows, budget);
+                propagating = new CountBounds(counts.size(), rows, budget);
             } catch (RuntimeException | Error failure) {
                 close();
                 throw failure;
             } finally {
-                work += charges.add(budget, before);
+                work += budget.threadWork() - before;
             }
         }
     }
@@ -144,7 +122,7 @@ final class ForceCraftProof<K> implements AutoCloseable {
 
     private boolean stepMeasured() {
         if (complete) return true;
-        long before = budget.threadTicks();
+        long before = budget.threadWork();
         try {
             if (work >= allowance) {
                 outcome = Outcome.WORK_LIMIT;
@@ -157,6 +135,8 @@ final class ForceCraftProof<K> implements AutoCloseable {
                     complete = proved = true;
                     return true;
                 }
+                low = propagating.lowerBounds();
+                high = propagating.upperBounds();
                 propagating.close();
                 propagating = null;
                 boolean added = false;
@@ -169,7 +149,7 @@ final class ForceCraftProof<K> implements AutoCloseable {
                     // this recipe must occur in every counterexample.
                     for (var input : recipes.get(i).inputs().entrySet()) {
                         budget.check();
-                        if (work + charges.pending(budget, before) >= allowance) {
+                        if (work + budget.threadWork() - before >= allowance) {
                             outcome = Outcome.WORK_LIMIT;
                             complete = true;
                             return true;
@@ -179,7 +159,7 @@ final class ForceCraftProof<K> implements AutoCloseable {
                         Map<Integer, BigInteger> gains = new LinkedHashMap<>();
                         for (int j = 0; j < recipes.size(); j++) if (j != i) {
                             budget.check();
-                            if (work + charges.pending(budget, before) >= allowance) {
+                            if (work + budget.threadWork() - before >= allowance) {
                                 outcome = Outcome.WORK_LIMIT;
                                 complete = true;
                                 return true;
@@ -200,7 +180,7 @@ final class ForceCraftProof<K> implements AutoCloseable {
                         added = true;
                     }
                 }
-                if (added) propagating = CountBounds.propagateInto(low, high, rows, budget);
+                if (added) propagating = new CountBounds(recipes.size(), rows, budget);
                 else counterexample = new CountQuickSolve(rows, low, high, budget, false, false, 8192);
                 return false;
             }
@@ -211,7 +191,7 @@ final class ForceCraftProof<K> implements AutoCloseable {
             complete = true;
             return true;
         } finally {
-            work += charges.add(budget, before);
+            work += budget.threadWork() - before;
         }
     }
 

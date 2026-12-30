@@ -8,7 +8,6 @@ import java.util.*;
 /** Bounded structural count proposal with only true terminal purchases. The
  * existing bill remains live until the original physical word is verified. */
 final class RefillTerminalSearch<K> implements AutoCloseable {
-    private final PlanningBudget.Charges charges = new PlanningBudget.Charges();
     private final GraphCompiler<K> compiler;
     private final GraphPlan<K> original;
     private final Map<K, Long> stock;
@@ -24,8 +23,7 @@ final class RefillTerminalSearch<K> implements AutoCloseable {
     private Set<K> supplied;
     private Map<K, BigInteger> deficits;
     private Iterator<Map.Entry<K, BigInteger>> funding;
-    private long work, memory, resultBytes;
-    private PlanVerification<K> replay;
+    private long work, memory;
     private boolean done;
     private Map<K, Long> requestedSeeds;
 
@@ -52,7 +50,7 @@ final class RefillTerminalSearch<K> implements AutoCloseable {
 
     boolean step() {
         if (done) return true;
-        long before = budget.threadTicks(); String failure = budget.failureDetail();
+        long before = budget.threadWork(); String failure = budget.failureDetail();
         try {
             budget.checkpoint();
             if (work >= allowance || allowance < 32768) return finish();
@@ -82,20 +80,11 @@ final class RefillTerminalSearch<K> implements AutoCloseable {
                 return false;
             }
             if (restoring != null) {
-                if (replay == null) {
-                    if (!restoring.step()) return false;
-                    proposal = restoring.plan;
-                    if (proposal == null || !proposal.feasible()) return finish();
-                    // The projected word dropped terminal ports. Check the full
-                    // bindings and their original prefixes before repricing.
-                    replay = new PlanVerification<>(proposal, budget, restoring);
-                }
-                if (!replay.step()) return false;
-                replay.close(); replay = null;
-                restoring.close(); restoring = null;
-                long bytes = 512L + 160L * ((long) proposal.initialExact().size() + proposal.recipes().size());
+                if (!restoring.step()) return false;
+                proposal = restoring.plan; restoring.close(); restoring = null;
+                if (proposal == null || !proposal.feasible()) return finish();
+                long bytes = 512L + 160L * proposal.initialExact().size();
                 if (!budget.tryReserve(bytes)) return finish();
-                resultBytes = bytes;
                 memory += bytes;
                 deficits = new LinkedHashMap<>(); funding = proposal.initialExact().entrySet().iterator();
             }
@@ -118,10 +107,10 @@ final class RefillTerminalSearch<K> implements AutoCloseable {
             if (limit.limit() != PlanningBudget.Limit.MEMORY_LIMIT) throw limit;
             budget.failureDetail(failure);
             return finish();
-        } finally { work += charges.add(budget, before); }
+        } finally { work += budget.threadWork() - before; }
     }
 
-    private long remaining(long before) { return Math.max(0, allowance - work - charges.pending(budget, before)); }
+    private long remaining(long before) { return Math.max(0, allowance - work - (budget.threadWork() - before)); }
 
     private boolean finish() {
         done = true;
@@ -131,19 +120,10 @@ final class RefillTerminalSearch<K> implements AutoCloseable {
 
     GraphPlan<K> result() { return result; }
 
-    long takeResultCharge() {
-        if (result == null) return 0;
-        long bytes = resultBytes;
-        memory -= bytes;
-        resultBytes = 0;
-        return bytes;
-    }
-
     @Override public void close() {
         if (search != null) { search.close(); search = null; }
-        if (replay != null) { replay.close(); replay = null; }
         if (restoring != null) { restoring.close(); restoring = null; }
         if (view != null) { view.close(); view = null; }
-        budget.release(memory); memory = resultBytes = 0;
+        budget.release(memory); memory = 0;
     }
 }

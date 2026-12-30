@@ -37,7 +37,7 @@ final class PlanFlowPruning<K> {
         this.recipes = recipes;
         this.budget = budget;
         // The rewrite is synchronous, including summaries, on one count worker.
-        started = budget.threadTicks();
+        started = budget.threadWork();
         allowance = Math.min(32_768, budget.remainingWork() / 32);
     }
 
@@ -129,7 +129,7 @@ final class PlanFlowPruning<K> {
             memo.put(frame.step, result);
             stack.pop();
         }
-        if (pruned > 0) budget.note("plan_flow_pruning", "proven_reductions=" + pruned + "; work=" + (budget.workSince(started)));
+        if (pruned > 0) budget.note("plan_flow_pruning", "proven_reductions=" + pruned + "; work=" + (budget.threadWork() - started));
         return memo.get(original);
     }
 
@@ -227,7 +227,7 @@ final class PlanFlowPruning<K> {
     }
 
     private SequenceSummary<K> summarize(PlanStep program) {
-        try (var computation = SummaryComputation.borrowed(program, recipes, budget)) {
+        try (var computation = new SummaryComputation<>(program, recipes, budget)) {
             while (!computation.step()) charge();
             return computation.result();
         }
@@ -235,7 +235,7 @@ final class PlanFlowPruning<K> {
 
     private void charge() {
         budget.check();
-        if (budget.workSince(started) >= allowance) throw new Stop();
+        if (budget.threadWork() - started >= allowance) throw new Stop();
     }
 
     private void reserve(long bytes) {

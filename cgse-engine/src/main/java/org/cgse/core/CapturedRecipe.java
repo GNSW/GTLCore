@@ -62,13 +62,13 @@ public final class CapturedRecipe<K> {
         this.external = external;
         // A family represents further exact states which the finite candidate
         // list intentionally does not enumerate. That list cannot prove closure.
-        for (var input : this.inputs) for (var candidate : input.candidates())
+        for (var input : inputs) for (var candidate : input.candidates())
             bounded |= candidate.family() != null;
         this.captureBounded = bounded;
-        choices = new int[this.inputs.size()];
+        choices = new int[inputs.size()];
         int product = 1;
-        for (int slot = 0; slot < this.inputs.size(); slot++) {
-            Input<K> input = this.inputs.get(slot);
+        for (int slot = 0; slot < inputs.size(); slot++) {
+            Input<K> input = inputs.get(slot);
             int count = input.candidates().size();
             if (mixed(input) && count > 1) {
                 // Weak compositions, capped before either enumeration or overflow.
@@ -121,9 +121,7 @@ public final class CapturedRecipe<K> {
     public boolean captureBounded() { return captureBounded; }
 
     /** Frozen entities and references, independent of the Cartesian product of slot choices. */
-    public int structuralSize() { return structuralSize(inputs, outputs); }
-
-    static int structuralSize(List<? extends Input<?>> inputs, List<?> outputs) {
+    public int structuralSize() {
         long references = 1L + outputs.size() + inputs.size();
         for (var input : inputs) references += input.candidates().size();
         return (int) Math.min(Integer.MAX_VALUE, references);
@@ -186,7 +184,7 @@ public final class CapturedRecipe<K> {
     public final class Expansion {
 
         private final PlanningBudget budget;
-        private List<List<List<Picked<K>>>> selections;
+        private final List<List<List<Picked<K>>>> selections = new ArrayList<>();
         private final int[] indices = new int[inputs.size()];
         private int generated;
 
@@ -202,40 +200,12 @@ public final class CapturedRecipe<K> {
         public Resolved<K> next() {
             if (!hasNext()) throw new NoSuchElementException();
             budget.compilationCheck();
-            if (selections == null) prepare();
-            int slotCount = 0;
-            for (int slot = 0; slot < indices.length; slot++)
-                slotCount = Math.addExact(slotCount, selections.get(slot).get(indices[slot]).size());
-            long bytes = 256L + 64L * (2L * slotCount + outputs.size());
-            budget.reserveExpansion(bytes);
-            Resolved<K> result;
-            try {
-                result = resolve(slotCount);
-            } catch (RuntimeException | Error failure) {
-                budget.release(bytes);
-                throw failure;
-            }
-            generated++;
-            for (int slot = indices.length - 1; slot >= 0; slot--) {
-                if (++indices[slot] < choices[slot]) break;
-                indices[slot] = 0;
-            }
-            return result;
-        }
-
-        // A failed admission must leave a retryable cursor, never a prefix
-        // that looks like the complete table. Do not refund earlier results.
-        private void prepare() {
-            var table = new ArrayList<List<List<Picked<K>>>>();
-            long held = 0;
-            try {
+            if (selections.isEmpty() && !inputs.isEmpty()) {
                 for (int slot = 0; slot < inputs.size(); slot++) {
                     Input<K> input = inputs.get(slot);
                     long picks = input.mode() == InputMode.LEGACY ? Math.min(9, Math.max(1, input.multiplier())) :
                             mixed(input) ? Math.min(input.candidates().size(), Math.max(1, input.multiplier())) : 1;
-                    long bytes = 32L * choices[slot] * (1 + picks);
-                    budget.reserveExpansion(bytes);
-                    held += bytes;
+                    budget.reserveExpansion(32L * choices[slot] * (1 + picks));
                     List<List<Picked<K>>> selected = new ArrayList<>();
                     for (Candidate<K> candidate : input.candidates()) {
                         if (selected.size() == choices[slot]) break;
@@ -245,16 +215,13 @@ public final class CapturedRecipe<K> {
                         mixed(input.candidates(), 0, input.multiplier(), new ArrayList<>(), selected, budget,
                                 input.mode() != InputMode.LEGACY);
                     if (selected.size() != choices[slot]) throw new IllegalStateException("Captured alternative count differs");
-                    table.add(selected);
+                    selections.add(selected);
                 }
-            } catch (RuntimeException | Error failure) {
-                budget.release(held);
-                throw failure;
             }
-            selections = table;
-        }
-
-        private Resolved<K> resolve(int slotCount) {
+            int slotCount = 0;
+            for (int slot = 0; slot < indices.length; slot++) slotCount += selections.get(slot).get(indices[slot]).size();
+            // Include possible return entries before allocating maps or encoded recipes.
+            budget.reserveExpansion(256L + 64L * (2L * slotCount + outputs.size()));
             List<GraphRecipe.Slot<K>> slots = new ArrayList<>(slotCount);
             Map<K, Long> produced = new LinkedHashMap<>();
             for (var output : outputs) produced.merge(output.what(), output.amount(), CheckedAmounts::add);
@@ -267,6 +234,11 @@ public final class CapturedRecipe<K> {
                             CheckedAmounts.multiply(candidate.stack().amount(), picked.copies()), CheckedAmounts::add);
                     if (candidate.remaining() != null) produced.merge(candidate.remaining(), picked.copies(), CheckedAmounts::add);
                 }
+            }
+            generated++;
+            for (int slot = indices.length - 1; slot >= 0; slot--) {
+                if (++indices[slot] < choices[slot]) break;
+                indices[slot] = 0;
             }
             return new Resolved<>(slots, produced);
         }

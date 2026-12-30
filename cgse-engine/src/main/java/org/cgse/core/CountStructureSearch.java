@@ -8,7 +8,6 @@ import java.util.List;
 
 /** Structural proofs and verified candidate proposals before generic enumeration. */
 final class CountStructureSearch implements AutoCloseable {
-    private final PlanningBudget.Charges charges = new PlanningBudget.Charges();
 
     private final List<ExactLinearProgram.Constraint> rows;
     private final BigInteger[] lower, upper;
@@ -36,7 +35,7 @@ final class CountStructureSearch implements AutoCloseable {
 
     boolean step() {
         if (complete || paused) return true;
-        long before = budget.threadTicks();
+        long before = budget.threadWork();
         try {
             budget.check();
             if (work >= allowance) {
@@ -87,9 +86,9 @@ final class CountStructureSearch implements AutoCloseable {
                 fit = null;
                 return complete = true;
             }
-            return complete = counts != null || infeasible || stage == 2 && !retaining;
+            return complete = counts != null || infeasible || stage == 2 && (!retaining || !budget.nextEnabled());
         } finally {
-            work += charges.add(budget, before);
+            work += budget.threadWork() - before;
         }
     }
 
@@ -112,10 +111,11 @@ final class CountStructureSearch implements AutoCloseable {
 
     void resume(long quantum) {
         if (!paused || quantum <= 0) throw new IllegalStateException("Structural search is not paused");
-        long next = Math.min(quantum, budget.requireSearchRoom());
+        if (budget.remainingWork() == 0) budget.check();
+        long next = Math.min(quantum, budget.remainingWork());
+        allowance = work + next;
         if (cardinality != null) cardinality.resume(next);
         if (packing != null) packing.resume(next);
-        allowance = work + next;
         paused = false;
     }
 

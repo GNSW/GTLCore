@@ -19,7 +19,7 @@ final class CountDifference {
         if (allowance < 512 || lower.length < 2 || lower.length > 512 || rows.size() > 2048) return null;
         long bytes = 512L + 256L * rows.size() + 512L * lower.length;
         if (!budget.tryReserve(bytes)) return null;
-        long start = budget.threadSearchTicks();
+        long start = budget.threadWork();
         try {
             var edges = new ArrayList<Edge>();
             for (var row : rows) {
@@ -54,7 +54,7 @@ final class CountDifference {
             for (int pass = 0; pass < n; pass++) {
                 last = -1;
                 for (int i = 0; i < edges.size(); i++) {
-                    if (budget.searchSince(start) >= allowance) return null;
+                    if (budget.threadWork() - start >= allowance) return null;
                     var edge = edges.get(i);
                     budget.operation(PlanningBudget.Operation.INTEGER, Math.max(distances[edge.from].bitLength(), edge.bound.bitLength()));
                     BigInteger next = distances[edge.from].add(edge.bound);

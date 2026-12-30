@@ -21,7 +21,7 @@ final class CountPlaceSets {
         if (!conserved.isEmpty()) return conserved;
         List<K> keys = model.keys.stream().filter(key -> !model.external.contains(key)).toList();
         if (keys.size() < 3 || keys.size() > 96 || model.recipes.size() > 128 || budget.remainingWork() < 32768) return List.of();
-        long start = budget.threadTicks(), allowance = Math.min(16384, budget.remainingWork() / 32);
+        long start = budget.threadWork(), allowance = Math.min(16384, budget.remainingWork() / 32);
         long bytes = 4096L + 256L * keys.size() * model.recipes.size();
         if (!budget.tryReserve(bytes)) return List.of();
         try {
@@ -56,9 +56,9 @@ final class CountPlaceSets {
                 BigInteger[] low = new BigInteger[keys.size()], high = new BigInteger[keys.size()];
                 Arrays.fill(low, BigInteger.ZERO);
                 Arrays.fill(high, BigInteger.ONE);
-                for (int attempt = 0; attempt < 4 && budget.workSince(start) < allowance; attempt++) {
+                for (int attempt = 0; attempt < 4 && budget.threadWork() - start < allowance; attempt++) {
                     BigInteger[] selected;
-                    try (var search = new CountCdcl(rows, low, high, budget, Math.min(4096, allowance - (budget.workSince(start))))) {
+                    try (var search = new CountCdcl(rows, low, high, budget, Math.min(4096, allowance - (budget.threadWork() - start)))) {
                         while (!search.step()) { /* Small bounded Boolean separation; no arithmetic domain expansion. */ }
                         selected = search.counts();
                     }
@@ -73,7 +73,7 @@ final class CountPlaceSets {
                     rows.add(new ExactLinearProgram.Constraint(block, BigInteger.valueOf(pool.size() - 1L)));
                 }
             }
-            budget.note("count_place_sets", "siphon_trap_pools=" + result.size() + "; all_original_sources_checked; work=" + (budget.workSince(start)));
+            budget.note("count_place_sets", "siphon_trap_pools=" + result.size() + "; all_original_sources_checked; work=" + (budget.threadWork() - start));
             return List.copyOf(result);
         } finally {
             budget.release(bytes);

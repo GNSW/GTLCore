@@ -112,4 +112,36 @@ final class JitStateChain<K> {
         return GraphPlan.ownedRefill(plan, FrozenPlanSteps.owned(word), plan.recipes(), initial, Map.of(),
                 GraphPlan.Result.FEASIBLE_NOT_PROVEN_OPTIMAL, 0);
     }
+
+    /** Both words have the same number of unit deliveries and the same
+     * non-state inputs. Each state has exactly one consumer and one producer
+     * at most. Refresh only the changed rows, including any truncated tail. */
+    void reconcile(K target, List<PlanStep> word, ExecutionCounts<String> runs, ExecutionCounts<K> inputs,
+                   ExecutionCounts<K> outputs, Set<K> changed) {
+        int pos = 0;
+        for (var stage : stages) {
+            var batch = pos < word.size() ? (PlanStep.Batch) word.get(pos) : null;
+            long count = 0;
+            if (batch != null && batch.recipe().equals(stage.id())) {
+                count = batch.runs();
+                pos++;
+            }
+            var n = BigInteger.valueOf(count);
+            if (n.equals(runs.exact(stage.id()))) continue;
+            K input = stage.slots().get(slot).key();
+            K output = null;
+            for (K key : stage.outputs().keySet()) if (!key.equals(target)) output = key;
+            if (count == 0) {
+                runs.remove(stage.id());
+                inputs.remove(input);
+                outputs.remove(output);
+            } else {
+                runs.put(stage.id(), n);
+                inputs.put(input, n);
+                outputs.put(output, n);
+            }
+            changed.add(input);
+            changed.add(output);
+        }
+    }
 }

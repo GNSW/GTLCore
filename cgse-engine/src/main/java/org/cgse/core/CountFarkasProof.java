@@ -19,7 +19,6 @@ import static org.cgse.core.CheckedAmounts.*;
  * A feasible relaxation, failed pivot check or stop supplies no conclusion.
  */
 final class CountFarkasProof implements AutoCloseable {
-    private final PlanningBudget.Charges charges = new PlanningBudget.Charges();
     private enum Phase { SCALE, INSERT, SOLVE, VERIFY, DONE }
 
     private final PlanningBudget budget;
@@ -48,7 +47,7 @@ final class CountFarkasProof implements AutoCloseable {
 
     boolean step() {
         if (phase == Phase.DONE) return true;
-        long before = budget.threadTicks();
+        long before = budget.threadWork();
         try {
             budget.checkpoint();
             if (work >= allowance) return finish();
@@ -59,8 +58,16 @@ final class CountFarkasProof implements AutoCloseable {
                 phase = Phase.VERIFY;
                 return false;
             }
-            for (int i = 0; i < 64 && index < rows.size(); i++) {
+            for (int i = 0; i < 64; i++) {
                 budget.check();
+                if (index == rows.size()) {
+                    if (phase == Phase.VERIFY) {
+                        blocked = upper.signum() < 0 && negativeSums == 0;
+                        return finish();
+                    }
+                    phase = Phase.SOLVE;
+                    return false;
+                }
                 var row = rows.get(index);
                 if (phase == Phase.SCALE) {
                     if (entries == null) {
@@ -111,17 +118,9 @@ final class CountFarkasProof implements AutoCloseable {
                     index++;
                 }
             }
-            if (index < rows.size()) return false;
-            // All original rows are now accounted for. Publish in this
-            // turn, including when the last row closed exactly at the cut.
-            if (phase == Phase.VERIFY) {
-                blocked = upper.signum() < 0 && negativeSums == 0;
-                return finish();
-            }
-            phase = Phase.SOLVE;
             return false;
         } finally {
-            work += charges.add(budget, before);
+            work += budget.threadWork() - before;
         }
     }
 

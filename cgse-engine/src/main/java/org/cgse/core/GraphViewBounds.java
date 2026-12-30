@@ -12,7 +12,6 @@ import java.util.*;
  * Neither an interrupted check nor a contradiction is a full-catalog proof.
  */
 final class GraphViewBounds<K> implements AutoCloseable {
-    private final PlanningBudget.Charges charges = new PlanningBudget.Charges();
     private final PlanningBudget budget;
     private final long allowance;
     private long memory, work;
@@ -25,7 +24,7 @@ final class GraphViewBounds<K> implements AutoCloseable {
                                        PlanningBudget budget, long allowance) {
         if (graph.recipes().size() > 64 || seeds.size() > 64 || allowance < 1024 || budget.remainingWork() < 8192)
             return null;
-        long started = budget.threadSearchTicks();
+        long started = budget.threadSearchWork();
         long ports = 0;
         for (var recipe : graph.recipes().values()) {
             budget.check();
@@ -47,7 +46,7 @@ final class GraphViewBounds<K> implements AutoCloseable {
             goals.merge(target, BigInteger.valueOf(amount), BigInteger::add);
             check.model = RecipeCountModel.forShell(List.copyOf(graph.recipes().values()), goals, stock, external, budget);
             if (check.model != null && force && !external.contains(target)) check.model.requireProduction(target, amount);
-            if (check.model == null || budget.searchSince(started) >= check.allowance) {
+            if (check.model == null || budget.threadSearchWork() - started >= check.allowance) {
                 check.close();
                 return null;
             }
@@ -56,7 +55,7 @@ final class GraphViewBounds<K> implements AutoCloseable {
         } catch (RuntimeException | Error failure) {
             check.close();
             throw failure;
-        } finally { check.work = check.charges.addSearch(budget, started); }
+        } finally { check.work = budget.threadSearchWork() - started; }
     }
 
     private GraphViewBounds(PlanningBudget budget, long allowance, long memory) {
@@ -66,7 +65,7 @@ final class GraphViewBounds<K> implements AutoCloseable {
     }
 
     boolean step() {
-        long before = budget.threadSearchTicks();
+        long before = budget.threadSearchWork();
         try {
             budget.checkpoint();
             if (complete) return true;
@@ -79,7 +78,7 @@ final class GraphViewBounds<K> implements AutoCloseable {
                 complete = true;
             }
             return complete;
-        } finally { work += charges.addSearch(budget, before); }
+        } finally { work += budget.threadSearchWork() - before; }
     }
 
     boolean blocked() { return blocked; }

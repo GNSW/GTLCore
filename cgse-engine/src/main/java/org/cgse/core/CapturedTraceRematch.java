@@ -87,7 +87,7 @@ final class CapturedTraceRematch<K> implements AutoCloseable {
             if (!reserve(48L * upper.size())) return true;
             var low = new BigInteger[upper.size()];
             Arrays.fill(low, ZERO);
-            search = CountLcg.proposal(rows, low, upper.toArray(BigInteger[]::new), budget, budget.remainingWork(), true);
+            search = CountLcg.capturedFlow(rows, low, upper.toArray(BigInteger[]::new), budget, budget.remainingWork());
         }
         return done;
     }

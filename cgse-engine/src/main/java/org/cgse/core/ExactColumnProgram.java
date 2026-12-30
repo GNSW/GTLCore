@@ -8,7 +8,6 @@ import java.util.*;
 
 /** Restricted master LP with exact reduced-cost and Farkas pricing over the complete catalog. */
 final class ExactColumnProgram implements AutoCloseable {
-    private final PlanningBudget.Charges charges = new PlanningBudget.Charges();
 
     private final List<ExactLinearProgram.Constraint> rows;
     private final BigInteger[] objective;
@@ -38,7 +37,7 @@ final class ExactColumnProgram implements AutoCloseable {
 
     boolean step() {
         if (result != null) return true;
-        long before = budget.threadTicks();
+        long before = budget.threadWork();
         try {
             budget.check();
             if (work >= allowance || rounds >= 24 || selected.cardinality() > 192) return finish(ExactLinearProgram.Result.UNKNOWN);
@@ -103,7 +102,7 @@ final class ExactColumnProgram implements AutoCloseable {
                 if (farkas) {
                     if (bound.signum() >= 0) return finish(ExactLinearProgram.Result.UNKNOWN);
                     certificate = weights;
-                    budget.exportProof(sink -> sink.addCertificate(
+                    if (budget.proofJournal() != null) budget.proofJournal().add(CountProof.certificate(
                             "complete_column_farkas", objective.length, rows, List.of(), weights, true));
                     return finish(ExactLinearProgram.Result.INFEASIBLE);
                 }
@@ -142,7 +141,7 @@ final class ExactColumnProgram implements AutoCloseable {
         } catch (ExactRational.PrecisionLimit limit) {
             return finish(ExactLinearProgram.Result.UNKNOWN);
         } finally {
-            work += charges.add(budget, before);
+            work += budget.threadWork() - before;
         }
     }
 

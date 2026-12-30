@@ -26,7 +26,7 @@ final class PlanSourceCycles<K> {
                              K target, long amount, Map<K, Long> seeds, boolean preserve) {
         this.recipes = recipes; this.budget = budget;
         this.target = target; this.amount = amount; this.seeds = seeds; this.preserve = preserve;
-        started = budget.threadTicks();
+        started = budget.threadWork();
         allowance = Math.min(262144, budget.remainingWork() / 16);
     }
 
@@ -119,7 +119,7 @@ final class PlanSourceCycles<K> {
             var after = summary(candidate);
             if (contract(before, after, sources, maximumInput) && counts(candidate).equals(counts)) {
                 budget.note("source_cycle_program", "verified; recipes=" + cycle.size() +
-                        "; work=" + (budget.workSince(started)));
+                        "; work=" + (budget.threadWork() - started));
                 // Once a source cycle has been separated, its consumers can
                 // still be split across many old passes. Only an acyclic
                 // remainder is eligible; reuse the already bounded graph.
@@ -129,7 +129,7 @@ final class PlanSourceCycles<K> {
                     if (compact != null && contract(before, summary(compact), sources, maximumInput)
                             && counts(compact).equals(counts)) {
                         budget.note("source_cycle_dag_suffix", "verified; recipes=" + (size - component.cardinality()) +
-                                "; work=" + (budget.workSince(started)));
+                                "; work=" + (budget.threadWork() - started));
                         return compact;
                     }
                 } catch (Stop ignored) { /* Keep the already verified source cycle. */ }
@@ -333,12 +333,12 @@ final class PlanSourceCycles<K> {
         return computation.result();
     }
     private SequenceSummary<K> summary(PlanStep word) {
-        try (var computation = SummaryComputation.borrowed(word, recipes, budget)) {
+        try (var computation = new SummaryComputation<>(word, recipes, budget)) {
             while (!computation.step()) charge();
             return computation.result();
         }
     }
-    private void charge() { budget.check(); if (budget.workSince(started) >= allowance) throw new Stop(); }
+    private void charge() { budget.check(); if (budget.threadWork() - started >= allowance) throw new Stop(); }
     private void reserve(long bytes) { if (!budget.tryReserve(bytes)) throw new Stop(); memory += bytes; }
     private static final class Frame {
         final PlanStep step; int child;

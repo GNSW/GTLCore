@@ -48,8 +48,6 @@ final class PdrCoverability<K> implements AutoCloseable {
     private int depth = 1, pushFrame = 1, pushIndex, lemmas, generalized;
     private List<List<BigInteger>> pushing;
     private boolean propagating;
-    private ExecutionProof.Certificate invariant;
-    private ExecutionProof.Replay checking;
     private BackwardCoverability.Result result;
     private PlanStep witness;
 
@@ -84,7 +82,6 @@ final class PdrCoverability<K> implements AutoCloseable {
     boolean step() {
         if (result != null) return true;
         try {
-            if (checking != null) return verifyInvariant();
             charge();
             if (propagating) return push();
             if (obligations.isEmpty()) {
@@ -145,29 +142,16 @@ final class PdrCoverability<K> implements AutoCloseable {
         if (new HashSet<>(frames.get(pushFrame)).equals(new HashSet<>(frames.get(pushFrame + 1)))) {
             // Recheck the final inductive invariant using only the original
             // transitions. Macros or frame bookkeeping cannot certify closure.
-            invariant = proof(frames.get(pushFrame));
-            checking = new ExecutionProof.Replay(invariant);
-            return verifyInvariant();
+            var proof = proof(frames.get(pushFrame));
+            var verdict = ExecutionProof.verify(proof, Math.max(1024, allowance - work), units -> {
+                work += units;
+                budget.charge(units);
+            });
+            if (verdict == CountProof.Verdict.VERIFIED) {
+                if (budget.proofJournal() != null) budget.proofJournal().add(proof);
+                return finish(BackwardCoverability.Result.CLOSED);
+            }
         }
-        pushFrame++;
-        pushing = null;
-        return false;
-    }
-
-    private boolean verifyInvariant() {
-        long remaining = allowance - work;
-        if (remaining <= 0) throw new Stop();
-        if (!checking.stepWithin(remaining, units -> {
-            budget.charge(units);
-            work += units;
-        })) return false;
-        if (checking.result() == CountProof.Verdict.VERIFIED) {
-            budget.exportProof(sink -> sink.add(invariant));
-            return finish(BackwardCoverability.Result.CLOSED);
-        }
-        // A failed closure check cannot certify any stronger frame.
-        checking = null;
-        invariant = null;
         pushFrame++;
         pushing = null;
         return false;
@@ -241,9 +225,8 @@ final class PdrCoverability<K> implements AutoCloseable {
     }
 
     private void charge() {
-        if (work >= allowance) throw new Stop();
         budget.check();
-        work++;
+        if (++work > allowance) throw new Stop();
     }
 
     private void reserve(long bytes) {
@@ -261,8 +244,6 @@ final class PdrCoverability<K> implements AutoCloseable {
 
     @Override
     public void close() {
-        checking = null;
-        invariant = null;
         budget.release(memory);
         memory = 0;
     }

@@ -7,8 +7,7 @@ import java.math.BigInteger;
 import java.util.*;
 
 /** Exact finite-domain matching. Every signature includes every remaining constraint. */
-final class CountMeetInMiddle implements CountContinuation.WithProof {
-    private final PlanningBudget.Charges charges = new PlanningBudget.Charges();
+final class CountMeetInMiddle implements CountContinuation {
 
     private static final int MAX_STATES = 1_048_576;
 
@@ -90,7 +89,7 @@ final class CountMeetInMiddle implements CountContinuation.WithProof {
     private BigInteger[][][] coefficients;
     private long[][][] compactCoefficients;
     private long[] compactGoalLow, compactGoalHigh, compactQuery;
-    private BigInteger[] goalLow, goalHigh, sum, decoded, counts;
+    private BigInteger[] goalLow, goalHigh, sum, counts;
     private Enumeration enumeratingLeft, enumeratingRight;
     private ScalarTable scalar;
     private CountResidueJoin residueJoin;
@@ -131,7 +130,7 @@ final class CountMeetInMiddle implements CountContinuation.WithProof {
     // partial search. Price its turn against the competing join, leaving
     // the remaining grant for the existing lattice and table strategies.
     private static long closestWork(int n, long span, long left, long right, PlanningBudget budget) {
-        if (span <= left + right || CountSubsetClosest.bytes(n) > budget.availableBytes())
+        if (!budget.nextEnabled() || span <= left + right || CountSubsetClosest.bytes(n) > budget.availableBytes())
             return 0;
         var shape = CountResidueJoin.Shape.create(n, span);
         if (shape == null) return 0;
@@ -499,7 +498,7 @@ final class CountMeetInMiddle implements CountContinuation.WithProof {
                         } else matched = null;
                     }
                     if (matched != null) {
-                        decoded = lower.clone();
+                        counts = lower.clone();
                         decode(matched, 0, split);
                         decode(enumeratingRight.code, split, domains.size());
                         rowIndex = 0;
@@ -511,26 +510,20 @@ final class CountMeetInMiddle implements CountContinuation.WithProof {
                     }
                 }
                 case 3 -> {
-                    if (rowIndex < original.size()) {
-                        var row = original.get(rowIndex);
-                        BigInteger total = BigInteger.ZERO;
-                        for (var term : row.terms().entrySet()) {
-                            charge();
-                            total = total.add(term.getValue().multiply(decoded[term.getKey()]));
-                        }
-                        if (total.compareTo(row.upper()) > 0) throw new IllegalStateException("Finite-domain witness violates original row");
-                        rowIndex++;
+                    if (rowIndex == original.size()) return finish(false, "witness");
+                    var row = original.get(rowIndex++);
+                    BigInteger total = BigInteger.ZERO;
+                    for (var term : row.terms().entrySet()) {
+                        charge();
+                        total = total.add(term.getValue().multiply(counts[term.getKey()]));
                     }
-                    if (rowIndex == original.size()) {
-                        counts = decoded;
-                        return finish(false, "witness");
-                    }
+                    if (total.compareTo(row.upper()) > 0) throw new IllegalStateException("Finite-domain witness violates original row");
                 }
                 default -> throw new IllegalStateException("Invalid count matching phase");
             }
             return false;
         } catch (LocalLimit limit) {
-            decoded = null;
+            counts = null;
             return finish(false, costProbe ? "estimated_cost_probe_limit" : "work_limit");
         }
     }
@@ -676,7 +669,7 @@ final class CountMeetInMiddle implements CountContinuation.WithProof {
             included.add(opposite);
         }
         if (dimensions.isEmpty()) {
-            decoded = lower.clone();
+            counts = lower.clone();
             decode(0, 0, domains.size());
             rowIndex = 0;
             phase = 3;
@@ -706,7 +699,7 @@ final class CountMeetInMiddle implements CountContinuation.WithProof {
         if (largeBinary && (!equalities || dims != 1)) return finish(false, "residue_requires_scalar_equality");
         if (!equalities) preparePointRange();
         prepareCompact();
-        if (retaining && !packedCovers && equalities && dims == 1 &&
+        if (retaining && budget.nextEnabled() && !packedCovers && equalities && dims == 1 &&
                 compactCoefficients != null && domains.stream().allMatch(domain -> domain.size == 2)) {
             long span = 0;
             for (var pair : compactCoefficients) {
@@ -728,7 +721,7 @@ final class CountMeetInMiddle implements CountContinuation.WithProof {
     }
 
     private void decodeBinary(long candidate) {
-        decoded = lower.clone();
+        counts = lower.clone();
         decode((int) (candidate & ((1L << split) - 1)), 0, split);
         decode((int) (candidate >>> split), split, domains.size());
         rowIndex = 0;
@@ -750,10 +743,10 @@ final class CountMeetInMiddle implements CountContinuation.WithProof {
             }
             var shape = CountResidueJoin.Shape.create(values.length, span);
             if (shape == null) return finish(false, "residue_shape_limit");
-            long started = budget.threadTicks();
+            long started = budget.threadWork();
             boolean lattice;
             try { lattice = CountSubsetLattice.eligible(values, budget); }
-            finally { work += charges.add(budget, started); }
+            finally { work += budget.threadWork() - started; }
             if (lattice) {
                 // Keep this numeric attempt within the existing matching grant.
                 // Its decline/limit falls through to the retained exact matcher.
@@ -931,7 +924,7 @@ final class CountMeetInMiddle implements CountContinuation.WithProof {
                     int entry = Math.abs(slot) - 1;
                     if (keys[entry] == key) {
                         int left = slot < 0 ? entry ^ mask : entry;
-                        decoded = lower.clone();
+                        counts = lower.clone();
                         decode(left ^ flip, 0, split);
                         decode(code, split, domains.size());
                         rowIndex = 0;
@@ -981,9 +974,7 @@ final class CountMeetInMiddle implements CountContinuation.WithProof {
                 }
                 cursor++;
             }
-            // The last paid lookup may coincide with the end of the quantum.
-            // A non-empty collision chain still has entries to inspect.
-            return phase == 2 && cursor == probeSize && slot == 0 && finish(true, "exhaustive_infeasible");
+            return false;
         }
     }
 
@@ -1297,7 +1288,7 @@ final class CountMeetInMiddle implements CountContinuation.WithProof {
     private void decode(int code, int start, int end) {
         for (int i = start; i < end; i++) {
             Domain domain = domains.get(i);
-            domain.assign(decoded, code % domain.size);
+            domain.assign(counts, code % domain.size);
             code /= domain.size;
         }
     }
@@ -1380,8 +1371,7 @@ final class CountMeetInMiddle implements CountContinuation.WithProof {
         return Math.max(0, estimate - work) + 262144;
     }
 
-    @Override
-    public boolean infeasible() {
+    boolean infeasible() {
         return complete && infeasible;
     }
 
@@ -1419,7 +1409,6 @@ final class CountMeetInMiddle implements CountContinuation.WithProof {
         closest = null;
         if (subsetLattice != null) subsetLattice.close();
         subsetLattice = null;
-        decoded = null;
         residueValues = null;
         rows.clear();
         budget.release(memory);

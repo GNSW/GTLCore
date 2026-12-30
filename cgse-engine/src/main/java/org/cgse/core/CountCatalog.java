@@ -50,8 +50,8 @@ final class CountCatalog<K> {
         return incidences + recipes.size() + keys.size() + external.size();
     }
 
-    GraphCompiler.CountClosure<K> closure() {
-        return new GraphCompiler.CountClosure<>(recipes, keys, incidences);
+    long sparseBytes() {
+        return 128L * weight();
     }
 
     /**

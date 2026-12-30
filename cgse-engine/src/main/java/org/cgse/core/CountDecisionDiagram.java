@@ -7,7 +7,7 @@ import java.math.BigInteger;
 import java.util.*;
 
 /** Reduced multi-valued decision diagram with exact residual-state subsumption. */
-final class CountDecisionDiagram implements CountContinuation.WithProof {
+final class CountDecisionDiagram implements CountContinuation {
 
     private record Node(List<BigInteger> residual, Node parent, int value) {}
 
@@ -18,23 +18,7 @@ final class CountDecisionDiagram implements CountContinuation.WithProof {
         }
     }
 
-    private final List<ExactLinearProgram.Constraint> source;
-    private List<ExactLinearProgram.Constraint> rows;
-    private BitSet support;
-    private int cursor;
-    private boolean projecting;
-    private int active, widest;
-    // Retain the partially read row across all three scans. Its sum
-    // belongs to projection, root setup or witness verification in turn.
-    private Iterator<Map.Entry<Integer, BigInteger>> terms;
-    private BigInteger sum;
-    private boolean marking;
-    private int[] degrees;
-    private BigInteger[] witness;
-    private List<BigInteger> residual;
-    private int edgesLeft, compared;
-    private Iterator<Node> pending;
-    private Node other;
+    private final List<ExactLinearProgram.Constraint> rows;
     private final BigInteger[] lower, upper;
     private final PlanningBudget budget;
     private long allowance;
@@ -50,196 +34,152 @@ final class CountDecisionDiagram implements CountContinuation.WithProof {
     private boolean complete, infeasible;
 
     CountDecisionDiagram(List<ExactLinearProgram.Constraint> rows, BigInteger[] lower, BigInteger[] upper, PlanningBudget budget, long maximumWork) {
-        this.source = this.rows = rows;
+        this.rows = rows;
         this.lower = lower;
         this.upper = upper;
         this.budget = budget;
         retentionLimit = budget.availableBytes() / 8;
         allowance = Math.min(maximumWork, budget.remainingWork() / 16);
-        if (allowance < 2048) {
+        int n = lower.length, m = rows.size();
+        if (n > 128 || m > 512 || allowance < 2048 || (long) n * m > 32768) {
             complete = true;
             return;
         }
-        int n = lower.length;
-        if (within(n, rows.size()) && spans()) {
-            long bytes = storage(n, rows.size());
-            if (budget.tryReserve(bytes)) {
-                memory = bytes;
+        widths = new int[n];
+        for (int i = 0; i < n; i++) {
+            if (upper[i] == null) {
+                complete = true;
                 return;
             }
+            BigInteger width = upper[i].subtract(lower[i]);
+            if (width.signum() < 0 || width.compareTo(BigInteger.valueOf(64)) > 0) {
+                complete = true;
+                return;
+            }
+            widths[i] = width.intValueExact();
         }
-        // CountReduction retains explicit bounds as inequalities. Count the
-        // residual rows and the dimensions they actually couple before
-        // declaring a diagram too large. Scan only on failed admission.
-        long scratch = 4096L + 16L * n + 8L * Math.min(rows.size(), 512);
-        if (n > 16384 || n + (long) rows.size() > allowance || scratch > retentionLimit || !budget.tryReserve(scratch)) {
+        // Wide domains on many coordinates tend to have distinct residuals:
+        // leave the compact arithmetic representation its search budget.
+        if (n > 12 && Arrays.stream(widths).anyMatch(w -> w > 8)) {
             complete = true;
             return;
         }
-        memory = scratch;
-        projecting = true;
-        support = new BitSet(n);
-        this.rows = new ArrayList<>();
-        widths = new int[n];
-    }
-
-    private static long storage(int n, int m) {
-        return 2048L + 256L * (n + 1) * m;
-    }
-
-    private static boolean within(int n, int m) {
-        return n <= 128 && m <= 512 && (long) n * m <= 32768;
-    }
-
-    private boolean spans() {
-        int n = lower.length;
-        widths = new int[n];
-        for (int i = 0; i < lower.length; i++) {
-            if (upper[i] == null) return false;
-            BigInteger width = upper[i].subtract(lower[i]);
-            if (width.signum() < 0 || width.compareTo(BigInteger.valueOf(n > 12 ? 8 : 64)) > 0) return false;
-            widths[i] = width.intValueExact();
+        long bytes = 2048L + 256L * (n + 1) * m;
+        if (!budget.tryReserve(bytes)) {
+            complete = true;
+            return;
         }
-        return true;
-    }
-
-    private boolean readRow(ExactLinearProgram.Constraint row, BigInteger[] point) {
-        if (terms == null) {
-            sum = BigInteger.ZERO;
-            terms = row.terms().entrySet().iterator();
-        }
-        while (terms.hasNext()) {
-            if (!charge()) return false;
-            var term = terms.next();
-            int id = term.getKey();
-            BigInteger a = term.getValue();
-            // Projection uses the maximizing corner of the whole box.
-            BigInteger value = point != null ? point[id] : a.signum() > 0 ? upper[id] : lower[id];
-            if (value == null) throw new Stop();
-            if (degrees != null) degrees[id]++;
-            sum = sum.add(a.multiply(value));
-        }
-        terms = null;
-        return true;
-    }
-
-    private boolean project() {
-        for (int i = 0; cursor < source.size() && i < 32; i++, cursor++) {
-            var row = source.get(cursor);
-            if (!marking) {
-                if (terms == null && !charge()) return true;
-                if (!readRow(row, null)) return true;
-                if (sum.compareTo(row.upper()) <= 0) continue;
-                marking = true;
-                terms = row.terms().entrySet().iterator();
-            }
-            while (terms.hasNext()) {
-                if (!charge()) return true;
-                int id = terms.next().getKey();
-                if (support.get(id) || lower[id].equals(upper[id])) continue;
-                if (upper[id] == null) return complete = true;
-                BigInteger width = upper[id].subtract(lower[id]);
-                if (width.signum() < 0 || width.compareTo(BigInteger.valueOf(64)) > 0) return complete = true;
-                widths[id] = width.intValue();
-                widest = Math.max(widest, widths[id]);
-                support.set(id);
-                active++;
-                if (active > 128 || active > 12 && widest > 8) return complete = true;
-            }
-            terms = null;
-            marking = false;
-            rows.add(row);
-            if (!within(active, rows.size())) return complete = true;
-        }
-        if (cursor < source.size()) return false;
-        // Lift missing coordinates to their lower endpoint. Even an unused
-        // column must have a nonempty domain for that lift to be legal.
-        while (cursor - source.size() < lower.length) {
-            if (!charge()) return true;
-            int i = cursor++ - source.size();
-            if (upper[i] != null && upper[i].compareTo(lower[i]) < 0) return complete = true;
-        }
-        reserve(storage(active, rows.size()));
-        projecting = false;
-        cursor = 0;
-        return false;
+        memory = bytes;
     }
 
     private boolean prepared;
 
-    private boolean prepare() {
-        int n = support == null ? lower.length : active, m = rows.size();
-        if (order == null) {
-            if (degrees == null) {
-                if (!charge()) return true;
-                degrees = new int[lower.length];
-                residual = new ArrayList<>(m);
-            }
-            // Compute the ordering and the residuals in the same walk.
-            while (residual.size() < m) {
-                var row = rows.get(residual.size());
-                if (!readRow(row, lower)) return true;
-                residual.add(row.upper().subtract(sum));
-            }
+    private void prepare() {
+        int n = lower.length, m = rows.size();
+        try {
             var ids = new ArrayList<Integer>();
-            for (int i = 0; i < lower.length; i++) if (support == null || support.get(i)) ids.add(i);
-            ids.sort(Comparator.<Integer>comparingInt(i -> -degrees[i]).thenComparingInt(i -> i));
+            int[] degree = new int[n];
+            for (var row : rows) for (int id : row.terms().keySet()) degree[id]++;
+            for (int i = 0; i < n; i++) ids.add(i);
+            ids.sort(Comparator.<Integer>comparingInt(i -> -degree[i]).thenComparingInt(i -> i));
             order = ids.stream().mapToInt(Integer::intValue).toArray();
-            degrees = null;
             minimum = new BigInteger[n + 1][m];
             maximum = new BigInteger[n + 1][m];
             coefficients = new BigInteger[n][m];
             Arrays.fill(minimum[n], BigInteger.ZERO);
             Arrays.fill(maximum[n], BigInteger.ZERO);
+            for (int at = n - 1; at >= 0; at--) for (int r = 0; r < m; r++) {
+                charge();
+                BigInteger a = rows.get(r).terms().getOrDefault(order[at], BigInteger.ZERO);
+                coefficients[at][r] = a;
+                BigInteger extent = a.multiply(BigInteger.valueOf(widths[order[at]]));
+                minimum[at][r] = minimum[at + 1][r].add(extent.min(BigInteger.ZERO));
+                maximum[at][r] = maximum[at + 1][r].add(extent.max(BigInteger.ZERO));
+            }
+            List<BigInteger> root = new ArrayList<>();
+            for (var row : rows) {
+                BigInteger residual = row.upper();
+                for (var term : row.terms().entrySet()) {
+                    charge();
+                    residual = residual.subtract(term.getValue().multiply(lower[term.getKey()]));
+                }
+                root.add(residual);
+            }
+            frontier.add(new Node(List.copyOf(root), null, 0));
+            if (budget.proofJournal() != null) proofLayers.add(List.of(List.copyOf(root)));
+        } catch (Stop stopped) {
+            complete = true;
+        } catch (RuntimeException | Error failure) {
+            close();
+            throw failure;
         }
-        while (cursor < n * m) {
-            if (!charge()) return true;
-            int at = n - 1 - cursor / m, r = cursor++ % m;
-            BigInteger a = rows.get(r).terms().getOrDefault(order[at], BigInteger.ZERO);
-            coefficients[at][r] = a;
-            BigInteger extent = a.multiply(BigInteger.valueOf(widths[order[at]]));
-            minimum[at][r] = minimum[at + 1][r].add(extent.min(BigInteger.ZERO));
-            maximum[at][r] = maximum[at + 1][r].add(extent.max(BigInteger.ZERO));
-        }
-        var root = List.copyOf(residual);
-        frontier.add(new Node(root, null, 0));
-        if (budget.proofJournal() != null) proofLayers.add(List.of(root));
-        residual = null;
-        cursor = 0;
-        prepared = true;
-        return false;
     }
 
     public boolean step() {
         if (complete || paused) return true;
+        budget.checkpoint();
+        if (retaining && work >= allowance) return paused = true;
         try {
-            budget.checkpoint();
-            if (retaining && work >= allowance) return paused = true;
-            if (projecting) return project();
-            if (!prepared) return prepare();
-            if (layer == order.length) return verify();
-            // Opening a group of transitions costs one unit only once,
-            // even when the caller resumes with one unit at a time.
-            if (edgesLeft == 0) {
-                if (!charge()) return true;
-                edgesLeft = 32;
+            charge();
+            if (!prepared) {
+                prepared = true;
+                prepare();
+                return complete;
             }
-            while (edgesLeft > 0 && parent < frontier.size()) {
+            if (frontier.isEmpty()) {
+                infeasible = true;
+                return finish("proven_infeasible");
+            }
+            if (layer == order.length) {
+                for (Node node : frontier) {
+                    if (node.residual.stream().anyMatch(v -> v.signum() < 0)) continue;
+                    counts = lower.clone();
+                    for (int at = layer - 1; at >= 0; at--) {
+                        counts[order[at]] = counts[order[at]].add(BigInteger.valueOf(node.value));
+                        node = node.parent;
+                    }
+                    verify();
+                    return finish("verified_witness");
+                }
+                infeasible = true;
+                return finish("proven_infeasible");
+            }
+            for (int sliced = 0; sliced < 32 && parent < frontier.size() && (!retaining || work < allowance); sliced++) {
                 Node previous = frontier.get(parent);
-                if (residual == null) residual = new ArrayList<>();
-                while (residual.size() < rows.size()) {
-                    if (!charge()) return true;
-                    int r = residual.size();
+                List<BigInteger> residual = new ArrayList<>();
+                boolean blocked = false;
+                for (int r = 0; r < rows.size(); r++) {
+                    charge();
                     BigInteger b = previous.residual.get(r).subtract(coefficients[layer][r].multiply(BigInteger.valueOf(value)));
                     if (b.compareTo(minimum[layer + 1][r]) < 0) {
-                        residual = null;
+                        blocked = true;
                         break;
                     }
                     residual.add(b.min(maximum[layer + 1][r]));
                 }
-                if (residual != null && !insert(previous)) return true;
-                residual = null;
-                edgesLeft--;
+                if (!blocked) {
+                    List<BigInteger> key = List.copyOf(residual);
+                    if (next.containsKey(key)) merged++;
+                    else {
+                        // With the same suffix and domains, greater remaining
+                        // capacity in EVERY original row covers the other state.
+                        // No item/fluid costs or unrelated resources are added.
+                        boolean dominated = false;
+                        if (next.size() <= 32) for (Node other : next.values()) {
+                            if (dominates(other.residual, key)) {
+                                dominated = true;
+                                break;
+                            }
+                        }
+                        if (dominated) subsumed++;
+                        else {
+                            if (created >= 16384) throw new Stop();
+                            reserve(160L + 96L * rows.size());
+                            created++;
+                            next.put(key, new Node(key, previous, value));
+                        }
+                    }
+                }
                 if (++value > widths[order[layer]]) {
                     parent++;
                     value = 0;
@@ -248,127 +188,47 @@ final class CountDecisionDiagram implements CountContinuation.WithProof {
             if (parent == frontier.size()) {
                 frontier = new ArrayList<>(next.values());
                 next.clear();
-                parent = value = edgesLeft = 0;
+                parent = value = 0;
                 layer++;
                 if (budget.proofJournal() != null) proofLayers.add(frontier.stream().map(Node::residual).toList());
-                // Closing the last edge and recording its proof are one transition.
-                if (frontier.isEmpty()) {
-                    infeasible = true;
-                    return finish("proven_infeasible");
-                }
             }
             return false;
         } catch (Stop stopped) {
+            counts = null;
             return finish("local_limit");
-        } catch (RuntimeException | Error failure) {
-            close();
-            throw failure;
         }
     }
 
-    // Greater capacity on every row dominates the same suffix. The next
-    // frontier is stable until this edge is completely checked.
-    private boolean insert(Node previous) {
-        if (pending == null) {
-            if (next.containsKey(residual)) {
-                merged++;
-                return true;
-            }
-            if (next.size() <= 32) pending = next.values().iterator();
+    private boolean dominates(List<BigInteger> a, List<BigInteger> b) {
+        for (int r = 0; r < a.size(); r++) {
+            charge();
+            if (a.get(r).compareTo(b.get(r)) < 0) return false;
         }
-        while (pending != null && (other != null || pending.hasNext())) {
-            if (other == null) {
-                other = pending.next();
-                compared = 0;
-            }
-            while (compared < residual.size()) {
-                if (!charge()) return false;
-                int r = compared++;
-                if (other.residual.get(r).compareTo(residual.get(r)) < 0) {
-                    other = null;
-                    break;
-                }
-            }
-            if (other != null) {
-                pending = null;
-                other = null;
-                subsumed++;
-                return true;
-            }
-        }
-        pending = null;
-        if (created >= 16384) throw new Stop();
-        reserve(160L + 96L * rows.size());
-        created++;
-        var key = List.copyOf(residual);
-        next.put(key, new Node(key, previous, value));
         return true;
     }
 
-    private boolean verify() {
-        if (witness == null) {
-            if (!charge()) return true;
-            for (Node node : frontier) {
-                if (node.residual.stream().anyMatch(v -> v.signum() < 0)) continue;
-                witness = lower.clone();
-                for (int at = layer - 1; at >= 0; at--) {
-                    witness[order[at]] = witness[order[at]].add(BigInteger.valueOf(node.value));
-                    node = node.parent;
-                }
-                break;
+    private void verify() {
+        for (var row : rows) {
+            BigInteger sum = BigInteger.ZERO;
+            for (var term : row.terms().entrySet()) {
+                charge();
+                sum = sum.add(term.getValue().multiply(counts[term.getKey()]));
             }
-            if (witness == null) {
-                infeasible = true;
-                return finish("proven_infeasible");
-            }
-        }
-        while (cursor < source.size()) {
-            var row = source.get(cursor);
-            if (!readRow(row, witness)) return true;
             if (sum.compareTo(row.upper()) > 0) throw new IllegalStateException("Decision diagram witness violates original constraint");
-            cursor++;
         }
-        counts = witness;
-        return finish("verified_witness");
     }
 
     private boolean finish(String detail) {
-        if (infeasible) budget.exportProof(sink -> {
-            if (proofLayers.size() != layer + 1) {
-                // Late attachment (or a disabled layer) omits part of the
-                // replay. It does not invalidate the live frontier proof.
-                sink.markIncomplete();
-                return;
-            }
-            if (!sink.prepare(rows.size() + 3L * lower.length + created, 352L * rows.size())) return;
-            // Keep the surviving inequalities and column ids verbatim.
-            // An omitted free coordinate is absent from every such row.
-            // Use a finite representative for its irrelevant unbounded domain.
-            var high = upper.clone();
-            var permutation = new ArrayList<Integer>(lower.length);
-            for (int id : order) permutation.add(id);
-            if (support != null) for (int i = 0; i < high.length; i++) if (!support.get(i)) {
-                if (high[i] == null) high[i] = lower[i];
-                permutation.add(i);
-            }
-            sink.add(new CountProof.Diagram(support == null ? "integer_decision_diagram" : "integer_interval_diagram",
-                    lower.length, rows.stream().map(CountProof::row).toList(), Arrays.asList(lower),
-                    Arrays.asList(high), permutation, proofLayers));
-        });
+        if (infeasible && budget.proofJournal() != null) budget.proofJournal().add(new CountProof.Diagram("integer_decision_diagram", lower.length,
+                rows.stream().map(CountProof::row).toList(), Arrays.asList(lower), Arrays.asList(upper), Arrays.stream(order).boxed().toList(), proofLayers));
         complete = true;
         budget.note("count_mdd", detail + "; layer=" + layer + "; nodes=" + created + "; merged=" + merged + "; dominated=" + subsumed + "; work=" + work);
         return true;
     }
 
-    private boolean charge() {
-        if (work >= allowance) {
-            if (!retaining) throw new Stop();
-            paused = true;
-            return false;
-        }
+    private void charge() {
         budget.check();
-        work++;
-        return true;
+        if (++work > allowance && !retaining) throw new Stop();
     }
 
     private void reserve(long bytes) {
@@ -380,8 +240,7 @@ final class CountDecisionDiagram implements CountContinuation.WithProof {
         return counts == null ? null : counts.clone();
     }
 
-    @Override
-    public boolean infeasible() {
+    boolean infeasible() {
         return infeasible;
     }
 
@@ -394,7 +253,7 @@ final class CountDecisionDiagram implements CountContinuation.WithProof {
     // Reward completed layers rather than exponential state accumulation.
     public long progress() { return layer; }
     public boolean matches(List<ExactLinearProgram.Constraint> rows, BigInteger[] low, BigInteger[] high) {
-        return source.equals(rows) && Arrays.equals(lower, low) && Arrays.equals(upper, high);
+        return this.rows.equals(rows) && Arrays.equals(lower, low) && Arrays.equals(upper, high);
     }
     public void resume(long quantum) {
         if (!paused || complete) throw new IllegalStateException("CountDecisionDiagram is not paused");
@@ -406,16 +265,6 @@ final class CountDecisionDiagram implements CountContinuation.WithProof {
     public void close() {
         complete = true;
         paused = false;
-        terms = null;
-        pending = null;
-        other = null;
-        degrees = null;
-        residual = null;
-        witness = null;
-        minimum = maximum = coefficients = null;
-        frontier.clear();
-        next.clear();
-        proofLayers.clear();
         budget.release(memory);
         memory = 0;
     }

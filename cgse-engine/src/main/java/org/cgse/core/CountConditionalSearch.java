@@ -8,7 +8,6 @@ import java.util.List;
 
 /** A scoped local portfolio: retain the proving frontier while repairing its integer kernel. */
 final class CountConditionalSearch implements AutoCloseable {
-    private final PlanningBudget.Charges charges = new PlanningBudget.Charges();
     private final List<ExactLinearProgram.Constraint> rows;
     private final BigInteger[] lower, upper;
     private final PlanningBudget budget;
@@ -26,7 +25,7 @@ final class CountConditionalSearch implements AutoCloseable {
         this.upper = upper;
         this.budget = budget;
         allowance = quantum;
-        long before = budget.threadSearchTicks();
+        long before = budget.threadSearchWork();
         try {
             if (!budget.tryReserve(256)) { complete = true; return; }
             memory = 256;
@@ -40,14 +39,14 @@ final class CountConditionalSearch implements AutoCloseable {
             long first = phase == 0 ? Math.max(1024, Math.min(4096, quantum / 8)) : quantum;
             lcg = new CountLcg(rows, lower, upper, budget, first);
         } catch (RuntimeException | Error failure) { close(); throw failure; }
-        finally { work += charges.addSearch(budget, before); }
+        finally { work += budget.threadSearchWork() - before; }
     }
 
     boolean step() {
         if (complete) return true;
         budget.checkpoint();
         if (work >= allowance) { paused = true; return complete = true; }
-        long before = budget.threadSearchTicks();
+        long before = budget.threadSearchWork();
         try {
             if (phase == 1) {
                 if (!lattice.step()) return false;
@@ -83,18 +82,17 @@ final class CountConditionalSearch implements AutoCloseable {
                     phase = 1;
                     return false;
                 }
+                phase = 2;
+                lcg.resume(remaining);
             }
-            // A sole proving child inherits this turn. It can cross its own
-            // deadline in the very step that suspends the conditional owner.
-            boolean sole = phase == 2 && lattice == null;
-            if (!(sole ? lcg.stepWithin(allowance - work) : lcg.step())) return false;
+            if (!lcg.step()) return false;
             counts = lcg.counts();
             infeasible = lcg.infeasible();
             if (counts != null || infeasible || !lcg.paused()) return complete = true;
             if (phase == 0) return false;
             paused = true;
             return complete = true;
-        } finally { work += charges.addSearch(budget, before); }
+        } finally { work += budget.threadSearchWork() - before; }
     }
 
     boolean paused() { return paused; }
@@ -103,8 +101,8 @@ final class CountConditionalSearch implements AutoCloseable {
 
     void resume(long quantum) {
         if (!paused || quantum <= 0) throw new IllegalStateException("Conditional search is not paused");
-        long from = phase == 2 && lattice == null ? allowance : work;
-        allowance = CountPortfolioPolicy.extendTurn(from, work, quantum, budget.requireSearchRoom());
+        if (budget.remainingWork() == 0) budget.check();
+        allowance = work + Math.min(quantum, budget.remainingWork());
         complete = paused = false;
     }
 

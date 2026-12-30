@@ -158,7 +158,7 @@ final class LinearMacroCompilation<K> implements AutoCloseable {
                 budget.reserve(bytes);
                 retained[0] += bytes;
                 return new PlanStep.Sequence(children);
-            }, budget, bytes -> retained[0] += bytes, true);
+            }, budget, bytes -> retained[0] += bytes);
             expandedBytes = retained[0];
             complete = true;
             return result;

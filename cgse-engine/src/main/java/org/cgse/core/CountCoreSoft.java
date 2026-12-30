@@ -8,7 +8,6 @@ import java.util.*;
 
 /** Implicit weighted hitting sets of independently checked unsatisfiable soft cores. */
 final class CountCoreSoft implements AutoCloseable {
-    private final PlanningBudget.Charges charges = new PlanningBudget.Charges();
 
     private final List<ExactLinearProgram.Constraint> hard;
     private final List<BitSet> cores = new ArrayList<>();
@@ -47,11 +46,9 @@ final class CountCoreSoft implements AutoCloseable {
         Arrays.fill(relaxed, BigInteger.ZERO);
     }
 
-    boolean step() { return step(false); }
-
-    boolean step(boolean firstWitness) {
+    boolean step() {
         if (complete) return true;
-        long before = budget.threadTicks();
+        long before = budget.threadWork();
         try {
             budget.check();
             if (work >= allowance) return finish();
@@ -90,10 +87,8 @@ final class CountCoreSoft implements AutoCloseable {
             var witness = probe.counts();
             if (witness != null) {
                 counts = witness;
-                if (firstWitness) return complete = true;
-                var score = BigInteger.ZERO;
-                for (var preference : soft) if (!satisfies(preference.condition(), witness)) score = score.add(preference.weight());
-                cost = score;
+                cost = BigInteger.ZERO;
+                for (var preference : soft) if (!satisfies(preference.condition(), witness)) cost = cost.add(preference.weight());
                 if (cost.compareTo(lower) < 0) throw new IllegalStateException("Soft witness contradicts checked core lower bound");
                 optimal = cost.equals(lower);
                 return finish();
@@ -103,19 +98,13 @@ final class CountCoreSoft implements AutoCloseable {
             if (!proof.closed() || CountProof.verify(proof, Math.max(1, allowance - work), budget::charge) != CountProof.Verdict.VERIFIED) return finish();
             var core = new BitSet();
             for (int j = 0; j < soft.size(); j++) if (relaxed[j].signum() == 0) core.set(j);
-            // A checked core with no active preference is already a
-            // hard contradiction. No minimization or next turn is needed.
-            if (core.isEmpty()) {
-                infeasible = true;
-                return finish();
-            }
             minimizer = new CountCoreMinimize(hard, low, high, soft, core, proof, budget,
                     Math.min(8192, Math.max(0, (allowance - work) / 4)));
             probe.close();
             probe = null;
             return false;
         } finally {
-            work += charges.add(budget, before);
+            work += budget.threadWork() - before;
         }
     }
 

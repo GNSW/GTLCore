@@ -179,6 +179,7 @@ public abstract class CraftConfirmMenuMixin extends AEBaseMenu implements IConfi
     @Shadow(remap = false)
     private Future<ICraftingPlan> job;
 
+<<<<<<< HEAD
     // A worker may fail after broadcast HEAD while AE is updating the CPU list.
     // Interpret the same completion that AE is about to consume. A recognized
     // planning failure keeps the menu open for an explicit retry.
@@ -206,10 +207,29 @@ public abstract class CraftConfirmMenuMixin extends AEBaseMenu implements IConfi
         return true;
     }
 
+=======
+>>>>>>> parent of 9d463ac3 (Merge pull request #357 from autumn-2-net/feat/cgse-next-0.4)
     @Inject(method = "broadcastChanges", at = @At("HEAD"))
     private void gtlcore$planningProgress(CallbackInfo ci) {
         if (!isClientSide()) gtlcore$checkProviders();
         if (!isClientSide()) gtlcore$validateInventoryReservation();
+        if (!isClientSide() && job instanceof GraphPlanningRequest request && request.isCompletedExceptionally() && !request.isCancelled()) {
+            // Unknown planner failures may be handled by AE's native error
+            // path; they must not keep a provisional refresh claim alive.
+            gtlcore$releaseInventoryReservation();
+            try {
+                request.join();
+            } catch (java.util.concurrent.CompletionException error) {
+                String key = GraphPlanningFailure.messageKey(error);
+                if (key != null) {
+                    gtlcore$planningFailure = key;
+                    job = null;
+                    result = null;
+                    plan = null;
+                    gtlcore$releaseInventoryReservation();
+                }
+            }
+        }
         if (isClientSide()) return;
         // Sync the loaded server engine even for a plan that finished before
         // the first menu tick. Keep the version visible after planning ends.
@@ -219,8 +239,9 @@ public abstract class CraftConfirmMenuMixin extends AEBaseMenu implements IConfi
             return;
         }
         var display = ConfigHolder.INSTANCE.interaction;
-        if (request.noticeDue(0, display.ae2CgseNextProgressMs)) {
-            long delay = display.ae2CgseNextRateDelayMs * 1_000_000L;
+        boolean next = request.budget().nextEnabled();
+        if (request.noticeDue(0, next ? display.ae2CgseNextProgressMs : 1000)) {
+            long delay = (next ? display.ae2CgseNextRateDelayMs : display.ae2GraphPlannerNoticeAfterMs) * 1_000_000L;
             var sample = request.sampleProgress(request.budget().elapsedNanos() >= delay);
             var phase = sample.phase().name().toLowerCase(java.util.Locale.ROOT);
             var status = Component.translatable("gtlcore.ae.graph.planning_rate",
@@ -640,12 +661,6 @@ public abstract class CraftConfirmMenuMixin extends AEBaseMenu implements IConfi
         }
         if (!isClientSide()) {
             gtlcore$checkProviders();
-            // AE calls startJob before clearing the completed future on auto-start.
-            // If we defer it here, let the next broadcast publish the summary and
-            // consume that future. Only the saved confirmation may resume.
-            if (job != null && result instanceof AeGraphPlan && job.isDone() &&
-                    (gtlcore$providerCheck != null || !gtlcore$providerWarning.isEmpty()))
-                ((CraftConfirmMenu) (Object) this).setAutoStart(false);
         }
         if (gtlcore$providerCheck != null) {
             // Remember a real click that arrived during a periodic check too.
@@ -890,9 +905,7 @@ public abstract class CraftConfirmMenuMixin extends AEBaseMenu implements IConfi
                 ConfigHolder.INSTANCE.ae.enableAe2ManualCraftingInventoryLock;
         boolean refreshing = gtlcore$reservationRefreshJob != null && !gtlcore$reservationRefreshJob.isCancelled() &&
                 (job == gtlcore$reservationRefreshJob && result == null ||
-                        // During auto-start AE publishes result one broadcast before it clears job.
-                        (job == null || job == gtlcore$reservationRefreshJob) && gtlcore$reservationRefreshJob.isDone() &&
-                                result instanceof AeGraphPlan && !result.simulation());
+                        job == null && gtlcore$reservationRefreshJob.isDone() && result instanceof AeGraphPlan && !result.simulation());
         if (gtlcore$closed || !enabled || (!refreshing && (result != gtlcore$reservedPlan || plan == null)) ||
                 grid == null || grid != gtlcore$reservedGrid || getActionSource() != gtlcore$reservationSource ||
                 grid.getStorageService().getInventory() != gtlcore$reservedStorage)

@@ -8,13 +8,11 @@ import java.util.*;
 
 /**
  * Condition a small cutset, then solve the independent, possibly unbounded
- * integer blocks with retained LCG and integer-kernel repair. A proof
- * excludes just one interface tuple. Only complete coverage can refute
- * this count model. No result here certifies an execution order.
+ * integer blocks with retained LCG and integer-kernel repair. Only count witnesses leave this neighborhood;
+ * local failures never become global conflicts or execution-order proofs.
  * Component memo entries belong to this exact model and their interface values.
  */
 final class CountInterfaceSearch implements AutoCloseable {
-    private final PlanningBudget.Charges charges = new PlanningBudget.Charges();
 
     private static final class Stop extends RuntimeException {
         Stop() { super(null, null, false, false); }
@@ -46,14 +44,14 @@ final class CountInterfaceSearch implements AutoCloseable {
     private final List<Block> blocks = new ArrayList<>();
     private final List<ExactLinearProgram.Constraint> interfaceRows = new ArrayList<>();
     private final Deque<Local> suspended = new ArrayDeque<>();
-    private final BitSet pending = new BitSet(), retry = new BitSet(), rejected = new BitSet();
+    private final BitSet pending = new BitSet(), retry = new BitSet();
     private BigInteger[] assignment, counts;
     private int[] cutset, domains;
     private Local solving;
     private int states = 1, state, cursor, round;
-    private long memory, work, stepStarted, hits, calls, unknown, resumed, evicted;
+    private long memory, work, stepStarted, hits, calls, unknown, rejected, resumed, evicted;
     private long retentionFloor;
-    private boolean prepared, tupleStarted, complete, retryVisit, infeasible;
+    private boolean prepared, tupleStarted, complete, retryVisit;
 
     CountInterfaceSearch(List<ExactLinearProgram.Constraint> rows, BigInteger[] lower, BigInteger[] upper,
                          PlanningBudget budget, long maximumWork) {
@@ -72,13 +70,9 @@ final class CountInterfaceSearch implements AutoCloseable {
         if (complete || paused) return true;
         budget.checkpoint();
         if (retaining && work >= allowance) return paused = true;
-        stepStarted = budget.threadSearchTicks();
+        stepStarted = budget.threadSearchWork();
         try {
-            // A conditional step pays for its scans. The forwarding call
-            // still consumes time on the scheduler's service clock.
-            if (solving == null) charge();
-            else if (work >= allowance) throw new Stop();
-            else budget.dispatch();
+            charge();
             if (!prepared) {
                 prepared = true;
                 prepare();
@@ -104,8 +98,7 @@ final class CountInterfaceSearch implements AutoCloseable {
                     if (values != null) remember(local, values);
                 }
                 if (values == null) {
-                    if (local.impossible) return rejectTuple();
-                    unknown++;
+                    if (local.impossible) rejected++; else unknown++;
                     nextTuple();
                 } else {
                     apply(block, values);
@@ -114,7 +107,7 @@ final class CountInterfaceSearch implements AutoCloseable {
                 return false;
             }
             if (state < 0) {
-                if (retry.isEmpty()) return finish("interfaces_incomplete");
+                if (retry.isEmpty()) return finish(unknown == 0 ? "interfaces_exhausted" : "interfaces_incomplete");
                 pending.or(retry);
                 retry.clear();
                 round++;
@@ -131,7 +124,11 @@ final class CountInterfaceSearch implements AutoCloseable {
                     code /= domains[i];
                 }
                 tupleStarted = true;
-                if (!valid(interfaceRows, assignment)) return rejectTuple();
+                if (!valid(interfaceRows, assignment)) {
+                    rejected++;
+                    nextTuple();
+                    return false;
+                }
             }
             if (cursor == blocks.size()) {
                 if (!valid(original, assignment)) throw new IllegalStateException("Invalid interface composition");
@@ -143,9 +140,8 @@ final class CountInterfaceSearch implements AutoCloseable {
             var answer = block.answers.get(key);
             if (answer != null && (answer.values != null || answer.impossible)) {
                 hits++;
-                if (answer.impossible) return rejectTuple();
-                apply(block, answer.values);
-                cursor++;
+                if (answer.impossible) { rejected++; nextTuple(); }
+                else { apply(block, answer.values); cursor++; }
                 return false;
             }
             if (answer != null && (!answer.retryable || answer.round == round)) {
@@ -168,7 +164,7 @@ final class CountInterfaceSearch implements AutoCloseable {
         } catch (Stop stopped) {
             return finish("local_limit");
         } finally {
-            work += charges.addSearch(budget, stepStarted);
+            work += budget.threadSearchWork() - stepStarted;
         }
     }
 
@@ -178,11 +174,7 @@ final class CountInterfaceSearch implements AutoCloseable {
         for (int i = 0; i < lower.length; i++) {
             charge();
             graph[i] = new BitSet();
-            if (upper[i] != null && upper[i].compareTo(lower[i]) < 0) {
-                infeasible = true;
-                finish("empty_domain");
-                return;
-            }
+            if (upper[i] != null && upper[i].compareTo(lower[i]) < 0) { finish("empty_domain"); return; }
             if (!lower[i].equals(upper[i])) live.set(i);
         }
         for (var row : original) {
@@ -407,19 +399,6 @@ final class CountInterfaceSearch implements AutoCloseable {
         return true;
     }
 
-    private boolean rejectTuple() {
-        // Tuple IDs encode the entire bounded cutset (at most 256).
-        // An unresolved key, a retry and a cache miss never count. Hand
-        // the last contradiction up before charging the next iteration.
-        rejected.set(state);
-        if (rejected.cardinality() == states) {
-            infeasible = true;
-            return finish("interfaces_exhausted");
-        }
-        nextTuple();
-        return false;
-    }
-
     private void nextTuple() {
         pending.clear(state);
         // Interleave a continuation with fresh interfaces. Waiting for every
@@ -438,7 +417,7 @@ final class CountInterfaceSearch implements AutoCloseable {
         cursor = 0;
         tupleStarted = false;
     }
-    private long used() { return work + charges.pendingSearch(budget, stepStarted); }
+    private long used() { return work + budget.threadSearchWork() - stepStarted; }
     private void charge() {
         budget.checkpoint();
         if (!retaining && used() >= allowance) throw new Stop();
@@ -449,23 +428,19 @@ final class CountInterfaceSearch implements AutoCloseable {
     }
     private boolean finish(String reason) {
         complete = true;
-        budget.note("count_interface", reason + "; calls=" + calls + "; hits=" + hits + "; rejected=" + rejected.cardinality() +
+        budget.note("count_interface", reason + "; calls=" + calls + "; hits=" + hits + "; rejected=" + rejected +
                 "; unknown=" + unknown + "; resumed=" + resumed + "; evicted=" + evicted + "; rounds=" + (round + 1) +
-                "; work=" + used() + "; infeasible=" + infeasible);
+                "; work=" + used() + "; positive_only");
         return true;
     }
     CountInterfaceSearch retained() { retaining = true; return this; }
     boolean paused() { return paused; }
-    // The parent can pause before our next step sees the old deadline.
-    // Its remaining grant replaces that deadline, even on an active child.
-    void inheritTurn(long room) {
-        if (!retaining || room <= 0) throw new IllegalStateException("Invalid parent turn");
-        if (complete) return;
-        allowance = work + Math.min(room, Long.MAX_VALUE - work);
+    void resume(long quantum) {
+        if (!paused || complete) throw new IllegalStateException("Interface search is not paused");
+        allowance = CountContinuation.deadline(work, quantum, budget);
         paused = false;
     }
     BigInteger[] counts() { return counts == null ? null : counts.clone(); }
-    boolean infeasible() { return infeasible; }
     long cacheHits() { return hits; }
     long resumptions() { return resumed; }
     long evictions() { return evicted; }

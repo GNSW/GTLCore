@@ -5,7 +5,6 @@ package org.cgse.core;
 
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.CancellationException;
 import java.util.function.LongSupplier;
 
 /** Keeps progress and cancellation attached to the future owned by the requester. */
@@ -13,6 +12,7 @@ public class PlanningRequest<K, P> extends CompletableFuture<P> {
 
     private final PlanningBudget budget;
     private final LongSupplier clock;
+    private volatile CompletableFuture<?> worker;
     private long lastNotice;
     private boolean notified;
     private volatile Set<K> dependencies = Set.of();
@@ -24,11 +24,6 @@ public class PlanningRequest<K, P> extends CompletableFuture<P> {
     public PlanningRequest(PlanningBudget budget, LongSupplier clock) {
         this.budget = budget;
         this.clock = clock;
-        // thenApply/copy report cancellation through a CompletionException.
-        // Keep the JDK's original terminal exception on the public stage.
-        super.whenComplete((result, failure) -> {
-            if (PlanRetention.cause(failure) instanceof CancellationException) budget.cancel();
-        });
     }
 
     public PlanningBudget budget() {
@@ -44,20 +39,16 @@ public class PlanningRequest<K, P> extends CompletableFuture<P> {
     }
 
     public void attach(CompletableFuture<?> worker) {
-        java.util.Objects.requireNonNull(worker);
-        // Stages may overlap. Installing a successor must not detach the
-        // cancellation of a worker that has not exited yet.
-        whenComplete((result, failure) -> {
-            if (PlanRetention.cause(failure) instanceof CancellationException) worker.cancel(false);
-        });
+        this.worker = worker;
+        if (isCancelled()) worker.cancel(false);
     }
 
     public boolean noticeDue(long thresholdMilliseconds) {
         return noticeDue(thresholdMilliseconds, 1000);
     }
 
-    public synchronized boolean noticeDue(long thresholdMilliseconds, long intervalMilliseconds) {
-        if (isDone() || budget.elapsedNanos() < java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(thresholdMilliseconds)) return false;
+    public boolean noticeDue(long thresholdMilliseconds, long intervalMilliseconds) {
+        if (isDone() || budget.elapsedNanos() < thresholdMilliseconds * 1_000_000L) return false;
         long now = clock.getAsLong();
         if (notified && now - lastNotice < java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(intervalMilliseconds)) return false;
         notified = true;
@@ -68,7 +59,11 @@ public class PlanningRequest<K, P> extends CompletableFuture<P> {
     @Override
     public boolean cancel(boolean mayInterruptIfRunning) {
         boolean changed = super.cancel(mayInterruptIfRunning);
-        if (changed) budget.cancel();
+        if (changed) {
+            budget.cancel();
+            var current = worker;
+            if (current != null) current.cancel(false);
+        }
         return changed;
     }
 }

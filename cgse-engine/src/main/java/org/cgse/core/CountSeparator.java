@@ -11,8 +11,7 @@ import java.util.*;
  * extendible interface assignment, not just one local choice. Complexity is
  * admitted by induced domain product; large domains never expand per unit.
  */
-final class CountSeparator implements CountContinuation.WithProof {
-    private final PlanningBudget.Charges charges = new PlanningBudget.Charges();
+final class CountSeparator implements CountContinuation {
 
     private static final class Stop extends RuntimeException {
 
@@ -42,8 +41,7 @@ final class CountSeparator implements CountContinuation.WithProof {
     private final BigInteger[] lower, upper;
     private final PlanningBudget budget;
     private final List<Bucket> buckets = new ArrayList<>();
-    private boolean recordingLost;
-    private int proofClauses, proofFixes, failedPrefix;
+    private final List<CountConflict> proofSteps = new ArrayList<>();
     private int[] domains, assignment;
     private BigInteger[] counts;
     private long memory, work, states, completedTuples;
@@ -73,52 +71,48 @@ final class CountSeparator implements CountContinuation.WithProof {
         budget.checkpoint();
         if (retaining && work >= allowance) return paused = true;
         try {
+            charge();
             if (interfaceSearch != null) {
-                // The child pays its operations, including all cutset scans.
-                if (work >= allowance) throw new Stop();
-                budget.dispatch();
-                long before = budget.threadSearchTicks();
+                long before = budget.threadSearchWork();
                 boolean done;
                 try { done = interfaceSearch.step(); }
-                finally { work += charges.addSearch(budget, before); }
+                finally { work += budget.threadSearchWork() - before; }
                 if (!done) return false;
                 if (interfaceSearch.paused()) return paused = true;
                 counts = interfaceSearch.counts();
-                boolean closed = interfaceSearch.infeasible();
-                // The block proofs use projected coordinates. They do not
-                // constitute a portable separator proof in the parent rows.
-                if (closed) recordingLost = true;
                 interfaceSearch.close();
                 interfaceSearch = null;
-                return finish(closed, closed ? "interface_infeasible" :
-                        counts == null ? "interface_declined" : "interface_witness");
+                return finish(false, counts == null ? "interface_declined" : "interface_witness");
             }
-            charge();
             if (!prepared) {
                 prepare();
                 return complete;
             }
             if (cursor == buckets.size()) {
-                var candidate = lower.clone();
+                counts = lower.clone();
                 for (int i = buckets.size() - 1; i >= 0; i--) {
                     var bucket = buckets.get(i);
                     int value = bucket.support[key(bucket)];
                     if (value < 0) throw new IllegalStateException("Lost separator reconstruction");
                     assignment[bucket.variable] = value;
-                    candidate[bucket.variable] = lower[bucket.variable].add(BigInteger.valueOf(value));
+                    counts[bucket.variable] = lower[bucket.variable].add(BigInteger.valueOf(value));
                 }
                 for (var row : original) {
                     BigInteger sum = BigInteger.ZERO;
                     for (var term : row.terms().entrySet()) {
                         charge();
-                        sum = sum.add(term.getValue().multiply(candidate[term.getKey()]));
+                        sum = sum.add(term.getValue().multiply(counts[term.getKey()]));
                     }
                     if (sum.compareTo(row.upper()) > 0) throw new IllegalStateException("Invalid separator witness");
                 }
-                counts = candidate;
                 return finish(false, "verified_witness");
             }
             var bucket = buckets.get(cursor);
+            if (bucket.cursor == bucket.support.length) {
+                if (bucket.separator.length == 0 && bucket.support[0] < 0) return finish(true, "exhaustive_infeasible");
+                cursor++;
+                return false;
+            }
             int code = bucket.cursor;
             for (int id : bucket.separator) {
                 assignment[id] = code % domains[id];
@@ -147,21 +141,11 @@ final class CountSeparator implements CountContinuation.WithProof {
                     bucket.support[bucket.cursor] = value;
                     break;
                 }
-                failedPrefix++;
-                proofClauses++;
-                proofFixes += bucket.separator.length + 1;
+                record(bucket, true);
             }
-            if (bucket.support[bucket.cursor] < 0 && bucket.separator.length > 0) {
-                proofClauses++;
-                proofFixes += bucket.separator.length;
-            }
-            failedPrefix = 0;
+            if (bucket.support[bucket.cursor] < 0) record(bucket, false);
             bucket.cursor++;
             completedTuples++;
-            if (bucket.cursor == bucket.support.length) {
-                if (bucket.separator.length == 0 && bucket.support[0] < 0) return finish(true, "exhaustive_infeasible");
-                cursor++;
-            }
             return false;
         } catch (Stop stopped) {
             counts = null;
@@ -329,113 +313,36 @@ final class CountSeparator implements CountContinuation.WithProof {
         return code;
     }
 
+    private void record(Bucket bucket, boolean includeVariable) {
+        if (budget.proofJournal() == null) return;
+        List<ExactLinearProgram.Constraint> fixed = new ArrayList<>();
+        for (int id : bucket.separator) fix(fixed, id);
+        if (includeVariable) fix(fixed, bucket.variable);
+        long bytes = 128L + 192L * fixed.size();
+        if (!budget.tryReserve(bytes)) throw new Stop();
+        memory += bytes;
+        proofSteps.add(new CountConflict(fixed));
+    }
+
+    private void fix(List<ExactLinearProgram.Constraint> rows, int id) {
+        BigInteger value = lower[id].add(BigInteger.valueOf(assignment[id]));
+        rows.add(new ExactLinearProgram.Constraint(Map.of(id, BigInteger.ONE), value));
+        rows.add(new ExactLinearProgram.Constraint(Map.of(id, BigInteger.ONE.negate()), value.negate()));
+    }
+
     private boolean finish(boolean impossible, String reason) {
         complete = true;
         infeasible = impossible;
-        // The checked result is already committed. Export only borrows tables
-        // owned by this search and never competes for its remaining workspace.
-        budget.exportProof(sink -> export(sink, reason));
+        if (budget.proofJournal() != null) {
+            var scope = new ArrayList<>(original);
+            for (int i = 0; i < lower.length; i++) {
+                scope.add(new ExactLinearProgram.Constraint(Map.of(i, BigInteger.ONE.negate()), lower[i].negate()));
+                if (upper[i] != null) scope.add(new ExactLinearProgram.Constraint(Map.of(i, BigInteger.ONE), upper[i]));
+            }
+            budget.proofJournal().add(CountProof.certificate("separator:" + reason, lower.length, scope, proofSteps, null, impossible));
+        }
         budget.note("count_separator", reason + "; width=" + maxSeparator + "; projected_states=" + states + "; work=" + work);
         return true;
-    }
-
-    private void export(CountProof.Export sink, String reason) {
-        if (recordingLost) { sink.markIncomplete(); return; }
-        int bounds = lower.length;
-        for (int i = 0; i < lower.length; i++) {
-            if (upper[i] != null) bounds++;
-            if (lower[i].bitLength() >= 65536 * 8 || upper[i] != null && upper[i].bitLength() >= 65536 * 8) {
-                sink.markIncomplete();
-                return;
-            }
-        }
-        int rows = original.size() + bounds;
-        if (!sink.prepareCertificate(lower.length, rows, proofClauses, original.size() + 2L * lower.length)) return;
-        long terms = bounds;
-        for (var row : original) {
-            if (row.terms().size() > 16384) { sink.markIncomplete(); return; }
-            terms += row.terms().size();
-        }
-        // Match Export.copyRows' admission floor, including two one-term
-        // bounds per fixed coordinate. Reject the whole transcript or none.
-        long bytes = 192L + 352L * rows + 176L * terms + 96L * proofClauses + 1056L * proofFixes;
-        long scans = rows + terms + proofClauses + 2L * proofFixes + (proofClauses == 0 ? 0 : completedTuples);
-        if (!sink.prepare(scans, bytes)) return;
-        var scope = new ArrayList<CountProof.Row>(rows);
-        for (var row : original) {
-            if ((scope.size() & 63) == 0) budget.checkpoint();
-            scope.add(CountProof.row(row));
-        }
-        for (int i = 0; i < lower.length; i++) {
-            scope.add(new CountProof.Row(Map.of(i, BigInteger.ONE.negate()), lower[i].negate()));
-            if (upper[i] != null) scope.add(new CountProof.Row(Map.of(i, BigInteger.ONE), upper[i]));
-        }
-        var clauses = new ArrayList<List<CountProof.Row>>(proofClauses);
-        if (proofClauses != 0) {
-            var fixed = new FixedRows(sink, bytes);
-            for (var bucket : buckets) for (int code = 0; code < bucket.cursor; code++) {
-                if ((code & 63) == 0) budget.checkpoint();
-                int first = bucket.support[code];
-                // Values were tried in order. -1 denotes a fully rejected
-                // tuple only before cursor. Untouched slots also contain -1.
-                if (first != 0 && !append(clauses, fixed, bucket, code,
-                        first < 0 ? domains[bucket.variable] : first, first < 0)) return;
-            }
-            if (failedPrefix != 0) {
-                // A local work stop can interrupt an unfinished tuple. Keep
-                // only completed failures and never project this prefix.
-                var bucket = buckets.get(cursor);
-                if (!append(clauses, fixed, bucket, bucket.cursor, failedPrefix, false)) return;
-            }
-            if (clauses.size() != proofClauses) { sink.markIncomplete(); return; }
-        }
-        sink.add(new CountProof.Certificate("separator:" + reason, lower.length, scope, clauses, List.of(), infeasible));
-    }
-
-    private boolean append(List<List<CountProof.Row>> clauses, FixedRows fixed,
-                           Bucket bucket, int code, int failures, boolean exhaustive) {
-        var prefix = new ArrayList<CountProof.Row>(2 * bucket.separator.length);
-        for (int id : bucket.separator) {
-            if (!fixed.add(prefix, id, code % domains[id])) return false;
-            code /= domains[id];
-        }
-        for (int value = 0; value < failures; value++) {
-            var clause = new ArrayList<CountProof.Row>(prefix.size() + 2);
-            clause.addAll(prefix);
-            if (!fixed.add(clause, bucket.variable, value)) return false;
-            clauses.add(List.copyOf(clause));
-        }
-        if (exhaustive && !prefix.isEmpty()) clauses.add(List.copyOf(prefix));
-        return true;
-    }
-
-    private final class FixedRows {
-        private final CountProof.Row[][] values = new CountProof.Row[lower.length][];
-        private final CountProof.Export sink;
-        private long bytes;
-
-        FixedRows(CountProof.Export sink, long bytes) {
-            this.sink = sink;
-            this.bytes = bytes;
-        }
-
-        boolean add(List<CountProof.Row> rows, int id, int offset) {
-            var cache = values[id];
-            if (cache == null) values[id] = cache = new CountProof.Row[2 * domains[id]];
-            int index = 2 * offset;
-            if (cache[index] == null) {
-                // Narrow domains can have enormous offsets. Bound newly
-                // materialized magnitudes before allocating the pair.
-                int words = lower[id].bitLength() / 32;
-                if (words != 0 && !sink.prepare(0, bytes += 8L * words)) return false;
-                var value = lower[id].add(BigInteger.valueOf(offset));
-                cache[index] = new CountProof.Row(Map.of(id, BigInteger.ONE), value);
-                cache[index + 1] = new CountProof.Row(Map.of(id, BigInteger.ONE.negate()), value.negate());
-            }
-            rows.add(cache[index]);
-            rows.add(cache[index + 1]);
-            return true;
-        }
     }
 
     private void charge() {
@@ -447,8 +354,7 @@ final class CountSeparator implements CountContinuation.WithProof {
         return counts == null ? null : counts.clone();
     }
 
-    @Override
-    public boolean infeasible() {
+    boolean infeasible() {
         return infeasible;
     }
 
@@ -464,7 +370,7 @@ final class CountSeparator implements CountContinuation.WithProof {
     public void resume(long quantum) {
         if (!paused || complete) throw new IllegalStateException("CountSeparator is not paused");
         allowance = CountContinuation.deadline(work, quantum, budget);
-        if (interfaceSearch != null) interfaceSearch.inheritTurn(allowance - work);
+        if (interfaceSearch != null && interfaceSearch.paused()) interfaceSearch.resume(quantum);
         paused = false;
     }
 

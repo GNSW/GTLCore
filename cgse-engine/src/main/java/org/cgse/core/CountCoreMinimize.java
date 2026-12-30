@@ -8,7 +8,6 @@ import java.util.*;
 
 /** Bounded chunk/deletion core shrinking. Every accepted smaller scope has its own checked proof. */
 final class CountCoreMinimize implements AutoCloseable {
-    private final PlanningBudget.Charges charges = new PlanningBudget.Charges();
 
     private final List<ExactLinearProgram.Constraint> hard;
     private final List<CountSoftSearch.Soft> soft;
@@ -53,14 +52,14 @@ final class CountCoreMinimize implements AutoCloseable {
 
     boolean step() {
         if (complete) return true;
-        started = budget.threadTicks();
+        started = budget.threadWork();
         try {
             budget.check();
             if (remaining() < 256 || pending.isEmpty() && probe == null || core.isEmpty()) return finish();
             if (!traced) {
                 traced = true;
                 traceRoot();
-                return core.isEmpty() && finish();
+                return false;
             }
             if (probe != null) {
                 if (!probe.step()) return false;
@@ -71,7 +70,7 @@ final class CountCoreMinimize implements AutoCloseable {
                 else split();
                 probe.close();
                 probe = null;
-                return core.isEmpty() && finish();
+                return false;
             }
             removed = pending.pop();
             removed.and(core);
@@ -88,9 +87,9 @@ final class CountCoreMinimize implements AutoCloseable {
             if (verdict == CountProof.Verdict.VERIFIED) accept(replay);
             else if (remaining() >= 4096) probe = new CountLcg(rows, low, high, budget, Math.min(2048, remaining() / 3), true);
             else split();
-            return core.isEmpty() && finish();
+            return false;
         } finally {
-            work += charges.add(budget, started);
+            work += budget.threadWork() - started;
         }
     }
 
@@ -118,7 +117,7 @@ final class CountCoreMinimize implements AutoCloseable {
      * replayed, so this analysis is never itself a pruning certificate.
      */
     private void traceRoot() {
-        long until = budget.threadTicks() + Math.min(4096, remaining() / 2) * PlanningBudget.WORK_SCALE;
+        long until = budget.threadWork() + Math.min(4096, remaining() / 2);
         try {
             var rows = rows(core);
             var lo = low.clone();
@@ -212,7 +211,7 @@ final class CountCoreMinimize implements AutoCloseable {
     }
 
     private void traceCharge(long until) {
-        if (budget.threadTicks() - until >= 0) throw new TraceLimit();
+        if (budget.threadWork() - until >= 0) throw new TraceLimit();
         budget.check();
     }
 
@@ -244,12 +243,12 @@ final class CountCoreMinimize implements AutoCloseable {
     }
 
     private long remaining() {
-        return Math.max(0, allowance - work - charges.pending(budget, started));
+        return Math.max(0, allowance - work - (budget.threadWork() - started));
     }
 
     private boolean finish() {
         complete = true;
-        budget.exportProof(sink -> sink.add(proof));
+        if (budget.proofJournal() != null) budget.proofJournal().add(proof);
         budget.note("count_core_minimize", "remaining=" + core.cardinality() + "; deleted=" + deleted + "; checks=" + checks + "; work=" + work);
         return true;
     }

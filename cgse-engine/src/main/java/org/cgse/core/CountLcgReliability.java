@@ -9,7 +9,6 @@ import java.util.function.BiConsumer;
 
 /** Per-request propagation pseudocosts. Observations affect ordering only. */
 final class CountLcgReliability implements AutoCloseable {
-    private final PlanningBudget.Charges charges = new PlanningBudget.Charges();
 
     private final PlanningBudget budget;
     private final Runnable charge;
@@ -95,7 +94,7 @@ final class CountLcgReliability implements AutoCloseable {
         lastProbe[id] = decision;
         long bytes = 256L + 64L * low.length;
         if (!budget.tryReserve(bytes)) return;
-        long start = budget.threadTicks();
+        long start = budget.threadWork();
         try {
             for (int side = 0; side < 2; side++) {
                 if (samples[id][side] >= 3) continue;
@@ -144,19 +143,19 @@ final class CountLcgReliability implements AutoCloseable {
         } catch (Stop ignored) {
             // An unfinished probe provides no observation or mathematical fact.
         } finally {
-            probeWork += charges.add(budget, start);
+            probeWork += budget.threadWork() - start;
             budget.release(bytes);
         }
     }
 
     private void check(long start, long allowance) {
-        if (budget.workSince(start) + 1 >= allowance) throw new Stop();
+        if (budget.threadWork() - start + 1 >= allowance) throw new Stop();
         charge.run();
     }
 
     private void checkInteger(long start, long allowance, BigInteger a, BigInteger b) {
         long words = Math.max(1, Math.min(32, (Math.max(a.bitLength(), b.bitLength()) + 63L) / 64));
-        if (budget.workSince(start) + (words + 1) / 2 >= allowance) throw new Stop();
+        if (budget.threadWork() - start + (words + 1) / 2 >= allowance) throw new Stop();
         integerCost.accept(a, b);
     }
 

@@ -27,7 +27,7 @@ final class CountImplications implements AutoCloseable {
     private final long allowance;
     private long work, memory;
     private int phase, cursor, scan, group, origin, edges;
-    private boolean complete, infeasible;
+    private boolean complete;
 
     CountImplications(List<ExactLinearProgram.Constraint> rows, BigInteger[] lower, BigInteger[] upper, PlanningBudget budget) {
         this.rows = rows;
@@ -56,8 +56,6 @@ final class CountImplications implements AutoCloseable {
             reverse[i] = new BitSet(size);
         }
     }
-
-    boolean infeasible() { return infeasible; }
 
     boolean step() {
         if (complete) return true;
@@ -128,9 +126,6 @@ final class CountImplications implements AutoCloseable {
             if (!binary.get(id)) return false;
             int literal = 2 * id + 1;
             if (component[literal] == component[literal ^ 1]) {
-                // Both truth assignments are impossible in this exact domain.
-                // The optional cut cache may already be full.
-                infeasible = true;
                 forbid(literal);
                 forbid(literal ^ 1);
                 return finish("contradictory_literals");
@@ -231,7 +226,20 @@ final class CountImplications implements AutoCloseable {
     private boolean finish(String detail) {
         complete = true;
         if (!cuts.isEmpty()) {
-            CountProof.exportCuts(budget, "binary_implications", rows, lower, upper, cuts, java.util.Set.of());
+            if (budget.proofJournal() != null) {
+                var scope = new ArrayList<>(rows);
+                for (int i = 0; i < lower.length; i++) {
+                    scope.add(new ExactLinearProgram.Constraint(Map.of(i, BigInteger.ONE.negate()), lower[i].negate()));
+                    if (upper[i] != null) scope.add(new ExactLinearProgram.Constraint(Map.of(i, BigInteger.ONE), upper[i]));
+                }
+                List<CountConflict> forbidden = new ArrayList<>();
+                for (var row : cuts) {
+                    Map<Integer, BigInteger> terms = new LinkedHashMap<>();
+                    row.terms().forEach((id, value) -> terms.put(id, value.negate()));
+                    forbidden.add(new CountConflict(List.of(new ExactLinearProgram.Constraint(terms, row.upper().negate().subtract(BigInteger.ONE)))));
+                }
+                budget.proofJournal().add(CountProof.certificate("binary_implications", lower.length, scope, forbidden, null, false));
+            }
             budget.note("count_implications", detail + "; edges=" + edges + "; necessary_rows=" + cuts.size() + "; work=" + work);
         }
         return true;

@@ -13,7 +13,6 @@ import java.util.*;
  * exclusion is replayed by the independent integer certificate checker.
  */
 final class CountProbing implements AutoCloseable {
-    private final PlanningBudget.Charges charges = new PlanningBudget.Charges();
 
     private final PlanningBudget budget;
     private final List<ExactLinearProgram.Constraint> base;
@@ -36,7 +35,7 @@ final class CountProbing implements AutoCloseable {
         this.upper = upper.clone();
         base = new ArrayList<>(rows);
         allowance = Math.min(131_072, budget.remainingWork() / 16);
-        if (lower.length > 128 || rows.size() > 512 || allowance < 8192 || !CountBounds.supports(lower)) {
+        if (lower.length > 128 || rows.size() > 512 || allowance < 8192) {
             complete = true;
             return;
         }
@@ -64,7 +63,7 @@ final class CountProbing implements AutoCloseable {
 
     boolean step() {
         if (complete) return true;
-        long before = budget.threadTicks();
+        long before = budget.threadWork();
         try {
             budget.check();
             if (work >= allowance) return finish("work_limit");
@@ -121,7 +120,7 @@ final class CountProbing implements AutoCloseable {
             propagating = new CountBounds(lower.length, input, budget, start, seed);
             return false;
         } finally {
-            work += charges.add(budget, before);
+            work += budget.threadWork() - before;
         }
     }
 
@@ -137,7 +136,7 @@ final class CountProbing implements AutoCloseable {
         for (long i = 0; i < checkAllowance; i++) budget.check();
         if (CountProof.verify(proof, checkAllowance) != CountProof.Verdict.VERIFIED) return false;
         learned.add(clause);
-        budget.exportProof(sink -> sink.add(proof));
+        if (budget.proofJournal() != null) budget.proofJournal().add(proof);
         return true;
     }
 

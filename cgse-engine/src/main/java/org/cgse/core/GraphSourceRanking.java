@@ -56,7 +56,7 @@ final class GraphSourceRanking<K> implements AutoCloseable {
         var result = new GraphSourceRanking<>(compiler, stock, external, target, force, budget, maximumWork);
         result.quantitative = quantitative;
         if (!result.reserve(1024)) return null;
-        result.started = budget.threadSearchTicks();
+        result.started = budget.threadSearchWork();
         try {
             if (!result.prepareGlobal()) result.prepare();
             return result;
@@ -73,7 +73,7 @@ final class GraphSourceRanking<K> implements AutoCloseable {
         var result = new GraphSourceRanking<>(compiler, stock, external, target, force, budget, Math.min(8192, maximumWork));
         result.local = true;
         if (!result.reserve(1024)) return null;
-        result.started = budget.threadSearchTicks();
+        result.started = budget.threadSearchWork();
         try {
             result.prepare();
             return result;
@@ -84,7 +84,7 @@ final class GraphSourceRanking<K> implements AutoCloseable {
     }
 
     private boolean tick(long limit) {
-        if (budget.searchSince(started) >= limit) return false;
+        if (budget.threadSearchWork() - started >= limit) return false;
         budget.check();
         return true;
     }
@@ -197,7 +197,7 @@ final class GraphSourceRanking<K> implements AutoCloseable {
         } finally {
             budget.release(workspace);
             budget.note("source_ranking", "global_labels; recipes=" + index.recipes.size() + "; reached=" + distance.size() +
-                    "; quantitative=" + quantitative + "; work=" + (budget.searchSince(started)));
+                    "; quantitative=" + quantitative + "; work=" + (budget.threadSearchWork() - started));
         }
     }
 
@@ -243,8 +243,8 @@ final class GraphSourceRanking<K> implements AutoCloseable {
      * establish unreachability. Unknown sources are always retained below.
      */
     private void prepare() {
-        long discoveryEnd = Math.min(preparationAllowance, budget.searchSince(started) + 4096);
-        long relaxationEnd = Math.min(preparationAllowance, budget.searchSince(started) + 8192);
+        long discoveryEnd = Math.min(preparationAllowance, budget.threadSearchWork() - started + 4096);
+        long relaxationEnd = Math.min(preparationAllowance, budget.threadSearchWork() - started + 8192);
         var pending = new ArrayDeque<K>();
         var keys = new HashSet<K>();
         var ids = new HashSet<String>();
@@ -338,7 +338,7 @@ final class GraphSourceRanking<K> implements AutoCloseable {
         if (original.size() < 2 || available <= 0) return original;
         long bytes = 128L + 128L * original.size();
         if (!reserve(bytes)) return original;
-        long firstWork = budget.threadSearchTicks();
+        long firstWork = budget.threadSearchWork();
         boolean retained = false;
         try {
             var scored = new ArrayList<Source<K>>();
@@ -400,7 +400,7 @@ final class GraphSourceRanking<K> implements AutoCloseable {
         if (original.size() < 2 || available <= 0) return original;
         long bytes = 128L + 128L * original.size();
         if (!budget.tryReserve(bytes)) return original;
-        long firstWork = budget.threadSearchTicks();
+        long firstWork = budget.threadSearchWork();
         try {
             var scored = new ArrayList<Source<K>>();
             for (var recipe : original) {
@@ -439,7 +439,7 @@ final class GraphSourceRanking<K> implements AutoCloseable {
 
     private void rankingCheck(long firstWork, long allowance) {
         budget.checkpoint();
-        if (budget.searchSince(firstWork) >= allowance) throw RankingStopped.INSTANCE;
+        if (budget.threadSearchWork() - firstWork >= allowance) throw RankingStopped.INSTANCE;
         budget.check();
     }
 
@@ -465,7 +465,7 @@ final class GraphSourceRanking<K> implements AutoCloseable {
     Choice<K> choose(K key, boolean byCost, long needed, boolean batches, Set<String> excluded,
                      Set<String> tried, long maximumWork) {
         var sources = compiler.producers(key);
-        long before = budget.threadSearchTicks();
+        long before = budget.threadSearchWork();
         Source<K> best = null;
         int ordinal = 0, bestOrdinal = 0;
         try {

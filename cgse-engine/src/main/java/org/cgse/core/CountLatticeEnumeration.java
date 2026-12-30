@@ -13,7 +13,6 @@ import java.util.*;
  * hints and precision refusal never prove the original model infeasible.
  */
 final class CountLatticeEnumeration implements AutoCloseable {
-    private final PlanningBudget.Charges charges = new PlanningBudget.Charges();
     private static final long MAX_COORDINATE = 1L << 40;
     private final List<ExactLinearProgram.Constraint> rows;
     private final BigInteger[] lower, upper, point;
@@ -48,7 +47,7 @@ final class CountLatticeEnumeration implements AutoCloseable {
 
     boolean step() {
         if (complete) return true;
-        long before = budget.threadTicks();
+        long before = budget.threadWork();
         try {
             budget.checkpoint(); budget.check();
             if (residual == null) {
@@ -180,7 +179,7 @@ final class CountLatticeEnumeration implements AutoCloseable {
             counts = candidate;
             return complete = true;
         } catch (ExactRational.PrecisionLimit refusal) { return complete = true; }
-        finally { work += charges.add(budget, before); }
+        finally { work += budget.threadWork() - before; }
     }
 
     private void integer(BigInteger... values) {

@@ -8,7 +8,6 @@ import java.util.Arrays;
 /** Exact Boolean search inside one proposed packing core. The owner reserves
  * its bounded workspace; a closed core says nothing about the outside fixings. */
 final class CountPackingSearch implements AutoCloseable {
-    private final PlanningBudget.Charges charges = new PlanningBudget.Charges();
     private static final int TAIL_BITS = 12;
     private final long[][] coefficients, thresholds, thresholdMasks, slacks, suffixMaximum;
     private final long[] undecided, selected, positive, negative;
@@ -128,9 +127,9 @@ final class CountPackingSearch implements AutoCloseable {
         budget.checkpoint();
         boolean suffix = tail == null && !tailAttempted && depth >= 0 && size >= 2 * TAIL_BITS &&
                 Long.numberOfTrailingZeros(undecided[depth]) >= size - TAIL_BITS;
-        long before = suffix ? budget.threadTicks() : 0;
+        long before = suffix ? budget.threadWork() : 0;
         try { return advance(); }
-        finally { if (tail == null && suffix) tailWork += charges.add(budget, before); }
+        finally { if (tail == null && suffix) tailWork += budget.threadWork() - before; }
     }
 
     private boolean advance() {

@@ -227,9 +227,7 @@ final class CountLcg implements AutoCloseable {
     private final BigInteger[] rootLow, rootHigh, low, high;
     private final BigInteger[] levelZeroLow, levelZeroHigh;
     private long rootVersion, minimizationWork, minimized;
-    private CountModelViews.View rootOwner;
-    private int firstInteger = -1;
-    private boolean minimizationEnabled;
+    private boolean integerMinimization, minimizationEnabled;
     private final double[] activity;
     private RowActivity[] rowActivity;
     private final List<List<Incidence>> incident = new ArrayList<>();
@@ -241,21 +239,18 @@ final class CountLcg implements AutoCloseable {
     private final Watch[] watches;
     private Nogood pendingClause, lastPendingClause;
     private final List<CountConflict> learned = new ArrayList<>(), proofSteps = new ArrayList<>();
-    private static final int MAX_IMPORTED_CONFLICTS = 64;
     private final Set<CountConflict> imported = new LinkedHashSet<>();
     private final Set<ExactLinearProgram.Constraint> importedRows = new LinkedHashSet<>();
     private final List<CountLpLearning.Cut> sharedRows = new ArrayList<>();
     private boolean shareRows;
     private long allowance;
-    private final boolean admissionWorkLimited, admissionMemoryLimited;
     private List<Literal> conflict;
     private BigInteger[] counts;
     private int level, decisions, conflicts, jumps, restarts, nextRestart = 64;
     private long work, workTicks, memory, rootProgress, learnedProgress, relaxedReasons, lazyReasons, explainedReasons;
     private double increment = 1;
     private boolean complete, infeasible, paused, differenceChecked;
-    private final boolean retainProof, ownCertificate;
-    private final CountProof.Source proofSource;
+    private final boolean retainProof;
     private CountProof.Certificate certificate;
     private CountProof.Certificate differenceProof;
     private boolean lockBranching;
@@ -269,7 +264,7 @@ final class CountLcg implements AutoCloseable {
     private boolean lockVisited;
     private BigInteger[] savedValues;
     private boolean finiteHintTried;
-    private long finiteHintDeferredAllowance = -1, finiteHintPreparationWork, finiteHintPreparationTicks;
+    private long finiteHintDeferredAllowance = -1, finiteHintPreparationWork;
     private double[] finiteHint;
     private CountLpHint.Session finiteHintSession;
     private long finiteHintNextWork;
@@ -280,7 +275,6 @@ final class CountLcg implements AutoCloseable {
     private int relaxationFocus = -1;
     private int originalRows, relaxationDecisions = -1, relaxationConflicts = -1;
     private long relaxationCalls, relaxationCuts, relaxationMisses, relaxationNumericalWork;
-    private boolean awaitingRelaxation;
     private double[] relaxationPoint;
     private ExactLinearProgram.Constraint relaxationPreference;
     private Set<ExactLinearProgram.Constraint> relaxationKnown;
@@ -326,11 +320,6 @@ final class CountLcg implements AutoCloseable {
     }
 
     CountLcg integerRelaxation() {
-        return integerRelaxation(-1);
-    }
-
-    CountLcg integerRelaxation(int focus) {
-        if (!learnedRelaxation) relaxationFocus = focus;
         try {
             return enableLearnedRelaxation(true);
         } catch (RuntimeException | Error failure) {
@@ -341,12 +330,12 @@ final class CountLcg implements AutoCloseable {
 
     private CountLcg enableLearnedRelaxation(boolean integers) {
         if (learnedRelaxation || !importedRows.isEmpty() || !cycleRows.isEmpty() || complete || low.length < 2 ||
-                !integers && !CountLpLearning.supports(low.length, rows.size())) return this;
+                low.length > (integers ? 8192 : 128) || rows.size() > (integers ? 32768 : 512)) return this;
         for (int i = 0; !integers && i < low.length; i++) {
             charge();
-            if (!IntegerBounds.binary(low[i], high[i])) return this;
+            if (low[i].signum() < 0 || high[i] == null || high[i].compareTo(BigInteger.ONE) > 0) return this;
         }
-        long perCut = 256L + 128L * Math.min(CountLpLearning.MAX_COLUMNS, low.length);
+        long perCut = 256L + 128L * Math.min(128, low.length);
         int capacity = (int) Math.min(2048, Math.min(budget.availableBytes() / 16 / perCut,
                 budget.remainingWork() / Math.max(1, 8L * low.length)));
         if (capacity < 16) return this;
@@ -360,7 +349,7 @@ final class CountLcg implements AutoCloseable {
         learnedRelaxation = true;
         integerRelaxation = integers;
         if (integers) integerLpSession = new CountIntegerLpLearning();
-        else lpSession = new CountLpLearning.Session(false, true);
+        else lpSession = new CountLpLearning.Session();
         if (!integers) reliability = new CountLcgReliability(low.length, budget, this::charge, this::integerCost);
         rowPool = new CountLcgRowPool(originalRows, rowActivity.length, low.length, budget, this::charge);
         return this;
@@ -380,29 +369,8 @@ final class CountLcg implements AutoCloseable {
 
     /** The auxiliary portfolio arm uses shorter integer clauses; other arms retain their ordering. */
     CountLcg minimizeIntegerConflicts() {
-        if (minimizationEnabled || firstInteger < 0) return this;
-        // Only this arm needs to distinguish [a,a+1] from a wider interval.
-        // The first nontrivial coordinate was seen during indexing.
-        try {
-            for (int i = firstInteger; i < rootLow.length; i++) {
-                if (i != firstInteger) charge();
-                if (rootHigh[i] == null) {
-                    minimizationEnabled = true;
-                    break;
-                }
-                if (rootLow[i].equals(rootHigh[i]) || rootLow[i].signum() == 0 && BigInteger.ONE.equals(rootHigh[i])) continue;
-                integerCost(rootLow[i], BigInteger.ONE);
-                if (!rootLow[i].add(BigInteger.ONE).equals(rootHigh[i])) {
-                    minimizationEnabled = true;
-                    break;
-                }
-            }
-            firstInteger = -1;
-            return this;
-        } catch (RuntimeException | Error failure) {
-            close();
-            throw failure;
-        }
+        minimizationEnabled = true;
+        return this;
     }
 
     /** A complementary root arm may retain its numerical direction proposal. */
@@ -459,34 +427,11 @@ final class CountLcg implements AutoCloseable {
 
     CountLcg(List<ExactLinearProgram.Constraint> rows, BigInteger[] lower, BigInteger[] upper,
              PlanningBudget budget, long maximumWork, boolean retainProof) {
-        this(rows, lower, upper, budget, maximumWork, retainProof, Purpose.COUNT, null);
-    }
-
-    CountLcg(List<ExactLinearProgram.Constraint> rows, BigInteger[] lower, BigInteger[] upper,
-             PlanningBudget budget, long maximumWork, CountProof.Source source, boolean originalVisit) {
-        this(rows, lower, upper, budget, maximumWork, false, originalVisit ? Purpose.ORIGINAL : Purpose.ALTERNATIVE, source);
-    }
-
-    // Only the owning search may bind a covering domain. Proposals and
-    // conditional subproblems keep their roots private.
-    CountLcg(CountModelViews.View view, CountModelViews.Domains scope, PlanningBudget budget,
-             long maximumWork, CountProof.Source source, boolean originalVisit) {
-        this(view.rows(), scope, budget, maximumWork, false,
-                originalVisit ? Purpose.ORIGINAL : Purpose.ALTERNATIVE, source);
-        if (scope.covers(view)) rootOwner = view;
+        this(rows, lower, upper, budget, maximumWork, retainProof, false);
     }
 
     static long workspaceBytes(int variables, int rows, long terms) {
         return 2112 + 552L * variables + 112L * terms + 256L * rows;
-    }
-
-    // One indexing scan, then a first root pass (queue visits, activity
-    // and width products on word-sized endpoints). Admission only. Actual
-    // charges include precision, revisits, explanations and final checks.
-    static long rootVisit(int variables, int rows, long terms) {
-        long scans = variables + 2L * rows + 2L * terms + 1;
-        return PlanningBudget.units(scans * PlanningBudget.Operation.SCAN.ticks +
-                2L * terms * PlanningBudget.Operation.INTEGER.ticks);
     }
 
     static long searchAllowance(PlanningBudget budget) {
@@ -499,54 +444,32 @@ final class CountLcg implements AutoCloseable {
         flowBranching = false;
     }
 
-    // A physical proposal can contain slot restrictions or activation guards
-    // that are not consequences of a count matrix. Its sole export is a
-    // candidate for the independent physical verifier, never a count proof.
-    private enum Purpose { COUNT, ORIGINAL, ALTERNATIVE, PROPOSAL, FLOW_PROPOSAL }
-
-    static CountLcg proposal(List<ExactLinearProgram.Constraint> rows, BigInteger[] lower, BigInteger[] upper,
-                             PlanningBudget budget, long maximumWork, boolean flow) {
-        return new CountLcg(rows, lower, upper, budget, maximumWork, false,
-                flow ? Purpose.FLOW_PROPOSAL : Purpose.PROPOSAL, null);
+    static CountLcg capturedFlow(List<ExactLinearProgram.Constraint> rows, BigInteger[] lower, BigInteger[] upper,
+                                 PlanningBudget budget, long maximumWork) {
+        return new CountLcg(rows, lower, upper, budget, maximumWork, false, true);
     }
 
     private CountLcg(List<ExactLinearProgram.Constraint> rows, BigInteger[] lower, BigInteger[] upper,
-                     PlanningBudget budget, long maximumWork, boolean retainProof, Purpose purpose,
-                     CountProof.Source source) {
-        this(rows, new CountModelViews.Domains(lower, upper, 0), budget, maximumWork, retainProof, purpose, source);
-    }
-
-    private CountLcg(List<ExactLinearProgram.Constraint> rows, CountModelViews.Domains box,
-                     PlanningBudget budget, long maximumWork, boolean retainProof, Purpose purpose,
-                     CountProof.Source source) {
+                     PlanningBudget budget, long maximumWork, boolean retainProof, boolean capturedFlow) {
         this.rows = rows;
         originalRows = rows.size();
         this.budget = budget;
-        this.flowBranching = purpose == Purpose.FLOW_PROPOSAL;
-        var journal = purpose == Purpose.PROPOSAL || flowBranching ? null : budget.proofJournal();
-        this.ownCertificate = retainProof;
-        this.retainProof = retainProof || journal != null;
-        if (source != null && source.journal() != journal) source = null;
+        this.flowBranching = capturedFlow;
+        this.retainProof = retainProof || budget.proofJournal() != null;
         allowance = Math.min(maximumWork, searchAllowance(budget));
         long terms = rows.stream().mapToLong(r -> r.terms().size()).sum();
-        // Preserve the ordinary quota for all secondary/alternative arms.
-        // A sparse first visit can pause just after indexing. Only a
-        // retained original view can rely on its already funded handoff.
-        boolean ordinary = CountModelViews.admissible(box.size(), rows.size(), terms, budget);
-        long visit = rootVisit(box.size(), rows.size(), terms);
-        boolean sparse = !ordinary && (purpose == Purpose.COUNT || purpose == Purpose.ORIGINAL) &&
-                maximumWork >= visit && CountModelViews.fitsSparseRoot(box.size(), rows.size(), terms, budget.remainingWork());
-        boolean fits = flowBranching && allowance > box.size() + (long) rows.size() + terms ||
-                purpose == Purpose.ORIGINAL && (sparse || visit <= allowance);
-        admissionWorkLimited = !fits && allowance < 1024;
-        boolean admitted = !admissionWorkLimited && (ordinary || sparse);
-        long bytes = admitted ? workspaceBytes(box.size(), rows.size(), terms) : 0;
-        admissionMemoryLimited = admitted && !budget.tryReserve(bytes);
-        admitted &= !admissionMemoryLimited;
+        // Small flow models can finish inside a sub-1024 slice. The loops
+        // below charge one unit per column, row and incidence. Admit them
+        // when the slice covers indexing and leaves work for propagation.
+        boolean fits = capturedFlow && allowance > lower.length + (long) rows.size() + terms;
+        boolean admitted = (fits || allowance >= 1024) &&
+                CountModelViews.admissible(lower.length, rows.size(), terms, budget);
+        long bytes = admitted ? workspaceBytes(lower.length, rows.size(), terms) : 0;
+        admitted = admitted && budget.tryReserve(bytes);
         memory = admitted ? bytes : 0;
         try {
-            rootLow = admitted ? box.lower() : new BigInteger[0];
-            rootHigh = admitted ? box.upper() : new BigInteger[0];
+            rootLow = admitted ? lower.clone() : new BigInteger[0];
+            rootHigh = admitted ? upper.clone() : new BigInteger[0];
             low = rootLow.clone();
             high = rootHigh.clone();
             levelZeroLow = rootLow.clone();
@@ -555,23 +478,22 @@ final class CountLcg implements AutoCloseable {
             rowActivity = new RowActivity[admitted ? rows.size() : 0];
             watches = new Watch[low.length];
             if (!admitted) {
-                proofSource = null;
                 complete = true;
                 return;
             }
-            for (int i = 0; i < box.size(); i++) {
+            for (int i = 0; i < lower.length; i++) {
                 charge();
-                // Only nonnegative counts can use the root catalog dictionary.
-                if (source != null && rootLow[i].signum() < 0) source = null;
                 incident.add(new ArrayList<>());
                 incident.add(new ArrayList<>());
                 boundTrail.add(new ArrayList<>());
                 boundTrail.add(new ArrayList<>());
-                if (rootHigh[i] != null && rootLow[i].compareTo(rootHigh[i]) > 0) conflict = List.of();
-                if (firstInteger < 0 && (rootHigh[i] == null || !rootLow[i].equals(rootHigh[i]) &&
-                        !(rootLow[i].signum() == 0 && BigInteger.ONE.equals(rootHigh[i])))) firstInteger = i;
+                if (upper[i] != null && lower[i].compareTo(upper[i]) > 0) conflict = List.of();
+                if (!integerMinimization && (upper[i] == null || !lower[i].equals(upper[i]) &&
+                        !(lower[i].signum() == 0 && BigInteger.ONE.equals(upper[i])))) {
+                    integerCost(lower[i], BigInteger.ONE);
+                    integerMinimization = upper[i] == null || !lower[i].add(BigInteger.ONE).equals(upper[i]);
+                }
             }
-            proofSource = source;
             for (int r = 0; r < rows.size(); r++) {
                 charge();
                 for (var term : rows.get(r).terms().entrySet()) {
@@ -592,20 +514,6 @@ final class CountLcg implements AutoCloseable {
 
     boolean step() {
         if (complete) return true;
-        // A root conflict closes the model during propagation. Publishing it
-        // needs neither another service turn nor conflict-analysis workspace.
-        if (!rootConflict() && advance()) return true;
-        if (!rootConflict()) return false;
-        conflicts++;
-        infeasible = true;
-        return finish("proven_infeasible");
-    }
-
-    private boolean rootConflict() {
-        return conflict != null && (level == 0 || conflict.isEmpty());
-    }
-
-    private boolean advance() {
         // Yield only between atomic propagation/analysis operations. Throwing
         // from charge() used to lose a dequeued row or half of an explanation.
         // A suspended search retains its queue, trail, activities and clauses.
@@ -614,23 +522,13 @@ final class CountLcg implements AutoCloseable {
             return finish("local_pause");
         }
         try {
-            if (awaitingRelaxation) {
-                // A fixed point has already been checked. Rechecking it on
-                // every grant can consume the entire grant indefinitely.
-                // A newly learned fact must still propagate first.
-                awaitingRelaxation = false;
-                if (queue.isEmpty() && conflict == null && pendingClause == null &&
-                        (holePending == null || holePending.isEmpty()) && visitRelaxation())
-                    return counts != null ? finish("verified_lp_rounding") : paused || complete;
-            }
             charge();
             if (!differenceChecked) {
                 differenceChecked = true;
-                long mark = nestedMark();
-                try {
-                    differenceProof = CountDifference.contradiction(retainProof ? rows.subList(0, originalRows) : rows,
-                            rootLow, rootHigh, budget, allowance - work);
-                } finally { finishNested(mark); }
+                long before = budget.threadWork();
+                differenceProof = CountDifference.contradiction(retainProof ? rows.subList(0, originalRows) : rows, rootLow, rootHigh, budget, allowance - work);
+                workTicks += (budget.threadWork() - before) * PlanningBudget.WORK_SCALE;
+                work = PlanningBudget.units(workTicks);
                 if (differenceProof != null) {
                     infeasible = true;
                     return finish("difference_cycle");
@@ -668,23 +566,20 @@ final class CountLcg implements AutoCloseable {
                 return false;
             }
             observeDecision(false);
-            // Propagation can finish a witness at a restart boundary.
-            // Validate the current point before undoing the trail.
-            boolean restart = conflicts >= nextRestart && level > 0;
-            if (!restart && rowPool != null) {
+            if (conflicts >= nextRestart && level > 0) {
+                backtrack(0);
+                if (rowPool != null) rowPool.restart(decisions, this::wakeRow);
+                restarts++;
+                nextRestart = conflicts + Math.min(2048, 64 << Math.min(5, Integer.numberOfTrailingZeros(restarts + 1)));
+                return false;
+            }
+            if (rowPool != null) {
                 rowPool.maintain(decisions, this::invalidateRow, this::wakeRow);
                 if (!queue.isEmpty()) return false;
             }
             if (satisfies(low)) {
                 counts = low.clone();
                 return finish("verified_witness");
-            }
-            if (restart) {
-                backtrack(0);
-                if (rowPool != null) rowPool.restart(decisions, this::wakeRow);
-                restarts++;
-                nextRestart = conflicts + Math.min(2048, 64 << Math.min(5, Integer.numberOfTrailingZeros(restarts + 1)));
-                return false;
             }
             for (int i = lowFirstStart; i < lowFirstColumns; i++) {
                 charge();
@@ -704,10 +599,15 @@ final class CountLcg implements AutoCloseable {
                 return false;
             }
             if (flowBranching && conflicts == 0 && branchSupply()) return false;
-            if (learnedRelaxation && (newRelaxation() || pendingRelaxation()) && visitRelaxation())
-                return counts != null ? finish("verified_lp_rounding") : paused || complete;
+            if (integerRelaxation && integerLpSession.pending()) {
+                long required = integerLpSession.continuationWork();
+                if (required > Math.min(65536, budget.remainingWork() / 8)) integerLpSession.abandonPending();
+                else if (allowance - work < required) return paused = true;
+            }
+            if (learnedRelaxation && (relaxationDecisions != decisions || relaxationConflicts != conflicts ||
+                    integerRelaxation && integerLpSession.pending()) && relax())
+                return counts != null ? finish("verified_lp_rounding") : complete;
             finiteHint();
-            if (counts != null) return finish("verified_lp_rounding");
             CountLockBranch.Decision preferred = null;
             if (lockBranching) {
                 // A rounding dive can approach a witness without conflicts.
@@ -719,7 +619,7 @@ final class CountLcg implements AutoCloseable {
                     if (low[i].equals(high[i])) fixed++;
                 }
                 fixedPeak = Math.max(fixedPeak, fixed);
-                long mark = nestedMark();
+                long before = budget.threadWork();
                 try {
                     // Keep the first, often sufficient, rounding decision cheap.
                     // Longer dives retain row/column scores across propagation,
@@ -732,7 +632,8 @@ final class CountLcg implements AutoCloseable {
                         preferred = lockScores.choose(rows, low, high, activity);
                     }
                 } finally {
-                    finishNested(mark);
+                    workTicks += (budget.threadWork() - before) * PlanningBudget.WORK_SCALE;
+                    work = PlanningBudget.units(workTicks);
                 }
             }
             int best = preferred == null ? -1 : preferred.variable();
@@ -893,7 +794,7 @@ final class CountLcg implements AutoCloseable {
                     if (divisor.signum() == 0) divisor = BigInteger.ONE;
                     BigInteger scale = divisor;
                     terms.replaceAll((id, value) -> value.divide(scale));
-                    upper = IntegerBounds.floor(upper, divisor);
+                    upper = floor(upper, divisor);
                     BigInteger minimum = BigInteger.ZERO;
                     for (var term : terms.entrySet()) {
                         charge();
@@ -968,10 +869,10 @@ final class CountLcg implements AutoCloseable {
             if (infinite > (endpoint == null ? 1 : 0)) continue;
             BigInteger other = endpoint == null ? minimum : minimum.subtract(endpoint.multiply(coefficient));
             if (coefficient.signum() < 0) {
-                BigInteger next = IntegerBounds.floor(row.upper().subtract(other), coefficient.negate()).negate();
+                BigInteger next = floor(row.upper().subtract(other), coefficient.negate()).negate();
                 if (next.compareTo(low[id].add(low[id].abs().max(BigInteger.valueOf(16)))) >= 0) return true;
             } else if (high[id] != null) {
-                BigInteger next = IntegerBounds.floor(row.upper().subtract(other), coefficient);
+                BigInteger next = floor(row.upper().subtract(other), coefficient);
                 if (next.compareTo(high[id].subtract(high[id].subtract(low[id]).shiftRight(1).max(BigInteger.valueOf(16)))) <= 0) return true;
             }
         }
@@ -1064,7 +965,7 @@ final class CountLcg implements AutoCloseable {
             finiteHintDeferredAllowance = allowance;
             return;
         }
-        long preparationStarted = budget.threadSearchTicks();
+        long preparationStarted = budget.threadWork();
         finiteHintTried = true;
         if (low.length < 2 || low.length > 256 || rows.size() > 1024) return;
         if (low.length <= 128) {
@@ -1079,9 +980,9 @@ final class CountLcg implements AutoCloseable {
             // The existing Boolean LP arm already covers this domain/size.
             if (!beyondBoolean) return;
         }
-        long before = budget.threadSearchTicks(), oldTicks = workTicks;
+        long before = budget.threadWork(), oldTicks = workTicks;
         var attempt = new CountLpHint.Attempt();
-        long grant = Math.min(Math.max(0, allowance - work), Math.min(remaining - PlanningBudget.units(before - preparationStarted), budget.remainingWork() / 16));
+        long grant = Math.min(Math.max(0, allowance - work), Math.min(remaining - (before - preparationStarted), budget.remainingWork() / 16));
         // The ordinary search keeps its inexpensive trajectory. A complementary
         // root arm retains large cold hints across visits, without blocking its
         // integer decisions or treating the old point as a later domain fact.
@@ -1093,32 +994,19 @@ final class CountLcg implements AutoCloseable {
                 finiteHintTried = false;
                 finiteHintDeferredAllowance = allowance;
             }
-            budget.note("finite_hint", "n=" + low.length + "; rows=" + rows.size() + "; point=" + (result != null && result.point != null) + "; work=" + budget.searchSince(before));
+            budget.note("finite_hint", "n=" + low.length + "; rows=" + rows.size() + "; point=" + (result != null && result.point != null) + "; work=" + (budget.threadWork() - before));
             if (result != null && result.point != null) {
-                long bytes = 64L + 88L * low.length;
-                if (budget.tryReserve(bytes)) {
-                    try {
-                        if (acceptRounding(result.point, null)) {
-                            memory += bytes;
-                            bytes = 0;
-                            return;
-                        }
-                    } finally {
-                        if (bytes != 0) budget.release(bytes);
-                    }
-                }
-                bytes = 64L + 8L * low.length;
+                long bytes = 64L + 8L * low.length;
                 if (budget.tryReserve(bytes)) {
                     memory += bytes;
                     finiteHint = result.point.clone();
                 }
             }
         } finally {
-            long end = budget.threadSearchTicks();
-            long spent = PlanningBudget.units(end - before);
-            finiteHintPreparationTicks += end - preparationStarted;
-            finiteHintPreparationWork = PlanningBudget.units(finiteHintPreparationTicks);
-            finishNested(before - oldTicks);
+            long spent = budget.threadWork() - before;
+            finiteHintPreparationWork += budget.threadWork() - preparationStarted;
+            workTicks = oldTicks + spent * PlanningBudget.WORK_SCALE;
+            work = PlanningBudget.units(workTicks);
             // Charge cold hints against useful integer-search time as well as
             // their lifetime cap. A scheduler granting many small visits must
             // not spend every new visit advancing the optional LP.
@@ -1127,68 +1015,24 @@ final class CountLcg implements AutoCloseable {
         }
     }
 
-    private boolean newRelaxation() {
-        return relaxationDecisions != decisions || relaxationConflicts != conflicts;
-    }
-
-    long relaxationMinimum() {
-        if (pendingRelaxation()) {
-            return integerRelaxation ? integerLpSession.continuationWork() : lpSession.continuationWork();
-        }
-        // A short visit before an LP starts must not skip that relaxation.
-        return lpSession != null && newRelaxation() ? CountLpLearning.MIN_VISIT : 0;
-    }
-
-    // The root owns the initial sample. Branching or a conflict
-    // starts a new relaxation, even if its last pivot has to wait.
-    boolean pendingRootRelaxation() {
-        return relaxationDecisions == 0 && relaxationConflicts == 0 && pendingRelaxation();
-    }
-
-    boolean pendingRelaxation() {
-        return learnedRelaxation && (integerRelaxation ? integerLpSession.pending() : lpSession.pending());
-    }
-
-    private long relaxationRoom() {
-        if (integerRelaxation) return Math.min(65536, budget.remainingWork() / 8);
-        // Pivots can resume at a policy quantum. A pending exact lift can
-        // request a larger contiguous visit from the same paid allowance.
-        return Math.min(Math.max(CountPortfolioPolicy.MAX_QUANTUM, lpSession.continuationWork()),
-                budget.remainingWork() / 4);
-    }
-
     /** A numerical result can only propose an exact row combination or a checked integer point. */
-    private boolean visitRelaxation() {
-        long needed = relaxationMinimum();
-        long room = relaxationRoom();
-        if (needed > room) {
-            if (pendingRelaxation()) {
-                if (integerRelaxation) integerLpSession.abandonPending();
-                else lpSession.close();
-            }
-            return false;
-        }
-        if (allowance - work < needed && needed != 0) {
-            budget.checkpoint();
-            awaitingRelaxation = true;
-            return paused = true;
-        }
-        long grant = Math.min(room, Math.max(0, allowance - work));
-        if (integerRelaxation && grant < CountIntegerLpLearning.MIN_VISIT) return false;
+    private boolean relax() {
+        long integerAllowance = Math.min(65536, Math.min(budget.remainingWork() / 8, Math.max(0, allowance - work)));
+        if (integerRelaxation && integerAllowance < 2048) return false;
         relaxationDecisions = decisions;
         relaxationConflicts = conflicts;
-        long mark = nestedMark();
+        long before = budget.threadWork(), oldTicks = workTicks;
         try (var result = integerRelaxation ? integerLpSession.solve(rows.subList(0, originalRows), low, high,
-                relaxationFocus, budget, grant) :
-                lpSession.solve(rows.subList(0, originalRows), low, high, budget, grant)) {
+                relaxationFocus, budget, integerAllowance) :
+                lpSession.solve(rows.subList(0, originalRows), low, high, budget,
+                        Math.min(200000, budget.remainingWork() / 4))) {
             relaxationCalls++;
             if (result == null) {
                 relaxationMisses++;
                 // Finish the exact same cold numerical problem on the next
                 // visit before branching changes its bounds. A pause is neither
                 // numerical infeasibility nor an integer-search conclusion.
-                awaitingRelaxation = pendingRelaxation();
-                return awaitingRelaxation;
+                return integerRelaxation && integerLpSession.pending();
             }
             relaxationNumericalWork += result.numericalWork;
             relaxationPoint = result.point;
@@ -1223,35 +1067,31 @@ final class CountLcg implements AutoCloseable {
                 enqueue(id);
                 return true;
             }
-            return relaxationPoint != null && acceptRounding(relaxationPoint, result.integerPoint);
+            if (relaxationPoint != null) {
+                var rounded = new BigInteger[low.length];
+                boolean valid = true;
+                for (int i = 0; i < rounded.length; i++) {
+                    charge();
+                    if (integerRelaxation) {
+                        rounded[i] = result.integerPoint != null && result.integerPoint[i] != null ? result.integerPoint[i] : low[i];
+                    } else {
+                        if (!Double.isFinite(relaxationPoint[i])) valid = false;
+                        rounded[i] = Math.round(relaxationPoint[i]) <= 0 ? BigInteger.ZERO : BigInteger.ONE;
+                    }
+                    if (rounded[i].compareTo(rootLow[i]) < 0 || rootHigh[i] != null && rounded[i].compareTo(rootHigh[i]) > 0) valid = false;
+                }
+                if (valid && satisfies(rounded)) {
+                    counts = rounded;
+                    return true;
+                }
+            }
+            return false;
         } finally {
             // Calls back into charge() already update workTicks; use the total
             // actual delta once rather than charging those nested calls twice.
-            finishNested(mark);
+            workTicks = oldTicks + (budget.threadWork() - before) * PlanningBudget.WORK_SCALE;
+            work = PlanningBudget.units(workTicks);
         }
-    }
-
-    // Both a numerical hint and a learned relaxation can return a completed
-    // candidate. An old hint may span several visits: check current bounds
-    // and every row and imported exclusion before publishing the result.
-    private boolean acceptRounding(double[] point, BigInteger[] exact) {
-        var rounded = new BigInteger[low.length];
-        for (int i = 0; i < rounded.length; i++) {
-            charge();
-            if (integerRelaxation) {
-                rounded[i] = exact != null && exact[i] != null ? exact[i] : low[i];
-            } else {
-                if (!Double.isFinite(point[i])) return false;
-                long n = Math.round(point[i]);
-                rounded[i] = learnedRelaxation ? (n <= 0 ? BigInteger.ZERO : BigInteger.ONE) : BigInteger.valueOf(n);
-            }
-            BigInteger lo = learnedRelaxation ? rootLow[i] : low[i];
-            BigInteger hi = learnedRelaxation ? rootHigh[i] : high[i];
-            if (rounded[i].compareTo(lo) < 0 || hi != null && rounded[i].compareTo(hi) > 0) return false;
-        }
-        if (!satisfies(rounded)) return false;
-        counts = rounded;
-        return true;
     }
 
     private RowActivity activity(int rowId) {
@@ -1345,21 +1185,20 @@ final class CountLcg implements AutoCloseable {
 
     void expandEqualityDomains() {
         if (domainMasks == null) throw new IllegalStateException("Expansion requires private equality domains");
-        long mark = nestedMark();
+        long before = budget.threadWork();
         try { equalitySupport.expandDomains(this::enqueue); }
         finally {
-            finishNested(mark);
+            workTicks += (budget.threadWork() - before) * PlanningBudget.WORK_SCALE;
+            work = PlanningBudget.units(workTicks);
         }
     }
-
-    static long domainBytes(int variables) { return 512L + 512L * variables; }
 
     boolean supportDomains() {
         if (equalitySupport == null || differenceChecked || domainMasks != null)
             throw new IllegalStateException("Domains require a fresh private support search");
         // Include retained ArrayList capacity after undo as well as the
         // per-value reason pointers; popping a trail does not shrink its array.
-        long bytes = domainBytes(low.length);
+        long bytes = 512L + 512L * low.length;
         if (!budget.tryReserve(bytes)) return false;
         memory += bytes;
         domainMasks = new int[low.length];
@@ -1379,11 +1218,12 @@ final class CountLcg implements AutoCloseable {
     }
 
     private void propagateSupport(int rowId) {
-        long mark = nestedMark();
+        long before = budget.threadWork();
         CountEqualitySupport.Result result;
         try { result = equalitySupport.propagate(rowId, low, high, domainMasks); }
         finally {
-            finishNested(mark);
+            workTicks += (budget.threadWork() - before) * PlanningBudget.WORK_SCALE;
+            work = PlanningBudget.units(workTicks);
         }
         if (result == null) return;
         List<Literal> why;
@@ -1496,18 +1336,6 @@ final class CountLcg implements AutoCloseable {
         tighten(new Literal(variable, false, maximum), why);
     }
 
-    private static boolean covers(BigInteger room, BigInteger coefficient, BigInteger lo, BigInteger hi) {
-        if (lo.equals(hi)) return true;
-        if (lo.bitLength() <= 63 && hi.bitLength() <= 63) {
-            // The distance fits *unsigned* long, including MIN..MAX.
-            // width <= 2^bits and |a| <= 2^bitLength(a), even for a < 0.
-            long width = hi.longValue() - lo.longValue();
-            int bits = Long.SIZE - Long.numberOfLeadingZeros(width - 1);
-            if (room.bitLength() - bits > coefficient.bitLength()) return true;
-        }
-        return room.compareTo(coefficient.abs().multiply(hi.subtract(lo))) >= 0;
-    }
-
     private void propagate(int rowId) {
         var row = rows.get(rowId);
         RowActivity cached = activity(rowId);
@@ -1546,13 +1374,10 @@ final class CountLcg implements AutoCloseable {
         long available = infinities == 0 && residual.bitLength() <= 63 ? residual.longValue() : -1;
         List<Literal> candidates = null;
         List<LinearReason> explanations = null;
-        // The row has stable iteration and constant-time lookup. Reuse
-        // its boxed keys instead of wrapping each immutable map entry.
-        for (Integer column : row.terms().keySet()) {
+        for (var term : row.terms().entrySet()) {
             charge();
-            int id = column;
-            if (low[id].equals(high[id])) continue;
-            BigInteger a = row.terms().get(column);
+            int id = term.getKey();
+            BigInteger a = term.getValue();
             if (a.signum() == 0 || infinities == 1 && id != infinite) continue;
             BigInteger first = low[id], last = high[id], value, slack;
             // A variable may have had no upper bound at the root. Recheck
@@ -1575,9 +1400,11 @@ final class CountLcg implements AutoCloseable {
                 // a * (floor(r/a) + 1) - r - 1 = a - 1 - (r mod a).
                 slack = BigInteger.valueOf(magnitude - 1 - available % magnitude);
             } else {
-                if (infinities == 0 && last != null && covers(residual, a, first, last)) continue;
                 BigInteger magnitude = a.abs();
-                BigInteger distance = IntegerBounds.floor(residual, magnitude);
+                if (infinities == 0 && last != null &&
+                        (first.equals(last) || residual.compareTo(magnitude.multiply(last.subtract(first))) >= 0))
+                    continue;
+                BigInteger distance = floor(residual, magnitude);
                 value = a.signum() > 0 ? first.add(distance) : last == null ? distance.negate() : last.subtract(distance);
                 if (infinities != 0 && value.compareTo(first) <= 0) continue;
                 slack = magnitude.multiply(distance.add(BigInteger.ONE)).subtract(residual).subtract(BigInteger.ONE);
@@ -1600,49 +1427,40 @@ final class CountLcg implements AutoCloseable {
 
     private List<Literal> antecedents(ExactLinearProgram.Constraint row, int except, BigInteger slack, int prefix, long until) {
         var result = new ArrayList<Literal>();
-        for (Integer column : row.terms().keySet()) {
+        for (var term : row.terms().entrySet()) {
             if (work >= until) return null;
             charge();
-            int id = column;
-            if (id == except) continue;
-            BigInteger a = row.terms().get(column);
-            if (a.signum() == 0) continue;
-            boolean minimum = a.signum() > 0;
-            var bound = endpoint(id, minimum, prefix);
-            BigInteger value = bound == null ? (minimum ? rootLow[id] : rootHigh[id]) : bound.value;
-            if (value == null) throw new IllegalStateException("Infinite implication endpoint");
-            BigInteger root = minimum ? levelZeroLow[id] : levelZeroHigh[id];
-            if (root != null && (minimum ? root.compareTo(value) >= 0 : root.compareTo(value) <= 0)) continue;
+            int id = term.getKey();
+            if (id == except || term.getValue().signum() == 0) continue;
+            boolean minimum = term.getValue().signum() > 0;
+            var literal = new Literal(id, minimum, endpoint(id, minimum, prefix));
+            if (literal.value == null) throw new IllegalStateException("Infinite implication endpoint");
+            if (rootTrue(literal)) continue;
             if (slack.signum() > 0) {
-                // A change smaller than one coefficient cannot weaken this
-                // literal. Reaching the root retires it without allocating it.
-                BigInteger magnitude = a.abs();
-                if (slack.compareTo(magnitude) >= 0) {
-                    BigInteger distance = CheckedAmounts.quotient(slack, magnitude);
-                    BigInteger gap = root == null ? null : minimum ? value.subtract(root) : root.subtract(value);
-                    if (gap != null) distance = distance.min(gap);
+                BigInteger magnitude = term.getValue().abs();
+                BigInteger distance = slack.divide(magnitude);
+                BigInteger root = minimum ? levelZeroLow[id] : levelZeroHigh[id];
+                if (root != null) distance = distance.min(literal.value.subtract(root).abs());
+                if (distance.signum() > 0) {
                     integerCost(distance, magnitude);
                     slack = slack.subtract(distance.multiply(magnitude));
+                    literal = new Literal(id, minimum, minimum ? literal.value.subtract(distance) : literal.value.add(distance));
                     relaxedReasons++;
-                    if (distance.equals(gap)) continue;
-                    value = minimum ? value.subtract(distance) : value.add(distance);
                 }
             }
-            // Trail entries never change. A relaxed bound needs its own
-            // literal, otherwise retain the exact frozen endpoint.
-            result.add(bound != null && bound.value == value ? bound : new Literal(id, minimum, value));
+            if (!rootTrue(literal)) result.add(literal);
         }
         return result;
     }
 
-    private Literal endpoint(int variable, boolean minimum, int prefix) {
+    private BigInteger endpoint(int variable, boolean minimum, int prefix) {
         // A row's implications all use the same frozen trail prefix. Reading
         // live bounds during conflict analysis could introduce a later bound,
         // including the very implication whose reason is being explained.
         List<Integer> indices = boundTrail.get(boundKey(variable, minimum));
         int size = indices.size();
-        if (size == 0) return null;
-        if (indices.get(size - 1) < prefix) return trail.get(indices.get(size - 1)).literal;
+        if (size == 0) return minimum ? rootLow[variable] : rootHigh[variable];
+        if (indices.get(size - 1) < prefix) return trail.get(indices.get(size - 1)).literal.value;
         int left = 0, right = size;
         while (left < right) {
             charge();
@@ -1650,7 +1468,7 @@ final class CountLcg implements AutoCloseable {
             if (indices.get(middle) < prefix) left = middle + 1;
             else right = middle;
         }
-        return left == 0 ? null : trail.get(indices.get(left - 1)).literal;
+        return left == 0 ? (minimum ? rootLow[variable] : rootHigh[variable]) : trail.get(indices.get(left - 1)).literal.value;
     }
 
     private List<Literal> explain(LinearReason linear) {
@@ -1847,13 +1665,14 @@ final class CountLcg implements AutoCloseable {
             frontier.addAll(reason);
         }
         if (highest == 0) {
+            remember(List.of());
             infeasible = true;
             finish("proven_infeasible");
             return;
         }
         // Keep complementary primary/Boolean search orderings. The auxiliary
         // integer arm checks implication strength as well as literal identity.
-        if (minimizationEnabled) minimize(frontier, highest);
+        if (minimizationEnabled && integerMinimization) minimize(frontier, highest);
         int back = 0;
         BitSet levels = new BitSet();
         for (ExplainedLiteral explained : frontier.terms.values()) {
@@ -2130,12 +1949,7 @@ final class CountLcg implements AutoCloseable {
 
     private void remember(List<Literal> literals) {
         if (learned.size() >= 128 && !retainProof) return;
-        // The checker already proves the final contradiction from the
-        // preceding clauses. A copy of the empty clause is an optional hint.
-        if (literals.isEmpty()) {
-            if (!budget.tryReserve(128)) return;
-            memory += 128;
-        } else reserve(128L + 144L * literals.size());
+        reserve(128L + 144L * literals.size());
         var clause = new CountConflict(literals.stream().map(Literal::row).toList());
         if (learned.size() < 128) learned.add(clause);
         if (retainProof) proofSteps.add(clause);
@@ -2149,14 +1963,12 @@ final class CountLcg implements AutoCloseable {
         }
     }
 
-    // Subtract the service already attributed to this arm from the
-    // worker's raw tick position. Nested callbacks may charge the arm
-    // directly, so replace its counter on return instead of adding twice.
-    private long nestedMark() { return budget.threadSearchTicks() - workTicks; }
-
-    private void finishNested(long mark) {
-        workTicks = budget.threadSearchTicks() - mark;
-        work = PlanningBudget.units(workTicks);
+    private static BigInteger floor(BigInteger n, BigInteger d) {
+        if (d.equals(BigInteger.ONE)) return n;
+        if (n.bitLength() <= 63 && d.bitLength() <= 63)
+            return BigInteger.valueOf(Math.floorDiv(n.longValue(), d.longValue()));
+        BigInteger[] qr = n.divideAndRemainder(d);
+        return qr[1].signum() < 0 ? qr[0].subtract(BigInteger.ONE) : qr[0];
     }
 
     private void charge() {
@@ -2168,13 +1980,6 @@ final class CountLcg implements AutoCloseable {
         workTicks += budget.operation(PlanningBudget.Operation.INTEGER, Math.max(a.bitLength(), b.bitLength()));
         work = PlanningBudget.units(workTicks);
     }
-
-    // Distinct from workspace refusal, a propagation limit and a proof.
-    /** Constructor handoff only. A declined arm has no indexed domain. */
-    boolean indexed() { return memory != 0; }
-    boolean admissionMemoryLimited() { return admissionMemoryLimited; }
-
-    boolean admissionWorkLimited() { return admissionWorkLimited; }
 
     boolean paused() {
         return paused;
@@ -2192,23 +1997,17 @@ final class CountLcg implements AutoCloseable {
         allowance = Math.max(0, allowance - spent);
     }
 
-    // A parent sharing this turn with other strategies supplies its
-    // remaining room, not another grant. Never add unused credits twice.
-    boolean stepWithin(long room) {
-        if (complete && !paused) return true;
-        if (room <= 0) throw new IllegalArgumentException("Empty turn");
-        allowance = work + Math.min(room, Long.MAX_VALUE - work);
-        if (paused) reopen();
-        return step();
-    }
-
     void resume(long quantum) {
         if (!paused || quantum <= 0) throw new IllegalStateException("Integer search is not paused");
-        allowance = CountPortfolioPolicy.extendTurn(allowance, work, quantum, budget.requireSearchRoom());
-        reopen();
-    }
-
-    private void reopen() {
+        if (budget.remainingWork() == 0) budget.check();
+        if (integerRelaxation && integerLpSession.pending()) {
+            // Waiting for a complete exact interpretation must accumulate the
+            // unspent part of prior local grants. Resetting it on each resume
+            // would make any requirement above the scheduler's quantum stall.
+            long room = Math.min(budget.remainingWork(), Long.MAX_VALUE - work);
+            long carried = Math.min(room, Math.max(0, allowance - work));
+            allowance = work + carried + Math.min(quantum, room - carried);
+        } else allowance = work + Math.min(quantum, budget.remainingWork());
         paused = false;
         complete = false;
         certificate = null;
@@ -2244,17 +2043,12 @@ final class CountLcg implements AutoCloseable {
         return rootVersion;
     }
 
-    /** Level zero is a stable trail prefix. Backtracking only pops higher levels. */
-    boolean publishRoots(CountModelViews models, CountModelViews.View view, long after) {
-        if (view == null || view != rootOwner) return false;
-        if (after < 0 || after > rootVersion) throw new IllegalArgumentException("Invalid root cursor");
-        return models.publishBounds(view, levelZeroLow, levelZeroHigh, this, (int) after);
+    BigInteger[] rootLower() {
+        return levelZeroLow.clone();
     }
 
-    int rootColumn(int event) {
-        var change = trail.get(event);
-        if (change.level != 0) throw new IllegalStateException("Branch-local root event");
-        return change.literal.variable;
+    BigInteger[] rootUpper() {
+        return levelZeroHigh.clone();
     }
 
     private void reserve(long bytes) {
@@ -2262,32 +2056,18 @@ final class CountLcg implements AutoCloseable {
         memory += bytes;
     }
 
-    private List<ExactLinearProgram.Constraint> proofScope() {
-        var scope = new ArrayList<>(rows.subList(0, originalRows));
-        for (int i = 0; i < low.length; i++) {
-            scope.add(new Literal(i, true, rootLow[i]).row());
-            if (rootHigh[i] != null) scope.add(new Literal(i, false, rootHigh[i]).row());
-        }
-        return scope;
-    }
-
-    private void archive(String detail) {
-        budget.exportProof(sink -> {
-            if (differenceProof != null) sink.add(differenceProof);
-            else if (certificate != null) sink.add(certificate);
-            else if (sink.prepare(originalRows + 2L * low.length, 128L + 64L * originalRows + 768L * low.length))
-                sink.addCertificate("lcg:" + detail, low.length, proofScope(), proofSteps,
-                        null, infeasible, derivedRows, proofSource);
-        });
-    }
-
     private boolean finish(String detail) {
         if (!complete && retainProof) {
-            // An internal proof consumer needs the actual object, even without
-            // a journal. A diagnostic sink never needs a copy on each pause.
-            if (ownCertificate) certificate = differenceProof != null ? differenceProof :
-                    CountProof.certificate("lcg:" + detail, low.length, proofScope(), proofSteps, null, infeasible, derivedRows);
-            if (!paused) archive(detail);
+            var scope = new ArrayList<>(rows.subList(0, originalRows));
+            for (int i = 0; i < low.length; i++) {
+                scope.add(new Literal(i, true, rootLow[i]).row());
+                if (rootHigh[i] != null) scope.add(new Literal(i, false, rootHigh[i]).row());
+            }
+            certificate = differenceProof != null ? differenceProof : CountProof.certificate("lcg:" + detail, low.length, scope, proofSteps, null, infeasible);
+            if (differenceProof == null && !derivedRows.isEmpty()) certificate = new CountProof.Certificate(
+                    certificate.scope(), certificate.variables(), certificate.axioms(), certificate.forbidden(),
+                    certificate.farkas(), certificate.closed(), derivedRows);
+            if (budget.proofJournal() != null) budget.proofJournal().add(certificate);
         }
         complete = true;
         budget.note("count_lcg", detail + "; decisions=" + decisions + "; conflicts=" + conflicts + "; backjumps=" + jumps +
@@ -2314,35 +2094,13 @@ final class CountLcg implements AutoCloseable {
         return certificate;
     }
 
-    /** The clause guards must outlive changes to the shared view. */
-    CountModelViews.Domains conflictScope(long version) {
-        return new CountModelViews.Domains(rootLow, rootHigh, version);
-    }
-
     List<CountConflict> learnedConflicts() {
         return List.copyOf(learned);
     }
 
-    boolean acceptsLiveBounds() {
-        return !retainProof && memory > 0 && !complete && imported.size() < MAX_IMPORTED_CONFLICTS;
-    }
-
-    /** A decision can disappear. Simplify against level zero only.
-     * Undo will wake the unary nogood just like other learned clauses. */
-    boolean learnBound(CountModelViews.Endpoint endpoint, CountFactCursor cursor) {
-        if (!acceptsLiveBounds() || budget.proofJournal() != null) return false;
-        Literal forced = new Literal(endpoint.variable(), endpoint.minimum(), endpoint.value());
-        if (rootTrue(forced)) return false;
-        return learn(new CountConflict(List.of(forced.opposite().row())), cursor);
-    }
-
     /** Import only a proved, scoped conjunction. Decision bounds must remain literal guards. */
     boolean learn(CountConflict value) {
-        return learn(value, null);
-    }
-
-    boolean learn(CountConflict value, CountFactCursor cursor) {
-        if (complete && !paused || imported.size() >= MAX_IMPORTED_CONFLICTS || imported.contains(value) || value.assumptions().size() > 16) return false;
+        if (complete && !paused || imported.size() >= 64 || imported.contains(value) || value.assumptions().size() > 16) return false;
         List<Literal> literals = new ArrayList<>();
         for (var row : value.assumptions()) {
             charge();
@@ -2359,8 +2117,7 @@ final class CountLcg implements AutoCloseable {
         }
         if (retainProof && !checkImportedClause(value.assumptions().stream().map(CountProof::row).toList())) return false;
         long bytes = 448L + 512L * value.assumptions().size();
-        if (cursor == null ? bytes > budget.availableBytes() / 8 || !budget.tryReserve(bytes) :
-                !cursor.reserve(budget, bytes, 8)) return false;
+        if (bytes > budget.availableBytes() / 8 || !budget.tryReserve(bytes)) return false;
         memory += bytes;
         imported.add(value);
         if (retainProof) proofSteps.add(value);
@@ -2376,20 +2133,16 @@ final class CountLcg implements AutoCloseable {
             scope.add(CountProof.row(new Literal(i, true, rootLow[i]).row()));
             if (rootHigh[i] != null) scope.add(CountProof.row(new Literal(i, false, rootHigh[i]).row()));
         }
-        long mark = nestedMark();
-        try {
-            var proof = CountAffineConflictProof.clause(rootLow.length, scope, clause);
-            return CountProof.verify(proof, Math.min(16384, budget.remainingWork() / 32), budget::charge)
-                    == CountProof.Verdict.VERIFIED;
-        } finally { finishNested(mark); }
+        long before = budget.threadWork();
+        var proof = CountAffineConflictProof.clause(rootLow.length, scope, clause);
+        CountProof.Verdict verdict = CountProof.verify(proof, Math.min(16384, budget.remainingWork() / 32), budget::charge);
+        workTicks += (budget.threadWork() - before) * PlanningBudget.WORK_SCALE;
+        work = PlanningBudget.units(workTicks);
+        return verdict == CountProof.Verdict.VERIFIED;
     }
 
     /** Only the owner's certified, unconditional original-model consequences may enter here. */
     boolean learn(ExactLinearProgram.Constraint row) {
-        return learn(row, null);
-    }
-
-    boolean learn(ExactLinearProgram.Constraint row, CountFactCursor cursor) {
         if (complete && !paused || importedRows.size() >= 64 || row.terms().size() > 512 ||
                 row.upper().bitLength() > 2048 || importedRows.contains(row) || rows.contains(row))
             return false;
@@ -2410,8 +2163,7 @@ final class CountLcg implements AutoCloseable {
         if (importedRows.isEmpty() && !learnedRelaxation) bytes += 16L * rows.size();
         int capacity = rows.size() >= rowActivity.length ? rows.size() + 16 : rowActivity.length;
         bytes += 32L + 8L * (capacity - rowActivity.length);
-        if (cursor == null ? bytes > budget.availableBytes() / 8 || !budget.tryReserve(bytes) :
-                !cursor.reserve(budget, bytes, 8)) return false;
+        if (bytes > budget.availableBytes() / 8 || !budget.tryReserve(bytes)) return false;
         memory += bytes;
         if (importedRows.isEmpty() && !learnedRelaxation) rows = new ArrayList<>(rows);
         int id = rows.size();
@@ -2432,10 +2184,6 @@ final class CountLcg implements AutoCloseable {
 
     @Override
     public void close() {
-        // Hand off independently checkable exclusions once, e.g. when a
-        // sibling finds a witness while this scope is paused. This is an
-        // open certificate, never a contradiction or a root candidate.
-        if (memory != 0 && paused && retainProof && !proofSteps.isEmpty()) archive("partial");
         equalitySupport = null;
         if (domainMasks != null) budget.note("count_equality_domains", "removed=" + holesRemoved + "; restored=" + holesRestored + "; private_candidate_scope");
         domainMasks = null; domainFull = null; holeReasons = null; holeTrail = null; holePending = null;

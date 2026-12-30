@@ -19,13 +19,12 @@ final class CountProgramSummaries<K> implements AutoCloseable {
         this.budget = budget;
     }
 
-    private long size(PlanStep program, boolean retaining) {
+    private long size(PlanStep program) {
         Deque<Visit> pending = new ArrayDeque<>();
         pending.add(new Visit(program, 0));
         int nodes = 0;
         while (!pending.isEmpty()) {
-            if (!retaining) budget.check();
-            else if (!budget.tryCacheCharge(1)) return 0;
+            budget.check();
             Visit visit = pending.removeLast();
             if (++nodes > 2048 || visit.depth > 64) return 0;
             if (visit.step instanceof PlanStep.Sequence s) {
@@ -37,7 +36,7 @@ final class CountProgramSummaries<K> implements AutoCloseable {
     }
 
     synchronized SequenceSummary<K> get(PlanStep program) {
-        if (entries.isEmpty() || size(program, false) == 0) return null;
+        if (entries.isEmpty() || size(program) == 0) return null;
         var entry = entries.get(program);
         if (entry != null) budget.note("count_program_reuse", "exact_order_and_batch_boundaries; same_request_recipes");
         return entry == null ? null : entry.summary;
@@ -45,17 +44,12 @@ final class CountProgramSummaries<K> implements AutoCloseable {
 
     synchronized void put(PlanStep program, SequenceSummary<K> summary) {
         if (budget.availableBytes() < budget.reservedBytes()) return;
-        budget.prepareCache("count_program_reuse", () -> retain(program, summary));
-    }
-
-    private void retain(PlanStep program, SequenceSummary<K> summary) {
-        long bytes = size(program, true);
+        long bytes = size(program);
         if (bytes == 0 || entries.containsKey(program)) return;
-        long values = summary.required().size() + (long) summary.delta().size() + summary.peak().size();
-        if (!budget.tryCacheCharge(values)) return;
-        bytes += 384L * values;
+        bytes += 384L * (summary.required().size() + summary.delta().size() + summary.peak().size());
         for (var amounts : List.of(summary.required(), summary.delta(), summary.peak()))
             for (var amount : amounts.values()) {
+                budget.check();
                 bytes += (amount.bitLength() + 7L) / 8;
             }
         if (bytes > budget.availableBytes() / 16 || !budget.tryReserve(bytes)) return;

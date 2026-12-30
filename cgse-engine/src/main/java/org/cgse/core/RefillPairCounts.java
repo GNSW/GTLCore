@@ -130,7 +130,7 @@ final class RefillPairCounts<K> extends RefillCover<K> {
         if (bestX.signum() > 0) steps.add(PlanStep.batch(choice.first().id(), bestX));
         if (bestY.signum() > 0) steps.add(PlanStep.batch(choice.second().id(), bestY));
         word = new PlanStep.Sequence(steps);
-        computation = SummaryComputation.borrowed(word,
+        computation = new SummaryComputation<>(word,
                 Map.of(choice.first().id(), choice.first(), choice.second().id(), choice.second()), budget);
     }
 

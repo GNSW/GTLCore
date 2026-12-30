@@ -116,28 +116,22 @@ final class AdaptiveScheduling<K> {
     }
 
     void begin(long id, String recipe, long runs, Map<K, Long> outputs) {
-        begin(id, sample(recipe, runs, outputs, false));
+        begin(id, recipe, runs, outputs, false);
     }
 
-    // Material callbacks belong to preflight, before the dispatch ledger is debited.
-    Sample<K> sample(String recipe, long runs, Map<K, Long> outputs, boolean limited) {
+    void begin(long id, String recipe, long runs, Map<K, Long> outputs, boolean limited) {
         Node<K> node = nodes.get(recipe);
-        if (!enabled || node == null || samples.size() >= MAX_SAMPLES) return null;
+        if (!enabled || node == null || samples.size() >= MAX_SAMPLES) return;
         Map<K, Long> remaining = new HashMap<>();
         for (K key : node.keys) {
             long amount = outputs.getOrDefault(key, 0L);
             if (amount > 0) remaining.put(key, amount);
         }
-        if (remaining.isEmpty()) return null;
+        if (remaining.isEmpty()) return;
         Sample<K> sample = new Sample<>(node, runs, clock, remaining);
         sample.limited = limited;
-        return sample;
-    }
-
-    void begin(long id, Sample<K> sample) {
-        if (sample == null) return;
         samples.put(id, sample);
-        sample.node.pending.addLast(sample);
+        node.pending.addLast(sample);
     }
 
     void returned(long id, K key, long amount) {
@@ -154,7 +148,6 @@ final class AdaptiveScheduling<K> {
     }
 
     void confirm(long id) {
-        if (samples.isEmpty()) return;
         Sample<K> sample = samples.get(id);
         if (sample == null) return;
         if (!sample.confirmed && sample.limited) sample.node.limitedPending++;
@@ -171,7 +164,6 @@ final class AdaptiveScheduling<K> {
     }
 
     void reject(long id) {
-        if (samples.isEmpty()) return;
         Sample<K> sample = samples.remove(id);
         if (sample != null) {
             sample.node.pending.remove(sample);
@@ -255,7 +247,7 @@ final class AdaptiveScheduling<K> {
         long pressureAt = -1, lastPressureWindow = -1, limitedRuns, capacityRuns, minElapsed;
     }
 
-    static final class Sample<K> {
+    private static final class Sample<K> {
         final Node<K> node;
         final long runs, started;
         final Map<K, Long> remaining;

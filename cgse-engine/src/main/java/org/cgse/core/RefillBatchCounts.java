@@ -6,7 +6,7 @@ import java.math.BigInteger;
 
 /** Exact same-input batch counts, used inside the common backward refill expansion. */
 final class RefillBatchCounts<K> {
-    private static final int SCAN_PER_STEP = 32;
+    private static final int SCAN_PER_STEP = 32, LEGACY_MAX_PERIOD = 128;
     private final PlanningBudget budget;
     private BigInteger need, ao, bo, ai, bi, best, x, y;
     private int at, limit;
@@ -43,10 +43,11 @@ final class RefillBatchCounts<K> {
         // equal output from the cheaper producer. Only residues need inspection.
         BigInteger trials = ao.divide(ao.gcd(bo)).min(CheckedAmounts.ceilDiv(need, bo).add(BigInteger.ONE));
         // Keep a single slice of cheap residue trials on the direct path.
-        if (trials.compareTo(BigInteger.valueOf(SCAN_PER_STEP)) > 0) {
+        if (budget.nextEnabled() && trials.compareTo(BigInteger.valueOf(SCAN_PER_STEP)) > 0) {
             minimum = new FloorMinimum(trials.subtract(BigInteger.ONE));
             return;
         }
+        if (trials.compareTo(BigInteger.valueOf(LEGACY_MAX_PERIOD)) > 0) { done = true; return; }
         limit = trials.intValueExact();
     }
 

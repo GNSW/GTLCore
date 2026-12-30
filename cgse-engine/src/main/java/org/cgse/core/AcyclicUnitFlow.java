@@ -28,9 +28,9 @@ final class AcyclicUnitFlow {
     static <K> Hint<K> propose(List<GraphRecipe<K>> recipes, Map<K, Long> stock, Set<K> external,
                                Map<K, BigInteger> finalSeeds, K target, long amount, boolean forceCraft,
                                PlanningBudget budget) {
-        // A network cut, if recorded, is local to these rows. Only a
-        // physically verified candidate can leave this projection.
-        if (!budget.acyclicUnitFlow() || recipes.size() < 3 ||
+        // CountNetwork can journal a cut. This optional projection must never
+        // contribute a negative certificate to the request's original model.
+        if (!budget.acyclicUnitFlow() || budget.proofJournal() != null || recipes.size() < 3 ||
                 recipes.size() > MAX_EDGES + 1 || !finalSeeds.isEmpty() || amount <= 0 || external.contains(target) ||
                 (!forceCraft && PlanningInventory.exactAmount(stock, target).signum() != 0) ||
                 budget.remainingWork() < 65_536) return null;
@@ -143,13 +143,7 @@ final class AcyclicUnitFlow {
             degree[edge.to()]++;
         }
         var queue = new ArrayDeque<Integer>();
-        // A purchased input with no incoming transfer is a source of this
-        // allocation. Rank it before idle vertices so an unused back edge
-        // does not reopen that supply boundary in the filtered catalog.
-        for (int i = 0; i < degree.length; i++)
-            if (degree[i] == 0 && missing.containsKey(keys.get(i))) queue.add(i);
-        for (int i = 0; i < degree.length; i++)
-            if (degree[i] == 0 && !missing.containsKey(keys.get(i))) queue.add(i);
+        for (int i = 0; i < degree.length; i++) if (degree[i] == 0) queue.add(i);
         var order = new ArrayList<K>();
         var counts = new LinkedHashMap<String, BigInteger>();
         while (!queue.isEmpty()) {

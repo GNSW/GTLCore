@@ -43,9 +43,6 @@ public final class CapturedRecipeDomain<K> implements AutoCloseable {
                 var input = recipe.inputs().get(slot);
                 if (input.multiplier() <= 0) throw new IllegalArgumentException("Non-positive input multiplier");
                 int n = input.candidates().size();
-                // A single candidate has one allocation even for a mixed
-                // stack. It changes neither the product nor its storage.
-                if (n == 1) { choices[slot] = ONE; continue; }
                 long bits = mixed(input) ? compositionBits(n, input.multiplier()) : 32;
                 // Both the per-slot cardinality and the Cartesian product remain
                 // live. Long MIXED cardinalities no longer fit in slot metadata.
@@ -99,12 +96,6 @@ public final class CapturedRecipeDomain<K> implements AutoCloseable {
 
     public boolean hasNext() { return !closed && next.compareTo(size) < 0; }
 
-    /** Advance only after obtaining the immutable binding for this exact domain. */
-    void useSingleton() {
-        if (closed || next.signum() != 0 || !size.equals(ONE)) throw new IllegalStateException("Not a fresh singleton");
-        next = ONE;
-    }
-
     public CapturedRecipe.Resolved<K> next() {
         if (!hasNext()) throw new NoSuchElementException();
         var result = resolve(next);
@@ -149,7 +140,7 @@ public final class CapturedRecipeDomain<K> implements AutoCloseable {
                     need -= take;
                 }
                 if (need != 0) {
-                    if (!shared) return null;
+                    if (!shared || !budget.nextEnabled()) return null;
                     try (var match = rematch((key, maximum) -> capacity.apply(key))) {
                         while (!match.step()) budget.checkpoint();
                         return match.result();
@@ -183,23 +174,17 @@ public final class CapturedRecipeDomain<K> implements AutoCloseable {
         for (int slot = 0; slot < choices.length; slot++) {
             budget.compilationCheck();
             var input = recipe.inputs().get(slot);
-            var selected = allocation.get(slot);
+            var selected = new TreeMap<>(allocation.get(slot));
             long copies = 0;
-            int candidate = 0;
             for (var e : selected.entrySet()) {
                 budget.compilationCheck();
-                candidate = e.getKey();
-                if (candidate < 0 || candidate >= input.candidates().size() || e.getValue() <= 0)
+                if (e.getKey() < 0 || e.getKey() >= input.candidates().size() || e.getValue() <= 0)
                     throw new IllegalArgumentException("Invalid slot allocation");
                 copies = Math.addExact(copies, e.getValue());
             }
             if (copies != input.multiplier() || (!mixed(input) && selected.size() != 1))
                 throw new IllegalArgumentException("Illegal mixing or multiplicity");
-            if (choices[slot] != ONE) {
-                var index = selected.size() == 1 ? BigInteger.valueOf(candidate)
-                        : rank(input, new TreeMap<>(selected));
-                ordinal = ordinal.multiply(choices[slot]).add(index);
-            }
+            ordinal = ordinal.multiply(choices[slot]).add(rank(input, selected));
         }
         return ordinal;
     }
@@ -341,23 +326,13 @@ public final class CapturedRecipeDomain<K> implements AutoCloseable {
 
     /** Random access does not claim coverage of the skipped ordinals. */
     public CapturedRecipe.Resolved<K> resolve(BigInteger ordinal) {
-        return resolve(ordinal, CapturedRecipe.Resolved::new);
-    }
-
-    // Bind the fresh slot/output builders directly. The public recipe
-    // constructor already validates and freezes its physical inputs.
-    GraphRecipe<K> bind(BigInteger ordinal, String id, String binding) {
-        return resolve(ordinal, (slots, outputs) -> new GraphRecipe<>(id, binding, slots, outputs));
-    }
-
-    private <T> T resolve(BigInteger ordinal, BiFunction<List<GraphRecipe.Slot<K>>, Map<K, Long>, T> build) {
         if (closed) throw new IllegalStateException("Closed candidate domain");
         if (ordinal.signum() < 0 || ordinal.compareTo(size) >= 0) throw new IndexOutOfBoundsException(ordinal.toString());
         budget.compilationCheck();
         long scratch = resolveScratch();
         reserve(scratch);
         try {
-            return resolveReserved(ordinal, build);
+            return resolveReserved(ordinal);
         } finally { release(scratch); }
     }
 
@@ -388,24 +363,23 @@ public final class CapturedRecipeDomain<K> implements AutoCloseable {
         return resolvedBytes(maxSlots);
     }
 
-    long resolvedBytes(long maxSlots) {
+    private long resolvedBytes(long maxSlots) {
         // Includes resolved slots/returns, GraphRecipe's aggregate maps, and index references.
         return 512L + 256L * (maxSlots + recipe.outputs().size()) + 16L * choices.length;
     }
 
-    private <T> T resolveReserved(BigInteger ordinal, BiFunction<List<GraphRecipe.Slot<K>>, Map<K, Long>, T> build) {
+    private CapturedRecipe.Resolved<K> resolveReserved(BigInteger ordinal) {
         long mark = memory;
         reserve(resolvedBytes(choices.length));
         try {
-            BigInteger[] selected = ordinal.signum() == 0 ? null : new BigInteger[choices.length];
-            for (int slot = choices.length - 1; slot >= 0 && ordinal.signum() > 0; slot--) {
+            BigInteger[] selected = new BigInteger[choices.length];
+            for (int slot = choices.length - 1; slot >= 0; slot--) {
                 budget.compilationCheck();
-                if (choices[slot] == ONE) continue;
                 BigInteger[] qr = ordinal.divideAndRemainder(choices[slot]);
                 selected[slot] = qr[1];
                 ordinal = qr[0];
             }
-            var slots = new ArrayList<GraphRecipe.Slot<K>>(choices.length);
+            var slots = new ArrayList<GraphRecipe.Slot<K>>();
             var outputs = new LinkedHashMap<K, Long>();
             for (var output : recipe.outputs()) {
                 budget.compilationCheck();
@@ -414,7 +388,7 @@ public final class CapturedRecipeDomain<K> implements AutoCloseable {
             for (int slot = 0; slot < choices.length; slot++) {
                 var input = recipe.inputs().get(slot);
                 var candidates = input.candidates();
-                BigInteger rank = selected == null || selected[slot] == null ? BigInteger.ZERO : selected[slot];
+                BigInteger rank = selected[slot];
                 if (rank.compareTo(BigInteger.valueOf(candidates.size())) < 0) {
                     add(slots, outputs, slot, candidates.get(rank.intValueExact()), input.multiplier());
                 } else {
@@ -423,7 +397,7 @@ public final class CapturedRecipeDomain<K> implements AutoCloseable {
                             (at, copies) -> add(slots, outputs, index, candidates.get(at), copies));
                 }
             }
-            return build.apply(slots, outputs);
+            return new CapturedRecipe.Resolved<>(slots, outputs);
         } catch (RuntimeException | Error failure) {
             release(memory - mark);
             throw failure;

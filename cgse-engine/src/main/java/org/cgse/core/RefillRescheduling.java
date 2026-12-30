@@ -16,17 +16,16 @@ final class RefillRescheduling<K> implements AutoCloseable {
     private final boolean force;
     private GraphMode graphMode = GraphMode.FULL;
     private final PlanningBudget budget;
-    private final PlanningBudget.Meter service = new PlanningBudget.Meter();
     private final String failure;
     private final long allowance;
-    private long memory;
+    private long work, memory;
     private Iterator<K> missing;
     private Map<K, BigInteger> held, goals;
     private DemandExpansion<K> searching;
     private AllocationSearch.Candidate<K> assembling;
-    private RefillFrontier<K> comparing;
-    private PlanVerification<K> replay;
-    private GraphPlan<K> staged;
+    private RefillFrontier.Comparison<K> comparing;
+    private RefillFrontier<K> frontier;
+    private Iterator<GraphPlan<K>> options;
     private GraphPlan<K> proposal;
     private boolean done;
     private int attempts;
@@ -58,51 +57,35 @@ final class RefillRescheduling<K> implements AutoCloseable {
 
     boolean step() {
         if (done) return true;
-        try (var visit = service.enter(budget)) {
+        long before = budget.threadWork();
+        try {
             budget.checkpoint();
-            if (service.work() >= allowance) return finish();
-            if (replay != null) {
-                if (!replay.step()) return false;
-                result = proposal.feasible() ? proposal : staged;
-                replay.close(); replay = null;
-                assembling.close(); assembling = null;
-                if (proposal.feasible()) return finish();
-                budget.note("refill_reschedule", "verified_finite_bill; reduced_seed_rounding");
-                done = true;
-                return false;
+            if (work >= allowance) return finish();
+            if (frontier != null) {
+                if (!frontier.step()) return false;
+                result = frontier.result();
+                if (options.hasNext()) { frontier.offer(options.next().withAlternatives(List.of())); return false; }
+                return finish();
             }
             if (comparing != null) {
                 if (!comparing.step()) return false;
-                boolean better = comparing.primary() == proposal;
-                if (better) {
-                    var ranked = comparing.result();
-                    staged = GraphPlan.ownedRefill(proposal, proposal.steps(), proposal.recipes(),
-                            proposal.initialExact(), proposal.missingExact(), original.result(), budget.nodes())
-                            .withAlternatives(ranked.alternatives());
-                }
-                comparing = null;
-                if (better) {
-                    // Candidate funded its own prefix under a modified inventory.
-                    // Validate the replacement against the exact promised bill.
-                    var funded = proposal.fundedForVerification();
-                    replay = assembling.proposed == proposal && proposal.steps() == assembling.witness && assembling.summary != null
-                            ? PlanVerification.refillFolded(funded, budget, proposal.steps(), assembling.summary)
-                            : PlanVerification.refill(funded, budget);
+                if (comparing.improvesMissing()) {
+                    result = GraphPlan.ownedRefill(proposal, proposal.steps(), proposal.recipes(), proposal.initialExact(),
+                            proposal.missingExact(), proposal.feasible() ? proposal.result() : original.result(), budget.nodes());
+                    frontier = new RefillFrontier<>(result, budget);
+                    options = original.alternatives().iterator();
+                    frontier.offer(original.withAlternatives(List.of()));
+                    budget.note("refill_reschedule", "verified_finite_bill; reduced_seed_rounding");
                     return false;
                 }
-                proposal = null;
-                assembling.close(); assembling = null;
+                comparing = null; proposal = null;
             }
             if (assembling != null) {
                 if (!assembling.step()) return false;
-                proposal = assembling.plan;
-                if (proposal != null && proposal.seeds().equals(original.seeds())) {
-                    if (proposal.feasible()) replay = new PlanVerification<>(proposal, budget, assembling);
-                    else comparing = RefillFrontier.reduction(original, proposal, budget);
-                } else {
-                    proposal = null;
-                    assembling.close(); assembling = null;
-                }
+                proposal = assembling.plan; assembling.close(); assembling = null;
+                if (proposal != null && proposal.seeds().equals(original.seeds()))
+                    comparing = new RefillFrontier.Comparison<>(proposal, original, budget);
+                else proposal = null;
                 return false;
             }
             if (searching != null) {
@@ -123,14 +106,14 @@ final class RefillRescheduling<K> implements AutoCloseable {
                 attempts++;
                 BigInteger available = held.getOrDefault(key, BigInteger.ZERO);
                 held.put(key, available.subtract(BigInteger.ONE));
-                try { searching = new DemandExpansion<>(original.recipes(), held, goals, external, budget).protectFinalGoals(); }
+                try { searching = new DemandExpansion<>(original.recipes(), held, goals, budget).externallySupplied(external).protectFinalGoals(); }
                 finally { held.put(key, available); }
                 return false;
             }
             return finish();
         } catch (PlanningBudget.Exhausted limit) {
             budget.failureDetail(failure); return finish();
-        }
+        } finally { work += budget.threadWork() - before; }
     }
 
     private boolean prepare() {
@@ -165,10 +148,8 @@ final class RefillRescheduling<K> implements AutoCloseable {
     GraphPlan<K> result() { return result; }
     @Override public void close() {
         if (searching != null) { searching.close(); searching = null; }
-        if (replay != null) { replay.close(); replay = null; }
         if (assembling != null) { assembling.close(); assembling = null; }
-        staged = null;
-        held = goals = null; comparing = null; proposal = null;
+        held = goals = null; comparing = null; proposal = null; frontier = null; options = null;
         budget.release(memory); memory = 0;
     }
 }

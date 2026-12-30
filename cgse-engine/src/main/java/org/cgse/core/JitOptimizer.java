@@ -176,7 +176,6 @@ final class JitOptimizer<K> {
                 }
             } catch (RuntimeException error) {
                 failed = complete = true;
-                PlanRetention.checkSignal(error);
             } finally {
                 running.set(false);
                 if (cancelled) cleanup.clean();
@@ -186,7 +185,7 @@ final class JitOptimizer<K> {
 
     // Exactly one worker owns a partial analysis. Publishing the next task
     // transfers ownership to that worker. Only done publishes to the owner.
-    private static final class Slice<K> implements JitSubmission.Worker {
+    private static final class Slice<K> {
         final Work<K> work;
         final long submitted = System.nanoTime();
         final java.util.function.Predicate<Runnable> continuation;
@@ -198,34 +197,38 @@ final class JitOptimizer<K> {
             this.continuation = continuation;
         }
 
-        @Override
-        public void runSlice(long queuedAt) {
-            long start = System.nanoTime();
-            queuedNanos += start - queuedAt;
-            pieces++;
-            try {
-                work.step(start + SLICE_NANOS);
+        Runnable next() {
+            var started = new AtomicBoolean();
+            long queuedAt = System.nanoTime();
+            return () -> {
+                if (!started.compareAndSet(false, true)) return;
+                long start = System.nanoTime();
+                queuedNanos += start - queuedAt;
+                pieces++;
+                try {
+                    work.step(start + SLICE_NANOS);
+                } catch (Error error) {
+                    work.failed = work.complete = true;
+                    done = true;
+                    throw error;
+                }
                 computeNanos += System.nanoTime() - start;
-            } catch (Error | java.util.concurrent.CancellationException error) {
-                abort();
-                throw error;
-            }
-            if (!work.complete && !work.cancelled && continuation != null &&
-                    new JitSubmission(this).forward(continuation, this::abort)) return;
-            done = true;
-        }
-
-        private void abort() {
-            work.failed = work.complete = true;
-            done = true;
+                if (!work.complete && !work.cancelled && continuation != null) {
+                    try {
+                        if (continuation.test(next())) return;
+                    } catch (RuntimeException unavailable) {
+                        // The executor stopped or filled up. Keep the cursor.
+                    }
+                }
+                done = true;
+            };
         }
     }
 
     final long generation = GENERATIONS.incrementAndGet();
     private final Map<String, GraphRecipe<K>> recipes;
     Map<K, JitWideAnalysis.Funding> funding = Map.of();
-    private ArrayDeque<Slot<K>> narrow = new ArrayDeque<>(), wide = new ArrayDeque<>();
-    private int liveNarrow, liveWide;
+    private final ArrayDeque<Slot<K>> narrow = new ArrayDeque<>(), wide = new ArrayDeque<>();
     private final Map<Slot<K>, Work<K>> resident = new IdentityHashMap<>();
     // Bound owner work per call, independently from graph size or worker count.
     private static final int PREFETCH = 8;
@@ -246,10 +249,7 @@ final class JitOptimizer<K> {
         boolean isWide = turns != 0;
         var slot = new Slot<K>(body, turns);
         (isWide ? wide : narrow).addLast(slot);
-        if (isWide) {
-            wideCount++;
-            liveWide++;
-        } else liveNarrow++;
+        if (isWide) wideCount++;
         return slot;
     }
 
@@ -269,14 +269,6 @@ final class JitOptimizer<K> {
         if (slot == null || !slot.live) return;
         slot.live = false;
         release(slot);
-        // Retired slots may never have reached the worker. Drop an exhausted
-        // queue in O(1) without scanning siblings or waiting for another pump.
-        if (slot.wide) {
-            if (--liveWide == 0) {
-                funding = Map.of();
-                if (!wide.isEmpty()) wide = new ArrayDeque<>();
-            }
-        } else if (--liveNarrow == 0 && !narrow.isEmpty()) narrow = new ArrayDeque<>();
     }
 
     private void release(Slot<K> slot) {
@@ -378,28 +370,19 @@ final class JitOptimizer<K> {
                 preferResume = true;
             } else return false;
             var slice = new Slice<>(slot.work, continuation);
-            // Submission can run inline or reenter the owner. Publish
-            // first and only roll back the exact slice that was rejected.
-            var attempt = new JitSubmission(slice);
-            pending.put(slot, slice);
-            if (submitted++ == 0) firstSubmit = slice.submitted;
             try {
-                executor.execute(attempt);
+                executor.execute(slice.next());
+                pending.put(slot, slice);
+                if (submitted++ == 0) firstSubmit = slice.submitted;
                 return true;
-            } catch (RuntimeException | Error unavailable) {
-                if (attempt.started(unavailable)) return true;
-                submitted--;
-                if (unavailable instanceof RejectedExecutionException) {
-                    rejected++;
-                    if (pending.remove(slot, slice)) {
-                        retryAfter = tick + 4;
-                        resume.addLast(slot);
-                    }
-                } else {
-                    failed++;
-                    if (pending.remove(slot, slice)) release(slot);
-                    PlanRetention.checkSignal(unavailable);
-                }
+            } catch (RejectedExecutionException full) {
+                rejected++;
+                retryAfter = tick + 4;
+                resume.addLast(slot);
+                return false;
+            } catch (RuntimeException unavailable) {
+                failed++;
+                release(slot);
                 return false;
             }
         }

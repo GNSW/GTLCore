@@ -62,7 +62,7 @@ final class CountReachability<K> implements AutoCloseable {
     }
 
     static <K> CountReachability<K> create(RecipeCountModel<K> model, long maximumWork) {
-        if (model.recipes.size() > 64 || maximumWork < ForwardCoverability.MINIMUM_WORK ||
+        if (model.recipes.size() > 64 || maximumWork < 1024 ||
                 model.budget.remainingWork() < 32768 || model.recipes.stream().anyMatch(GraphRecipe::batchSensitiveInputs))
             return null;
         // Covers summaries, dense proof vectors, counts and construction scratch;

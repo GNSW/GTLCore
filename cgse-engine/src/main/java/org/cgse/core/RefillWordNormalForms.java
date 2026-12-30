@@ -7,7 +7,7 @@ import java.util.*;
 /** Exact dispatch-trace identities under sequence association, singleton identity
  * and representable nested repeats. Never splits/merges a batch or unfolds a loop.
  * Representatives are existing words; equality is proved by their normalized keys. */
-final class RefillWordNormalForms extends RefillWordScan {
+final class RefillWordNormalForms implements AutoCloseable {
     private record BatchKey(String recipe, long runs) {}
     private record RepeatKey(int body, long times) {}
     private record SequenceKey(int tail) {}
@@ -33,7 +33,8 @@ final class RefillWordNormalForms extends RefillWordScan {
         }
     }
     private final List<PlanStep> reverse;
-    private final long memoryLimit;
+    private final PlanningBudget budget;
+    private final long started, allowance, memoryLimit;
     private Map<PlanStep, Entry> known = new IdentityHashMap<>();
     private Map<Object, Entry> nodes = new HashMap<>();
     private Map<Link, Integer> links = new HashMap<>();
@@ -45,16 +46,16 @@ final class RefillWordNormalForms extends RefillWordScan {
     private boolean allocated, changed, done;
 
     RefillWordNormalForms(List<PlanStep> reverse, PlanningBudget budget, long allowance) {
-        super(budget, allowance);
-        this.reverse = reverse;
+        this.reverse = reverse; this.budget = budget; this.allowance = allowance; started = budget.nodes();
         memoryLimit = Math.min(262144, budget.availableBytes() / 16);
     }
-    @Override boolean scan() {
+    boolean step() {
+        budget.checkpoint();
         if (done) return true;
         try {
             if (!allocated) { reserve(512); allocated = true; }
             for (int i = 0; i < 64; i++) {
-                if (remaining() == 0) return finish(false);
+                if (budget.nodes() - started >= allowance) return finish(false);
                 budget.check();
                 if (emitting != null) {
                     if (emitted == emitting.reverse().size()) { emitting = null; next++; }

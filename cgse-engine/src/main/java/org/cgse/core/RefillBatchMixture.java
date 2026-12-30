@@ -12,10 +12,9 @@ final class RefillBatchMixture<K> extends RefillCover<K> {
     private final List<RefillProducerOrder<K>.Source> sources;
     private final Map<String, GraphRecipe<K>> bound;
     private final PlanningBudget budget;
-    private final PlanningBudget.Meter service = new PlanningBudget.Meter();
     private final int size;
     private final K raw;
-    private final long allowance, available;
+    private final long started, allowance, available;
     private final Set<String> ids = new HashSet<>();
     private final List<GraphRecipe<K>> used = new ArrayList<>();
     private final List<PlanStep> steps = new ArrayList<>();
@@ -50,7 +49,7 @@ final class RefillBatchMixture<K> extends RefillCover<K> {
         this.node = node; this.bound = bound; this.budget = budget;
         this.sources = sources; size = sources.size();
         raw = sources.get(0).recipe.inputs().keySet().iterator().next();
-        allowance = budget.remainingWork() / 8; available = budget.availableBytes() / 4;
+        started = budget.nodes(); allowance = budget.remainingWork() / 8; available = budget.availableBytes() / 4;
         cover = new BatchCoverSearch(need, budget, Math.max(0, available - (4096L + 1024L * size)));
     }
 
@@ -66,18 +65,12 @@ final class RefillBatchMixture<K> extends RefillCover<K> {
     }
 
     boolean step() {
-        try (var visit = service.enter(budget)) {
-            return advance();
-        }
-    }
-
-    private boolean advance() {
         budget.checkpoint();
         if (done) return true;
         if (phase == Phase.SUMMARY) return done = computation.step();
         if (memory == 0 && !reserve(4096L + 1024L * size)) return done = true;
         for (int i = 0; i < 32; i++) {
-            if (service.work() >= allowance) return done = true;
+            if (budget.nodes() - started >= allowance) return done = true;
             budget.check();
             switch (phase) {
                 case SCAN -> {
@@ -100,7 +93,7 @@ final class RefillBatchMixture<K> extends RefillCover<K> {
                     }
                     if (++at == size) {
                         word = FrozenPlanSteps.owned(steps);
-                        computation = SummaryComputation.borrowed(word, recipes, budget);
+                        computation = new SummaryComputation<>(word, recipes, budget);
                         phase = Phase.SUMMARY; return false;
                     }
                 }

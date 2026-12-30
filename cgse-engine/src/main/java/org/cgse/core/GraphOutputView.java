@@ -12,7 +12,6 @@ import java.util.*;
  * proof is shared: accepted programs are rebuilt with all original outputs.
  */
 final class GraphOutputView<K> implements AutoCloseable {
-    private final PlanningBudget.Charges charges = new PlanningBudget.Charges();
     private record Omission<K>(String recipe, K output, String targetSource) {}
 
     private final GraphCompiler<K> compiler;
@@ -68,7 +67,7 @@ final class GraphOutputView<K> implements AutoCloseable {
         this.started = started;
         allowance = Math.min(262144, budget.remainingWork() / 16);
         if (allowance < 8192 || compiler.catalog().size() > 8192) { complete = true; return; }
-        long before = budget.threadSearchTicks();
+        long before = budget.threadSearchWork();
         try {
             if (!eligible(graph, budget)) { complete = true; return; }
             long bytes = 4096L + 192L * compiler.catalog().size();
@@ -78,7 +77,7 @@ final class GraphOutputView<K> implements AutoCloseable {
                 // replacement slots/maps, and temporary dependency sets.
                 bytes += 128L * (recipe.slots().size() + recipe.outputs().size());
             }
-            if (budget.searchSince(before) >= allowance || !budget.tryReserve(bytes)) {
+            if (budget.threadSearchWork() - before >= allowance || !budget.tryReserve(bytes)) {
                 complete = true;
                 return;
             }
@@ -139,12 +138,12 @@ final class GraphOutputView<K> implements AutoCloseable {
         } catch (RuntimeException | Error failure) {
             close();
             throw failure;
-        } finally { work += charges.addSearch(budget, before); }
+        } finally { work += budget.threadSearchWork() - before; }
     }
 
     boolean step() {
         if (complete) return true;
-        long before = budget.threadSearchTicks();
+        long before = budget.threadSearchWork();
         String failureBefore = budget.failureDetail();
         try {
             budget.checkpoint();
@@ -248,10 +247,11 @@ final class GraphOutputView<K> implements AutoCloseable {
             budget.failureDetail(failureBefore);
             complete = true;
             return true;
-        } finally { work += charges.addSearch(budget, before); }
+        } finally { work += budget.threadSearchWork() - before; }
     }
 
     GraphPlan<K> result() { return result; }
+    boolean compilationActive() { return compiling != null; }
 
     @Override public void close() {
         if (compiling != null) compiling.close();

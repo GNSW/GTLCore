@@ -75,7 +75,6 @@ final class GraphCatalogIndex<K> {
         private final List<GraphRecipe<K>> catalog;
         private final PlanningBudget budget;
         private final long allowance;
-        private final PlanningBudget.Charges charges = new PlanningBudget.Charges();
         private final long workAllowance;
         private Map<K, Integer> resources = new LinkedHashMap<>();
         private Map<GraphRecipe<K>, Ports> ports = new IdentityHashMap<>();
@@ -89,13 +88,13 @@ final class GraphCatalogIndex<K> {
         Builder(List<GraphRecipe<K>> catalog, PlanningBudget budget) {
             this.catalog = catalog;
             this.budget = budget;
-            long before = budget.threadTicks();
+            long before = budget.threadWork();
             try {
                 workAllowance = Math.min(262144, budget.remainingWork() / 16);
                 allowance = Math.min(8L << 20, budget.availableBytes() / 8);
                 if (catalog.size() > 8192 || workAllowance < 1024 || !reserve(256L + 32L * catalog.size())) decline();
             } finally {
-                work += charges.add(budget, before);
+                work += budget.threadWork() - before;
             }
         }
 
@@ -104,7 +103,7 @@ final class GraphCatalogIndex<K> {
         }
 
         private boolean scan() {
-            if (work + charges.pending(budget, operationStarted) >= workAllowance) {
+            if (work + budget.threadWork() - operationStarted >= workAllowance) {
                 decline();
                 return false;
             }
@@ -127,11 +126,11 @@ final class GraphCatalogIndex<K> {
         }
 
         void add(GraphRecipe<K> recipe, int id) {
-            operationStarted = budget.threadTicks();
+            operationStarted = budget.threadWork();
             try {
                 append(recipe, id);
             } finally {
-                work += charges.add(budget, operationStarted);
+                work += budget.threadWork() - operationStarted;
             }
         }
 
@@ -186,11 +185,11 @@ final class GraphCatalogIndex<K> {
             // A compilation can be parked while other source views run, or
             // resume on another worker. Only this call's work belongs to the
             // builder; nested resource/freeze scans share this same interval.
-            operationStarted = budget.threadTicks();
+            operationStarted = budget.threadWork();
             try {
                 return advance();
             } finally {
-                work += charges.add(budget, operationStarted);
+                work += budget.threadWork() - operationStarted;
             }
         }
 

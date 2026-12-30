@@ -307,7 +307,7 @@ final class StateEntityMatching<K> implements AutoCloseable {
     private boolean augment(int root) {
         // A free adjacent supply is always the first path selected by BFS.
         // Avoid enqueuing displaced demands until such a path is ruled out.
-        if (fixed == 0 && priority == null && width >= 8) {
+        if (fixed == 0 && priority == null && width >= 8 && budget.nextEnabled()) {
             for (int s = 0; s < width; s++) {
                 budget.check();
                 int edge = root * width + s;

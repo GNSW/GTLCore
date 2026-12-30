@@ -24,9 +24,7 @@ final class RefillWordPruning<K> implements AutoCloseable {
     private Collection<GraphRecipe<K>> startupRecipes;
     private Set<String> startupExcluded = Set.of();
     private GraphMode graphMode = GraphMode.FULL;
-    private static final long BLOCK_MIN_WORK = 512;
-    private final long allowance;
-    private final PlanningBudget.Meter service = new PlanningBudget.Meter();
+    private final long started, allowance;
     private final String retainedFailure;
     private final Map<K, BigInteger> inventory = new LinkedHashMap<>(), required = new LinkedHashMap<>(), missing = new LinkedHashMap<>();
     private final List<PlanStep> reversed = new ArrayList<>(), steps = new ArrayList<>();
@@ -84,7 +82,7 @@ final class RefillWordPruning<K> implements AutoCloseable {
                       boolean ignoreTargetStock, PlanningBudget budget, long allowance, SequenceSummary<K> verified) {
         this.original = original; this.result = original; this.stock = stock; this.external = external;
         this.forceCraft = forceCraft; this.ignoreTargetStock = ignoreTargetStock; this.budget = budget;
-        this.allowance = allowance; retainedFailure = budget.failureDetail();
+        this.allowance = allowance; started = budget.nodes(); retainedFailure = budget.failureDetail();
         // The saturated quality pass has already been granted its full quota;
         // it need not spend 2048 units before fusing empty cursor handoffs.
         // Smaller work-scaled passes retain their previous admission schedule.
@@ -106,10 +104,10 @@ final class RefillWordPruning<K> implements AutoCloseable {
     }
 
     boolean step() {
-        try (var visit = service.enter(budget)) {
+        try {
             budget.checkpoint();
             if (phase == Phase.DONE) return true;
-            long spent = service.work();
+            long spent = budget.nodes() - started;
             if (spent >= allowance) return finish();
             // Small work-scaled refinements retain their previous scheduling.
             // Once quality quotas are saturated, combine empty cursor handoffs;
@@ -136,13 +134,10 @@ final class RefillWordPruning<K> implements AutoCloseable {
             }
             if (phase == Phase.VERIFY) {
                 if (startup == null && !verification.step()) return false;
-                if (forceCraft && verification.verifiedDelta(original.target()).compareTo(targetCredit) < 0) return finish();
+                if (forceCraft && verification.summary().delta(original.target()).compareTo(targetCredit) < 0) return finish();
                 if (candidate.preserveSeeds() && graphMode == GraphMode.FULL) {
-                    if (startup == null) {
-                        startup = new SeedStartupGuard<>(startupRecipes, startupExcluded, verification.summary(),
-                                stock, candidate.seeds(), external, candidate.target(), candidate.amount(), budget);
-                        return false;
-                    }
+                    if (startup == null) startup = new SeedStartupGuard<>(startupRecipes, startupExcluded, verification.summary(),
+                            stock, candidate.seeds(), external, candidate.target(), candidate.amount(), budget);
                     if (!startup.step()) return false;
                     boolean lost = !startup.lost().isEmpty();
                     startup.close(); startup = null;
@@ -151,7 +146,7 @@ final class RefillWordPruning<K> implements AutoCloseable {
                     // count reduction would erase that startup capability.
                     if (lost) return finish();
                 }
-                if (verification.verifiedDelta(original.target()).compareTo(BigInteger.valueOf(original.amount())) >= 0)
+                if (verification.summary().delta(original.target()).compareTo(BigInteger.valueOf(original.amount())) >= 0)
                     candidate.markNetProductionVerified();
                 return complete(true);
             }
@@ -176,7 +171,7 @@ final class RefillWordPruning<K> implements AutoCloseable {
                 if (!shapes.step()) return false;
                 if (shapes.result() == null || !shapes.changed() && flatBatches >= 4) return finishGrouping();
                 groupedAtoms = shapes.result();
-                long left = allowance - (service.work());
+                long left = allowance - (budget.nodes() - started);
                 if (left < 512) return finish();
                 blocks = new RefillWordBlocks(groupedAtoms, budget, Math.min(2048, left / 2), compactCursors);
                 phase = Phase.BLOCKS; return false;
@@ -185,7 +180,7 @@ final class RefillWordPruning<K> implements AutoCloseable {
                 if (!normalForms.step()) return false;
                 if (normalForms.result() == null || !normalForms.changed()) return finishGrouping();
                 groupedAtoms = normalForms.result();
-                long left = allowance - (service.work());
+                long left = allowance - (budget.nodes() - started);
                 if (left < 512) return finish();
                 blocks = new RefillWordBlocks(groupedAtoms, budget, Math.min(2048, left / 2), compactCursors);
                 phase = Phase.BLOCKS; return false;
@@ -198,7 +193,7 @@ final class RefillWordPruning<K> implements AutoCloseable {
                 if (!blockPruning.step()) return false;
                 if (blockPruning.result() != regrouped) {
                     result = blockPruning.result();
-                    long left = allowance - (service.work());
+                    long left = allowance - (budget.nodes() - started);
                     if (blockPruning.roundedUnit == null || left < 1024) return finish();
                     periods = new RefillUnitPeriods(blockPruning.reversed, blockPruning.roundedUnit, budget, Math.min(2048, left / 2));
                     phase = Phase.PERIODS; return false;
@@ -224,7 +219,7 @@ final class RefillWordPruning<K> implements AutoCloseable {
                 // checked fold is valid under this exact supply/binding tuple.
                 factored = GraphPlan.ownedRefill(result, periods.result(), result.recipes(), result.initialExact(), result.missingExact(), result.result(), budget.nodes());
                 periodPruning = new RefillWordPruning<>(factored, stock, external, forceCraft, ignoreTargetStock, budget,
-                        allowance - (service.work()), blockPruning.verification.summary())
+                        allowance - (budget.nodes() - started), blockPruning.verification.summary())
                         .startupCatalog(startupRecipes, startupExcluded).graphMode(graphMode);
                 periodPruning.allowBlocks = false; periodPruning.inheritedStructure = true;
                 periodPruning.compactCursors = true; periodPruning.reuseUnit = true;
@@ -267,11 +262,11 @@ final class RefillWordPruning<K> implements AutoCloseable {
                     // Like the flat flow pass, a later output of an already
                     // consumed key is a hint; the exact verifier remains final.
                     structure = new ArrayDeque<>(); consumed = new HashSet<>();
-                    structureStarted = service.work(); pushStructure(List.of(original.steps())); phase = Phase.STRUCTURE;
+                    structureStarted = budget.nodes(); pushStructure(List.of(original.steps())); phase = Phase.STRUCTURE;
                 }
             }
             case STRUCTURE, CONSUMED, PRODUCED -> {
-                if (service.work() - structureStarted > Math.min(1024, Math.max(128, allowance / 4))) return finishStructure(false);
+                if (budget.nodes() - structureStarted > Math.min(1024, Math.max(128, allowance / 4))) return finishStructure(false);
                 if (phase == Phase.CONSUMED) {
                     if (ports.hasNext()) {
                         K key = ports.next();
@@ -363,7 +358,7 @@ final class RefillWordPruning<K> implements AutoCloseable {
                             unitSummary = lastUnitSummary; startUnit();
                         } else {
                             release(lastUnitBytes); lastUnitBytes = 0; lastUnit = null; lastUnitSummary = null;
-                            computation = SummaryComputation.borrowed(unit, original.recipes(), budget); phase = Phase.SUMMARY;
+                            computation = new SummaryComputation<>(unit, original.recipes(), budget); phase = Phase.SUMMARY;
                         }
                     }
                 }
@@ -420,11 +415,7 @@ final class RefillWordPruning<K> implements AutoCloseable {
             else opaqueAtoms++;
             if (!hintTried) {
                 hintTried = true;
-                // Only the prospective scan needs to fit. Its impossibility
-            // certificate is collected by emissions already being visited.
-            if (allowBlocks && original.recipes().size() > RefillWordBlocks.MAX_PERIOD &&
-                    allowance - service.work() >= BLOCK_MIN_WORK)
-                shortHint = RefillShortBlockHint.tryCreate(budget);
+                if (allowBlocks && allowance >= 4096 && original.recipes().size() > 16) shortHint = RefillShortBlockHint.tryCreate(budget);
             }
             if (shortHint != null) shortHint.offer(kept);
         }
@@ -549,11 +540,11 @@ final class RefillWordPruning<K> implements AutoCloseable {
         // Further grouping starts from that completed incumbent, and every
         // interruption keeps it. Children cannot regroup recursively; only an
         // unproductive short grouping may try a larger-period sibling.
-        long left = allowance - (service.work());
-        if (allowBlocks && flatBatches >= 4 && left >= BLOCK_MIN_WORK) {
+        long left = allowance - (budget.nodes() - started);
+        if (allowBlocks && flatBatches >= 4 && left >= 512) {
             if (shortBlocksImpossible) return startAnchors();
             blocks = new RefillWordBlocks(reversed, budget, Math.min(2048, left / 2),
-                    compactCursors || service.work() >= 2048);
+                    compactCursors || budget.nodes() - started >= 2048);
             phase = Phase.BLOCKS; return false;
         }
         return finishGrouping();
@@ -561,7 +552,7 @@ final class RefillWordPruning<K> implements AutoCloseable {
     private List<PlanStep> groupingWord() { return groupedAtoms == null ? reversed : groupedAtoms; }
     private boolean finishGrouping() {
         if (!allowBlocks || spansTried || reversed.size() < 4) return finish();
-        long left = allowance - (service.work());
+        long left = allowance - (budget.nodes() - started);
         // First preserve every result of the existing identity-based passes.
         // An opaque-only word previously failed the flat-batch admission gate.
         // With no grouping improvement, exact local shapes can enable one more
@@ -591,7 +582,7 @@ final class RefillWordPruning<K> implements AutoCloseable {
         return startAnchors(false);
     }
     private boolean startAnchors(boolean longerOnly) {
-        long left = allowance - (service.work());
+        long left = allowance - (budget.nodes() - started);
         // Two periods beyond the old 16-atom horizon need >=34 atoms.
         if (left < 1024 || groupingWord().size() < 34) return finishGrouping();
         anchors = new RefillWordAnchors(groupingWord(), budget, Math.min(2048, left / 2),
@@ -608,10 +599,10 @@ final class RefillWordPruning<K> implements AutoCloseable {
         // owns the borrowed fold throughout this continuation. Exact grouping
         // changes no execution or binding. Reuse depends on that ownership,
         // not how much work the preceding traversal happened to consume.
-        boolean scheduledFloor = service.work() >= 2048;
+        boolean scheduledFloor = budget.nodes() - started >= 2048;
         if (known == null && result == original) known = verifiedOriginal;
         blockPruning = new RefillWordPruning<>(regrouped, stock, external, forceCraft, ignoreTargetStock, budget,
-                allowance - (service.work()), known).startupCatalog(startupRecipes, startupExcluded).graphMode(graphMode);
+                allowance - (budget.nodes() - started), known).startupCatalog(startupRecipes, startupExcluded).graphMode(graphMode);
         // This is the same quality pass, not a fresh work-scaled preview. The
         // parent's reached floor permits its child to omit empty handoffs too.
         blockPruning.compactCursors = compactCursors || scheduledFloor;
@@ -633,7 +624,7 @@ final class RefillWordPruning<K> implements AutoCloseable {
     }
     private boolean finish() {
         phase = Phase.DONE;
-        budget.note("refill_word", (result != original ? "pruned" : "retained_original") + "; work=" + (service.work()));
+        budget.note("refill_word", (result != original ? "pruned" : "retained_original") + "; work=" + (budget.nodes() - started));
         return true;
     }
     GraphPlan<K> result() { return result; }

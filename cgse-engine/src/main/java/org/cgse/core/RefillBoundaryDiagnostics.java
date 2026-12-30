@@ -23,7 +23,7 @@ final class RefillBoundaryDiagnostics<K> implements AutoCloseable {
     private long memory;
     private boolean done;
     private boolean cyclic;
-    private boolean classificationOnly, refresh;
+    private boolean classificationOnly;
     private RefillCycleView<K> cycleView;
     private List<RefillCycleView<K>> completedViews;
 
@@ -55,9 +55,7 @@ final class RefillBoundaryDiagnostics<K> implements AutoCloseable {
         }
 
         RefillBoundaryDiagnostics<K> select(GraphPlan<K> selected) {
-            var view = new RefillBoundaryDiagnostics<>(selected, compiler, order, budget, budget.new RefillAllowance());
-            view.refresh = true;
-            return view;
+            return new RefillBoundaryDiagnostics<>(selected, compiler, order, budget, budget.new RefillAllowance());
         }
 
         @Override public void close() { budget.release(bytes); bytes = 0; }
@@ -101,9 +99,6 @@ final class RefillBoundaryDiagnostics<K> implements AutoCloseable {
         } catch (PlanningBudget.Exhausted limit) {
             budget.failureDetail(retainedFailure);
             return finish(false);
-        } catch (RuntimeException fault) {
-            PlanRetention.secondaryFailure(budget, "refill_diagnostics", fault);
-            return finish(false);
         }
     }
 
@@ -111,9 +106,7 @@ final class RefillBoundaryDiagnostics<K> implements AutoCloseable {
         // A refill frontier can trade different missing keys. Annotate each
         // bill against its own selected bindings, after the primary has had
         // first use of the shared request quotas. Never copy its paths.
-        // Pulling the last key does not mean its memory reservation
-        // succeeded. A partial refresh must not replace prior labels.
-        if (option < 0 && !refresh || sources.size() == subject.missingExact().size()) {
+        if (option < 0 || !keys.hasNext()) {
             if (!sources.isEmpty()) subject = subject.withMissingSources(GraphPlan.MissingSource.UNASSESSED, sources);
             if (cycleView != null && !cycleView.cycles().isEmpty()) subject = subject.withRefillCycles(cycleView.cycles());
             if (option < 0) result = subject;
@@ -147,11 +140,7 @@ final class RefillBoundaryDiagnostics<K> implements AutoCloseable {
         return false;
     }
 
-    GraphPlan<K> result() {
-        // nextOption commits only complete subjects. A limit in a later
-        // alternate may still publish that immutable prefix.
-        return done || options == null ? result : result.withAlternatives(options);
-    }
+    GraphPlan<K> result() { return result; }
     @Override public void close() {
         if (cycleView != null) { cycleView.close(); cycleView = null; }
         if (completedViews != null) { completedViews.forEach(RefillCycleView::close); completedViews = null; }

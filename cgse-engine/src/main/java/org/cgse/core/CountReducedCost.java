@@ -8,7 +8,6 @@ import java.util.*;
 
 /** Exact reduced-cost fixing, scoped to an explicit incumbent objective cutoff. */
 final class CountReducedCost implements AutoCloseable {
-    private final PlanningBudget.Charges charges = new PlanningBudget.Charges();
 
     private final List<ExactLinearProgram.Constraint> rows = new ArrayList<>(), cuts = new ArrayList<>();
     private final BigInteger[] lower, upper, cost;
@@ -17,7 +16,6 @@ final class CountReducedCost implements AutoCloseable {
     private final long allowance;
     private ExactLinearProgram linear;
     private BigInteger objectiveLower;
-    private BigInteger[] optimum;
     private long work, memory;
     private boolean complete, infeasible;
 
@@ -49,7 +47,7 @@ final class CountReducedCost implements AutoCloseable {
 
     boolean step() {
         if (complete) return true;
-        long before = budget.threadTicks();
+        long before = budget.threadWork();
         try {
             budget.check();
             if (work >= allowance) return finish();
@@ -61,16 +59,6 @@ final class CountReducedCost implements AutoCloseable {
                 return finish();
             }
             if (linear.result() != ExactLinearProgram.Result.OPTIMAL) return finish();
-            // The relaxation includes every bound. An integral optimum
-            // settles the integer problem, even if no further cut fits.
-            optimum = ExactLinearProgram.integralPoint(linear.point());
-            if (optimum != null) {
-                objectiveLower = BigInteger.ZERO;
-                for (int j = 0; j < cost.length; j++)
-                    objectiveLower = CountBounds.addProduct(objectiveLower, cost[j], optimum[j]);
-                infeasible = objectiveLower.compareTo(cutoff) > 0;
-                return finish();
-            }
             var dual = linear.optimumDual();
             if (dual == null) return finish();
             BigInteger scale = BigInteger.ONE;
@@ -94,11 +82,7 @@ final class CountReducedCost implements AutoCloseable {
                 }
             }
             if (Arrays.stream(reduced).anyMatch(v -> v.signum() < 0)) return finish();
-            objectiveLower = IntegerBounds.floor(bound, scale).negate();
-            if (objectiveLower.compareTo(cutoff) > 0) {
-                infeasible = true;
-                return finish();
-            }
+            objectiveLower = floor(bound, scale).negate();
             // Sum y*A + c is nonnegative. Under c*x <= cutoff it gives
             // reduced*x <= y*b + cutoff; eliminate other coordinates at
             // their declared lower bounds. Never export this to feasibility
@@ -114,7 +98,7 @@ final class CountReducedCost implements AutoCloseable {
             for (int j = 0; j < lower.length; j++) {
                 budget.check();
                 if (reduced[j].signum() == 0) continue;
-                BigInteger endpoint = IntegerBounds.floor(CountBounds.residual(bound, minimum, reduced[j], lower[j]), reduced[j]);
+                BigInteger endpoint = floor(CountBounds.residual(bound, minimum, reduced[j], lower[j]), reduced[j]);
                 if (upper[j] != null && endpoint.compareTo(upper[j]) >= 0) continue;
                 var axioms = new ArrayList<>(scope);
                 var weights = new ArrayList<>(multipliers);
@@ -131,15 +115,21 @@ final class CountReducedCost implements AutoCloseable {
                 if (CountProof.verify(proof, check) == CountProof.Verdict.VERIFIED) {
                     cuts.add(cut);
                     infeasible |= endpoint.compareTo(lower[j]) < 0;
-                    budget.exportProof(sink -> sink.add(proof));
+                    if (budget.proofJournal() != null) budget.proofJournal().add(proof);
                 }
             }
+            infeasible |= objectiveLower.compareTo(cutoff) > 0;
             return finish();
         } catch (ExactRational.PrecisionLimit limit) {
             return finish();
         } finally {
-            work += charges.add(budget, before);
+            work += budget.threadWork() - before;
         }
+    }
+
+    private static BigInteger floor(BigInteger numerator, BigInteger denominator) {
+        BigInteger[] qr = numerator.divideAndRemainder(denominator);
+        return qr[1].signum() < 0 ? qr[0].subtract(BigInteger.ONE) : qr[0];
     }
 
     private boolean finish() {
@@ -156,12 +146,6 @@ final class CountReducedCost implements AutoCloseable {
         return objectiveLower;
     }
 
-    // Includes all selectors. The optimum is for the uncut objective.
-    BigInteger[] optimum() {
-        return optimum == null ? null : optimum.clone();
-    }
-
-    /** Infeasibility under this cutoff only. */
     boolean infeasible() {
         return infeasible;
     }

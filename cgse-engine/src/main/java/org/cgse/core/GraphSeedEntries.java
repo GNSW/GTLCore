@@ -7,7 +7,6 @@ import java.util.*;
 
 /** Positive source hints for a missing seed inside a selected cyclic region. */
 final class GraphSeedEntries<K> implements AutoCloseable {
-    private final PlanningBudget.Charges charges = new PlanningBudget.Charges();
     record Entry<K>(K key, GraphRecipe<K> recipe) {}
 
     private final GraphCompiler<K> compiler;
@@ -53,7 +52,7 @@ final class GraphSeedEntries<K> implements AutoCloseable {
         budget.checkpoint();
         if (complete) return true;
         if (work >= allowance) return complete = true;
-        long before = budget.threadSearchTicks();
+        long before = budget.threadSearchWork();
         try {
             budget.check();
             switch (phase) {
@@ -138,7 +137,7 @@ final class GraphSeedEntries<K> implements AutoCloseable {
             }
             return false;
         } finally {
-            work += charges.addSearch(budget, before);
+            work += budget.threadSearchWork() - before;
         }
     }
 

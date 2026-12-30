@@ -8,11 +8,6 @@ import java.util.List;
 
 /** An owned specialist frontier. Pausing does not finish the finite search or prove anything. */
 interface CountContinuation extends AutoCloseable {
-    /** A completed contradiction for the exact rows and intervals passed to this search. */
-    interface WithProof extends CountContinuation {
-        boolean infeasible();
-    }
-
     boolean step();
     boolean paused();
     void resume(long quantum);
@@ -22,20 +17,12 @@ interface CountContinuation extends AutoCloseable {
     default long progress() { return 0; }
     @Override void close();
 
-    /**
-     * The request's remaining share must support setup. The first time
-     * slice need not do so on its own. A retained worker may take several
-     * grants to finish setup; one-shot workers still obey the caller's cap.
-     */
-    static long firstGrant(long requestShare, long grant, long setup) {
-        return requestShare < setup ? 0 : Math.min(requestShare, grant);
-    }
-
     /** Never replenish the request budget, and never overflow a cumulative local deadline. */
     static long deadline(long work, long quantum, PlanningBudget budget) {
         if (quantum <= 0) throw new IllegalArgumentException("Nonpositive continuation quantum");
         budget.checkpoint();
-        long next = Math.min(quantum, budget.requireSearchRoom());
+        if (budget.remainingWork() == 0) budget.check();
+        long next = Math.min(quantum, budget.remainingWork());
         return next > Long.MAX_VALUE - work ? Long.MAX_VALUE : work + next;
     }
 }

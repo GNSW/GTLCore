@@ -8,7 +8,6 @@ import java.util.*;
 
 /** Small quantity subproblem portfolio. A stopped backend is never an infeasibility proof. */
 final class CountQuickSolve implements AutoCloseable {
-    private final PlanningBudget.Charges charges = new PlanningBudget.Charges();
 
     private final PlanningBudget budget;
     private final List<ExactLinearProgram.Constraint> rows;
@@ -16,7 +15,6 @@ final class CountQuickSolve implements AutoCloseable {
     private final boolean factor;
     private final long matchingAllowance;
     private CountBounds bounds;
-    private BigInteger[] initialLower, initialUpper;
     private CountReduction reduction;
     private CountPartition partition;
     private CountComponents components;
@@ -98,65 +96,36 @@ final class CountQuickSolve implements AutoCloseable {
         variables = lower.length;
         this.rows = new ArrayList<>(rows);
         long bytes = 1024 + 384L * variables + 16L * rows.size();
-        if (!CountBounds.supports(lower) || !budget.tryReserve(bytes)) {
+        if (!budget.tryReserve(bytes)) {
             complete = true;
             return;
         }
         memory = bytes;
-        initialLower = lower.clone();
-        initialUpper = upper.clone();
         for (int i = 0; i < variables; i++) {
             this.rows.add(new ExactLinearProgram.Constraint(Map.of(i, BigInteger.ONE.negate()), lower[i].negate()));
             if (upper[i] != null) this.rows.add(new ExactLinearProgram.Constraint(Map.of(i, BigInteger.ONE), upper[i]));
         }
         try {
-            if (saturate) saturate(rows, lower, upper);
+            if (saturate) {
+                BitSet taken = new BitSet();
+                for (var row : rows) {
+                    budget.check();
+                    if (row.terms().size() < 2 || row.terms().size() > 8 || !row.upper().equals(BigInteger.ONE) ||
+                            row.terms().entrySet().stream().anyMatch(e -> !e.getValue().equals(BigInteger.ONE) ||
+                                    lower[e.getKey()].signum() != 0 || !BigInteger.ONE.equals(upper[e.getKey()]) || taken.get(e.getKey())))
+                        continue;
+                    Map<Integer, BigInteger> reverse = new LinkedHashMap<>();
+                    row.terms().keySet().forEach(id -> {
+                        reverse.put(id, BigInteger.ONE.negate());
+                        taken.set(id);
+                    });
+                    this.rows.add(new ExactLinearProgram.Constraint(reverse, BigInteger.ONE.negate()));
+                    trial = true;
+                }
+            }
         } catch (RuntimeException | Error failure) {
             close();
             throw failure;
-        }
-    }
-
-    static boolean unitCapacity(ExactLinearProgram.Constraint row, BigInteger[] lower, BigInteger[] upper) {
-        if (!row.upper().equals(BigInteger.ONE) || row.terms().size() < 2 || row.terms().size() > 8) return false;
-        for (var e : row.terms().entrySet()) {
-            int j = e.getKey();
-            if (!e.getValue().equals(BigInteger.ONE) || lower[j].signum() != 0 || !BigInteger.ONE.equals(upper[j]))
-                return false;
-        }
-        return true;
-    }
-
-    private void saturate(List<ExactLinearProgram.Constraint> source, BigInteger[] lower, BigInteger[] upper) {
-        // Disjoint groups use at most one entry per variable, even in a
-        // model with many parallel demand rows. Keep their original order.
-        BitSet taken = new BitSet();
-        var missing = new LinkedHashSet<Set<Integer>>();
-        for (var row : source) {
-            budget.check();
-            if (!unitCapacity(row, lower, upper)) continue;
-            var ids = row.terms().keySet();
-            if (ids.stream().anyMatch(taken::get)) continue;
-            ids.forEach(taken::set);
-            missing.add(ids);
-        }
-        if (missing.isEmpty()) return;
-        // A demand already present at the same or a stronger bound does
-        // not restrict this subproblem. Do not discard its proofs.
-        var negative = BigInteger.ONE.negate();
-        for (var row : source) {
-            budget.wordOperations(0, 1);
-            if (row.upper().signum() >= 0 || row.terms().size() < 2 || row.terms().size() > 8) continue;
-            budget.wordOperations(0, row.terms().size());
-            if (row.terms().values().stream().allMatch(negative::equals))
-                missing.remove(row.terms().keySet());
-            if (missing.isEmpty()) return;
-        }
-        trial = true;
-        for (var ids : missing) {
-            Map<Integer, BigInteger> reverse = new LinkedHashMap<>();
-            for (int id : ids) reverse.put(id, negative);
-            rows.add(new ExactLinearProgram.Constraint(reverse, negative));
         }
     }
 
@@ -164,18 +133,16 @@ final class CountQuickSolve implements AutoCloseable {
         if (complete) return true;
         budget.check();
         if (phase == 0) {
-            if (bounds == null) bounds = CountBounds.propagateInto(initialLower, initialUpper, rows, budget);
+            if (bounds == null) bounds = new CountBounds(variables, rows, budget);
             if (!bounds.step()) return false;
             if (bounds.blocked()) return finish(null, true);
-            reduction = new CountReduction(rows, initialLower, initialUpper, budget);
-            initialLower = initialUpper = null;
+            reduction = new CountReduction(rows, bounds.lowerBounds(), bounds.upperBounds(), budget);
             bounds.close();
             bounds = null;
             phase++;
         }
         if (phase == 1) {
             if (!reduction.step()) return false;
-            if (reduction.infeasible()) return finish(null, true);
             if (!congruenceAttempted) {
                 if (congruence == null) congruence = new CountCongruence(reduction.rows(), reduction.variables(), budget);
                 if (!congruence.step()) return false;
@@ -232,7 +199,7 @@ final class CountQuickSolve implements AutoCloseable {
                 if (!components.step()) return false;
                 var value = components.counts();
                 boolean impossible = components.infeasible();
-                if (value == null && !trial && !impossible) collect(components.learnedConflicts());
+                if (!trial) memory += CountMapping.retain(learned, CountMapping.representatives(reduction.representatives()).conflicts(components.learnedConflicts(), budget), budget);
                 components.close();
                 components = null;
                 if (value != null || impossible) return finish(value, impossible);
@@ -283,7 +250,6 @@ final class CountQuickSolve implements AutoCloseable {
                         lpScout.resume(32768);
                         lpActive = true;
                         matchingSinceLp = 0;
-                        charges.reset();
                     }
                     if (!lpScout.step()) return false;
                     var value = lpScout.counts();
@@ -300,10 +266,10 @@ final class CountQuickSolve implements AutoCloseable {
                     }
                     return false;
                 }
-                long before = budget.threadTicks();
+                long before = budget.threadWork();
                 boolean done;
                 try { done = matching.step(); }
-                finally { matchingSinceLp += charges.add(budget, before); }
+                finally { matchingSinceLp += budget.threadWork() - before; }
                 if (!done) return false;
                 var value = matching.counts();
                 boolean impossible = matching.infeasible();
@@ -319,7 +285,7 @@ final class CountQuickSolve implements AutoCloseable {
                 if (!binary.step()) return false;
                 var value = binary.counts();
                 boolean impossible = binary.infeasible();
-                if (value == null && !trial && !impossible) collect(binary.learnedConflicts());
+                if (!trial) memory += CountMapping.retain(learned, CountMapping.representatives(reduction.representatives()).conflicts(binary.learnedConflicts(), budget), budget);
                 binary.close();
                 binary = null;
                 if (value != null || impossible) return finish(value, impossible);
@@ -345,8 +311,8 @@ final class CountQuickSolve implements AutoCloseable {
                 phase = 7;
                 return false;
             }
-            var integral = ExactLinearProgram.integralPoint(point);
-            if (integral != null) return finish(integral, false);
+            if (Arrays.stream(point).allMatch(ExactRational::integral))
+                return finish(Arrays.stream(point).map(ExactRational::numerator).toArray(BigInteger[]::new), false);
             phase++;
         }
         if (phase == 7) {
@@ -354,7 +320,7 @@ final class CountQuickSolve implements AutoCloseable {
             if (!domainSearch.step()) return false;
             var value = domainSearch.counts();
             boolean impossible = domainSearch.infeasible();
-            if (value == null && !trial && !impossible) collect(domainSearch.learnedConflicts());
+            if (!trial) memory += CountMapping.retain(learned, CountMapping.representatives(reduction.representatives()).conflicts(domainSearch.learnedConflicts(), budget), budget);
             domainSearch.close();
             domainSearch = null;
             if (value != null || impossible) return finish(value, impossible);
@@ -389,12 +355,6 @@ final class CountQuickSolve implements AutoCloseable {
         return false;
     }
 
-    private void collect(List<CountConflict> conflicts) {
-        if (conflicts.isEmpty()) return;
-        var map = CountMapping.representatives(reduction.representatives());
-        memory += CountMapping.retain(learned, map.conflicts(conflicts, budget), budget);
-    }
-
     private boolean finish(BigInteger[] value, boolean impossible) {
         counts = value == null ? null : reduction.expand(value);
         infeasible = impossible && !trial;
@@ -426,7 +386,6 @@ final class CountQuickSolve implements AutoCloseable {
 
     @Override
     public void close() {
-        initialLower = initialUpper = null;
         if (structural != null) structural.close();
         structural = null;
         if (diophantine != null) diophantine.close();

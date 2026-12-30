@@ -13,7 +13,6 @@ import java.util.Arrays;
  * equality are checked with exact arithmetic. Exhaustion proves nothing.
  */
 final class CountSubsetClosest implements AutoCloseable {
-    private final PlanningBudget.Charges charges = new PlanningBudget.Charges();
     // Reduce the ill-conditioned input cheaply, then require stronger
     // reduction after projecting the shorter rows back from exact integers.
     private static final double INITIAL_DELTA = .98, REFINED_DELTA = .999;
@@ -40,7 +39,7 @@ final class CountSubsetClosest implements AutoCloseable {
 
     static CountSubsetClosest create(long[] values, long target, PlanningBudget budget) {
         int n = values.length;
-        if (n < 2 || n >= Long.SIZE - 1) return null;
+        if (n < 2 || n >= Long.SIZE - 1 || !budget.nextEnabled()) return null;
         long bytes = bytes(n);
         if (!budget.tryReserve(bytes)) return null;
         try {
@@ -73,7 +72,7 @@ final class CountSubsetClosest implements AutoCloseable {
 
     boolean step() {
         if (stage == Stage.DONE) return true;
-        long before = budget.threadTicks();
+        long before = budget.threadWork();
         try {
             budget.check();
             switch (stage) {
@@ -88,7 +87,7 @@ final class CountSubsetClosest implements AutoCloseable {
             // though the original coefficients fit. Discard only this hint.
             stage = Stage.DONE;
         } finally {
-            work += charges.add(budget, before);
+            work += budget.threadWork() - before;
         }
         if (stage == Stage.DONE)
             budget.note("count_subset_closest", "variables=" + n + "; visits=" + visits +

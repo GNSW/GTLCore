@@ -24,38 +24,30 @@ final class DemandExpansion<K> {
     private final List<PlanStep> path = new ArrayList<>();
     private final Map<PlanStep, SequenceSummary<K>> summaries = new IdentityHashMap<>();
     private final long allowance;
-    private long memory, expansionTicks, summaryTicks;
+    private long memory, expansionWork, summaryWork;
     private int phase, rootPasses;
     private boolean failed;
     private boolean protectFinalGoals;
-    private final Set<K> external;
+    private Set<K> external = Set.of();
     private PlanStep result;
     private Frame satisfiedAncestor;
 
     DemandExpansion(Map<String, GraphRecipe<K>> recipes, Map<K, BigInteger> held, Map<K, BigInteger> goals, PlanningBudget budget) {
-        this(recipes, held, goals, Set.of(), budget);
-    }
-
-    /** The owner supplies external ports. Keep their exact prefix requirements in the program. */
-    DemandExpansion(Map<String, GraphRecipe<K>> recipes, Map<K, BigInteger> held, Map<K, BigInteger> goals,
-                    Set<K> supplied, PlanningBudget budget) {
         this.recipes = recipes;
         this.held = new HashMap<>(held);
         this.goals = goals;
         this.budget = budget;
         indexing = recipes.values().iterator();
         allowance = Math.min(1_000_000L, 32_768L + 256L * recipes.size());
-        // The prefix and external ports become one lease, including on admission failure.
-        external = Set.copyOf(supplied);
-        reserve(256L + 96L * (held.size() + (long) goals.size()) + (external.isEmpty() ? 0 : 64L + 48L * external.size()));
+        reserve(256L + 96L * (held.size() + goals.size()));
     }
 
     boolean step() {
-        long before = budget.threadTicks(), summariesBefore = summaryTicks;
+        long before = budget.threadWork(), summariesBefore = summaryWork;
         try {
             return advance();
         } finally {
-            expansionTicks += budget.threadTicks() - before - (summaryTicks - summariesBefore);
+            expansionWork += budget.threadWork() - before - (summaryWork - summariesBefore);
         }
     }
 
@@ -63,13 +55,23 @@ final class DemandExpansion<K> {
      * delivery, while internal production may still borrow and return them. */
     DemandExpansion<K> protectFinalGoals() { protectFinalGoals = true; return this; }
 
+    /** External ports are supplied by the owner, not a finite stock sentinel.
+     * The returned program still records their exact prefix requirement. */
+    DemandExpansion<K> externallySupplied(Set<K> supplied) {
+        if (phase != 0 || !frames.isEmpty()) throw new IllegalStateException("Expansion already started");
+        if (supplied.isEmpty()) return this;
+        external = Set.copyOf(supplied);
+        reserve(64L + 48L * external.size());
+        return this;
+    }
+
     private boolean advance() {
         budget.check();
         // A local strategy allowance counts its own continuation steps. Using
         // the shared budget delta also counted scheduler/parent steps, making
         // a plan fail depending on slice boundaries or the worker count.
         // All arithmetic and summary work still charge the global budget.
-        if (failed || PlanningBudget.units(expansionTicks) > allowance) return true;
+        if (failed || expansionWork > allowance) return true;
         if (phase == 0) {
             if (indexing.hasNext()) {
                 GraphRecipe<K> recipe = indexing.next();
@@ -109,9 +111,9 @@ final class DemandExpansion<K> {
         }
         Frame frame = frames.peek();
         if (frame.summary != null) {
-            long before = budget.threadTicks();
+            long before = budget.threadWork();
             boolean complete = frame.summary.step();
-            summaryTicks += budget.threadTicks() - before;
+            summaryWork += budget.threadWork() - before;
             if (!complete) return false;
             SequenceSummary<K> summary = frame.summary.result();
             frame.summary = null;

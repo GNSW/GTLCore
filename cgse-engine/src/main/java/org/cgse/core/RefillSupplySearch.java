@@ -20,7 +20,7 @@ final class RefillSupplySearch<K> implements AutoCloseable {
     private final Set<K> external;
     private final boolean force, ignoreTargetStock;
     private final PlanningBudget budget;
-    private final PlanningBudget.Meter service = new PlanningBudget.Meter();
+    private final long started;
     private long passStarted, allowance;
     private final String retainedFailure;
     private Iterator<K> roots;
@@ -49,8 +49,6 @@ final class RefillSupplySearch<K> implements AutoCloseable {
     private SequenceSummary<K> summary;
     private PlanVerification<K> verifying;
     private SeedStartupGuard<K> startup;
-    private SeedLoops.Word<K> circulation;
-    private boolean inspectReturns;
     private PlanStep prefix;
     private boolean strict, mergingBindings, accelerated, shortcutsRelevant, resizing;
     private PlanStep retainedWord;
@@ -73,7 +71,8 @@ final class RefillSupplySearch<K> implements AutoCloseable {
                        Set<K> external, boolean force, boolean ignoreTargetStock, PlanningBudget budget) {
         this.original = result = original; this.order = order; this.stock = stock; this.external = external;
         this.force = force; this.ignoreTargetStock = ignoreTargetStock; this.budget = budget;
-        roots = original.missingExact().keySet().iterator();
+        roots = original.missingExact().keySet().iterator(); started = budget.nodes();
+        passStarted = started;
         allowance = Math.min(8192, budget.remainingWork() / 4); retainedFailure = budget.failureDetail();
     }
 
@@ -85,10 +84,10 @@ final class RefillSupplySearch<K> implements AutoCloseable {
     }
 
     boolean step() {
-        try (var visit = service.enter(budget)) {
+        try {
             budget.checkpoint();
             if (phase == Phase.DONE) return true;
-            if (service.work() - passStarted >= allowance) return finish();
+            if (budget.nodes() - passStarted >= allowance) return finish();
             if (phase == Phase.COMPILE) {
                 if (!compiling.step()) return false;
                 compiledRecipes = compiling.recipes().values().iterator(); phase = Phase.MACROS; return false;
@@ -120,7 +119,6 @@ final class RefillSupplySearch<K> implements AutoCloseable {
                 if (!refining.step()) return false;
                 if (refining.result() != candidate) memory += refining.takeResultCharge();
                 candidate = refining.result(); refining.close(); refining = null;
-                if (candidate.feasible()) { result = candidate; return complete(); }
                 frontier.offer(candidate); phase = Phase.FRONTIER; return false;
             }
             if (phase == Phase.FRONTIER) {
@@ -131,7 +129,7 @@ final class RefillSupplySearch<K> implements AutoCloseable {
                 if (!searching.step()) return false;
                 if (searching.result() != BackwardCoverability.Result.WITNESS) { endTrial(); return false; }
                 prefix = searching.witness(); searching.close(); searching = null;
-                summarizing = SummaryComputation.borrowed(prefix, recipes, budget); phase = Phase.SUMMARY; return false;
+                summarizing = new SummaryComputation<>(prefix, recipes, budget); phase = Phase.SUMMARY; return false;
             }
             if (phase == Phase.SIZE_SUMMARY) {
                 if (!summarizing.step()) return false;
@@ -143,7 +141,7 @@ final class RefillSupplySearch<K> implements AutoCloseable {
                 BigInteger runs = sizing.result(); sizing = null;
                 if (runs.signum() == 0) { endTrial(); return false; }
                 prefix = PlanStep.repeat(prefix, runs);
-                summarizing.close(); summarizing = SummaryComputation.borrowed(prefix, recipes, budget);
+                summarizing.close(); summarizing = new SummaryComputation<>(prefix, recipes, budget);
                 phase = Phase.SUMMARY; return false;
             }
             if (phase == Phase.SUMMARY) {
@@ -153,16 +151,12 @@ final class RefillSupplySearch<K> implements AutoCloseable {
                 // added prefix consumes no net finished target, even externally.
                 if (force && summary.delta(base.target()).signum() < 0) { endTrial(); return false; }
                 initial = new LinkedHashMap<>(); deficits = new LinkedHashMap<>(); bindings = new LinkedHashMap<>();
-                inspectReturns = !summary.required().isEmpty();
                 mergingBindings = false;
                 entries = base.initialExact().entrySet().iterator(); phase = Phase.COPY; return false;
             }
             if (phase == Phase.VERIFY) {
                 if (!verifying.step()) return false;
                 if (candidate.preserveSeeds()) {
-                    // A funded prefix can become the final order here, without
-                    // going through the tradeoff expander's return checks.
-                    if (inspectReturns && (!trading || candidate.feasible()) && !checkReturns()) return false;
                     if (startup == null) startup = new SeedStartupGuard<>(
                             tradeoffCompiler == null ? bindings.values() : tradeoffCompiler.verificationCatalog(),
                             tradeoffCompiler == null ? Set.of() : tradeoffExcluded, verifying.summary(),
@@ -177,15 +171,16 @@ final class RefillSupplySearch<K> implements AutoCloseable {
                 }
                 // This exact funded word and startup contract are complete.
                 // Net production is ForceCraftProof's sufficient physical proof.
-                if (verifying.verifiedDelta(candidate.target()).compareTo(BigInteger.valueOf(candidate.amount())) >= 0)
+                if (verifying.summary().delta(candidate.target()).compareTo(BigInteger.valueOf(candidate.amount())) >= 0)
                     candidate.markNetProductionVerified();
-            candidate.retainNetPrefix(verifying);
-                if (candidate.feasible()) { result = candidate; return complete(); }
                 if (trading) {
                     verifying.close(); verifying = null;
-                    refining = MissingMaterialExpansion.alternative(tradeoffCompiler, candidate, stock, external,
-                            tradeoffExcluded, force, ignoreTargetStock, budget, order);
-                    phase = Phase.REFINE;
+                    if (candidate.feasible()) { frontier.offer(candidate); phase = Phase.FRONTIER; }
+                    else {
+                        refining = MissingMaterialExpansion.alternative(tradeoffCompiler, candidate, stock, external,
+                                tradeoffExcluded, force, ignoreTargetStock, budget, order);
+                        phase = Phase.REFINE;
+                    }
                 } else { result = candidate; if (resizing) endTrial(); else endRoot(); }
                 return false;
             }
@@ -245,7 +240,7 @@ final class RefillSupplySearch<K> implements AutoCloseable {
                 prefix = PlanStep.repeat(optionAction.program(), runs);
                 if (optionTrial == 1 && optionRuns.equals(BigInteger.ONE)) optionTrial = 2;
                 if (optionTrial == 3 || optionTrial == 2 && optionFundedRuns == null) optionAction = null;
-                offered++; summarizing = SummaryComputation.borrowed(prefix, recipes, budget); phase = Phase.SUMMARY;
+                offered++; summarizing = new SummaryComputation<>(prefix, recipes, budget); phase = Phase.SUMMARY;
             }
             case PREFIXES -> {
                 // Only inspect prefixes accepted by THIS search. The original
@@ -272,7 +267,7 @@ final class RefillSupplySearch<K> implements AutoCloseable {
                     // prefix which contains many copies of that same body.
                     if (frame.step instanceof PlanStep.Sequence sequence && sequence.children().size() > 1) {
                         reserve(512); sizedWords++; base = result; recipes = base.recipes(); prefix = frame.step;
-                        summarizing = SummaryComputation.borrowed(prefix, recipes, budget); phase = Phase.SIZE_SUMMARY;
+                        summarizing = new SummaryComputation<>(prefix, recipes, budget); phase = Phase.SIZE_SUMMARY;
                     }
                 }
             }
@@ -331,7 +326,7 @@ final class RefillSupplySearch<K> implements AutoCloseable {
                     // summary when an intermediate is also a suffix obligation.
                     reserve(512L * (domain.size() + recipes.size()));
                     macro = compiling.expand(new PlanStep.Batch(compiled.id(), 1));
-                    summarizing = SummaryComputation.borrowed(macro, recipes, budget); phase = Phase.MACRO_SUMMARY;
+                    summarizing = new SummaryComputation<>(macro, recipes, budget); phase = Phase.MACRO_SUMMARY;
                 } else {
                     compiledRecipes = null; compiling.close(); compiling = null;
                     cycling = new RefillCycleActions<>(recipes, macros, root, budget); phase = Phase.CYCLES;
@@ -363,7 +358,7 @@ final class RefillSupplySearch<K> implements AutoCloseable {
                 } else {
                     ports = null;
                     searching = new BackwardCoverability<>(List.copyOf(recipes.values()), supplied, goals, trialExternal,
-                            macros, budget, Math.min(2048, Math.max(0, allowance - (service.work() - passStarted))), true);
+                            macros, budget, Math.min(2048, Math.max(0, allowance - (budget.nodes() - passStarted))), true);
                     phase = Phase.SEARCH;
                 }
             }
@@ -417,49 +412,6 @@ final class RefillSupplySearch<K> implements AutoCloseable {
         return false;
     }
 
-    private boolean checkReturns() {
-        var fold = verifying.summary();
-        if (circulation == null) circulation = new SeedLoops.Word<>(candidate, budget);
-        if (!circulation.step(fold, external)) return false;
-        inspectReturns = false;
-        var returned = circulation.additional();
-        if (!returned.isEmpty()) {
-            Map<K, Long> seeds = null;
-            for (var entry : returned.entrySet()) {
-                budget.check();
-                var key = entry.getKey();
-                if (base.seeds().containsKey(key) && !summary.delta().containsKey(key)) continue;
-                var reserve = entry.getValue();
-                var end = initial.getOrDefault(key, BigInteger.ZERO).add(fold.delta(key));
-                if (key.equals(base.target())) end = end.subtract(BigInteger.valueOf(base.amount()));
-                // A strict improvement cannot raise its bill for a new
-                // loan. Decline only the optional candidate in this case.
-                if (reserve.bitLength() > 63 || end.compareTo(reserve) < 0) {
-                    rejectCandidate();
-                    return false;
-                }
-                if (seeds == null) {
-                    reserve(320L + 160L * (candidate.seeds().size() + (long) returned.size()) +
-                            96L * (initial.size() + (long) bindings.size() + deficits.size()));
-                    seeds = new LinkedHashMap<>(candidate.seeds());
-                }
-                seeds.put(key, reserve.longValueExact());
-            }
-            if (seeds != null) {
-                candidate = new GraphPlan<>(candidate.target(), candidate.amount(), true, candidate.steps(),
-                        bindings, initial, seeds, deficits, candidate.result(), budget.nodes(), candidate.planningNanos());
-                circulation.close();
-                circulation = null;
-                verifying.close();
-                verifying = PlanVerification.refillFolded(candidate.fundedForVerification(), budget, candidate.steps(), fold);
-                return false;
-            }
-        }
-        circulation.close();
-        circulation = null;
-        return true;
-    }
-
     private BigInteger available(K key) { return ignoreTargetStock && original.target().equals(key) ? BigInteger.ZERO : PlanningInventory.exactAmount(stock, key); }
     private void rejectCandidate() { if (resizing || trading) endTrial(); else endRoot(); }
     private void endTrial() {
@@ -467,8 +419,6 @@ final class RefillSupplySearch<K> implements AutoCloseable {
         if (summarizing != null) { summarizing.close(); summarizing = null; }
         if (verifying != null) { verifying.close(); verifying = null; }
         if (startup != null) { startup.close(); startup = null; }
-        if (circulation != null) { circulation.close(); circulation = null; }
-        inspectReturns = false;
         if (refining != null) { refining.close(); refining = null; }
         summary = null; prefix = null; candidate = null; entries = null; bindingEntries = null; ports = null;
         sizing = null; phase = trading ? Phase.OPTIONS : resizing ? Phase.WORDS : Phase.TRIAL;
@@ -489,7 +439,7 @@ final class RefillSupplySearch<K> implements AutoCloseable {
             // shortcut can otherwise choose an incomparable bill early and
             // prevent a later root from retaining its previous improvement.
             endRoot(); accelerated = true; roots = result.missingExact().keySet().iterator();
-            passStarted = service.work(); allowance = Math.min(8192, budget.remainingWork() / 4);
+            passStarted = budget.nodes(); allowance = Math.min(8192, budget.remainingWork() / 4);
             return false;
         }
         if (!trading && !resizing && result != original && !result.missingExact().isEmpty() && budget.remainingWork() >= 1024) {
@@ -497,7 +447,7 @@ final class RefillSupplySearch<K> implements AutoCloseable {
             // quotas and incumbent. Exact sizing adds no route enumeration.
             endRoot(); resizing = true; retainedWord = result.steps();
             reserve(512); words = new ArrayDeque<>(); seenWords = Collections.newSetFromMap(new IdentityHashMap<>());
-            passStarted = service.work(); allowance = Math.min(4096, budget.remainingWork() / 4);
+            passStarted = budget.nodes(); allowance = Math.min(4096, budget.remainingWork() / 4);
             phase = Phase.PREFIXES; return false;
         }
         return stop();
@@ -511,14 +461,14 @@ final class RefillSupplySearch<K> implements AutoCloseable {
             endRoot(); trading = true; accelerated = true; resizing = false;
             reserve(512); frontier = new RefillFrontier<>(result, budget);
             roots = result.missingExact().keySet().iterator();
-            passStarted = service.work(); allowance = Math.min(8192, budget.remainingWork() / 8);
+            passStarted = budget.nodes(); allowance = Math.min(8192, budget.remainingWork() / 8);
             phase = Phase.ROOT; return false;
         }
         return complete();
     }
     private boolean complete() {
         phase = Phase.DONE;
-        budget.note("refill_supply", (result == original ? "retained_original" : "improved") + "; work=" + service.work());
+        budget.note("refill_supply", (result == original ? "retained_original" : "improved") + "; work=" + (budget.nodes() - started));
         return true;
     }
     GraphPlan<K> result() { return result; }

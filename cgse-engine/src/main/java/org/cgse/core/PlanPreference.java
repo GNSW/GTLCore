@@ -159,17 +159,18 @@ final class PlanPreference<K> {
         });
     }
 
-    /** A failed full score still leaves the first four objectives on the
-     * verified plans. As with preferredTo, stop at incomparable vectors. */
-    static <K> boolean preferredPrefix(GraphPlan<K> next, BigInteger nextWork,
-                                       GraphPlan<K> saved, BigInteger savedWork) {
-        int missing = compare(next.missingExact(), saved.missingExact());
-        if (missing != 0) return missing < 0;
-        int inputs = compare(next.initialExact(), saved.initialExact());
-        if (inputs != 0) return inputs < 0;
-        if (!next.seeds().equals(saved.seeds()))
-            return compare(ExactAmounts.copy(next.seeds()), ExactAmounts.copy(saved.seeds())) < 0;
-        return nextWork != null && savedWork != null && nextWork.compareTo(savedWork) < 0;
+    /** Pareto dominance: no material, seed, peak or operation cost may increase. */
+    boolean dominates(PlanPreference<K> other) {
+        boolean strict = false;
+        for (int i = 0; i < materials.size(); i++) {
+            int comparison = compare(materials.get(i), other.materials.get(i));
+            if (comparison > 0) return false;
+            strict |= comparison < 0;
+        }
+        Details<K> left = details(), right = other.details();
+        int peak = compare(left.peaks(), right.peaks()), work = left.executions().compareTo(right.executions());
+        int use = compare(left.consumed(), right.consumed());
+        return peak <= 0 && work <= 0 && use <= 0 && (strict || peak < 0 || work < 0 || use < 0);
     }
 
     /** Deficits, committed inventory, seeds, operations, then net use and peaks; never sum unlike units. */

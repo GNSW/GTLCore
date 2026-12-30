@@ -16,26 +16,18 @@ final class RefillDirectCover<K> implements AutoCloseable {
     private final Set<K> external;
     private final Set<String> excluded;
     private final PlanningBudget budget;
-    private final PlanningBudget.Meter service = new PlanningBudget.Meter();
     private final boolean force;
     private final K purchase, target;
     private final BigInteger demand, credit, incumbent;
     private final Iterator<GraphRecipe<K>> producers;
     private final Map<K, BigInteger> capacities = new HashMap<>();
     private final Map<K, BigInteger> goals = new LinkedHashMap<>(), gaps = new LinkedHashMap<>();
-    private final long allowance;
+    private final long started, allowance;
     private final String failure;
     private Iterator<Map.Entry<K, Long>> seeds;
     private BigInteger price, output, quantum = BigInteger.ZERO, others = BigInteger.ZERO;
     private MissingMaterialExpansion<K> trial;
     private GraphPlan<K> result;
-    private Map<K, Long> mandatory = Map.of();
-    private int covered;
-
-    RefillDirectCover<K> require(Map<K, Long> mandatory) {
-        this.mandatory = mandatory;
-        return this;
-    }
     private long memory;
 
     RefillDirectCover(GraphCompiler<K> compiler, GraphPlan<K> retained, Map<K, Long> stock,
@@ -48,7 +40,7 @@ final class RefillDirectCover<K> implements AutoCloseable {
         var amount = BigInteger.valueOf(retained.amount());
         credit = force ? amount : BigInteger.ZERO;
         demand = amount.add(reserve(target)).subtract(PlanningInventory.exactAmount(stock, target)).max(credit);
-        allowance = budget.remainingWork() / 8; failure = budget.failureDetail();
+        started = budget.nodes(); allowance = budget.remainingWork() / 8; failure = budget.failureDetail();
     }
 
     private BigInteger reserve(K key) { return BigInteger.valueOf(retained.seeds().getOrDefault(key, 0L)); }
@@ -91,9 +83,9 @@ final class RefillDirectCover<K> implements AutoCloseable {
     }
 
     boolean step() {
-        try (var visit = service.enter(budget)) {
+        try {
             budget.checkpoint();
-            if (service.work() >= allowance || demand.signum() == 0) return true;
+            if (budget.nodes() - started >= allowance || demand.signum() == 0) return true;
             if (trial != null) {
                 if (!trial.step()) return false;
                 var plan = trial.result();
@@ -120,8 +112,6 @@ final class RefillDirectCover<K> implements AutoCloseable {
                     }
                 } else if (seeds.hasNext()) {
                     var seed = seeds.next();
-                    var floor = mandatory.get(seed.getKey());
-                    if (floor != null && seed.getValue() >= floor) covered++;
                     var quantity = BigInteger.valueOf(seed.getValue());
                     goals.put(seed.getKey(), quantity);
                     var gap = quantity.subtract(PlanningInventory.exactAmount(stock, seed.getKey()));
@@ -131,10 +121,9 @@ final class RefillDirectCover<K> implements AutoCloseable {
                         gaps.put(seed.getKey(), gap);
                     }
                 } else {
-                    if (covered != mandatory.size()) return true;
                     goals.merge(target, BigInteger.valueOf(retained.amount()), BigInteger::add);
                     gaps.put(target, demand);
-                    var boundary = GraphPlan.ownedRefill(retained, new PlanStep.Sequence(List.of()), Map.of(),
+                    var boundary = GraphPlan.ownedRefill(retained, new PlanStep.Sequence(List.of()), retained.recipes(),
                             goals, gaps, retained.result(), budget.nodes());
                     trial = MissingMaterialExpansion.sourceAlternative(compiler, boundary, stock, external, excluded,
                             force, false, budget, null, credit, Map.of()).refillInput(purchase);

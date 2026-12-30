@@ -19,7 +19,6 @@ import static java.math.BigInteger.ZERO;
  * an exact inequality, even if a feedback component never reaches a fixpoint.
  */
 final class CountSupplyBounds implements AutoCloseable {
-    private final PlanningBudget.Charges charges = new PlanningBudget.Charges();
     private record Prefix(int previous, BigInteger term) {}
     private record Edge(int row, BigInteger term, Edge next, Edge nextOutput) {}
     private enum Phase { PREFIX, GROUP, ORDER, PROPAGATE, ROUTE, PRICE, DONE }
@@ -32,8 +31,6 @@ final class CountSupplyBounds implements AutoCloseable {
     private PairClosure closure;
     private Routing routing;
     private boolean routed;
-    private long scratchBytes, incidenceBytes;
-    private BigInteger[] pairShortage;
     private CountSupplyEnvelope exchange;
     private Tariffs tariffs;
     private final BitSet raw = new BitSet();
@@ -106,10 +103,10 @@ final class CountSupplyBounds implements AutoCloseable {
 
     boolean step() {
         if (phase == Phase.DONE) return true;
-        long before = budget.threadTicks();
+        long before = budget.threadWork();
         try {
             for (int i = 0; i < 64; i++) {
-                if (work + charges.pending(budget, before) >= allowance) return finish();
+                if (work + (budget.threadWork() - before) >= allowance) return finish();
                 budget.check();
                 switch (phase) {
                     case PREFIX -> classify();
@@ -124,23 +121,7 @@ final class CountSupplyBounds implements AutoCloseable {
             }
             return false;
         } finally {
-            // The relaxed saving bound can already exclude current stock.
-            // Integer correction can strengthen it or recover a bill later.
-            // Publish only the monotone deficit, never an unfinished exchange.
-            if (tariffs != null) blocked |= tariffs.envelope.blocked();
-            if (phase == Phase.DONE && scratchBytes != 0 && !hasMix()) {
-                // Of the pair workspace only terminal shortages remain live.
-                // Their lease belongs to the parent along with the floors.
-                order = null;
-                closure = null;
-                routing = null;
-                tariffs = null;
-                terms = null;
-                budget.release(scratchBytes);
-                memory -= scratchBytes;
-                scratchBytes = 0;
-            }
-            work += charges.add(budget, before);
+            work += budget.threadWork() - before;
         }
     }
 
@@ -148,9 +129,7 @@ final class CountSupplyBounds implements AutoCloseable {
         if (row == rows.size()) { phase = Phase.GROUP; return; }
         if (terms == null) {
             var source = rows.get(row);
-            long bytes = 168L * source.terms().size();
-            if (!reserve(bytes)) { finish(); return; }
-            incidenceBytes += bytes;
+            if (!reserve(168L * source.terms().size())) { finish(); return; }
             terms = source.terms().entrySet().iterator();
             demand[row] = source.upper().negate();
             if (!account(ZERO, demand[row])) { finish(); return; }
@@ -265,7 +244,7 @@ final class CountSupplyBounds implements AutoCloseable {
             boolean mixed = producer[r] == -2;
             if (mixed || edge.term().signum() > 0) {
                 var old = demand[r];
-                var next = CountBounds.addProduct(old, edge.term(), increment);
+                var next = old.add(increment.multiply(edge.term()));
                 if (!account(old, next)) { finish(); return; }
                 demand[r] = next;
                 if (mixed) {
@@ -279,14 +258,13 @@ final class CountSupplyBounds implements AutoCloseable {
             edge = edge.next();
             return;
         }
-        // A second visit to a mandatory supplier can replay its entire
-        // input chain. Coalesce demands even if unrelated rows still have
-        // alternatives. Those rows remain choices in the projection.
+        // Once a mandatory supplier fires again the queue can contain a
+        // whole downstream chain per firing. With competing routes, let
+        // the ordinary projection run first unless a raw deficit is proven.
         if (!orderTried && closure == null && !queue.isEmpty() && allowance - work > 4L * rows.size() &&
-                (repeating || blocked && inactive >= 2L * rows.size())) {
+                (!multipleSources && repeating || blocked && inactive >= 2L * rows.size())) {
             orderTried = true;
-            long bytes = 1024L + 192L * rows.size() + 8L * columns.length;
-            if (reserveScratch(bytes)) {
+            if (reserve(1024L + 192L * rows.size() + 8L * columns.length)) {
                 phase = Phase.ORDER;
                 order = new DemandOrder();
                 return;
@@ -296,10 +274,7 @@ final class CountSupplyBounds implements AutoCloseable {
         if (r < 0) {
             if (closure == null) {
                 if (pairs.isEmpty()) { route(); return; }
-                long bytes = 4096L + 720L * columns.length;
-                if (!reserve(bytes + 112L * rows.size())) { finish(); return; }
-                scratchBytes += bytes;
-                pairShortage = new BigInteger[rows.size()];
+                if (!reserve(4096L + 720L * columns.length + 112L * rows.size())) { finish(); return; }
                 closure = new PairClosure();
             }
             closure.step();
@@ -474,7 +449,7 @@ final class CountSupplyBounds implements AutoCloseable {
         private final CountSupplyPath[] paths = new CountSupplyPath[columns.length];
         private CountSupplyPath.Feedback firstLoop, secondLoop;
         private int epoch, head, tail, cursor, source, first, second;
-        private final BigInteger[] hint = new BigInteger[columns.length];
+        private final BigInteger[] shortage = new BigInteger[rows.size()], hint = new BigInteger[columns.length];
         private final int[] advised = new int[columns.length];
         private final BitSet chain = new BitSet(columns.length);
         private final BitSet conversions = new BitSet();
@@ -720,10 +695,10 @@ final class CountSupplyBounds implements AutoCloseable {
             if (needed.signum() == 0) return;
             int v = producer[row];
             if (v == -1) {
-                var old = pairShortage[row];
+                var old = shortage[row];
                 if (old == null || needed.compareTo(old) > 0) {
                     if (!account(old == null ? ZERO : old, needed)) { finish(); return; }
-                    pairShortage[row] = needed;
+                    shortage[row] = needed;
                     blocked = true;
                 }
             } else {
@@ -843,15 +818,9 @@ final class CountSupplyBounds implements AutoCloseable {
         }
     }
 
-    private boolean reserveScratch(long bytes) {
-        if (!reserve(bytes)) return false;
-        scratchBytes += bytes;
-        return true;
-    }
-
     private void route() {
         if (physical == null || (closure == null ? 0 : closure.covered) >= choices ||
-                !reserveScratch(2048L + 288L * columns.length + 672L * rows.size())) {
+                !reserve(2048L + 288L * columns.length + 672L * rows.size())) {
             finish();
             return;
         }
@@ -890,7 +859,7 @@ final class CountSupplyBounds implements AutoCloseable {
             budget.charge(words);
             if (words <= extraWords) return true;
             long bytes = 8L * (words - extraWords) * (2L * columns.length + 10L * rows.size());
-            if (!reserveScratch(bytes)) { finish(); return false; }
+            if (!reserve(bytes)) { finish(); return false; }
             extraWords = words;
             return true;
         }
@@ -975,7 +944,7 @@ final class CountSupplyBounds implements AutoCloseable {
      * feed another priced choice, directly or through a cycle.
      */
     private final class Tariffs {
-        private final CountSupplyEnvelope envelope = new CountSupplyEnvelope(columns.length, budget, CountSupplyBounds.this::reserveScratch);
+        private final CountSupplyEnvelope envelope = new CountSupplyEnvelope(columns.length, budget, CountSupplyBounds.this::reserve);
         private final BigInteger[] a = new BigInteger[columns.length], b = new BigInteger[columns.length];
         private final Edge[] incoming = new Edge[columns.length];
         private final BitSet complete = new BitSet(), active = new BitSet();
@@ -1005,6 +974,7 @@ final class CountSupplyBounds implements AutoCloseable {
                 }
             } else if (envelope.step(allowance - work - 64)) {
                 exchange = envelope;
+                blocked |= exchange.blocked();
                 finish();
             }
         }
@@ -1094,7 +1064,7 @@ final class CountSupplyBounds implements AutoCloseable {
     }
 
     private void priceAlternatives() {
-        if (!reserveScratch(4096L + 832L * columns.length + 128L * rows.size())) { finish(); return; }
+        if (!reserve(4096L + 832L * columns.length + 128L * rows.size())) { finish(); return; }
         phase = Phase.PRICE;
         tariffs = new Tariffs();
     }
@@ -1120,8 +1090,7 @@ final class CountSupplyBounds implements AutoCloseable {
      * so a checked separator extends to the full program by zero weights.
      */
     Support support() {
-        if (!indexed || columns == null) return null;
-        return reserve(768L + rows.size() * 16L + columns.length / 8L) ? new Support() : null;
+        return indexed && reserve(768L + rows.size() * 16L + columns.length / 8L) ? new Support() : null;
     }
 
     final class Support {
@@ -1184,10 +1153,6 @@ final class CountSupplyBounds implements AutoCloseable {
     // A count floor applies to a column sum. Equal material coefficients
     // can hide different physical configurations, so a single member may
     // only inherit the floor if its class has no other members.
-    // Borrowed while propagation is suspended. Null marks an exact duplicate
-    // of a representative across every row, including production constraints.
-    BigInteger[] groupedFloors() { return indexed ? lower : null; }
-
     boolean required(int recipe) {
         return indexed && lower[recipe] != null && lower[recipe].signum() > 0 && !aliases.get(identity[recipe]);
     }
@@ -1243,7 +1208,6 @@ final class CountSupplyBounds implements AutoCloseable {
         private BigInteger value, runs;
         private Edge update;
         private boolean balanced;
-        private final PlanningBudget.Charges completionCharges = new PlanningBudget.Charges();
         private long remaining;
 
         private Completion(BigInteger[] seed, Set<?> ports, long share) {
@@ -1258,10 +1222,10 @@ final class CountSupplyBounds implements AutoCloseable {
         long remaining() { return remaining; }
 
         boolean step() {
-            long before = budget.threadTicks();
+            long before = budget.threadWork();
             try {
                 for (int i = 0; i < 64; i++) {
-                    if (completionCharges.pending(budget, before) >= remaining) return true;
+                    if (budget.threadWork() - before >= remaining) return true;
                     budget.check();
                     if (at < rows.size()) {
                         if (!evaluate()) return true;
@@ -1291,7 +1255,7 @@ final class CountSupplyBounds implements AutoCloseable {
                     }
                 }
                 return false;
-            } finally { remaining = Math.max(0, remaining - completionCharges.add(budget, before)); }
+            } finally { remaining = Math.max(0, remaining - (budget.threadWork() - before)); }
         }
 
         private boolean evaluate() {
@@ -1327,30 +1291,9 @@ final class CountSupplyBounds implements AutoCloseable {
     /** Independent of any other producer-free row's stock. */
     BigInteger shortage(int r) {
         if (!indexed || producer[r] != -1) return ZERO;
-        var bound = pairShortage == null ? null : pairShortage[r];
+        var bound = closure == null ? null : closure.shortage[r];
         return demand[r].max(bound == null ? ZERO : bound);
     }
-
-    // Called by the owner before any Support or Completion can borrow
-    // the edges. After a proved stock deficit, or on readmission
-    // under pressure, retire only the optional dual support separator.
-    // support() then directs new proofs to the original rows.
-    void discardSupport() {
-        if (blocked) retireSeparator();
-    }
-
-    void retireSeparator() {
-        if (phase != Phase.DONE || hasMix() || incidenceBytes == 0) return;
-        edge = null;
-        outputsOf = columns = null;
-        classes = null;
-        terms = null;
-        memory -= incidenceBytes;
-        budget.release(incidenceBytes);
-        incidenceBytes = 0;
-    }
-
-    long retainedBytes() { return memory; }
 
     @Override public void close() {
         budget.release(memory); memory = 0;

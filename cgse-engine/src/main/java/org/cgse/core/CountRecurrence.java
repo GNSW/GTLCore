@@ -13,10 +13,7 @@ final class CountRecurrence<K> implements AutoCloseable {
     private final BigInteger[] counts;
     private final List<SequenceSummary<K>> recipes;
     private final PlanningBudget budget;
-    // Each insertion nests the old word below at least one Sequence.
-    private static final int MAX_DEPTH = 120;
-    private int[] active;
-    private int cursor, size;
+    private final BitSet included = new BitSet();
     private final IdentityHashMap<PlanStep, Integer> depths = new IdentityHashMap<>();
     private SequenceSummary<K> summary = SequenceSummary.empty();
     private PlanStep body, witness;
@@ -24,105 +21,41 @@ final class CountRecurrence<K> implements AutoCloseable {
     private long memory;
     private boolean complete;
 
-    // RegionCounts has no precomputed summaries. Do not materialize
-    // every inactive alternative before checking the frequencies.
-    CountRecurrence(CountScheduleInput<K> model, BigInteger[] counts, PlanningBudget budget) {
-        this(model, counts, null, budget);
-    }
-
     CountRecurrence(CountScheduleInput<K> model, BigInteger[] counts, List<SequenceSummary<K>> recipes, PlanningBudget budget) {
         this.model = model;
         this.counts = counts;
         this.recipes = recipes;
         this.budget = budget;
-        complete = model.graphMode != GraphMode.FULL || counts.length < 3 || !prepare();
-    }
-
-    private boolean prepare() {
-        // Only positive firings contribute to depth or to the physical
-        // workspace. Keep registration order within each frequency.
-        int capacity = Math.min(counts.length, MAX_DEPTH + 1);
-        long index = 64L + 4L * capacity;
-        if (!budget.tryReserveSpare(index)) return false;
-        try {
-            active = new int[capacity];
-            int distinct = 0;
-            long ports = 0;
-            for (int i = 0; i < counts.length; ++i) {
-                budget.wordOperations(0, 1);
-                BigInteger value = counts[i];
-                if (value.signum() == 0) continue;
-                if (value.signum() < 0) return false;
-                var recipe = model.recipes.get(i);
-                if (size == capacity || recipe.batchSensitiveInputs()) return false;
-                ports += recipe.inputs().size() + (long) recipe.outputs().size();
-                int at = size;
-                while (at > 0 && counts[active[at - 1]].compareTo(value) < 0) --at;
-                budget.wordOperations(0, 1 + 2 * (size - at));
-                if (at == 0 || !counts[active[at - 1]].equals(value)) {
-                    // Whole copies of the previous body must fit in the
-                    // next layer. A bad pair makes this construction impossible.
-                    if (at > 0 && !divides(value, counts[active[at - 1]]) ||
-                            at < size && !divides(counts[active[at]], value)) return false;
-                    ++distinct;
-                }
-                System.arraycopy(active, at, active, at + 1, size - at);
-                active[at] = i;
-                ++size;
-            }
-            if (distinct < 3) return false;
-            // A constant number of summaries coexist. Physical ports
-            // include outputs absent from the constrained rows. The exact
-            // counters grow by at most the width of the largest frequency
-            // plus the input word and a bounded sum over the active set.
-            long bits = counts[active[0]].bitLength();
-            long nodes = 1024 + 288L * size + 32 * bits;
-            long perPort = 1536 + 3 * bits;
-            if (ports > (budget.availableBytes() - nodes) / perPort) return false;
-            long bytes = nodes + ports * perPort;
-            if (!budget.tryReserveSpare(bytes)) return false;
-            memory = index + bytes;
-            return true;
-        } finally {
-            if (memory == 0) {
-                active = null;
-                budget.release(index);
-            }
-        }
-    }
-
-    private boolean divides(BigInteger a, BigInteger b) {
-        if (a.equals(BigInteger.ONE)) return true;
-        budget.operation(PlanningBudget.Operation.INTEGER, b.bitLength());
-        return b.remainder(a).signum() == 0;
+        long bytes = 1024L + 512L * counts.length * model.keys.size();
+        if (counts.length > 120 || Arrays.stream(counts).filter(v -> v.signum() > 0).distinct().count() < 3 ||
+                model.recipes.stream().anyMatch(GraphRecipe::batchSensitiveInputs) || !budget.tryReserve(bytes))
+            complete = true;
+        else memory = bytes;
     }
 
     boolean step() {
         if (complete) return true;
-        if (cursor == size) {
+        BigInteger next = BigInteger.ZERO;
+        for (int i = 0; i < counts.length; i++) if (!included.get(i)) next = next.max(counts[i]);
+        if (next.signum() == 0) {
             if (body != null && funded(scale(summary, period))) {
                 PlanStep candidate = repeat(body, period);
-                if (depth(candidate) <= MAX_DEPTH) witness = candidate;
+                if (depth(candidate) <= 120) witness = candidate;
             }
             complete = true;
-            if (witness != null) budget.note("count_recurrence", "verified_shared_program; recipes=" + size);
+            if (witness != null) budget.note("count_recurrence", "verified_shared_program; recipes=" + included.cardinality());
             return true;
         }
-        BigInteger next = counts[active[cursor]];
+        if (period != null && period.remainder(next).signum() != 0) return stop();
         BigInteger ratio = period == null ? BigInteger.ZERO : period.divide(next);
-        for (int j = cursor; j < size && counts[active[j]].equals(next); ++j) {
-            budget.wordOperations(0, 1);
-            int i = active[j];
-            var middle = recipes == null ? SequenceSummary.recipe(model.recipes.get(i)) : recipes.get(i);
+        for (int i = 0; i < counts.length; i++) if (!included.get(i) && counts[i].equals(next)) {
             Set<BigInteger> cuts = new LinkedHashSet<>(List.of(ratio.divide(BigInteger.TWO), ratio, BigInteger.ZERO));
-            BigInteger interior = insertion(middle, ratio);
+            BigInteger interior = insertion(recipes.get(i), ratio);
             if (interior != null) cuts.add(interior);
             for (BigInteger before : cuts) {
                 budget.check();
                 BigInteger after = ratio.subtract(before);
-                SequenceSummary<K> candidate = middle;
-                if (before.signum() > 0) candidate = scale(summary, before).then(candidate);
-                if (after.signum() > 0) candidate = candidate.then(scale(summary, after));
+                SequenceSummary<K> candidate = scale(summary, before).then(recipes.get(i)).then(scale(summary, after));
                 if (!funded(candidate)) continue;
                 List<PlanStep> children = new ArrayList<>();
                 if (before.signum() > 0) children.add(repeat(body, before));
@@ -130,13 +63,9 @@ final class CountRecurrence<K> implements AutoCloseable {
                 if (after.signum() > 0) children.add(repeat(body, after));
                 body = children.size() == 1 ? children.get(0) : new PlanStep.Sequence(children);
                 // Leave headroom for assembly and the persisted program envelope.
-                if (depth(body) > MAX_DEPTH) return stop();
+                if (depth(body) > 120) return stop();
                 summary = candidate;
-                if (j > cursor) {
-                    budget.wordOperations(0, j - cursor);
-                    System.arraycopy(active, cursor, active, cursor + 1, j - cursor);
-                }
-                ++cursor;
+                included.set(i);
                 period = next;
                 return false;
             }
@@ -199,7 +128,7 @@ final class CountRecurrence<K> implements AutoCloseable {
             delta.put(key, change.multiply(times));
             peak.put(key, source.peak(key).add(change.max(BigInteger.ZERO).multiply(times.subtract(BigInteger.ONE))));
         }
-        return SequenceSummary.owned(required, delta, peak);
+        return new SequenceSummary<>(required, delta, peak);
     }
 
     private int depth(PlanStep step) {

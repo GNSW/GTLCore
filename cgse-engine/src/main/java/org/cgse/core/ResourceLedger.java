@@ -24,10 +24,6 @@ public final class ResourceLedger<K> {
         return GraphRecipe.amounts(owned);
     }
 
-    void copyKeysTo(java.util.Collection<K> target) {
-        target.addAll(owned.keySet());
-    }
-
     public boolean isEmpty() {
         return owned.isEmpty();
     }

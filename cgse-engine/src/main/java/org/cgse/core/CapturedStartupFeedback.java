@@ -11,7 +11,6 @@ import static java.math.BigInteger.ZERO;
 
 /**
  * Separates first-firing constraints on a captured stock-only count vector.
- * A funded vector can request a local rematch, never a separator.
  * All columns belong to the current flow model. No firing order, failed
  * binding, or negative conclusion from the scheduler is assumed here.
  */
@@ -114,19 +113,6 @@ final class CapturedStartupFeedback<K> {
         columns = point.length;
     }
 
-    private Map<K, Integer> credit = Map.of();
-    private Map<K, BigInteger> bill = Map.of();
-
-    void funded(Map<K, Integer> supplies, Map<K, BigInteger> gaps) {
-        credit = supplies;
-        bill = gaps;
-    }
-
-    private BigInteger onHand(K key) {
-        var held = PlanningInventory.exactAmount(stock, key);
-        return bill.isEmpty() ? held : held.add(bill.getOrDefault(key, ZERO));
-    }
-
     /** A first firing pays all forced inputs plus the selected copies of
      * each other slot. Any newly selected alternative escapes the
      * corresponding constraint. */
@@ -179,7 +165,7 @@ final class CapturedStartupFeedback<K> {
                 var key = entry.getKey();
                 var forced = rule.needs.get(key);
                 var gap = entry.getValue().add(forced == null ? ZERO : forced.amount)
-                        .subtract(onHand(key));
+                        .subtract(PlanningInventory.exactAmount(stock, key));
                 if (gap.signum() <= 0) { gate.reached = true; break; }
                 entry.setValue(gap);
             }
@@ -254,7 +240,7 @@ final class CapturedStartupFeedback<K> {
 
     private BigInteger freeStock(Rule<K> rule, K key) {
         var need = rule.needs.get(key);
-        return onHand(key).subtract(need == null ? ZERO : need.amount);
+        return PlanningInventory.exactAmount(stock, key).subtract(need == null ? ZERO : need.amount);
     }
 
     // For cost c_i, each copy pays at least M in weights ceil(M/c_i).
@@ -272,7 +258,7 @@ final class CapturedStartupFeedback<K> {
             var part = gate.parts.get(key);
             part.weight = scale.subtract(ONE).divide(term.getValue()).add(ONE);
             var forced = rule.needs.get(key);
-            part.stock = onHand(key).subtract(forced == null ? ZERO : forced.amount);
+            part.stock = PlanningInventory.exactAmount(stock, key).subtract(forced == null ? ZERO : forced.amount);
             part.available = part.stock;
             part.limit = part.limit.multiply(scale);
             gap = gap.subtract(part.weight.multiply(part.stock).min(part.limit));
@@ -331,9 +317,6 @@ final class CapturedStartupFeedback<K> {
                 int col = term.getKey();
                 if (term.getValue().signum() >= 0 || point[col].signum() == 0) continue;
                 var owner = owners.get(col);
-                // Count each approved raw purchase once, in onHand(). A
-                // relaxed supply column may exceed the actual debit.
-                if (owner == null && col == credit.getOrDefault(row.getKey(), -1)) continue;
                 if (owner == null) return; // Unaccounted gain, no separation.
                 owner.gains.merge(row.getKey(), term.getValue().negate().multiply(point[col]), BigInteger::add);
             }
@@ -353,7 +336,7 @@ final class CapturedStartupFeedback<K> {
             for (var gain : rule.gains.entrySet()) {
                 budget.check();
                 K key = gain.getKey();
-                if (onHand(key).signum() == 0)
+                if (PlanningInventory.exactAmount(stock, key).signum() == 0)
                     arrivals.putIfAbsent(key, rule.layer + 1);
                 var pool = pools.get(key);
                 if (pool == null) continue;
@@ -420,7 +403,6 @@ final class CapturedStartupFeedback<K> {
                 reason = new Gate<>();
                 reason.costs.putAll(rule.blocked.units());
             }
-            if (!credit.isEmpty()) continue; // only the local reassignment survives
             if (reason == null) return;
             reasons.put(rule, reason);
             for (K key : reason.costs.keySet()) {

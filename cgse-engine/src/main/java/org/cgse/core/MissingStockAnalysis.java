@@ -46,7 +46,6 @@ final class MissingStockAnalysis<K> implements AutoCloseable {
     private int wakeCursor;
     private long memory;
     private boolean complete, blocked, closed;
-    private FirstProduction<K> prefix;
 
     MissingStockAnalysis(GraphCompiler<K> compiler, K target, Map<K, Long> stock, Set<K> external,
                          Set<K> required, Set<String> excluded, boolean force, PlanningBudget budget) {
@@ -63,23 +62,10 @@ final class MissingStockAnalysis<K> implements AutoCloseable {
         this.budget = budget;
     }
 
-    boolean step() { return step(true); }
-
-    // A count repair asks only for unreachable rows, not a target verdict.
-    boolean stepReachability() { return step(false); }
-
-    private boolean step(boolean verifyTarget) {
-        if (complete) return true;
+    boolean step() {
         budget.operation(PlanningBudget.Operation.SCAN, 1);
+        if (complete) return true;
         if (closed) throw new IllegalStateException("Missing stock analysis is closed");
-        if (prefix != null) {
-            if (!prefix.step()) return false;
-            blocked = prefix.blocked();
-            prefix.close();
-            prefix = null;
-            complete = true;
-            return true;
-        }
         if (waiting == null) {
             reserve(16L + 4L * recipes.size());
             waiting = new int[recipes.size()];
@@ -152,15 +138,9 @@ final class MissingStockAnalysis<K> implements AutoCloseable {
             return false;
         }
         blocked = force ? !produced.contains(target) && !external.contains(target) : !available(target, 1);
-        // The closure is a relaxation. A single unreachable requirement
-        // settles the negative, irrespective of the remaining seeds.
-        if (!blocked) for (K key : required) {
+        for (K key : required) {
             budget.operation(PlanningBudget.Operation.SCAN, 1);
-            if (!available(key, 1)) { blocked = true; break; }
-        }
-        if (!blocked && verifyTarget) {
-            prefix = FirstProduction.begin(compiler, target, stock, external, excluded, budget);
-            if (prefix != null) return false;
+            if (!available(key, 1)) blocked = true;
         }
         complete = true;
         return true;
@@ -203,7 +183,6 @@ final class MissingStockAnalysis<K> implements AutoCloseable {
 
     @Override
     public void close() {
-        if (prefix != null) { prefix.close(); prefix = null; }
         if (building != null) building.close();
         building = null;
         budget.release(memory);

@@ -22,7 +22,6 @@ import java.util.concurrent.CompletableFuture;
  * failure is a proof about the captured state family.
  */
 final class CapturedStatePlanning<K> implements AutoCloseable {
-    private final PlanningBudget.Charges charges = new PlanningBudget.Charges();
 
     private record Key<K>(K physical, String family, boolean entity, List<String> group) {
         static <K> Key<K> physical(K key) { return new Key<>(key, null, false, null); }
@@ -117,6 +116,7 @@ final class CapturedStatePlanning<K> implements AutoCloseable {
     private CapturedStateReturnClosure<K> wear;
     private boolean inspectWear;
     private PlanVerification<K> verification;
+    private ForceCraftProof<K> production;
     private PlanningBudget.CandidateObservation observation;
     private GraphPlan<K> result;
     private int entry, activation;
@@ -148,8 +148,8 @@ final class CapturedStatePlanning<K> implements AutoCloseable {
                           long maximumWork, CatalystPolicy policy) {
         this.entries = entries; this.target = target; this.amount = amount; this.stock = stock;
         this.external = external; this.seeds = seeds; this.preserve = preserve; this.force = force; this.budget = budget;
-        allowParallelTools = policy.parallelism() > 1;
-        inspectWear = preserve;
+        allowParallelTools = budget.nextEnabled() && policy.parallelism() > 1;
+        inspectWear = budget.nextEnabled() && preserve;
         workStarted = budget.nodes(); allowance = Math.min(maximumWork, budget.remainingWork() / 2);
         if (allowance < 1024) { stop(Reason.LOCAL_WORK_LIMIT); return; }
         if (!reserve(2048)) return;
@@ -162,7 +162,7 @@ final class CapturedStatePlanning<K> implements AutoCloseable {
     boolean step() {
         if (done) return true;
         var observed = observation;
-        long observedWork = observed == null ? 0 : budget.threadTicks(), observedNanos = observed == null ? 0 : System.nanoTime();
+        long observedWork = observed == null ? 0 : budget.threadWork(), observedNanos = observed == null ? 0 : System.nanoTime();
         try (var costs = budget.trace(PlanningCostTrace.Origin.ALLOCATION,
                 !prepared ? PlanningCostTrace.Stage.PREPARE : searchingOrder ? PlanningCostTrace.Stage.SCHEDULE : verification != null ? PlanningCostTrace.Stage.VERIFY :
                         assembly != null ? PlanningCostTrace.Stage.ASSEMBLE : proposed != null ? PlanningCostTrace.Stage.RESTORE : PlanningCostTrace.Stage.SEARCH)) {
@@ -196,17 +196,15 @@ final class CapturedStatePlanning<K> implements AutoCloseable {
             else if (supportRepair != null) restoreManufacturingProposal();
             else if (activationReplay != null) restoreActivationReplay();
             else if (searchingOrder) reschedule();
-            else if (verification != null) {
-                if (verification.step()) acceptWitness();
-            } else if (assembly != null) {
+            else if (verification != null) verify();
+            else if (assembly != null) {
                 if (assembly.step()) {
                     if (assembly.plan == null) {
                         if (continueOrder()) return false;
                         if (expandStateBoundary(Reason.UNFUNDED_EXACT_RESTORATION)) return false;
                         return stop(Reason.UNFUNDED_EXACT_RESTORATION);
                     }
-                    verification = assembly.pendingReplay();
-                    if (verification == null) acceptWitness();
+                    verification = new PlanVerification<>(assembly.plan, budget, assembly);
                 }
             } else if (proposed != null) restore();
             else if (planning.step()) {
@@ -226,7 +224,7 @@ final class CapturedStatePlanning<K> implements AutoCloseable {
             return stop(Reason.WORKSPACE_DECLINED);
         } catch (ArithmeticException overflow) {
             return stop(Reason.UNREPRESENTABLE_RESTORATION);
-        } finally { if (observed != null) observed.visit(observedWork, observedNanos); }
+        } finally { if (observed != null) observed.step(observedWork, observedNanos); }
     }
 
     private boolean expandStateBoundary(Reason reason) {
@@ -293,7 +291,7 @@ final class CapturedStatePlanning<K> implements AutoCloseable {
             if (wear.inspectContracts() && wear.inspectIsolation(ordinaryProducts)) inspectWear = false;
         } else {
             budget.compilationCheck(); captured = true; captureStock = null; captureExternal = null;
-            budget.exportProof(sink -> sink.markIncomplete());
+            if (budget.proofJournal() != null) budget.proofJournal().markIncomplete();
             budget.note("candidate_state", "start; families=" + families.size() + "; known=" + known.size() +
                     "; allowance=" + allowance + "; negative_proofs=false");
         }
@@ -430,65 +428,27 @@ final class CapturedStatePlanning<K> implements AutoCloseable {
         entityUnionFloors.forEach((group, count) -> required.put(Key.entities(group), count));
         var emitted = new LinkedHashSet<Key<K>>();
         external.forEach(key -> emitted.add(Key.physical(key)));
-        var snapshot = PlanningInventory.exactSnapshot(available);
-        if (!prepared && families.size() == 1 && entityFamilies.size() == 1 && seeds.isEmpty() && emitted.isEmpty() &&
-                stock.getOrDefault(target, 0L) == 0 && auxiliary.size() <= 128) {
-            proposalRepair = directEntityProposal(snapshot);
-        } else {
-            proposalRepair = CapturedProposalRepair.create(auxiliary, previous, Key.physical(target), amount, snapshot, emitted,
-                    required, preserve, force, budget);
-        }
+        proposalRepair = CapturedProposalRepair.create(auxiliary, previous, Key.physical(target), amount, PlanningInventory.exactSnapshot(available), emitted,
+                required, preserve, force, budget);
         if (proposalRepair != null) return;
-        planning = new CapturedCatalog<>(auxiliary, false).begin(Key.physical(target), amount, snapshot, emitted,
+        planning = new CapturedCatalog<>(auxiliary, false).begin(Key.physical(target), amount, PlanningInventory.exactSnapshot(available), emitted,
                 required, preserve, force, budget);
     }
 
-    // A fixed direct producer needs all of its read tokens at once. In
-    // this projection only activations create them, and no firing spends
-    // them. Seed the small count trial with this simultaneous demand before
-    // opening a general portfolio. Failed trials fall back to a fresh solve.
-    private CapturedProposalRepair<Key<K>> directEntityProposal(Map<Key<K>, Long> snapshot) {
-        String producer = null;
-        long needed = 0;
-        var token = Key.<K>entities(entityFamilies.iterator().next());
-        for (var item : auxiliary) {
-            budget.compilationCheck();
-            for (var input : item.recipe().inputs()) {
-                budget.compilationCheck();
-                if (input.candidates().size() != 1) return null;
-            }
-            for (var output : item.recipe().outputs()) {
-                budget.compilationCheck();
-                if (output.amount() <= 0 || !target.equals(output.what().physical())) continue;
-                if (producer != null) return null;
-                producer = item.id();
-                for (var input : item.recipe().inputs()) {
-                    budget.compilationCheck();
-                    var candidate = input.candidates().get(0);
-                    if (candidate.reusable() && token.equals(candidate.stack().what())) needed = candidate.stack().amount();
-                }
-            }
-        }
-        if (needed <= 1) return null;
-        return CapturedProposalRepair.create(auxiliary, Map.of(producer + "#0", BigInteger.ONE),
-                Key.physical(target), amount, snapshot, Set.of(), Map.of(token, needed), preserve, force, budget,
-                Math.max(0, allowance - (budget.nodes() - workStarted)) / 4);
-    }
-
     private void restore() {
-        long before = budget.threadTicks();
+        long before = budget.threadWork();
         budget.check();
         if (cursor.hasMixedLoops()) observeLoop();
         var batch = cursor.current();
         if (batch == null) {
-            restoreWork += charges.add(budget, before);
+            restoreWork += budget.threadWork() - before;
             assembly = new AllocationSearch.Candidate<>(new PlanStep.Sequence(program), restored, target, amount, stock,
                     seeds, external, preserve, force, false, budget, started);
             assembly.isolatedWear = wear;
             return;
         }
         try { restore(batch); }
-        finally { restoreWork += charges.add(budget, before); restoreCalls++; }
+        finally { restoreWork += budget.threadWork() - before; restoreCalls++; }
     }
 
     // A worn key reached by a second tool is not a source of new entities.
@@ -1795,6 +1755,7 @@ final class CapturedStatePlanning<K> implements AutoCloseable {
     private void resetRestoration() {
         cursor = null;
         clearSelection();
+        if (production != null) production.close(); production = null;
         if (verification != null) verification.close(); verification = null;
         if (assembly != null) assembly.close(); assembly = null;
         clearCycle(); cycleVariant = null; cycleDisabled = false;
@@ -1895,7 +1856,16 @@ final class CapturedStatePlanning<K> implements AutoCloseable {
         return true;
     }
 
-    private void acceptWitness() {
+    private void verify() {
+        if (!verification.step()) return;
+        if (force) {
+            if (production == null) production = new ForceCraftProof<>(assembly.plan, verification, seeds, budget);
+            if (!production.step()) return;
+            if (!production.proved()) {
+                if (!continueOrder()) stop(Reason.FORCE_CRAFT_NOT_PROVED);
+                return;
+            }
+        }
         result = assembly.plan; done = true;
         outcome = new Outcome(Status.VERIFIED, Reason.NONE);
         finishObservation(PlanningBudget.CandidateOutcome.ACCEPTED);
@@ -1948,6 +1918,7 @@ final class CapturedStatePlanning<K> implements AutoCloseable {
         if (planning != null) planning.close(); planning = null;
         if (proposalRepair != null) proposalRepair.close(); proposalRepair = null;
         if (expansion != null) expansion.close(); expansion = null;
+        if (production != null) production.close(); production = null;
         if (verification != null) verification.close(); verification = null;
         if (assembly != null) assembly.close(); assembly = null;
         cursor = null; restorationWord = null; proposed = null;

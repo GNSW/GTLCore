@@ -53,9 +53,6 @@ final class CapturedRefillRecovery<K> implements AutoCloseable {
     private CapturedStatePlanning<K> restoring;
     private GraphPlan<K> result;
     private CapturedRefillSources<K> sources;
-    private PlanChannel<K> recipient;
-
-    void publishTo(PlanChannel<K> owner) { recipient = owner; }
 
     CapturedRefillRecovery(CapturedCatalog<K> catalog, List<CapturedCatalog.Entry<K>> entries,
             GraphPlan<K> preview, Map<K, Long> stock, Set<K> external, Map<K, Long> seeds,
@@ -67,37 +64,15 @@ final class CapturedRefillRecovery<K> implements AutoCloseable {
         // Wide state families can exceed the generic selector's rule limit.
         // The concrete bill already names a small positive support. Retain
         // original entries, including every alternative of each tool slot.
-        var known = preview.knownPatternTimes();
-        if (known == null) previewCounts = new PlanCountComputation(preview.steps());
-        else useCounts(known, false);
-    }
-
-    private void useCounts(Map<String, BigInteger> exact, boolean paidWorkspace) {
-        counts = exact;
-        if (entries.size() <= 128 || counts.isEmpty() || counts.size() > 128) return;
-        // A cold count pass already reserved blocks covering its temporary
-        // index. A borrowed map still needs space for the support projection.
-        if (!paidWorkspace) {
-            long bytes = 2048L + 128L * counts.size();
-            if (!budget.tryReserve(bytes)) return;
-            memory += bytes;
-        }
-        previewRecipes = counts.keySet().iterator();
-        bindings = new LinkedHashSet<>();
-        support = new ArrayList<>();
+        if (budget.nextEnabled()) previewCounts = new PlanCountComputation(preview.steps());
     }
 
     boolean step() {
         if (done) return true;
         if (sources != null) {
-            try {
-                if (!sources.step()) return false;
-            } catch (PlanningBudget.Exhausted stop) {
-                throw stop; // The owner handles deadline and startup status.
-            } catch (RuntimeException fault) {
-                PlanRetention.secondaryFailure(budget, "candidate_source_transfer", fault);
-            }
-            finishTransfer();
+            if (!sources.step()) return false;
+            result = sources.result();
+            done = true;
             return true;
         }
         budget.checkpoint();
@@ -109,7 +84,12 @@ final class CapturedRefillRecovery<K> implements AutoCloseable {
             if (!budget.tryReserve(bytes)) { previewCounts = null; return false; }
             memory += bytes;
             if (previewCounts.step(budget)) {
-                useCounts(previewCounts.result(), true);
+                counts = previewCounts.result();
+                if (entries.size() > 128 && counts.size() <= 128) {
+                    previewRecipes = counts.keySet().iterator();
+                    bindings = new LinkedHashSet<>();
+                    support = new ArrayList<>();
+                }
                 previewCounts = null;
             }
         } else if (previewRecipes != null && previewRecipes.hasNext()) {
@@ -126,7 +106,7 @@ final class CapturedRefillRecovery<K> implements AutoCloseable {
                     if (rule != null && !identities.contains(rule.id())) {
                         reserve(128); identities.add(rule.id()); families.add(rule);
                     }
-                    if (rule != null && !choice.configuration() && !choice.reusable() &&
+                    if (rule != null && budget.nextEnabled() && !choice.configuration() && !choice.reusable() &&
                             choice.stack().amount() == 1) {
                         var key = choice.stack().what();
                         if (!external.contains(key) && rule.accepts(key)) {
@@ -206,9 +186,7 @@ final class CapturedRefillRecovery<K> implements AutoCloseable {
                     .conditionalPreviews(false);
         } else if (trial == Trial.MATERIALS && !tools.isEmpty() && budget.nodes() - started >= allowance / 2) {
             advanceTrial();
-        } else if (work.stepForWitness()) {
-            // The trial uses borrowed inventory. Only accept() can turn its
-            // checked word into an answer for the original stock.
+        } else if (work.step()) {
             accept(work.result().plan());
             if (result == null) {
                 if (tools.isEmpty() || trial == Trial.ORIGINAL) done = true;
@@ -333,29 +311,17 @@ final class CapturedRefillRecovery<K> implements AutoCloseable {
             BigInteger deficit = value.getValue().subtract(PlanningInventory.exactAmount(stock, value.getKey()));
             if (deficit.signum() > 0) deficits.put(value.getKey(), deficit);
         }
-        // Only the debt annotation changed. Retain this exact funded
-        // word's physical receipt and immutable indices, never a trial's
-        // source labels, alternatives or seed-optimality claim.
-        result = GraphPlan.ownedRefill(plan, plan.steps(), plan.recipes(), plan.initialExact(), deficits,
-                deficits.isEmpty() ? GraphPlan.Result.FEASIBLE_NOT_PROVEN_OPTIMAL :
-                        GraphPlan.Result.INCOMPLETE_MODEL, budget.nodes());
+        result = new GraphPlan<>(plan.target(), plan.amount(), plan.preserveSeeds(), plan.steps(), plan.recipes(),
+                plan.initialExact(), plan.seeds(), deficits, deficits.isEmpty() ? GraphPlan.Result.FEASIBLE_NOT_PROVEN_OPTIMAL :
+                GraphPlan.Result.INCOMPLETE_MODEL, budget.nodes(), plan.planningNanos());
         // The outer FULL owner verifies startup against all original
         // producers before publishing either kind of physical retry.
-        if (recipient != null) recipient.selectPrimary(result);
         if (deficits.isEmpty()) done = true;
         else sources = new CapturedRefillSources<>(preview, result, budget);
         budget.note("candidate_refill", "state_refill_verified; missing_keys=" + deficits.size() + "; verified_physical_execution=true");
     }
 
     GraphPlan<K> result() { return result; }
-
-    // Only terminal callers take ownership of the private label/path
-    // collections. Incomplete cycles have not been committed to them.
-    GraphPlan<K> finishTransfer() {
-        if (sources != null && !done) result = sources.result();
-        done = true;
-        return result;
-    }
     CompletableFuture<?> waitingFor() {
         return restoring != null ? restoring.waitingFor() : work == null ? null : work.waitingFor();
     }

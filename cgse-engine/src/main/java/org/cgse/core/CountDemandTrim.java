@@ -13,7 +13,6 @@ import java.util.*;
  * Each accepted move preserves every row. Physical ordering is checked later.
  */
 final class CountDemandTrim implements AutoCloseable {
-    private final PlanningBudget.Charges charges = new PlanningBudget.Charges();
     private record Edge(int row, BigInteger value, Edge next) {}
     private record Supplier(int variable, BigInteger unit, Supplier next) {}
 
@@ -31,15 +30,7 @@ final class CountDemandTrim implements AutoCloseable {
     private Supplier wake;
     private int row, variable = -1;
     private BigInteger reduction, available;
-    private boolean changed, applying, done, tried;
-    private CountTailOrder tail;
-    private int reductions, backlog;
-
-    private int supplier(int r) {
-        var source = producers[r];
-        if (source == null) return CountTailOrder.TERMINAL;
-        return source.next() == null ? source.variable() : CountTailOrder.SHARED;
-    }
+    private boolean changed, applying, done;
     private long memory, work;
 
     CountDemandTrim(List<ExactLinearProgram.Constraint> rows, BigInteger[] original, PlanningBudget budget, long allowance) {
@@ -60,11 +51,11 @@ final class CountDemandTrim implements AutoCloseable {
 
     boolean step() {
         if (done) return true;
-        long before = budget.threadTicks();
+        long before = budget.threadWork();
         try {
             return advance(before);
         } finally {
-            work += charges.add(budget, before);
+            work += budget.threadWork() - before;
         }
     }
 
@@ -72,7 +63,7 @@ final class CountDemandTrim implements AutoCloseable {
         for (int scan = 0; scan < 64; scan++) {
             // The current decrease was checked on the entire column before
             // updating counts. Its remaining notifications are optional.
-            if (work + charges.pending(budget, before) >= allowance) return done = true;
+            if (work + (budget.threadWork() - before) >= allowance) return done = true;
             budget.check();
             if (row < rows.size()) {
                 if (!loadRow()) return done = true;
@@ -80,31 +71,9 @@ final class CountDemandTrim implements AutoCloseable {
                 if (available.compareTo(wake.unit()) >= 0) enqueue(wake.variable());
                 wake = wake.next();
             } else if (variable < 0) {
-                if (tail != null && tail.preparing()) continue;
-                // Compare the backlog one row pass after the first column
-                // pass. A draining queue does not pay for another index.
-                if (!tried && reductions >= (long) counts.length + rows.size() &&
-                        !ready.isEmpty() && ready.size() + 1 >= backlog) {
-                    tried = true;
-                    long bytes = CountTailOrder.bytes(counts.length, rows.size());
-                    if (budget.tryReserve(bytes)) {
-                        memory += bytes;
-                        tail = new CountTailOrder(counts.length, rows.size(), this::supplier,
-                            i -> rows.get(i).terms().keySet());
-                        continue;
-                    }
-                }
-                if (ready.isEmpty()) {
-                    if (tail == null || !tail.pending()) return done = true;
-                    int v = tail.nextColumn();
-                    if (columns[v] == null || counts[v].signum() == 0) continue;
-                    variable = v;
-                } else {
-                    int v = ready.removeFirst();
-                    queued.clear(v);
-                    if (tail != null && tail.deferred(v)) continue;
-                    variable = v;
-                }
+                if (ready.isEmpty()) return done = true;
+                variable = ready.removeFirst();
+                queued.clear(variable);
                 reduction = counts[variable];
                 edge = columns[variable];
             } else if (applying) apply();
@@ -127,9 +96,9 @@ final class CountDemandTrim implements AutoCloseable {
             int v = t.getKey();
             if (counts[v].signum() > 0) {
                 columns[v] = new Edge(row, t.getValue(), columns[v]);
-                var gain = t.getValue().negate();
-                if (gain.signum() > 0) producers[row] = new Supplier(v, gain, producers[row]);
-                slack[row] = ExactAmounts.addProduct(slack[row], gain, counts[v]);
+                if (t.getValue().signum() < 0)
+                    producers[row] = new Supplier(v, t.getValue().negate(), producers[row]);
+                slack[row] = slack[row].subtract(t.getValue().multiply(counts[v]));
                 enqueue(v);
             }
         } else {
@@ -141,7 +110,7 @@ final class CountDemandTrim implements AutoCloseable {
     }
 
     private void enqueue(int v) {
-        if (counts[v].signum() > 0 && !queued.get(v) && (tail == null || !tail.deferred(v))) {
+        if (counts[v].signum() > 0 && !queued.get(v)) {
             queued.set(v);
             ready.addLast(v);
         }
@@ -151,7 +120,6 @@ final class CountDemandTrim implements AutoCloseable {
         if (edge == null) {
             counts[variable] = counts[variable].subtract(reduction);
             applying = changed = true;
-            if (++reductions == counts.length) backlog = ready.size();
             edge = columns[variable];
             return;
         }
@@ -159,7 +127,7 @@ final class CountDemandTrim implements AutoCloseable {
             var unit = edge.value().negate();
             var room = slack[edge.row()];
             if (room.compareTo(unit) < 0) variable = -1;
-            else reduction = reduction.min(CheckedAmounts.quotient(room, unit));
+            else reduction = reduction.min(room.divide(unit));
         }
         edge = edge.next();
     }
@@ -171,7 +139,7 @@ final class CountDemandTrim implements AutoCloseable {
             return;
         }
         int i = edge.row();
-        slack[i] = ExactAmounts.addProduct(slack[i], edge.value(), reduction);
+        slack[i] = slack[i].add(edge.value().multiply(reduction));
         if (edge.value().signum() > 0) {
             available = slack[i];
             wake = producers[i];

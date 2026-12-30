@@ -106,7 +106,7 @@ final class CapturedInputAllocation<K> implements AutoCloseable {
                 // Each slot removes one degree of freedom. Fixed payments
                 // plus at most one binary choice have no batch distribution
                 // to recover: preserve the integer search's original tie.
-                if ((split || variables.size() > recipe.inputs().size() + 1))
+                if (budget.nextEnabled() && (split || variables.size() > recipe.inputs().size() + 1))
                     supply = CountSlotSupply.create(rows, variables.size(), upper.toArray(BigInteger[]::new), budget);
                 built = true;
             }

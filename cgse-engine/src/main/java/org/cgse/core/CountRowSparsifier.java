@@ -108,7 +108,7 @@ final class CountRowSparsifier implements AutoCloseable {
                     changed = false;
                     return source;
                 }
-                budget.exportProof(sink -> sink.add(proof));
+                budget.proofJournal().add(proof);
             }
             if (changed) budget.note("count_row_sparsify", "terms=" + terms + "->" + remaining +
                     "; equations=" + equalityIds.size() + "; work=" + work + "; equivalent_original_coordinates");

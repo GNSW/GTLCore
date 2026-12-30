@@ -55,11 +55,7 @@ final class CountProgram<K> implements AutoCloseable {
                 // Doubling the preceding program and appending the next bits
                 // reconstructs every count exactly. No count is rounded or
                 // expanded into individual executions, even above long range.
-                // A run of empty bit planes doubles the same word. Compose
-                // the exponents, keeping each physical batch boundary intact.
-                if (program instanceof PlanStep.Repeat repeat && repeat.times() <= Long.MAX_VALUE / 2)
-                    children.add(new PlanStep.Repeat(repeat.body(), repeat.times() * 2));
-                else if (program != null) children.add(new PlanStep.Repeat(program, 2));
+                if (program != null) children.add(new PlanStep.Repeat(program, 2));
                 cursor = 0;
             }
             if (cursor < counts.length) {
@@ -74,7 +70,7 @@ final class CountProgram<K> implements AutoCloseable {
         }
         if (computation == null) {
             if (program == null) program = new PlanStep.Sequence(List.of());
-            computation = SummaryComputation.borrowed(program, byId, budget);
+            computation = new SummaryComputation<>(program, byId, budget);
         }
         return computation.step();
     }

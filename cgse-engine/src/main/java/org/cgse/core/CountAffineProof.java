@@ -32,8 +32,7 @@ public final class CountAffineProof {
     }
 
     static CountProof.Verdict verify(Certificate p, long maximumWork, LongConsumer charged) {
-        if (maximumWork <= 0) return CountProof.Verdict.INCOMPLETE;
-        if (p == null || p.originalVariables < 0 || p.originalVariables > 1024 || p.targetVariables < 0 ||
+        if (maximumWork <= 0 || p.originalVariables < 0 || p.originalVariables > 1024 || p.targetVariables < 0 ||
                 p.targetVariables > 1024 || p.source.variables() < 0 || p.source.variables() > 1024 ||
                 p.source.steps().isEmpty() || p.source.steps().size() > 64 || p.originalAxioms.size() > 4096 ||
                 p.targetAxioms.size() > 4096 || !valid(p.originalCut, p.originalVariables) || !valid(p.targetCut, p.targetVariables))
@@ -121,7 +120,8 @@ public final class CountAffineProof {
     }
 
     static boolean valid(CountProof.Row row, int variables) {
-        return row != null && row.terms().size() <= 1024 && row.validFor(variables, 4096);
+        return row != null && row.upper() != null && row.upper().bitLength() <= 4096 && row.terms().size() <= 1024 &&
+                row.terms().entrySet().stream().allMatch(e -> e.getKey() >= 0 && e.getKey() < variables && e.getValue() != null && e.getValue().bitLength() <= 4096);
     }
 
     static void tick(long[] left) {
@@ -137,22 +137,35 @@ public final class CountAffineProof {
     }
 
     static long bytes(Certificate p) {
-        return CountProof.ArchiveSize.MANUAL.affineCut(p);
+        long bytes = 512;
+        for (var rows : List.of(p.originalAxioms, p.source.axioms(), p.sourceMapping, p.targetAxioms, p.targetMapping,
+                List.of(p.originalCut, p.targetCut)))
+            for (var row : rows) {
+                bytes += 160L + 96L * row.terms().size() + (row.upper().bitLength() + 7L) / 8;
+                for (var c : row.terms().values()) bytes += (c.bitLength() + 7L) / 8;
+            }
+        for (var step : p.source.steps()) {
+            bytes += 256L + 192L * step.parents().size() + 192L * step.consequence().terms().size();
+            for (var c : step.parents().values()) bytes += (c.bitLength() + 7L) / 8;
+            for (var c : step.consequence().terms().values()) bytes += (c.bitLength() + 7L) / 8;
+            bytes += (step.divisor().bitLength() + step.consequence().upper().bitLength() + 14L) / 8;
+        }
+        return bytes;
     }
 
     static void write(DataOutputStream out, Certificate p) throws IOException {
-        out.writeInt(CountProof.length(p.originalVariables, 1024));
+        out.writeInt(p.originalVariables);
         CountProof.rows(out, p.originalAxioms);
         out.writeUTF(p.source.scope());
-        out.writeInt(CountProof.length(p.source.variables(), 1024));
+        out.writeInt(p.source.variables());
         CountProof.rows(out, p.source.axioms());
-        out.writeInt(CountProof.length(p.source.steps().size(), 64));
+        out.writeInt(p.source.steps().size());
         for (var step : p.source.steps()) {
             CountProof.rows(out, List.of(new CountProof.Row(step.parents(), step.divisor()), step.consequence()));
         }
         CountProof.rows(out, p.sourceMapping);
         CountProof.rows(out, List.of(p.originalCut));
-        out.writeInt(CountProof.length(p.targetVariables, 1024));
+        out.writeInt(p.targetVariables);
         CountProof.rows(out, p.targetAxioms);
         CountProof.rows(out, p.targetMapping);
         CountProof.rows(out, List.of(p.targetCut));
@@ -161,7 +174,7 @@ public final class CountAffineProof {
     static Certificate read(DataInputStream in) throws IOException {
         int originalVariables = CountProof.length(in, 1024);
         var axioms = CountProof.rows(in);
-        String scope = CountProof.text(in);
+        String scope = in.readUTF();
         int sourceVariables = CountProof.length(in, 1024);
         var sourceRows = CountProof.rows(in);
         var steps = new ArrayList<CountProof.Combination>();

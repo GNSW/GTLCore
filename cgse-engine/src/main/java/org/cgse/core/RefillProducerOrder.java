@@ -59,7 +59,6 @@ final class RefillProducerOrder<K> implements AutoCloseable {
     private final Set<String> excluded;
     private final PlanningBudget budget;
     private final Iterator<K> roots;
-    private K manufactured;
     private final Map<K, Node> indexed = new LinkedHashMap<>();
     private final Map<GraphRecipe<K>, Source> shared = new IdentityHashMap<>();
     private final List<Node> nodes = new ArrayList<>();
@@ -86,13 +85,6 @@ final class RefillProducerOrder<K> implements AutoCloseable {
         // is charged and resumable after construction so close can release it.
         this.roots = roots.iterator();
     }
-    // A forced delivery is also a root when the emitter hides it
-    // from the ordinary missing-material list.
-    void manufacture(K key) {
-        manufactured = key;
-        node(key);
-    }
-
     private Node node(K key) {
         Node node = indexed.get(key);
         if (node == null) {
@@ -166,7 +158,7 @@ final class RefillProducerOrder<K> implements AutoCloseable {
             if (!producers.hasNext()) { producers = null; building = null; }
         } else if (next < nodes.size()) {
             building = nodes.get(next++);
-            var available = external.contains(building.key) && !building.key.equals(manufactured) ? List.<GraphRecipe<K>>of() : compiler.producers(building.key);
+            var available = external.contains(building.key) ? List.<GraphRecipe<K>>of() : compiler.producers(building.key);
             if (!available.isEmpty()) producers = available.iterator();
         } else { next = 0; phase = 2; }
     }

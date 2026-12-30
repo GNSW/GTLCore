@@ -143,8 +143,11 @@ final class CountSessions {
             }
             // Every retained parent matches a COMPLETE current row. A new
             // producer changes that row's left side and cannot be ignored.
-            budget.exportProof(sink -> sink.addCertificate("reused_count_support", model.recipes.size(),
-                    matched.assumptions, matched.conflicts, null, false));
+            if (budget.proofJournal() != null) {
+                var proof = certificate("reused_count_support", model.recipes.size(), matched.assumptions, matched.conflicts);
+                budget.charge(matched.assumptions.size() + matched.conflicts.size());
+                budget.proofJournal().add(proof);
+            }
             budget.note("count_session", "reused_cores=" + matched.conflicts.size() + "; assumptions_rechecked; support=" + entry.columns.size());
             return matched.conflicts;
         }
@@ -164,7 +167,7 @@ final class CountSessions {
                     model.constraints.stream().map(CountProof::row).toList(),
                     conflicts.stream().map(c -> c.assumptions().stream().map(CountProof::row).toList()).toList(), List.of(), false);
             if (CountProof.verify(proof, 4096, budget::charge) != CountProof.Verdict.VERIFIED) return false;
-            budget.exportProof(sink -> sink.add(proof));
+            if (budget.proofJournal() != null) budget.proofJournal().add(proof);
             budget.note("count_session", "revalidated_cores=" + conflicts.size() + "; current_model_certificate");
             return true;
         } finally {

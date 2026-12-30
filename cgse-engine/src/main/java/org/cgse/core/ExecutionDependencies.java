@@ -48,8 +48,9 @@ final class ExecutionDependencies<K> {
 
         Set<K> conserved = DagScheduler.conserved(ids.stream().map(plan.recipes()::get).toList());
         Map<K, Uses> resources = new LinkedHashMap<>();
-        int[] parent = IndexForest.singletons(ids.size());
+        int[] parent = new int[ids.size()];
         for (int i = 0; i < ids.size(); i++) {
+            parent[i] = i;
             GraphRecipe<K> recipe = plan.recipes().get(ids.get(i));
             Span span = occurrences.get(recipe.id());
             for (K key : recipe.inputs().keySet()) {
@@ -70,12 +71,12 @@ final class ExecutionDependencies<K> {
             // A regenerated resource can be a restart seed, or require reserved
             // output headroom. Keep ALL its suppliers and consumers together,
             // including a downstream consumer of a seed outside the SCC.
-            int first = IndexForest.root(parent, uses.recipes.get(0));
-            for (int index : uses.recipes) parent[IndexForest.root(parent, index)] = first;
+            int first = root(parent, uses.recipes.get(0));
+            for (int index : uses.recipes) parent[root(parent, index)] = first;
         });
         Map<Integer, Integer> groups = new HashMap<>();
         for (int i = 0; i < ids.size(); i++) {
-            int lane = groups.computeIfAbsent(IndexForest.root(parent, i), ignored -> {
+            int lane = groups.computeIfAbsent(root(parent, i), ignored -> {
                 lanes.add(new ArrayList<>());
                 return lanes.size() - 1;
             });
@@ -135,6 +136,14 @@ final class ExecutionDependencies<K> {
             if (branch != null) result.add(branch);
         }
         return result;
+    }
+
+    private static int root(int[] parent, int index) {
+        while (parent[index] != index) {
+            parent[index] = parent[parent[index]];
+            index = parent[index];
+        }
+        return index;
     }
 
     private static List<PlanStep> postorder(PlanStep root) {

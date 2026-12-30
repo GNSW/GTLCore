@@ -10,11 +10,9 @@ import java.util.*;
  * implication. Neither a failed projection nor a rejected execution proves that
  * either alternative is empty. The ordinary owner retains its original domain. */
 final class CountRefinedProjection<K> implements AutoCloseable {
-    private final PlanningBudget.Charges charges = new PlanningBudget.Charges();
     private record Path(List<ExactLinearProgram.Constraint> extra, long bytes) {}
 
     private static final int MAX_BRANCHES = 64;
-    private static final int PROJECTION_START = 1024;
     private final RecipeCountModel<K> model;
     private final PlanningBudget budget;
     private final long allowance;
@@ -68,28 +66,6 @@ final class CountRefinedProjection<K> implements AutoCloseable {
         validateInitial = initialCounts != null;
     }
 
-    private int omittedColumn = -1;
-
-    CountRefinedProjection<K> omit(int column) {
-        omittedColumn = column;
-        return this;
-    }
-
-    static long projectedBytes(ExactLinearProgram.Constraint source) {
-        return 256L + 128L * source.terms().size();
-    }
-
-    // The input is immutable. Only the owner of the temporary copy pays
-    // for it, whether this is a terminal row or a new local startup guard.
-    static ExactLinearProgram.Constraint atZero(ExactLinearProgram.Constraint source, int column, PlanningBudget budget) {
-        var row = new ExactLinearProgram.RowBuilder();
-        for (var entry : source.terms().entrySet()) {
-            budget.check();
-            if (entry.getKey() != column) row.add(entry.getKey(), entry.getValue());
-        }
-        return row.build(source.upper());
-    }
-
     CountRefinedProjection<K> reuseStockChoices() {
         reuseStockChoices = true;
         return this;
@@ -97,7 +73,7 @@ final class CountRefinedProjection<K> implements AutoCloseable {
 
     boolean step() {
         if (done) return true;
-        long before = budget.threadTicks();
+        long before = budget.threadWork();
         try {
             budget.checkpoint();
             if (work >= allowance) return finish();
@@ -149,17 +125,16 @@ final class CountRefinedProjection<K> implements AutoCloseable {
             }
             if (path == null && nextPath()) return true;
             long remaining = allowance - work;
-            if (remaining < PROJECTION_START) return finish();
-            long bytes = 128L + 16L * (original.size() + path.extra().size());
-            if (!budget.tryReserve(bytes)) return finish();
-            rowMemory = bytes;
+            if (remaining < 1024) return finish();
+            rowMemory = 128L + 16L * (original.size() + path.extra().size());
+            if (!budget.tryReserve(rowMemory)) { rowMemory = 0; return finish(); }
             rows = new ArrayList<>(original);
             rows.addAll(path.extra());
             projection = new CountDemandProjection(model.recipes.size(), rows, budget,
                     remaining, expressionLimit, wide);
             if (reuseStockChoices) projection.reuseStockChoices();
             return false;
-        } finally { work += charges.add(budget, before); }
+        } finally { work += budget.threadWork() - before; }
     }
 
     private boolean stepBare() {
@@ -221,27 +196,13 @@ final class CountRefinedProjection<K> implements AutoCloseable {
         List<ExactLinearProgram.Constraint> prefix = path.extra();
         Path without = extend(prefix, List.of(absent));
         if (without != null) pending.addFirst(without);
-        Path funded = funded(prefix, present, guard);
+        Path funded = extend(prefix, List.of(present, guard.required()));
         if (funded != null) pending.addFirst(funded);
         releasePath();
         branches++;
         budget.note("count_refinement", "necessary_startup; recipe=" + guard.recipe() +
                 "; branch=" + branches + "; alternatives=" + pending.size());
         nextPath();
-    }
-
-    // Project new guards as well. A disabled conversion cannot fund a
-    // startup deficit. This projection has no bearing on the proof model.
-    private Path funded(List<ExactLinearProgram.Constraint> prefix, ExactLinearProgram.Constraint present, CountGuard guard) {
-        if (guard.recipe() == omittedColumn) return null;
-        var required = guard.required();
-        if (omittedColumn < 0 || !required.terms().containsKey(omittedColumn))
-            return extend(prefix, List.of(present, required));
-        long bytes = projectedBytes(required);
-        if (!budget.tryReserveSpare(bytes)) return null;
-        try {
-            return extend(prefix, List.of(present, atZero(required, omittedColumn, budget)));
-        } finally { budget.release(bytes); }
     }
 
     private Path extend(List<ExactLinearProgram.Constraint> prefix, List<ExactLinearProgram.Constraint> extra) {
@@ -281,26 +242,6 @@ final class CountRefinedProjection<K> implements AutoCloseable {
         checking = result; result = null;
         rejected = true; refinePools = true; evidenceEnabled = true; done = false;
         return true;
-    }
-
-    // Try this before spending the projection's remaining work on an
-    // impossible firing order. Both the point and its trimmed copy must
-    // fail the same implication. Omitted coordinates need their own lift.
-    boolean refineClosed(CountScheduleTopology<K> topology, BigInteger[] scheduled) {
-        if (bare || result == null || path == null || projection != null ||
-                branches != 0 || omittedColumn >= 0 || model.graphMode != GraphMode.FULL ||
-                allowance - work < PROJECTION_START + (long) model.rowKeys.size()) return false;
-        long before = budget.threadTicks();
-        try {
-            return CountLastOutput.separate(model, topology, result, scheduled, budget, guard -> {
-                refined = true;
-                result = null;
-                done = false;
-                branch(guard);
-            });
-        } finally {
-            work += charges.add(budget, before);
-        }
     }
 
     boolean refined() { return refined; }

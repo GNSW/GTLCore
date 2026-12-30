@@ -31,10 +31,6 @@ final class JitFlowQueue {
     int size() { return single >= 0 ? 1 : index == null ? 0 : index.size; }
 
     void add(int node, long priority) {
-        add(node, priority, false);
-    }
-
-    void add(int node, long priority, boolean retry) {
         if (isEmpty()) {
             single = node;
             this.priority = priority;
@@ -43,10 +39,10 @@ final class JitFlowQueue {
         if (single >= 0) {
             if (single == node) return;
             if (index == null) index = new Index();
-            index.insert(single, this.priority, false);
+            index.insert(single, this.priority);
             single = -1;
         }
-        index.insert(node, priority, retry);
+        index.insert(node, priority);
     }
 
     int peek(boolean intelligent) {
@@ -58,20 +54,12 @@ final class JitFlowQueue {
         return poll(intelligent, false);
     }
 
-    int probe() {
-        return probe(false);
-    }
-
-    int probe(boolean unspentRelease) {
-        return single < 0 ? index.probe(unspentRelease) : pollProvider();
-    }
-
     int pollProvider() {
         return poll(true, true);
     }
 
     private int poll(boolean intelligent, boolean sharedSlot) {
-        if (single < 0) return index.remove(index.select(intelligent), sharedSlot, false);
+        if (single < 0) return index.poll(intelligent, sharedSlot);
         int node = single;
         single = -1;
         return node;
@@ -80,9 +68,6 @@ final class JitFlowQueue {
     private static final class Index {
         private long sequence;
         private Entry head, tail, spare;
-        // A timer rotates through live entries, independent of releases.
-        // Only a directly requeued denial can use the saved predecessor.
-        private Entry cursor, parked;
         private Entry[] table = new Entry[4];
         private JitIndexedHeap<Entry> ranked;
         private int size;
@@ -95,7 +80,7 @@ final class JitFlowQueue {
             return (hash ^ (hash >>> 16)) & (table.length - 1);
         }
 
-        private void insert(int node, long priority, boolean retry) {
+        private void insert(int node, long priority) {
             int slot = bucket(node);
             for (Entry e = table[slot]; e != null; e = e.chain) if (node == e.node) return;
             if (size == table.length) {
@@ -111,21 +96,16 @@ final class JitFlowQueue {
             Entry entry = spare;
             if (entry == null) entry = new Entry();
             else spare = entry.next;
-            // The parked entry is the top free slot until the next mutation.
-            // Restore its FIFO position and tie break, but refresh the score.
-            boolean resume = retry && entry == parked && entry.node == node;
-            parked = null;
             entry.node = node;
             entry.priority = priority;
-            if (!resume) entry.sequence = sequence++;
+            entry.sequence = sequence++;
             entry.chain = table[slot];
             table[slot] = entry;
-            if (!resume) entry.previous = tail;
-            entry.next = entry.previous == null ? head : entry.previous.next;
-            if (entry.previous == null) head = entry;
-            else entry.previous.next = entry;
-            if (entry.next == null) tail = entry;
-            else entry.next.previous = entry;
+            entry.previous = tail;
+            entry.next = null;
+            if (tail == null) head = entry;
+            else tail.next = entry;
+            tail = entry;
             size++;
             if (priority > 0) {
                 if (ranked == null) ranked = new JitIndexedHeap<>();
@@ -137,31 +117,17 @@ final class JitFlowQueue {
             return intelligent && !preferFifo && ranked != null && !ranked.isEmpty() ? ranked.first() : head;
         }
 
-        private int probe(boolean unspentRelease) {
-            // A missed release can revisit the service order once. It is
-            // still a probe: no FIFO debit and no skipped cursor entry.
-            if (unspentRelease) return remove(select(true), true, true);
-            if (cursor == null) cursor = select(true);
-            return remove(cursor, true, true);
-        }
-
-        private int remove(Entry selected, boolean sharedSlot, boolean probe) {
-            if (selected == cursor)
-                cursor = selected.next != null || size == 1 ? selected.next : head;
-            parked = probe && size > 1 ? selected : null;
+        private int poll(boolean intelligent, boolean sharedSlot) {
+            Entry selected = select(intelligent);
             // Ordinary queues alternate. A shared provider must serve its oldest
             // subscriber after at most ceil(sqrt(n)) consecutive bypasses.
             if (selected == head) {
-                if (!probe || size == 1) {
-                    preferFifo = false;
-                    bypasses = 0;
-                }
+                preferFifo = false;
+                bypasses = 0;
                 head = selected.next;
             } else {
-                if (!probe) {
-                    bypasses++;
-                    preferFifo = !sharedSlot || (long) bypasses * bypasses >= size;
-                }
+                bypasses++;
+                preferFifo = !sharedSlot || (long) bypasses * bypasses >= size;
                 selected.previous.next = selected.next;
             }
             if (selected == tail) tail = selected.previous;
@@ -175,8 +141,7 @@ final class JitFlowQueue {
                 first.chain = selected.chain;
             }
             size--;
-            selected.chain = null;
-            if (parked == null) selected.previous = null;
+            selected.chain = selected.previous = null;
             selected.next = spare;
             spare = selected;
             return selected.node;

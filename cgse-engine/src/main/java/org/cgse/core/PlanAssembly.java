@@ -39,27 +39,23 @@ final class PlanAssembly<K> implements AutoCloseable {
     private boolean missingSeed;
     private boolean deferMissingStartup;
     private GraphPlan<K> result;
-    private boolean forcedInputs;
     private SeedStartupGuard<K> startup;
     private Map<K, Long> startupLoans = Map.of();
     private final CatalystPolicy catalystPolicy;
 
     PlanAssembly(K target, long amount, boolean preserve, PlanStep steps, Map<String, GraphRecipe<K>> recipes,
                  Map<K, Long> seeds, Map<K, Long> stock, Set<K> external, GraphCompiler.Compiled<K> graph, PlanningBudget budget, long started, CatalystPolicy catalystPolicy) {
-        this(target, amount, preserve, steps, recipes, seeds, stock, external, graph, budget, started, catalystPolicy, GraphMode.FULL, false);
+        this(target, amount, preserve, steps, recipes, seeds, stock, external, graph, budget, started, catalystPolicy, GraphMode.FULL);
     }
 
     PlanAssembly(K target, long amount, boolean preserve, PlanStep steps, Map<String, GraphRecipe<K>> recipes,
-                 Map<K, Long> seeds, Map<K, Long> stock, Set<K> external, GraphCompiler.Compiled<K> graph, PlanningBudget budget, long started, CatalystPolicy catalystPolicy, GraphMode mode, boolean orderedBatches) {
+                 Map<K, Long> seeds, Map<K, Long> stock, Set<K> external, GraphCompiler.Compiled<K> graph, PlanningBudget budget, long started, CatalystPolicy catalystPolicy, GraphMode mode) {
         try (var costs = budget.trace(PlanningCostTrace.Stage.ASSEMBLE)) {
             this.mode = mode;
-            forcedInputs = mode == GraphMode.FULL;
             this.target = target;
             this.amount = amount;
             this.preserve = preserve;
-            // One direct batch per singleton, single-output DAG region is
-            // already ordered. There are no repeated atoms or backward reads.
-            this.steps = orderedBatches ? steps : PlanFlowPruning.optimize(PlanEGraph.optimize(steps, budget), recipes, budget,
+            this.steps = PlanFlowPruning.optimize(PlanEGraph.optimize(steps, budget), recipes, budget,
                     target, amount, seeds, preserve, mode);
             this.recipes = recipes;
             startupRecipes = recipes.values();
@@ -70,7 +66,7 @@ final class PlanAssembly<K> implements AutoCloseable {
             this.budget = budget;
             this.started = started;
             this.catalystPolicy = catalystPolicy;
-            computation = new SummaryComputation<>(this.steps, recipes, budget, true);
+            computation = new SummaryComputation<>(this.steps, recipes, budget);
         }
     }
 
@@ -89,32 +85,22 @@ final class PlanAssembly<K> implements AutoCloseable {
         deferMissingStartup = defer; return this;
     }
 
-    // A physical fold retains a delta entry even for inputs returned in
-    // full. Share its iterator unless the contract adds unvisited keys.
-    static <K> Iterator<K> fundingKeys(SequenceSummary<K> summary, K target, Map<K, Long> seeds) {
-        var touched = summary.delta().keySet();
-        if (seeds.isEmpty() && touched.contains(target)) return touched.iterator();
-        var all = new LinkedHashSet<>(touched);
-        all.add(target);
-        all.addAll(seeds.keySet());
-        return all.iterator();
-    }
-
     boolean step() {
-        if (result != null) { budget.checkCancellation(); return true; }
         try (var costs = budget.trace(PlanningCostTrace.Stage.ASSEMBLE)) {
             return stepMeasured();
         }
     }
 
     private boolean stepMeasured() {
-        // Summary, startup and execution counts each own their work.
-        // Charge this frame only when it visits a material or a region.
+        budget.check();
         switch (phase) {
             case 0 -> {
                 if (!computation.step()) return false;
                 summary = computation.result();
-                keys = fundingKeys(summary, target, seeds);
+                var all = new LinkedHashSet<>(summary.delta().keySet());
+                all.add(target);
+                all.addAll(seeds.keySet());
+                keys = all.iterator();
                 phase = 1;
             }
             case 1 -> {
@@ -122,7 +108,6 @@ final class PlanAssembly<K> implements AutoCloseable {
                     phase = 2;
                     return false;
                 }
-                budget.check();
                 K key = keys.next();
                 BigInteger goal = BigInteger.valueOf(seeds.getOrDefault(key, 0L));
                 if (key.equals(target)) goal = goal.add(BigInteger.valueOf(amount));
@@ -132,11 +117,7 @@ final class PlanAssembly<K> implements AutoCloseable {
                     if (!external.contains(key)) {
                         budget.check();
                         var deficit = required.subtract(PlanningInventory.exactAmount(stock, key));
-                        if (deficit.signum() > 0) {
-                            missing.put(key, deficit);
-                            if (forcedInputs && (!(startupRecipes instanceof GraphRecipeCatalog<?> index) || index.hasProducer(key)))
-                                forcedInputs = false;
-                        }
+                        if (deficit.signum() > 0) missing.put(key, deficit);
                     }
                 }
             }
@@ -145,9 +126,7 @@ final class PlanAssembly<K> implements AutoCloseable {
                     phase = 3;
                     return false;
                 }
-                budget.check();
                 var region = graph.regions().get(regionIndex);
-                if (forcedInputs && !uniqueOutput(region)) forcedInputs = false;
                 if (!region.cyclic() || recipeIndex == region.recipes().size()) {
                     regionIndex++;
                     recipeIndex = 0;
@@ -191,7 +170,7 @@ final class PlanAssembly<K> implements AutoCloseable {
                 // exact prefix requirements may cross that boundary. Extra
                 // working copies from stock are a throughput optimization
                 // for funded execution, never a debt for an earlier recipe.
-                if (missing.isEmpty() && computation.batchCounts() == null) {
+                if (missing.isEmpty()) {
                     counting = new PlanCountComputation(steps);
                     phase = 4;
                 } else phase = 6;
@@ -205,7 +184,6 @@ final class PlanAssembly<K> implements AutoCloseable {
             }
             case 5 -> {
                 if (amounts != null && amounts.hasNext()) {
-                    budget.check();
                     var input = amounts.next();
                     if (!current.configurationInputs().containsKey(input.getKey()) &&
                             current.outputs().getOrDefault(input.getKey(), 0L) >= input.getValue()) {
@@ -220,9 +198,8 @@ final class PlanAssembly<K> implements AutoCloseable {
                     // Shared returned tools can join several recipes into one
                     // region. Their verified count program still benefits from
                     // working stock even when it only needs one startup seed.
-                    budget.check();
                     current = workingRecipes.next();
-                    if (current.hasInputReturns() && times.containsKey(current.id())) {
+                    if (times.containsKey(current.id())) {
                         amounts = current.inputs().entrySet().iterator();
                     }
                 } else {
@@ -233,8 +210,6 @@ final class PlanAssembly<K> implements AutoCloseable {
                 result = new GraphPlan<>(target, amount, preserve, steps, recipes, initial, seeds, missing,
                         missing.isEmpty() ? GraphPlan.Result.FEASIBLE : missingSeed ? GraphPlan.Result.MISSING_SEED : GraphPlan.Result.MISSING_INPUT,
                         budget.nodes(), System.nanoTime() - started);
-                if (counting != null) result.retainCounts(counting);
-                else result.retainBatches(computation, recipes);
                 phase = 7;
             }
             default -> {
@@ -247,29 +222,6 @@ final class PlanAssembly<K> implements AutoCloseable {
     GraphPlan<K> result() {
         if (result == null) throw new IllegalStateException("Plan assembly incomplete");
         return result;
-    }
-
-    // Consumer-first demand fixes every count on a single-output DAG with
-    // no alternate producer: at least ceil((demand-stock)/yield) lots. Check
-    // the premise on the existing missing-seed walk, against original bindings.
-    private boolean uniqueOutput(GraphCompiler.Region<K> region) {
-        if (region.cyclic() || region.recipes().size() != 1 ||
-                !(startupRecipes instanceof GraphRecipeCatalog<?> index)) return false;
-        var recipe = region.recipes().get(0);
-        // Planning reserves enough to survive one-run grants. A larger
-        // physical push can spend fewer configuration items and therefore
-        // fewer inputs upstream. That reserve is not a necessity proof.
-        return recipe.outputs().size() == 1 && !recipe.hasInputReturns() && !recipe.batchSensitiveInputs() &&
-                index.soleProducer(recipe.outputs().keySet().iterator().next(), recipe);
-    }
-
-    boolean forcedInputs() {
-        return forcedInputs && !missing.isEmpty() && regionIndex == graph.regions().size() &&
-                seeds.isEmpty() && startupLoans.isEmpty() && external.isEmpty() && startupExcluded.isEmpty();
-    }
-
-    SequenceSummary<K> completedSummary() {
-        return result != null && result.steps() == steps ? summary : null;
     }
 
     Map<K, Long> startupLoans() { return startupLoans; }

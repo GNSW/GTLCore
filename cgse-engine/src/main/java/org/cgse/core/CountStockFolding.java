@@ -96,7 +96,6 @@ final class CountStockFolding<K> implements AutoCloseable {
         if (!arc.hasNext()) { arc = null; index++; return; }
         var t = arc.next();
         if (t.getValue().signum() <= 0) return;
-        if (index == 0 && t.getValue().compareTo(largest) > 0) largest = t.getValue();
         int j = t.getKey();
         // Keep the only gain also on uncontracted columns. Any second
         // gain rules out both contraction and the return test below.
@@ -193,119 +192,6 @@ final class CountStockFolding<K> implements AutoCloseable {
         if (consumer < 0) return ZERO;
         var returned = m.support.get(parent[consumer]);
         return returned == null || returned.signum() <= 0 ? ZERO : opening.min(returned);
-    }
-
-    private enum Pass { PRICE, GAINS, BYPASS }
-
-    private Pass pass = Pass.PRICE;
-    private int openingRow, consumers;
-    private BigInteger largest = ONE, quantity, batches;
-    private BigInteger held, start, highest, cheapest, direct, weight, bypass;
-
-    // Single output, no refunds. For any threshold above the stock,
-    // the first gain costing at least that much has to pay its precursor
-    // chain out of smaller gains and the stock. Or they pay for delivery.
-    // Use the two extremes to avoid one row per price. See surplus-pivots.txt.
-    // Read at most one incidence per step, including bypass producers.
-    boolean opening(CountDualTableau tableau, BigInteger amount) {
-        if (eliminated == 0 || openingRow == rows.size()) {
-            openingRow = 0; // a basis restart builds a fresh tableau
-            return true;
-        }
-        var m = rows.get(openingRow);
-        if (m.index <= 0 || m.raw || m.terms == m.support) {
-            openingRow++;
-            return false;
-        }
-        var goal = rows.get(0);
-        if (quantity == null) {
-            quantity = CheckedAmounts.ceilDiv(amount, goal.lotUnit()).multiply(goal.lotUnit());
-            batches = CheckedAmounts.ceilDiv(quantity, largest);
-        }
-        if (arc == null) {
-            if (pass == Pass.PRICE) held = m.available(stock);
-            arc = m.support.entrySet().iterator();
-        }
-        if (arc.hasNext()) {
-            var e = arc.next();
-            int j = e.getKey();
-            var d = e.getValue();
-            switch (pass) {
-                case PRICE -> price(m, j, d, goal.terms.get(j));
-                case GAINS -> {
-                    if (d.signum() > 0 && m.terms.get(j).subtract(d).compareTo(start) < 0) {
-                        if (weight.bitLength() > Long.SIZE)
-                            budget.operation(PlanningBudget.Operation.INTEGER, weight.bitLength());
-                        if (!tableau.term(j, weight.equals(ONE) ? d : d.multiply(weight))) failed = true;
-                    }
-                }
-                case BYPASS -> {
-                    if (m.support.getOrDefault(j, ZERO).signum() >= 0 && !tableau.term(j, bypass)) failed = true;
-                }
-            }
-            return false;
-        }
-        arc = null;
-        if (pass != Pass.PRICE) {
-            if (pass == Pass.GAINS && bypass != null) {
-                pass = Pass.BYPASS;
-                arc = goal.terms.entrySet().iterator();
-                return false;
-            }
-            tableau.end();
-            start = highest;
-            highest = null;
-        }
-        if (start != null && cheapest != null && beginOpening(tableau, goal.terms.size())) return false;
-        pass = Pass.PRICE;
-        held = start = highest = cheapest = direct = weight = bypass = null;
-        consumers = 0;
-        openingRow++;
-        return false;
-    }
-
-    private void price(BalancedFlow.Material<K> m, int j, BigInteger d, BigInteger output) {
-        if (d.signum() > 0) {
-            // Only the root of the contracted chain can contribute a
-            // positive output here. Its predecessors can only debit this row.
-            var paid = m.terms.get(j).subtract(d);
-            if (paid.compareTo(held) > 0) {
-                start = start == null ? paid : start.min(paid);
-                highest = highest == null ? paid : highest.max(paid);
-            }
-        } else if (output != null && d.signum() < 0) {
-            var cost = d.negate();
-            budget.operation(PlanningBudget.Operation.INTEGER, Math.max(quantity.bitLength(), cost.bitLength()));
-            var charge = CheckedAmounts.ceilDiv(quantity.multiply(cost), output);
-            direct = direct == null ? charge : direct.min(charge);
-            cheapest = cheapest == null ? cost : cheapest.min(cost);
-            consumers++;
-        }
-    }
-
-    private boolean beginOpening(CountDualTableau tableau, int producers) {
-        var due = cheapest.multiply(batches);
-        if (consumers == producers) due = due.max(direct);
-        var need = start.min(due).subtract(held);
-        if (need.signum() <= 0) return false;
-        // When the delivery is cheaper it caps both thresholds and
-        // the first row already dominates the second.
-        if (start.equals(highest) || due.compareTo(start) <= 0) highest = null;
-        weight = ONE;
-        if (consumers < producers) {
-            // With F cheaper receipts and B bypass batches, either
-            // F >= need or F + cheapest*B >= due-held. Take the lower
-            // supporting line, clearing denominators exactly.
-            var charge = due.subtract(held);
-            var rate = cheapest.multiply(need);
-            budget.operation(PlanningBudget.Operation.INTEGER, rate.bitLength());
-            var gcd = CheckedAmounts.gcd(rate, charge);
-            bypass = rate.divide(gcd);
-            weight = charge.divide(gcd);
-        }
-        pass = Pass.GAINS;
-        if (!tableau.begin(need.multiply(weight).negate())) failed = true;
-        return true;
     }
 
     // A necessary prefilter for equal supports. Equal signatures

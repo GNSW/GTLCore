@@ -40,21 +40,16 @@ public final class PreparedCatalog<K> {
             this.budget = budget;
         }
 
-        PlanningBudget ownerBudget() { return budget; }
-
         @Override
         public boolean advance(PlanningScheduler.Slice slice) {
-            var ready = compiled;
-            if (ready != null) {
-                budget.checkpoint();
-                if (budget != slice.budget()) slice.budget().checkpoint();
-                result = ready;
+            if (compiled != null) {
+                result = compiled;
                 return true;
             }
             budget.phase(PlanningBudget.Phase.BUILD);
-            while (slice.nextUncharged()) {
+            while (slice.nextCompilation()) {
                 for (int batch = 0; batch < 32; batch++) {
-                    if (indexing == null) budget.compilationCheck();
+                    budget.compilationCheck();
                     if (cursor < recipes.size()) {
                         var recipe = recipes.get(cursor++);
                         buckets.computeIfAbsent(priorities.getOrDefault(recipe.binding(), Integer.MIN_VALUE), ignored -> new ArrayList<>()).add(recipe);

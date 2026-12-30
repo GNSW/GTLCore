@@ -18,7 +18,7 @@ final class FrozenPlanSteps extends AbstractList<PlanStep> implements RandomAcce
     }
 
     static List<PlanStep> freeze(List<PlanStep> values) {
-        return values instanceof FrozenPlanSteps || values instanceof WideRepeat ? values : List.copyOf(values);
+        return values instanceof FrozenPlanSteps ? values : List.copyOf(values);
     }
 
     @Override public PlanStep get(int index) { return values.get(index); }

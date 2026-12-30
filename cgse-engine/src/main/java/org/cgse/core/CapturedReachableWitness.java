@@ -63,6 +63,7 @@ final class CapturedReachableWitness<K> implements AutoCloseable {
     private BigInteger unlocked;
     private AllocationSearch.Candidate<K> assembly;
     private PlanVerification<K> verification;
+    private ForceCraftProof<K> production;
     private PlanningBudget.CandidateObservation observation;
     private GraphPlan<K> result;
 
@@ -87,7 +88,7 @@ final class CapturedReachableWitness<K> implements AutoCloseable {
     boolean step() {
         if (done) return true;
         var observed = observation;
-        long observedWork = observed == null ? 0 : budget.threadTicks();
+        long observedWork = observed == null ? 0 : budget.threadWork();
         long observedNanos = observed == null ? 0 : System.nanoTime();
         try (var costs = budget.trace(PlanningCostTrace.Origin.ALLOCATION,
                 !indexed ? PlanningCostTrace.Stage.PREPARE : assembly == null ? PlanningCostTrace.Stage.SEARCH : PlanningCostTrace.Stage.VERIFY)) {
@@ -97,13 +98,11 @@ final class CapturedReachableWitness<K> implements AutoCloseable {
             if (assembly == null && verification == null && budget.nodes() - workStarted >= allowance)
                 return stop("local_work_limit");
             if (!indexed) index();
-            else if (verification != null) {
-                if (verification.step()) acceptWitness();
-            } else if (assembly != null) {
+            else if (verification != null) verify();
+            else if (assembly != null) {
                 if (assembly.step()) {
                     if (assembly.plan == null) return stop("assembly_declined");
-                    verification = assembly.pendingReplay();
-                    if (verification == null) acceptWitness();
+                    verification = new PlanVerification<>(assembly.plan, budget, assembly);
                 }
             } else if (exchange != null) {
                 if (exchange.step()) {
@@ -114,11 +113,11 @@ final class CapturedReachableWitness<K> implements AutoCloseable {
                 }
             } else if (goalsReached()) {
                 observation = budget.observeCandidate(PlanningBudget.CandidateOrigin.ALLOCATION);
-                long work = budget.threadTicks(), nanos = System.nanoTime();
+                long work = budget.threadWork(), nanos = System.nanoTime();
                 try {
                     assembly = new AllocationSearch.Candidate<>(new PlanStep.Sequence(steps), recipes, target, amount, stock,
                             seeds, external, preserve, force, false, budget, started);
-                } finally { if (observation != null) observation.visit(work, nanos); }
+                } finally { if (observation != null) observation.step(work, nanos); }
             } else choose();
             return done;
         } catch (PlanningBudget.Exhausted failure) {
@@ -127,7 +126,7 @@ final class CapturedReachableWitness<K> implements AutoCloseable {
         } catch (ArithmeticException overflow) {
             return stop("unrepresentable_candidate");
         } finally {
-            if (observed != null) observed.visit(observedWork, observedNanos);
+            if (observed != null) observed.step(observedWork, observedNanos);
         }
     }
 
@@ -148,7 +147,7 @@ final class CapturedReachableWitness<K> implements AutoCloseable {
             var value = input.candidates().get(discoverCandidate++);
             if (value.configuration() || value.reusable()) declined.add(discovering);
             discover(value.stack().what());
-            if (!done) {
+            if (budget.nextEnabled() && !done) {
                 if (value.remaining() != null && input.candidates().size() > 1 &&
                         alternativeReturns.computeIfAbsent(discovering, k -> new HashSet<>()).add(value.remaining()) &&
                         !reserve(256)) return;
@@ -229,7 +228,7 @@ final class CapturedReachableWitness<K> implements AutoCloseable {
         BigInteger total = needed.getOrDefault(value.what(), BigInteger.ZERO).add(quantity);
         if (!supplied(value.what()) && !funded(value.what(), total, true)) {
             boolean split = input.multiplier() > 1 && recipe.mixed(input) && input.candidates().size() > 1;
-            if (!repairable && (split || needed.containsKey(value.what())) &&
+            if (budget.nextEnabled() && !repairable && (split || needed.containsKey(value.what())) &&
                     funded(value.what(), split ? BigInteger.valueOf(value.amount()) : quantity, true))
                 repairable = true;
             return;
@@ -252,7 +251,7 @@ final class CapturedReachableWitness<K> implements AutoCloseable {
     }
 
     private void next() {
-        if (prefix < 0) blocked.set(cursor);
+        if (budget.nextEnabled() && prefix < 0) blocked.set(cursor);
         cursor = blocked.nextClearBit(cursor + 1);
         slot = candidate = 0; repairable = false; needed.clear(); choices.clear();
     }
@@ -310,7 +309,7 @@ final class CapturedReachableWitness<K> implements AutoCloseable {
         steps.add(PlanStep.batch(id, runs));
         checkGoals = true;
         uses.merge(id, 1, Integer::sum);
-        if (!canExchange && entries.get(entry).recipe().size() > 1) {
+        if (budget.nextEnabled() && !canExchange && entries.get(entry).recipe().size() > 1) {
             repairFrom = steps.size() - 1;
             canExchange = true;
         }
@@ -325,14 +324,14 @@ final class CapturedReachableWitness<K> implements AutoCloseable {
             }
         }
         slot = candidate = 0; repairable = false; needed.clear(); choices.clear();
-        if (repeated && !capacityChecked && !done && !supplied(target) &&
+        if (budget.nextEnabled() && repeated && !capacityChecked && !done && !supplied(target) &&
                 have(target).compareTo(targetGoal) < 0) {
             capacityChecked = true;
             if (belowGoal()) { stalled("target_ceiling"); return; }
         }
         // Distinct bindings on a long state chain need no tracking. Start
         // observing only after binding reuse outside a variable target batch.
-        if (!done && !disabled &&
+        if (budget.nextEnabled() && !done && !disabled &&
                 (prefix >= 0 || repeated && !targetBatch)) progress(targetBatch);
         // A periodic trace must observe the rejected candidates too.
         if (prefix >= 0) blocked.clear();
@@ -570,7 +569,7 @@ final class CapturedReachableWitness<K> implements AutoCloseable {
 
     private void stalled(String reason) {
         long bytes = 2048L + (order.size() + 7L) / 4;
-        if (canExchange && steps.size() > repairFrom && budget.tryReserve(bytes))
+        if (budget.nextEnabled() && canExchange && steps.size() > repairFrom && budget.tryReserve(bytes))
             exchange = new Exchange(reason, bytes);
         else stop(reason);
     }
@@ -950,13 +949,14 @@ final class CapturedReachableWitness<K> implements AutoCloseable {
         }
     }
 
-    private PlanChannel<K> publisher;
-
-    void publishTo(PlanChannel<K> owner) { publisher = owner; }
-
-    private void acceptWitness() {
+    private void verify() {
+        if (!verification.step()) return;
+        if (force) {
+            if (production == null) production = new ForceCraftProof<>(assembly.plan, verification, seeds, budget);
+            if (!production.step()) return;
+            if (!production.proved()) { stop("production_not_proved"); return; }
+        }
         result = assembly.plan; done = true;
-        if (publisher != null && !preserve && result.feasible()) publisher.witness(result, false);
         finishObservation(PlanningBudget.CandidateOutcome.ACCEPTED);
         budget.note("candidate_reachable", "verified_execution; variants=" + variants.size() + "; batches=" + steps.size() +
                 "; work=" + (budget.nodes() - workStarted));
@@ -969,7 +969,7 @@ final class CapturedReachableWitness<K> implements AutoCloseable {
 
     private boolean stop(String reason) {
         done = true;
-        finishObservation(reason.equals("assembly_declined") ?
+        finishObservation(reason.equals("assembly_declined") || reason.equals("production_not_proved") ?
                 PlanningBudget.CandidateOutcome.REJECTED : PlanningBudget.CandidateOutcome.INCONCLUSIVE);
         budget.note("candidate_reachable", reason + "; variants=" + variants.size() + "; work=" + (budget.nodes() - workStarted));
         return true;
@@ -977,24 +977,6 @@ final class CapturedReachableWitness<K> implements AutoCloseable {
 
     GraphPlan<K> result() { return result; }
     List<Variant<K>> variants() { return List.copyOf(variants.values()); }
-
-    /** Export only bindings already owned by this verified word. No activation,
-     * recipe decoding or enumeration of discarded candidates during handoff. */
-    CapturedCatalog.Coverage witnessCoverage(long revision, java.util.function.IntFunction<BigInteger> prefix) {
-        if (result == null) throw new IllegalStateException("Unverified forward witness");
-        var ordinals = new LinkedHashMap<Integer, List<BigInteger>>();
-        for (var variant : variants.values())
-            ordinals.computeIfAbsent(variant.entry(), k -> new ArrayList<>()).add(variant.ordinal());
-        var scopes = new ArrayList<CapturedCatalog.DomainCoverage>(ordinals.size());
-        ordinals.forEach((index, extra) -> {
-            var domain = domains.get(index);
-            var expanded = prefix.apply(index);
-            if (expanded.signum() != 0) extra.removeIf(o -> o.compareTo(expanded) < 0);
-            scopes.add(new CapturedCatalog.DomainCoverage(entries.get(index).id(), expanded,
-                    domain.size(), extra, domain.captureComplete()));
-        });
-        return new CapturedCatalog.Coverage(revision, scopes, false);
-    }
 
     /** Bounded scheduling estimate, never evidence of feasibility or reachability. */
     boolean promising(long remainingWork) {
@@ -1025,6 +1007,7 @@ final class CapturedReachableWitness<K> implements AutoCloseable {
         finishObservation(PlanningBudget.CandidateOutcome.ABANDONED);
         if (exchange != null) exchange.close(); exchange = null;
         if (repair != null) repair.close(); repair = null;
+        if (production != null) production.close(); production = null;
         if (verification != null) verification.close(); verification = null;
         if (assembly != null) assembly.close(); assembly = null;
         domains.values().forEach(CapturedRecipeDomain::close); domains.clear();

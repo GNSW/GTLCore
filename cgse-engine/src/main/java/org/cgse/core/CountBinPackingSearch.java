@@ -45,14 +45,17 @@ final class CountBinPackingSearch implements AutoCloseable {
             complete = true;
             return;
         }
-        // Inspect the variable domains using just the mask. Charging a
-        // matrix here can evict an unrelated paused search on rejection.
-        long mask = 64L + 8L * ((lower.length + 63) >>> 6);
-        if (!budget.tryReserve(mask)) {
+        long entries = rows.stream().mapToLong(row -> row.terms().size()).sum();
+        if (entries > 32768) {
             complete = true;
             return;
         }
-        memory = mask;
+        long bytes = 8192L + 1024L * lower.length + 256L * rows.size() + 384L * entries;
+        if (!budget.tryReserve(bytes)) {
+            complete = true;
+            return;
+        }
+        memory = bytes;
         try {
             prepare(rows);
         } catch (Stop stopped) {
@@ -64,7 +67,7 @@ final class CountBinPackingSearch implements AutoCloseable {
     }
 
     private void prepare(List<ExactLinearProgram.Constraint> source) {
-        BitSet free = new BitSet(lower.length);
+        BitSet free = new BitSet();
         for (int i = 0; i < lower.length; i++) {
             charge();
             if (upper[i] == null || upper[i].compareTo(lower[i]) < 0 ||
@@ -74,21 +77,6 @@ final class CountBinPackingSearch implements AutoCloseable {
             }
             if (!upper[i].equals(lower[i])) free.set(i);
         }
-        long entries = 0;
-        for (var row : source) {
-            charge();
-            entries += row.terms().size();
-            if (entries > 32768) {
-                complete = true;
-                return;
-            }
-        }
-        long bytes = 8192L + 1024L * lower.length + 256L * source.size() + 384L * entries;
-        if (!budget.tryReserve(bytes - memory)) {
-            complete = true;
-            return;
-        }
-        memory = bytes;
         List<ExactLinearProgram.Constraint> rows = new ArrayList<>();
         for (var row : source) {
             BigInteger bound = row.upper();
@@ -219,11 +207,13 @@ final class CountBinPackingSearch implements AutoCloseable {
         if (retaining && work >= allowance) return paused = true;
         try {
             charge();
+            if (open.isEmpty()) return finish(true, "exhausted");
             Node node = open.peek();
             nodes++;
             if (node.profit >= goal) return witness(node);
             if (node.depth == items.length) {
-                return prune();
+                open.pop();
+                return false;
             }
             int[] sorted = node.room.clone();
             for (int ignored : sorted) charge();
@@ -238,7 +228,8 @@ final class CountBinPackingSearch implements AutoCloseable {
             Long previous = reached.get(state);
             if (previous != null && previous >= node.profit) {
                 dominated++;
-                return prune();
+                open.pop();
+                return false;
             }
             long maximum = node.profit;
             for (int i = node.depth; i < items.length; i++) {
@@ -253,7 +244,8 @@ final class CountBinPackingSearch implements AutoCloseable {
                 }
             }
             if (maximum < goal) {
-                return prune();
+                open.pop();
+                return false;
             }
             if (previous == null) {
                 long bytes = 256L + 32L * sorted.length;
@@ -278,11 +270,6 @@ final class CountBinPackingSearch implements AutoCloseable {
         } catch (Stop stopped) {
             return finish(false, "local_limit");
         }
-    }
-
-    private boolean prune() {
-        open.pop();
-        return open.isEmpty() && finish(true, "exhausted");
     }
 
     private boolean witness(Node node) {
@@ -333,7 +320,8 @@ final class CountBinPackingSearch implements AutoCloseable {
 
     void resume(long quantum) {
         if (!retaining || complete || quantum <= 0) throw new IllegalStateException("Packing search cannot resume");
-        allowance = work + Math.min(quantum, budget.requireSearchRoom());
+        if (budget.remainingWork() == 0) budget.check();
+        allowance = work + Math.min(quantum, budget.remainingWork());
         paused = false;
     }
 

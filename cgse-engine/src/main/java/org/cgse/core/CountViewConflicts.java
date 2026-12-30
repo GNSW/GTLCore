@@ -47,41 +47,25 @@ final class CountViewConflicts implements AutoCloseable {
     /** The caller must establish view ownership and that the engine uses exactly view.rows(). */
     void publish(CountModelViews.View view, BigInteger[] lower, BigInteger[] upper,
                  List<CountConflict> learned, int from, Object origin) {
-        publish(view, lower, upper, learned, new CountFactCursor(from), origin);
-    }
-
-    void publish(CountModelViews.View view, BigInteger[] lower, BigInteger[] upper,
-                 List<CountConflict> learned, CountFactCursor cursor, Object origin) {
-        cursor.bind(this, view, origin, true);
-        if (!cursor.ready(learned.size(), budget)) return;
-        if (facts.size() >= MAX_FACTS || lower.length != view.lower().length || upper.length != lower.length) {
-            cursor.next = learned.size();
+        if (facts.size() >= MAX_FACTS || from >= learned.size() || lower.length != view.lower().length || upper.length != lower.length) return;
+        if (budget.proofJournal() != null && (original == null || view.lower().length > 1024 || view.rows().size() > 2048 ||
+                Arrays.stream(view.lower()).anyMatch(v -> v.signum() < 0)))
             return;
-        }
-        var journal = budget.proofJournal();
-        if (journal != null && (original == null || view.lower().length > 1024 || view.rows().size() > 2048 ||
-                Arrays.stream(view.lower()).anyMatch(v -> v.signum() < 0))) {
-            cursor.next = learned.size();
-            return;
-        }
         List<ExactLinearProgram.Constraint> guards = new ArrayList<>();
-        // A shared declared domain carries no additional guards. Any
-        // different pair of arrays still requires a complete comparison.
-        boolean declared = lower == view.lower() && upper == view.upper();
-        for (int i = 0; !declared && i < lower.length; i++) {
+        for (int i = 0; i < lower.length; i++) {
             budget.check();
             if (lower[i].compareTo(view.lower()[i]) > 0)
                 guards.add(bound(i, true, lower[i]));
             if (upper[i] != null && (view.upper()[i] == null || upper[i].compareTo(view.upper()[i]) < 0))
                 guards.add(bound(i, false, upper[i]));
-            if (guards.size() > MAX_ATOMS) { cursor.next = learned.size(); return; }
+            if (guards.size() > MAX_ATOMS) return;
         }
-        Coordinate[] lift = view.substitution() == null ? null : lift(view, cursor);
+        Coordinate[] lift = view.substitution() == null ? null : lift(view);
         if (view.substitution() != null && lift == null) return;
         int before = facts.size();
-        for (; cursor.next < learned.size() && facts.size() < MAX_FACTS; cursor.advance()) {
+        for (int k = from; k < learned.size() && facts.size() < MAX_FACTS; k++) {
             budget.check();
-            var assumptions = learned.get(cursor.next).assumptions();
+            var assumptions = learned.get(k).assumptions();
             if (assumptions.size() + guards.size() > MAX_ATOMS) continue;
             var guarded = new ArrayList<>(guards);
             guarded.addAll(assumptions);
@@ -108,7 +92,7 @@ final class CountViewConflicts implements AutoCloseable {
             }
             if (value == null || known.contains(value)) continue;
             long bytes = 256L + 512L * value.assumptions().size();
-            if (journal != null) {
+            if (budget.proofJournal() != null) {
                 bytes += 1024L + 1024L * (view.shape().terms() + 2L * lower.length) + 512L * view.rows().size();
                 if (view.substitution() != null) for (var expression : view.substitution().coordinates()) {
                     budget.check();
@@ -116,9 +100,9 @@ final class CountViewConflicts implements AutoCloseable {
                 }
             }
             // Optional knowledge must leave workspace for the active engine.
-            if (!cursor.reserve(budget, bytes, 8)) break;
+            if (bytes > budget.availableBytes() / 8 || !budget.tryReserve(bytes)) break;
             memory += bytes;
-            var proof = journal == null ? null : CountAffineConflictProof.clause(lower.length,
+            var proof = budget.proofJournal() == null ? null : CountAffineConflictProof.clause(lower.length,
                     CountAffineProof.axioms(view), sourceClause.assumptions().stream().map(CountProof::row).toList());
             facts.add(new Fact(origin, value, proof, proof == null ? List.of() : CountAffineProof.mapping(view)));
             known.add(value);
@@ -129,29 +113,17 @@ final class CountViewConflicts implements AutoCloseable {
     }
 
     int transfer(CountModelViews.View view, int after, Object consumer, Predicate<CountConflict> accept) {
-        return transfer(view, new CountFactCursor(after), consumer, accept);
-    }
-
-    int transfer(CountModelViews.View view, CountFactCursor cursor, Object consumer,
-                 Predicate<CountConflict> accept) {
-        cursor.bind(this, view, consumer, false);
-        var journal = budget.proofJournal();
-        if (!cursor.ready(facts.size(), budget)) return 0;
-        int after = cursor.next;
         int imported = 0;
-        long started = budget.threadTicks(), allowance = Math.min(32768, budget.remainingWork() / 32);
-        for (; cursor.next < facts.size(); cursor.advance()) {
+        long started = budget.threadWork(), allowance = Math.min(32768, budget.remainingWork() / 32);
+        for (int i = after; i < facts.size(); i++) {
             budget.check();
-            Fact fact = facts.get(cursor.next);
+            Fact fact = facts.get(i);
             if (fact.origin == consumer) continue;
             CountConflict value = view.substitution() == null ? fact.conflict : view.substitution().conflict(fact.conflict, budget);
             value = canonical(value.assumptions(), view.lower().length);
-            if (value != null && journal != null && !cursor.recorded(journal)) {
-                long left = allowance - (budget.workSince(started));
-                if (left <= 0) {
-                    if (cursor.next == after) cursor.advance();
-                    break;
-                }
+            if (value != null && budget.proofJournal() != null) {
+                long left = allowance - (budget.threadWork() - started);
+                if (left <= 0) break;
                 if (original == null || fact.source == null || original.lower().length > 1024 || view.lower().length > 1024 ||
                         original.rows().size() > 2048 || view.rows().size() > 2048 ||
                         Arrays.stream(original.lower()).anyMatch(v -> v.signum() < 0) ||
@@ -161,42 +133,35 @@ final class CountViewConflicts implements AutoCloseable {
                         fact.source, fact.mapping, fact.conflict.assumptions().stream().map(CountProof::row).toList(),
                         view.lower().length, CountAffineProof.axioms(view), CountAffineProof.mapping(view),
                         value.assumptions().stream().map(CountProof::row).toList());
-                var verdict = CountAffineConflictProof.verify(proof, left, budget::charge);
-                if (verdict == CountProof.Verdict.INCOMPLETE && cursor.next != after) break;
-                if (verdict != CountProof.Verdict.VERIFIED || !new CountProof.Export(journal, budget).add(proof)) continue;
-                cursor.recordedAt(journal);
+                if (CountAffineConflictProof.verify(proof, left, budget::charge) != CountProof.Verdict.VERIFIED ||
+                        !budget.proofJournal().add(proof))
+                    continue;
             }
             if (value != null && accept.test(value)) imported++;
-            if (cursor.waiting()) break;
         }
         return imported;
     }
 
-    private Coordinate[] lift(CountModelViews.View view, CountFactCursor cursor) {
+    private Coordinate[] lift(CountModelViews.View view) {
         Coordinate[] result = lifts.get(view);
         if (result != null) return result;
         long bytes = 256L + 96L * view.lower().length;
-        if (!cursor.reserve(budget, bytes, 1)) return null;
-        try {
-            result = new Coordinate[view.lower().length];
-            var expressions = view.substitution().coordinates();
-            for (int i = 0; i < expressions.size(); i++) {
-                budget.check();
-                var expression = expressions.get(i);
-                if (expression.terms().size() != 1 || expression.constant().bitLength() > MAX_BITS) continue;
-                var term = expression.terms().entrySet().iterator().next();
-                int id = term.getKey();
-                BigInteger scale = term.getValue();
-                if (scale.signum() == 0 || scale.bitLength() > MAX_BITS) continue;
-                if (result[id] == null || scale.abs().compareTo(result[id].scale.abs()) < 0)
-                    result[id] = new Coordinate(i, scale, expression.constant());
-            }
-            lifts.put(view, result);
-            memory += bytes;
-            bytes = 0;
-        } finally {
-            if (bytes != 0) budget.release(bytes);
+        if (!budget.tryReserve(bytes)) return null;
+        memory += bytes;
+        result = new Coordinate[view.lower().length];
+        var expressions = view.substitution().coordinates();
+        for (int i = 0; i < expressions.size(); i++) {
+            budget.check();
+            var expression = expressions.get(i);
+            if (expression.terms().size() != 1 || expression.constant().bitLength() > MAX_BITS) continue;
+            var term = expression.terms().entrySet().iterator().next();
+            int id = term.getKey();
+            BigInteger scale = term.getValue();
+            if (scale.signum() == 0 || scale.bitLength() > MAX_BITS) continue;
+            if (result[id] == null || scale.abs().compareTo(result[id].scale.abs()) < 0)
+                result[id] = new Coordinate(i, scale, expression.constant());
         }
+        lifts.put(view, result);
         return result;
     }
 

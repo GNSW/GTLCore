@@ -11,7 +11,6 @@ import java.util.*;
  * No floating tolerances, native dependency, or negative conclusion escapes this strategy.
  */
 final class CountAffineLattice implements AutoCloseable {
-    private final PlanningBudget.Charges charges = new PlanningBudget.Charges();
 
     private static final long ENUMERATION_WORK = 262144;
     private static final ExactRational LOVASZ = new ExactRational(BigInteger.valueOf(3), BigInteger.valueOf(4));
@@ -77,8 +76,8 @@ final class CountAffineLattice implements AutoCloseable {
         this.upper = upper;
         this.budget = budget;
         this.lowerFirst = lowerFirst;
-        allowance = CountContinuation.firstGrant(Math.min(131_072, budget.remainingWork() / 32), maximumWork, 1024);
-        if (lower.length > 128 || rows.size() > 512 || allowance <= 0) complete = true;
+        allowance = Math.min(maximumWork, Math.min(131_072, budget.remainingWork() / 32));
+        if (lower.length > 128 || rows.size() > 512 || allowance < 1024) complete = true;
         for (int i = 0; i < lower.length; i++)
             if (upper[i] == null || lower[i].compareTo(upper[i]) > 0) complete = true;
     }
@@ -91,10 +90,7 @@ final class CountAffineLattice implements AutoCloseable {
             return complete = true;
         }
         try {
-            // The projection/enumeration owns its work. Forwarding a
-            // child yield must not cost a search step or shift its next
-            // deadline when the owner is resumed with smaller grants.
-            if (phase != 4) charge();
+            charge();
             if (phase == 0) {
                 prepare();
             } else if (phase == 1) {
@@ -156,7 +152,7 @@ final class CountAffineLattice implements AutoCloseable {
                 }
             } else {
                 if (enumerating && work >= enumerationAt && enumerationWork < ENUMERATION_WORK) {
-                    long before = budget.threadTicks();
+                    long before = budget.threadWork();
                     try {
                         if (enumeration == null) {
                             enumeration = new CountLatticeEnumeration(rows, lower, upper, repairPoint, basis, mu, norms, budget);
@@ -175,7 +171,7 @@ final class CountAffineLattice implements AutoCloseable {
                             }
                         }
                     } finally {
-                        long spent = charges.add(budget, before); work += spent; enumerationWork += spent;
+                        long spent = budget.threadWork() - before; work += spent; enumerationWork += spent;
                     }
                     return false;
                 }
@@ -185,10 +181,10 @@ final class CountAffineLattice implements AutoCloseable {
                     checkpoints += enumeration.progress(); enumeration.close(); enumeration = null;
                     enumerating = false;
                 }
-                long started = budget.threadTicks();
+                long started = budget.threadWork();
                 boolean done;
                 try { done = kernel.step(); }
-                finally { work += charges.add(budget, started); }
+                finally { work += budget.threadWork() - started; }
                 if (done) {
                     if (kernel.paused()) {
                         // Renew an older child deadline only inside the current
@@ -334,26 +330,30 @@ final class CountAffineLattice implements AutoCloseable {
         intersectExpanded = false;
         intersectRhs = row.upper().subtract(dot(row, point));
         var values = new BigInteger[basis.size()];
-        // Intersect a sparse equation with the current basis. A zero
-        // coordinate contributes nothing, including on a shifted box.
-        var mask = new long[(point.length + 63) >>> 6];
-        for (int i : row.terms().keySet()) {
-            charge();
-            mask[i >>> 6] |= 1L << (i & 63);
-        }
-        for (int j = 0; j < values.length; j++) {
-            var support = supports.get(j);
-            var vector = basis.get(j);
-            BigInteger sum = BigInteger.ZERO;
-            for (int w = 0; w < mask.length; w++) {
+        if (budget.nextEnabled()) {
+            // Intersect a sparse equation with the current basis. A zero
+            // coordinate contributes nothing, including on a shifted box.
+            var mask = new long[(point.length + 63) >>> 6];
+            for (int i : row.terms().keySet()) {
                 charge();
-                for (long bits = mask[w] & support[w]; bits != 0; bits &= bits - 1) {
-                    charge();
-                    int i = (w << 6) + Long.numberOfTrailingZeros(bits);
-                    sum = bounded(sum.add(row.terms().get(i).multiply(vector[i])));
-                }
+                mask[i >>> 6] |= 1L << (i & 63);
             }
-            values[j] = sum;
+            for (int j = 0; j < values.length; j++) {
+                var support = supports.get(j);
+                var vector = basis.get(j);
+                BigInteger sum = BigInteger.ZERO;
+                for (int w = 0; w < mask.length; w++) {
+                    charge();
+                    for (long bits = mask[w] & support[w]; bits != 0; bits &= bits - 1) {
+                        charge();
+                        int i = (w << 6) + Long.numberOfTrailingZeros(bits);
+                        sum = bounded(sum.add(row.terms().get(i).multiply(vector[i])));
+                    }
+                }
+                values[j] = sum;
+            }
+        } else {
+            for (int j = 0; j < values.length; j++) values[j] = dot(row, basis.get(j));
         }
         int first = -1;
         for (int j = 0; j < values.length; j++)
@@ -477,7 +477,7 @@ final class CountAffineLattice implements AutoCloseable {
         // The Lovasz test and size reduction at k depend only on rows
         // 0..k. Project the suffix onto the already reduced basis instead
         // of rewriting every future projection on each adjacent swap.
-        if (pivot < before) {
+        if (budget.nextEnabled() && pivot < before) {
             reduce();
             return;
         }
@@ -511,13 +511,14 @@ final class CountAffineLattice implements AutoCloseable {
             // Reductions by columns before k-1 leave both the orthogonal
             // norms and mu[k][k-1] unchanged. Decide the swap now. If the
             // vector moves left, the next pivot reduces its shorter prefix.
-            if (j == k - 1 && swapIfNeeded(k)) return;
+            if (j == k - 1 && budget.nextEnabled() && swapIfNeeded(k)) return;
             if (reductionColumn < 0) reductionColumn = -2;
             // Scan an already reduced prefix in one pass. Each coefficient
             // is still charged and at most one basis update happens per step.
-            if (q.signum() != 0) return;
+            if (q.signum() != 0 || !budget.nextEnabled()) return;
         }
         reductionColumn = -1;
+        if (!budget.nextEnabled() && swapIfNeeded(k)) return;
         if (deep) {
             if (potentialWorkspace == null) potentialWorkspace = new CountLatticePotential.Workspace(norms, budget);
             potential = new CountLatticePotential(mu, norms, k, budget, potentialWorkspace);
@@ -609,10 +610,10 @@ final class CountAffineLattice implements AutoCloseable {
             }
             return;
         }
-        long started = budget.threadTicks();
+        long started = budget.threadWork();
         boolean done;
         try { done = potential.step(); }
-        finally { work += charges.add(budget, started); }
+        finally { work += budget.threadWork() - started; }
         if (!done) return;
         boolean declined = potential.declined();
         int target = potential.insertion();
@@ -632,13 +633,13 @@ final class CountAffineLattice implements AutoCloseable {
     }
 
     private void beginKernel() {
-        long started = budget.threadTicks();
+        long started = budget.threadWork();
         try {
             kernel = new CountKernelSearch(rows, lower, upper, repairPoint, basis, mu, norms, budget,
-                    retaining ? Math.max(1, allowance - work) : allowance - work);
+                    retaining ? Math.max(2048, allowance - work) : allowance - work);
             if (interiorKernel) kernel.tryInterior();
             if (retaining) kernel.retained();
-        } finally { work += charges.add(budget, started); }
+        } finally { work += budget.threadWork() - started; }
         phase = 4;
         enumerationAt = work + 262144;
     }
@@ -664,6 +665,13 @@ final class CountAffineLattice implements AutoCloseable {
     }
 
     private void addMultiple(BigInteger[] target, BigInteger[] source, long[] support, BigInteger q) {
+        if (!budget.nextEnabled()) {
+            for (int i = 0; i < target.length; i++) {
+                charge();
+                target[i] = bounded(target[i].add(source[i].multiply(q)));
+            }
+            return;
+        }
         if (q.signum() == 0) return;
         for (int w = 0; w < support.length; w++) {
             charge();
@@ -713,7 +721,7 @@ final class CountAffineLattice implements AutoCloseable {
         }
         for (int j = basis.size() - 1; j >= 0; j--) {
             var q = nearestInteger(projection[j].divide(norms[j]));
-            if (q.signum() == 0) continue;
+            if (budget.nextEnabled() && q.signum() == 0) continue;
             addMultiple(candidate, basis.get(j), supports.get(j), q);
             ExactRational multiple = null;
             for (int i = 0; i < j; i++) {

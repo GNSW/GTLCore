@@ -36,7 +36,7 @@ final class CountRecoveryShape {
         long bytes = 1024L + 192L * size + 64L * model.keys.size();
         if (!budget.tryReserve(bytes)) return false;
         try {
-            int[] representative = new int[size], parent = IndexForest.singletons(size);
+            int[] representative = new int[size], parent = new int[size];
             boolean[] ordinary = new boolean[size], active = new boolean[size];
             var signatures = new HashMap<Signature<K>, Integer>();
             for (int i = 0; i < size; i++) {
@@ -45,7 +45,8 @@ final class CountRecoveryShape {
                 ordinary[i] = recipe.configurationInputs().isEmpty() && recipe.reusableInputs().isEmpty();
                 Integer alias = ordinary[i] ? signatures.putIfAbsent(new Signature<>(recipe.inputs(), recipe.outputs()), i) : null;
                 representative[i] = alias == null ? i : alias;
-                }
+                parent[i] = i;
+            }
             int[] producers = new int[model.keys.size()], consumers = new int[model.keys.size()];
             Arrays.fill(producers, -1);
             Arrays.fill(consumers, -1);
@@ -78,14 +79,14 @@ final class CountRecoveryShape {
                 // route interface; competing producers/consumers remain choices.
                 if (start.outputs().size() != 1 || finish.inputs().size() != 1 ||
                         start.inputs().containsKey(key) || finish.outputs().containsKey(key)) continue;
-                int a = IndexForest.root(parent, first), b = IndexForest.root(parent, last);
+                int a = root(parent, first), b = root(parent, last);
                 if (a != b) parent[Math.max(a, b)] = Math.min(a, b);
             }
             int groups = 0;
             for (int i = 0; i < size; i++) {
                 budget.check();
                 if (upper[i].equals(lower[i])) continue;
-                int group = IndexForest.root(parent, representative[i]);
+                int group = root(parent, representative[i]);
                 if (!active[group]) {
                     active[group] = true;
                     groups++;
@@ -100,5 +101,13 @@ final class CountRecoveryShape {
         } finally {
             budget.release(bytes);
         }
+    }
+
+    private static int root(int[] parent, int id) {
+        while (parent[id] != id) {
+            parent[id] = parent[parent[id]];
+            id = parent[id];
+        }
+        return id;
     }
 }

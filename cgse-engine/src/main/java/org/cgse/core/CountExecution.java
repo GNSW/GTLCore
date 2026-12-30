@@ -205,7 +205,7 @@ final class CountExecution<K> implements AutoCloseable {
      * original physical edges here, even those fully covered by inventory. */
     private void compileFeedbackPools(RecipeCountModel<K> model, List<K> keys, long incidences) {
         if (keys.size() < 3 || model.graphMode != GraphMode.FULL) return;
-        long started = budget.threadTicks();
+        long started = budget.threadWork();
         long allowance = Math.min(131072, budget.remainingWork() / 32);
         if (2L * model.recipes.size() + incidences + keys.size() > allowance) return;
         long bytes = 1024L + 256L * keys.size() + 8L * model.recipes.size();
@@ -215,8 +215,8 @@ final class CountExecution<K> implements AutoCloseable {
             var all = new BigInteger[model.recipes.size()];
             Arrays.fill(all, BigInteger.ONE);
             try (var topology = new CountScheduleTopology<>(model, all, budget)) {
-                while (!topology.step()) if (budget.workSince(started) >= allowance) return;
-                if (!topology.available() || budget.workSince(started) + keys.size() >= allowance) return;
+                while (!topology.step()) if (budget.threadWork() - started >= allowance) return;
+                if (!topology.available() || budget.threadWork() - started + keys.size() >= allowance) return;
                 for (K key : keys) {
                     budget.check();
                     int group = topology.component(key);
@@ -226,10 +226,10 @@ final class CountExecution<K> implements AutoCloseable {
             members.values().removeIf(pool -> pool.size() < 2 || pool.size() == keys.size() ||
                     (keys.size() <= 16 && pool.size() == keys.size() - 1));
             int before = pools.size();
-            partition(model, members.values(), incidences, allowance - (budget.workSince(started)));
+            partition(model, members.values(), incidences, allowance - (budget.threadWork() - started));
             int added = pools.size() - before;
             if (added > 0) budget.note("count_startup_pools", "sparse_feedback_pools=" + added +
-                    "; all_sources_checked; work=" + (budget.workSince(started)));
+                    "; all_sources_checked; work=" + (budget.threadWork() - started));
         } finally { budget.release(bytes); }
     }
 

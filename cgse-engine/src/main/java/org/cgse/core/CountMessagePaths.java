@@ -117,8 +117,8 @@ final class CountMessagePaths {
         if (hi < lo) return -1;
         if (lo == 0 && hi == span) return 0;
         if (Math.min(hi, span - lo) < Long.SIZE) {
-            if (hi <= span - lo) return singleWord(ids, coefficients, masks, layers, budget, lo, hi, 1);
-            return singleWord(ids, coefficients, masks, layers, budget, span - hi, span - lo, -1);
+            if (hi <= span - lo) return singleWord(masks, layers, budget, lo, hi, 1);
+            return singleWord(masks, layers, budget, span - hi, span - lo, -1);
         }
         budget.charge(2L * words);
         Arrays.fill(layers[0], 0, words, 0L);
@@ -127,8 +127,7 @@ final class CountMessagePaths {
         return project(masks, scratch, layers, budget);
     }
 
-    private static int singleWord(int[] ids, int[] coefficients, int[] masks, long[][] layers,
-                                  PlanningBudget budget, int lo, int hi, int sign) {
+    private int singleWord(int[] masks, long[][] layers, PlanningBudget budget, int lo, int hi, int sign) {
         long sums = 1;
         int operations = 0;
         for (int k = 0; k < ids.length; k++) {
@@ -202,7 +201,7 @@ final class CountMessagePaths {
             layers[n][hiWord] &= -1L >>> (63 - (target & 63));
         }
         int changed = 0;
-        boolean index = layers == live;
+        boolean index = layers == live && budget.nextEnabled();
         for (int k = n - 1; k >= 0; k--) {
             int i = ids[k], supported = 0;
             long[] prev = layers[k], next = layers[k + 1];
@@ -325,103 +324,5 @@ final class CountMessagePaths {
         }
         if (adjoint != null) message[v] = sum;
         return 5 + Math.max(0, last - start + 1) + (adjoint == null ? count : 2 * count);
-    }
-
-    // Exact contribution of each variable to one resource balance.
-    // The input row has checked nonnegative total span fitting in an int.
-    // Paths use positions relative to the current minimum. A fixed term
-    // contributes no width, and the shorter tail always fits the initial
-    // owner's scratch. No mutable state is shared between two solvers.
-    static int tight(int[] ids, int[] a, int rhs, int[] mask, long[][] layers, long[] scratch, PlanningBudget budget) {
-        int terms = 0;
-        long low = rhs;
-        int span = 0, largest = 0;
-        boolean robust = true;
-        budget.wordOperations(5 * ids.length, 2 * ids.length);
-        for (int k = 0; k < ids.length; k++) {
-            int z = mask[ids[k]];
-            if (z == 0) return -1;
-            int l = Integer.numberOfTrailingZeros(z), h = 31 - Integer.numberOfLeadingZeros(z);
-            low -= (long) a[k] * (a[k] > 0 ? l : h);
-            if (l != h) {
-                terms++;
-                int weight = Math.abs(a[k]), block = weight * (h - l);
-                // Removing any one previous term leaves at least
-                // span-largest. If the next contiguous progression
-                // bridges that interval, its sum has no holes either.
-                if (robust && (weight > span - largest + 1 || Integer.bitCount(z) != h - l + 1)) robust = false;
-                span += block;
-                largest = Math.max(largest, block);
-            }
-        }
-        if (low < 0 || low > span) return -1;
-        int goal = (int) Math.min(low, span - low), sign = goal == low ? 1 : -1;
-        if (robust && goal >= largest) return 0;
-        if (goal < 64) return singleWord(ids, a, mask, layers, budget, goal, goal, sign);
-        int upper = (goal >>> 6) + 1, depth = 0, prior = 0, length = 1;
-        layers[0][0] = 1;
-        for (int k = 0; k < ids.length && depth < terms - 1; k++) {
-            int z = mask[ids[k]];
-            if ((z & (z - 1)) == 0) continue;
-            int t = a[k] * sign;
-            int l = Integer.numberOfTrailingZeros(z), h = 31 - Integer.numberOfLeadingZeros(z);
-            int origin = t > 0 ? l : h;
-            prior += Math.abs(t) * (h - l);
-            int used = (Math.min(goal, prior) >>> 6) + 1;
-            long[] prev = layers[depth++], next = layers[depth];
-            budget.charge(used + (long) Integer.bitCount(z) * length);
-            System.arraycopy(prev, 0, next, 0, length);
-            Arrays.fill(next, length, used, 0);
-            for (int rest = z ^ (1 << origin); rest != 0; rest &= rest - 1) {
-                int d = t * (Integer.numberOfTrailingZeros(rest) - origin);
-                int word = d >>> 6, tail = d & 63;
-                int end = Math.min(length, used - word);
-                for (int j = 0; j < end; j++) next[j + word] |= prev[j] << tail;
-                if (tail != 0)
-                    for (int j = 0; j < Math.min(length, used - word - 1); j++)
-                        next[j + word + 1] |= prev[j] >>> (64 - tail);
-            }
-            length = used;
-        }
-        long[] after = layers[terms];
-        budget.wordOperations(0, upper);
-        Arrays.fill(after, 0, upper, 0);
-        after[upper - 1] = 1L << (goal & 63);
-        int edits = 0;
-        for (int k = ids.length - 1; k >= 0; k--) {
-            int id = ids[k], z = mask[id];
-            if ((z & (z - 1)) == 0) continue;
-            int t = a[k] * sign;
-            int l = Integer.numberOfTrailingZeros(z), h = 31 - Integer.numberOfLeadingZeros(z);
-            int origin = t > 0 ? l : h;
-            span -= Math.abs(t) * (h - l);
-            length = (Math.min(goal, span) >>> 6) + 1;
-            long[] before = layers[depth--];
-            int supported = 0;
-            budget.charge((long) (Integer.bitCount(z) + 2) * length);
-            Arrays.fill(scratch, 0, length, 0);
-            for (int rest = z; rest != 0; rest &= rest - 1) {
-                int v = Integer.numberOfTrailingZeros(rest), d = t * (v - origin);
-                int word = d >>> 6, tail = d & 63;
-                long found = 0;
-                for (int j = 0; j < length && j + word < upper; j++) {
-                    long x = after[j + word] >>> tail;
-                    if (tail != 0 && j + word + 1 < upper) x |= after[j + word + 1] << (64 - tail);
-                    long live = x & before[j];
-                    found |= live;
-                    scratch[j] |= live;
-                }
-                if (found != 0) supported |= 1 << v;
-            }
-            if (supported == 0) return -1;
-            if (z != supported) {
-                edits = 1;
-                mask[id] = supported;
-            }
-            System.arraycopy(scratch, 0, before, 0, length);
-            after = before;
-            upper = length;
-        }
-        return edits;
     }
 }

@@ -93,8 +93,8 @@ final class CountEquationSlices implements AutoCloseable {
         for (var row : rows) {
             budget.check();
             BigInteger bound = row.upper.subtract(row.z.multiply(next));
-            if (row.x.signum() > 0) high = high.min(IntegerBounds.floor(bound, row.x));
-            else low = low.max(IntegerBounds.ceil(bound, row.x));
+            if (row.x.signum() > 0) high = high.min(floor(bound, row.x));
+            else low = low.max(ceil(bound, row.x));
             if (low.compareTo(high) > 0) break;
         }
         budget.check();
@@ -138,16 +138,16 @@ final class CountEquationSlices implements AutoCloseable {
         }
         ax = ax.divide(gcd);
         az = az.divide(gcd);
-        bound = IntegerBounds.floor(bound, gcd);
+        bound = floor(bound, gcd);
         if (ax.signum() == 0) {
-            if (az.signum() > 0) end = end.min(IntegerBounds.floor(bound, az));
+            if (az.signum() > 0) end = end.min(floor(bound, az));
             else {
-                BigInteger minimum = IntegerBounds.ceil(bound, az);
-                if (minimum.compareTo(next) > 0) next = next.add(IntegerBounds.ceil(minimum.subtract(next), stride).multiply(stride));
+                BigInteger minimum = ceil(bound, az);
+                if (minimum.compareTo(next) > 0) next = next.add(ceil(minimum.subtract(next), stride).multiply(stride));
             }
         } else if (az.signum() == 0) {
-            if (ax.signum() > 0) highX = highX.min(IntegerBounds.floor(bound, ax));
-            else lowX = lowX.max(IntegerBounds.ceil(bound, ax));
+            if (ax.signum() > 0) highX = highX.min(floor(bound, ax));
+            else lowX = lowX.max(ceil(bound, ax));
         } else rows.add(new Row(ax, az, bound));
         if (lowX.compareTo(highX) > 0 || next.compareTo(end) > 0) complete = true;
     }
@@ -166,6 +166,15 @@ final class CountEquationSlices implements AutoCloseable {
             }
             if (value.compareTo(row.upper()) > 0) throw new IllegalStateException("Equation slice violates original row");
         }
+    }
+
+    private static BigInteger floor(BigInteger a, BigInteger b) {
+        var qr = a.divideAndRemainder(b);
+        return qr[1].signum() != 0 && a.signum() != b.signum() ? qr[0].subtract(BigInteger.ONE) : qr[0];
+    }
+
+    private static BigInteger ceil(BigInteger a, BigInteger b) {
+        return floor(a.negate(), b).negate();
     }
 
     BigInteger[] counts() { return counts; }

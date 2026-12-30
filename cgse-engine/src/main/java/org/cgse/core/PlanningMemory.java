@@ -24,24 +24,10 @@ public final class PlanningMemory {
 
     final class Account {
         private long held;
-        private int participants;
-        private boolean closing;
-
-        // A server-side snapshot can be running outside the scheduler's
-        // fork barrier. A cancelled future does not join that operation.
-        // The FULL and ACYCLIC budgets must both pin the same account.
-        synchronized void enter() {
-            if (closing) throw new java.util.concurrent.CancellationException("Planning memory retired");
-            participants++;
-        }
-
-        synchronized void leave() {
-            if (participants <= 0) throw new IllegalStateException("Unbalanced planning scope");
-            if (--participants == 0 && closing) releaseRemainder();
-        }
+        private boolean closed;
 
         synchronized boolean reserve(long bytes) {
-            if (closing) return false;
+            if (closed) return false;
             long previous;
             do {
                 previous = used.get();
@@ -52,21 +38,17 @@ public final class PlanningMemory {
         }
 
         synchronized void release(long bytes) {
-            if (closing && participants == 0) return; // Remainder already released.
+            if (closed) return; // Disposal returned the entire account after worker cleanup.
             if (bytes > held) throw new IllegalStateException("Unbalanced global planning memory");
             held -= bytes;
             used.addAndGet(-bytes);
         }
 
-        synchronized long available() { return closing ? 0 : PlanningMemory.this.available(); }
+        synchronized long available() { return closed ? 0 : PlanningMemory.this.available(); }
 
         synchronized void close() {
-            if (closing) return;
-            closing = true;
-            if (participants == 0) releaseRemainder();
-        }
-
-        private void releaseRemainder() {
+            if (closed) return;
+            closed = true;
             used.addAndGet(-held);
             held = 0;
         }

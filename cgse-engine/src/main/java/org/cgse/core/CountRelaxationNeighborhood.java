@@ -8,8 +8,6 @@ import java.util.*;
 
 /** Retained LP proposal followed by exact restricted integer repair. Never proves infeasibility. */
 final class CountRelaxationNeighborhood implements CountContinuation {
-    private final PlanningBudget.Charges charges = new PlanningBudget.Charges();
-    private final PlanningBudget.Charges relaxationCharges = new PlanningBudget.Charges();
     private final List<ExactLinearProgram.Constraint> rows;
     private final BigInteger[] lower, upper;
     private final PlanningBudget budget;
@@ -20,20 +18,18 @@ final class CountRelaxationNeighborhood implements CountContinuation {
     private int[] free;
     private CountQuickSolve repair;
     private long memory, repairMemory, work, until, lpWork, trialStarted, visits;
-    private static final long LP_BATCH = 262144;
-    private long batchEnd;
     private int attempt;
     private boolean complete, paused;
 
     static CountRelaxationNeighborhood create(CountModelViews.View view, CountModelViews.Domains domains,
                                               PlanningBudget budget, long quantum) {
-        int n = domains.size();
+        int n = domains.lower().length;
         if (n < 64 || n > 512 || view.rows().size() > 1024 || view.shape().terms() > 32768 ||
                 budget.remainingWork() < 262144) return null;
         boolean wide = false;
         for (int i = 0; i < n; i++) {
             budget.check();
-            var low = domains.lower(i); var high = domains.upper(i);
+            var low = domains.lower()[i]; var high = domains.upper()[i];
             if (low == null || high == null || low.signum() < 0 || high.bitLength() > 31 || low.compareTo(high) > 0) return null;
             wide |= high.subtract(low).compareTo(BigInteger.valueOf(64)) > 0;
         }
@@ -47,7 +43,7 @@ final class CountRelaxationNeighborhood implements CountContinuation {
 
     private CountRelaxationNeighborhood(List<ExactLinearProgram.Constraint> rows, BigInteger[] lower,
                                         BigInteger[] upper, PlanningBudget budget, long quantum, long bytes) {
-        this.rows = List.copyOf(rows); this.lower = lower; this.upper = upper;
+        this.rows = List.copyOf(rows); this.lower = lower.clone(); this.upper = upper.clone();
         this.budget = budget; memory = bytes;
         maximumWork = Math.min(4_194_304, budget.remainingWork() / 8);
         until = quantum;
@@ -57,35 +53,23 @@ final class CountRelaxationNeighborhood implements CountContinuation {
         if (complete || paused) return true;
         budget.checkpoint();
         if (work >= maximumWork) return finish("local_limit");
-        // Split the historical LP batch into interruptible steps. The owner
-        // may hand off between steps without treating every pivot as a failed
-        // portfolio trial or discarding unfinished numerical service.
-        if (work >= until && (point != null || lpWork >= batchEnd)) { paused = true; return true; }
-        long before = budget.threadTicks();
+        if (work >= until) { paused = true; return true; }
+        long before = budget.threadWork();
         try {
             if (point == null) {
-                // Copying an already completed point is part of exact candidate
-                // processing. It cannot start another numerical visit.
-                long allowance = relaxation.ready() ? maximumWork - work : maximumWork / 2 - lpWork;
+                if (lpWork >= maximumWork / 2) return finish("relaxation_limit");
                 var admission = new CountLpHint.Attempt();
-                long remaining = budget.remainingWork();
-                long grant = Math.min(Math.min(LP_BATCH, allowance), remaining);
-                long minimum = relaxation.minimumVisit();
-                // The local service may end at the next committed pivot.
-                // Keep the existing request guard for entering a numerical
-                // step when a different worker has drained that account.
-                if (grant < minimum || !relaxation.ready() && remaining < CountLpHint.MIN_VISIT)
-                    return finish("relaxation_limit");
-                if (lpWork >= batchEnd) batchEnd = lpWork + LP_BATCH;
-                long visit = Math.max(minimum,
-                        Math.min(CountPortfolioPolicy.MAX_QUANTUM, batchEnd - lpWork));
-                try (var result = relaxation.pending() ? relaxation.resume(Math.min(grant, visit), admission) :
-                        relaxation.start(rows, lower, upper, budget, grant, visit, admission)) {
+                long grant = Math.min(Math.min(262144, maximumWork / 2 - lpWork), budget.remainingWork());
+                // A retained hint declines smaller visits without charging any
+                // work. Spending the last fragment by retrying cannot advance it.
+                if (grant < 1024) return finish("relaxation_limit");
+                try (var result = relaxation.pending() ? relaxation.resume(grant, admission) :
+                        relaxation.start(rows, lower, upper, budget, grant, admission)) {
                     if (result == null) {
                         if (!relaxation.pending()) return finish("no_relaxation_point");
                         // Another worker can consume the shared allowance after
                         // the grant check. Do not spin on a retained refusal.
-                        if (budget.threadTicks() == before) return finish("relaxation_stalled");
+                        if (budget.threadWork() == before) return finish("relaxation_stalled");
                         return false;
                     }
                     point = result.point.clone();
@@ -99,7 +83,7 @@ final class CountRelaxationNeighborhood implements CountContinuation {
                     visits++;
                     if (valid(seed)) { counts = seed; return finish("rounded_witness"); }
                     return false;
-                } finally { lpWork += relaxationCharges.add(budget, before); }
+                } finally { lpWork += budget.threadWork() - before; }
             }
             if (repair == null && !beginRepair()) return finish("unsupported_core");
             boolean done = repair.step();
@@ -112,12 +96,12 @@ final class CountRelaxationNeighborhood implements CountContinuation {
                 }
             }
             long allowance = Math.min(524288, maximumWork / 4);
-            if (done || work + charges.pending(budget, before) - trialStarted >= allowance) {
+            if (done || work + budget.threadWork() - before - trialStarted >= allowance) {
                 clearRepair();
                 if (++attempt >= 4) return finish("cores_unresolved");
             }
             return false;
-        } finally { work += charges.add(budget, before); }
+        } finally { work += budget.threadWork() - before; }
     }
 
     private boolean beginRepair() {

@@ -12,7 +12,6 @@ import java.util.List;
 
 /** Optional divisible-count witness. Failure never restricts the original integer domain. */
 final class CountScale implements AutoCloseable {
-    private final PlanningBudget.Charges charges = new PlanningBudget.Charges();
 
     private final PlanningBudget budget;
     private final List<ExactLinearProgram.Constraint> rows;
@@ -138,7 +137,7 @@ final class CountScale implements AutoCloseable {
             budget.check();
             if (row.terms().isEmpty()) {
                 if (row.upper().signum() < 0) return false;
-            } else reduced.add(new ExactLinearProgram.Constraint(row.terms(), IntegerBounds.floor(row.upper(), scale)));
+            } else reduced.add(new ExactLinearProgram.Constraint(row.terms(), floorDiv(row.upper(), scale)));
         }
         BigInteger[] lo = new BigInteger[lower.length], hi = new BigInteger[upper.length];
         for (int i = 0; i < lo.length; i++) {
@@ -156,13 +155,18 @@ final class CountScale implements AutoCloseable {
         return true;
     }
 
+    private static BigInteger floorDiv(BigInteger value, BigInteger divisor) {
+        BigInteger[] qr = value.divideAndRemainder(divisor);
+        return qr[1].signum() < 0 ? qr[0].subtract(BigInteger.ONE) : qr[0];
+    }
+
     boolean step() {
         if (search == null || paused) return true;
-        long before = budget.threadTicks();
+        long before = budget.threadWork();
         try {
             return advance();
         } finally {
-            work += charges.add(budget, before);
+            work += budget.threadWork() - before;
         }
     }
 

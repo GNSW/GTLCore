@@ -107,15 +107,11 @@ final class CountBandSearch implements AutoCloseable {
             return false;
         }
         if (candidate != null) {
-            if (row < rows.size()) {
-                if (!CountBounds.holds(rows.get(row), candidate, budget)) {
-                    candidate = null;
-                    return false;
-                }
-                if (++row < rows.size()) return false;
+            if (row == rows.size()) {
+                counts = candidate;
+                return true;
             }
-            counts = candidate;
-            return true;
+            if (!CountParameterSearch.holds(rows.get(row++), candidate, budget)) candidate = null;
         } else if (level < 0) {
             budget.operations(SCAN, 0, upper.length);
             candidate = new BigInteger[upper.length];

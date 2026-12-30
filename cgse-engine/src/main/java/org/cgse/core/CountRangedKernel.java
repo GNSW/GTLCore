@@ -150,7 +150,8 @@ final class CountRangedKernel implements AutoCloseable {
 
     private BigInteger floor(BigInteger value, BigInteger divisor) {
         integerCost(value, divisor);
-        return IntegerBounds.floor(value, divisor);
+        var qr = value.divideAndRemainder(divisor);
+        return qr[1].signum() < 0 ? qr[0].subtract(BigInteger.ONE) : qr[0];
     }
     private BigInteger multiply(BigInteger a, BigInteger b) { integerCost(a, b); return a.multiply(b); }
     private void integerCost(BigInteger a, BigInteger b) {

@@ -456,7 +456,8 @@ public final class CraftingEngineRouter {
             return false;
         }
 
-<<<<<<< HEAD
+        <<<<<<<HEAD
+
         private void deliver(ICraftingPlan plan, Throwable failure) {
             // Invalidation can arrive after the server replied, including during
             // assembly or cleanup. Only read the captured volatile flag here.
@@ -490,8 +491,10 @@ public final class CraftingEngineRouter {
             return cause;
         }
 
-=======
->>>>>>> parent of 9d463ac3 (Merge pull request #357 from autumn-2-net/feat/cgse-next-0.4)
+        =======>>>>>>>
+
+        parent of 9d 463ac3 (Merge pull request #357 from autumn-2-net/feat/cgse-next-0.4)
+
         private void logFailure(Throwable error) {
             Throwable cause = error;
             while (cause.getCause() != null && cause.getCause() != cause) cause = cause.getCause();

@@ -347,7 +347,8 @@ public final class GtlExecutionAdapter implements GraphJobRuntime.Adapter<AEKey>
         return 0;
     }
 
-<<<<<<< HEAD
+    <<<<<<<HEAD
+
     // Read every live identity, even within the same generation. A
     // shared AE cursor can rotate the list without changing its order.
     // Materialize the matching prefix only if a member or order changes.
@@ -375,8 +376,10 @@ public final class GtlExecutionAdapter implements GraphJobRuntime.Adapter<AEKey>
         return current;
     }
 
-=======
->>>>>>> parent of 9d463ac3 (Merge pull request #357 from autumn-2-net/feat/cgse-next-0.4)
+    =======>>>>>>>
+
+    parent of 9d 463ac3 (Merge pull request #357 from autumn-2-net/feat/cgse-next-0.4)
+
     private static long copies(IPatternDetails.IInput input, GraphRecipe.Slot<AEKey> slot) {
         for (var possible : input.getPossibleInputs()) {
             if (possible.amount() > 0 && possible.what().getPrimaryKey().equals(slot.key().getPrimaryKey()) &&

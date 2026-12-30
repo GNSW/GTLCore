@@ -118,7 +118,8 @@ public final class GraphCpuController {
         return runtime != null || unreadable != null;
     }
 
-<<<<<<< HEAD
+    <<<<<<<HEAD
+
     // Storage providers may synchronously call back into the same CPU.
     // Reserve it before the first lookup. A failed attempt owns only the
     // amounts actually extracted, even if the CPU broke inside extract().
@@ -131,8 +132,9 @@ public final class GraphCpuController {
 
     private Intake acquiring;
 
-=======
->>>>>>> parent of 9d463ac3 (Merge pull request #357 from autumn-2-net/feat/cgse-next-0.4)
+    =======>>>>>>>
+    parent of 9d 463ac3 (Merge pull request #357 from autumn-2-net/feat/cgse-next-0.4)
+
     public ICraftingSubmitResult submit(IGrid grid, ICraftingPlan supplied, IActionSource source, ICraftingRequester requester) {
         if (ownsTask() || !host.orphanInventory().list.isEmpty()) return CraftingSubmitResult.CPU_BUSY;
         if (!host.active()) return CraftingSubmitResult.CPU_OFFLINE;

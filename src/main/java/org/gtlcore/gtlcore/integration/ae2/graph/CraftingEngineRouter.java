@@ -456,45 +456,6 @@ public final class CraftingEngineRouter {
             return false;
         }
 
-        <<<<<<<HEAD
-
-        private void deliver(ICraftingPlan plan, Throwable failure) {
-            // Invalidation can arrive after the server replied, including during
-            // assembly or cleanup. Only read the captured volatile flag here.
-            if (snapshot != null && (failure == null || failure == pendingProof)) {
-                try {
-                    snapshot.structure().catalog().checkValid();
-                } catch (Throwable invalid) {
-                    failure = invalid;
-                }
-            }
-            if (failure == null) request.complete(plan);
-            else if (request.completeExceptionally(failure)) {
-                // The requester sees the original failure even if formatting it fails.
-                var error = failure;
-                optional("failure_diagnostics", () -> logFailure(error));
-            }
-        }
-
-        // Stop at control signals even if an adapter attached a nested cause.
-        private static Throwable diagnosticCause(Throwable error) {
-            var seen = java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<Throwable, Boolean>());
-            Throwable cause = error;
-            while (seen.add(cause)) {
-                if (cause instanceof java.util.concurrent.CancellationException ||
-                        cause instanceof Error || cause instanceof GraphSnapshotChanged)
-                    break;
-                Throwable next = cause.getCause();
-                if (next == null) break;
-                cause = next;
-            }
-            return cause;
-        }
-
-        =======>>>>>>>
-
-        parent of 9d 463ac3 (Merge pull request #357 from autumn-2-net/feat/cgse-next-0.4)
-
         private void logFailure(Throwable error) {
             Throwable cause = error;
             while (cause.getCause() != null && cause.getCause() != cause) cause = cause.getCause();

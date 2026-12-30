@@ -55,7 +55,6 @@ import appeng.menu.me.common.IncrementalUpdateHelper;
 import appeng.menu.me.crafting.CraftAmountMenu;
 import appeng.menu.me.crafting.CraftConfirmMenu;
 import appeng.menu.me.crafting.CraftingPlanSummary;
-import com.llamalad7.mixinextras.injector.ModifyExpressionValue;
 import org.cgse.core.EngineInfo;
 import org.jetbrains.annotations.Nullable;
 import org.spongepowered.asm.mixin.Final;
@@ -178,39 +177,6 @@ public abstract class CraftConfirmMenuMixin extends AEBaseMenu implements IConfi
 
     @Shadow(remap = false)
     private Future<ICraftingPlan> job;
-
-    <<<<<<<HEAD
-    // A worker may fail after broadcast HEAD while AE is updating the CPU list.
-    // Interpret the same completion that AE is about to consume. A recognized
-    // planning failure keeps the menu open for an explicit retry.
-    @ModifyExpressionValue(method="broadcastChanges",at=
-
-    @At(value = "INVOKE", target = "Ljava/util/concurrent/Future;isDone()Z", remap = false)
-    )private boolean gtlcore$settledCalculation(boolean done) {
-        if (!done || !(job instanceof GraphPlanningRequest request) ||
-                !request.isCompletedExceptionally() || request.isCancelled())
-            return done;
-        // Unexpected errors still use AE's native failure path.
-        gtlcore$releaseInventoryReservation();
-        try {
-            request.join();
-        } catch (java.util.concurrent.CompletionException error) {
-            String key = GraphPlanningFailure.messageKey(error);
-            if (key != null) {
-                gtlcore$planningFailure = key;
-                gtlcore$planningStatus = "";
-                job = null;
-                result = null;
-                plan = null;
-                return false;
-            }
-        }
-        return true;
-    }
-
-    =======>>>>>>>
-
-    parent of 9d 463ac3 (Merge pull request #357 from autumn-2-net/feat/cgse-next-0.4)
 
     @Inject(method = "broadcastChanges", at = @At("HEAD"))
     private void gtlcore$planningProgress(CallbackInfo ci) {

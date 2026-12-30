@@ -1191,27 +1191,6 @@ public final class GtlPatternCatalog {
         /** A previously unfunded alternative can become usable even if its key was already present. */
         boolean affectsPreview(Snapshot other, GraphPlan<AEKey> plan) {
             if (plan == null || plan.result() == GraphPlan.Result.INFEASIBLE) return !sameStock(other);
-<<<<<<< HEAD
-            if (considerAlternatives && gainedSupply(other)) return true;
-            // A last review still checks the extraction that funds this bill.
-            // A change outside that extraction cannot invalidate its amounts.
-            for (var input : plan.initialExact().entrySet()) {
-                AEKey key = input.getKey();
-                if (emitable.contains(key)) continue;
-                var need = input.getValue();
-                if (!PlanningInventory.exactAmount(stock, key).min(need)
-                        .equals(PlanningInventory.exactAmount(other.stock, key).min(need)))
-                    return true;
-                if (plan.missingExact().containsKey(key) &&
-                        impreciseStock.contains(key) != other.impreciseStock.contains(key))
-                    return true;
-            }
-            return false;
-        }
-
-        private boolean gainedSupply(Snapshot other) {
-=======
->>>>>>> parent of 9d463ac3 (Merge pull request #357 from autumn-2-net/feat/cgse-next-0.4)
             for (var entry : other.stock.entrySet()) {
                 AEKey key = entry.getKey();
                 long before = stock.getOrDefault(key, 0L), after = entry.getValue();

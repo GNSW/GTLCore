@@ -118,23 +118,6 @@ public final class GraphCpuController {
         return runtime != null || unreadable != null;
     }
 
-    <<<<<<<HEAD
-
-    // Storage providers may synchronously call back into the same CPU.
-    // Reserve it before the first lookup. A failed attempt owns only the
-    // amounts actually extracted, even if the CPU broke inside extract().
-    private static final class Intake {
-
-        final Map<AEKey, Long> taken = new LinkedHashMap<>();
-        boolean cancelled;
-        BiConsumer<AEKey, Long> destroyed;
-    }
-
-    private Intake acquiring;
-
-    =======>>>>>>>
-    parent of 9d 463ac3 (Merge pull request #357 from autumn-2-net/feat/cgse-next-0.4)
-
     public ICraftingSubmitResult submit(IGrid grid, ICraftingPlan supplied, IActionSource source, ICraftingRequester requester) {
         if (ownsTask() || !host.orphanInventory().list.isEmpty()) return CraftingSubmitResult.CPU_BUSY;
         if (!host.active()) return CraftingSubmitResult.CPU_OFFLINE;
@@ -399,27 +382,6 @@ public final class GraphCpuController {
                 runtime.finished()) {
             return false;
         }
-<<<<<<< HEAD
-        // A rejection must not have credited even a prefix of the transfer.
-        var job = runtime;
-        if (enforceQueueCap && deferredVirtualReturns.size() >= MAX_DEFERRED_VIRTUAL_RETURNS &&
-                job.accept(wrapperKey, amount, true) < amount)
-            return false;
-        long accepted = job.accept(wrapperKey, amount, false);
-        long rem = amount - accepted;
-        if (rem > 0) {
-            if (deferredVirtualReturns.size() >= MAX_DEFERRED_VIRTUAL_RETURNS) {
-                GTLCore.LOGGER.warn("Deferred virtual bridge return queue exceeded soft cap ({} tickets) for job {}; " +
-                        "admitting post-seal fallback ticket {}", deferredVirtualReturns.size(), link.getCraftingID(), wrapperKey);
-            }
-            UUID ticketId = UUID.randomUUID();
-            UUID jobId = link.getCraftingID();
-            deferredVirtualReturns.put(ticketId, new DeferredVirtualReturn(ticketId, jobId, wrapperKey, rem));
-            if (mirrorLevel != null) {
-                virtualReturnMirrorMayExist = true;
-                VirtualSupplyRefundEscrowData.get(mirrorLevel).putDeferredVirtualReturn(ticketId, jobId, wrapperKey, rem);
-            }
-=======
         long accepted = insert(wrapperKey, amount, Actionable.MODULATE);
         long rem = amount - Math.max(0L, Math.min(amount, accepted));
         if (rem <= 0L) {
@@ -440,7 +402,6 @@ public final class GraphCpuController {
         if (mirrorLevel != null) {
             virtualReturnMirrorMayExist = true;
             VirtualSupplyRefundEscrowData.get(mirrorLevel).putDeferredVirtualReturn(ticketId, jobId, wrapperKey, rem);
->>>>>>> parent of 9d463ac3 (Merge pull request #357 from autumn-2-net/feat/cgse-next-0.4)
         }
         return true;
     }
@@ -653,60 +614,12 @@ public final class GraphCpuController {
     }
 
     private void publish(boolean force) {
-<<<<<<< HEAD
-        if (runtime == null || publishing) return;
-        // A provider may suspend or cancel while inputs are in escrow.
-        // Never drain the notification set for that provisional handoff:
-        // a refusal will roll back its expected outputs before tick returns.
-        if (dispatching) {
-            observedVersion = -1;
-            return;
-        }
-        publishing = true;
-        try {
-            var job = runtime;
-            publishSettled(force);
-            // A change listener can cancel after its key was registered.
-            // Remove subscriptions before the CPU can go offline. Cancellation
-            // is terminal, so one follow-up pass suffices even for a listener
-            // that calls cancel again on every notification.
-            if (runtime == job && job.version() != observedVersion &&
-                    (finishAfterPublish || job.state() == GraphJobRuntime.State.CANCELLING))
-                publishSettled(true);
-            if (finishAfterPublish && runtime == job) finish();
-        } finally {
-            finishAfterPublish = false;
-            publishing = false;
-        }
-    }
-
-    private void publishSettled(boolean force) {
-        var job = runtime;
-        var grid = host.grid();
-        var receiver = grid == null ? null : (GraphRequestTracker) grid.getCraftingService();
-        long version = runtime.version();
-        boolean rebuild = force || observedVersion < 0 || receiver != publishedReceiver;
-        if (!rebuild && version == observedVersion) return;
-
-        // Changes cover fixed output keys. Resolving a state return also
-        // retires its unchosen aliases, so reconcile both sides of that transition.
-        boolean choices = runtime.pendingStateReturns();
-        observedVersion = -1;
-        Set<AEKey> changed = runtime.drainChangedKeys();
-        if (rebuild || indexedChoices || choices) {
-            var all = new LinkedHashSet<>(indexed);
-            all.addAll(runtime.receivableKeys());
-            all.addAll(changed);
-            changed = all;
-        }
-=======
         if (runtime == null || !force && runtime.version() == observedVersion) return;
         observedVersion = runtime.version();
         Set<AEKey> next = runtime.receivableKeys();
         Set<AEKey> changed = new HashSet<>(indexed);
         changed.addAll(next);
         changed.addAll(runtime.drainChangedKeys());
->>>>>>> parent of 9d463ac3 (Merge pull request #357 from autumn-2-net/feat/cgse-next-0.4)
         for (AEKey key : changed) {
             host.requesting(key, next.contains(key));
             host.changed(key);
@@ -1113,24 +1026,11 @@ public final class GraphCpuController {
 
         @Override
         public void watch(Set<AEKey> dependencies, Runnable changed) {
-<<<<<<< HEAD
-            var keys = new LinkedHashSet<>(dependencies);
-            keys.addAll(missing);
-            if (blockedRecipe != null) keys.addAll(blockedRecipe.inputs().keySet());
-            watch = ((GraphStorageWatch) storage).gtlcore$watchGraphResources(keys, changed);
-            failedBindings = bindingSignatures(source, keys);
-            // Subscribe before validating the interval that began at capture.
-            if (before == null || ((InventorySnapshotVersion) storage).gtlcore$inventorySnapshot()
-                    .mayHaveChangesSince(before, keys::contains))
-                changed.run();
-            before = null;
-=======
             watchedKeys = dependencies.size();
             failedBindings = bindingSignatures(service, dependencies);
             if (dependencyWatch != null) dependencyWatch.close();
             dependencyWatch = ((GraphStorageWatch) host.grid().getStorageService())
                     .gtlcore$watchGraphResources(dependencies, changed);
->>>>>>> parent of 9d463ac3 (Merge pull request #357 from autumn-2-net/feat/cgse-next-0.4)
         }
 
         @Override

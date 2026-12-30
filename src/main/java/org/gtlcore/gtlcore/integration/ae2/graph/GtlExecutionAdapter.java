@@ -347,39 +347,6 @@ public final class GtlExecutionAdapter implements GraphJobRuntime.Adapter<AEKey>
         return 0;
     }
 
-    <<<<<<<HEAD
-
-    // Read every live identity, even within the same generation. A
-    // shared AE cursor can rotate the list without changing its order.
-    // Materialize the matching prefix only if a member or order changes.
-    private static List<ICraftingProvider> rotation(@Nullable Route known, ICraftingProvider first,
-                                                    Iterator<? extends ICraftingProvider> live) {
-        var order = known == null ? List.<ICraftingProvider>of() : known.ordered;
-        if (!live.hasNext()) return order.size() == 1 && order.get(0) == first ? order : List.of(first);
-        int start = known == null || known.direct == null ? -1 : known.direct.getOrDefault(first, -1);
-        int seen = 0;
-        ICraftingProvider next = first;
-        while (start >= 0 && seen < order.size() && order.get((start + seen) % order.size()) == next) {
-            seen++;
-            if (!live.hasNext()) return seen == order.size() ? order : prefix(order, start, seen);
-            next = live.next();
-        }
-        var changed = prefix(order, start, seen);
-        changed.add(next);
-        while (live.hasNext()) changed.add(live.next());
-        return changed;
-    }
-
-    private static List<ICraftingProvider> prefix(List<ICraftingProvider> order, int start, int seen) {
-        var current = new ArrayList<ICraftingProvider>();
-        for (int i = 0; i < seen; i++) current.add(order.get((start + i) % order.size()));
-        return current;
-    }
-
-    =======>>>>>>>
-
-    parent of 9d 463ac3 (Merge pull request #357 from autumn-2-net/feat/cgse-next-0.4)
-
     private static long copies(IPatternDetails.IInput input, GraphRecipe.Slot<AEKey> slot) {
         for (var possible : input.getPossibleInputs()) {
             if (possible.amount() > 0 && possible.what().getPrimaryKey().equals(slot.key().getPrimaryKey()) &&

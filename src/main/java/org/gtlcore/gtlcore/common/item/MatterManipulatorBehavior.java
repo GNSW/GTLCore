@@ -110,13 +110,11 @@ public final class MatterManipulatorBehavior extends ComponentItem {
             ItemStack stack = player.getItemInHand(hand);
             CompoundTag tag = stack.getOrCreateTag();
             var settings = ManipulatorSettings.read(stack);
-            var task = ManipulatorSavedData.get(serverPlayer.server).task(serverPlayer, stack);
-            boolean resume = task != null && !task.cancelled && !task.finished();
             boolean selection = forceSelect || settings.a == null || settings.b == null || settings.template() && !settings.hasTarget();
             tag.putLong("ManipulatorUsePos", pos.asLong());
             tag.putBoolean("ManipulatorExecuted", false);
             // Decide the gesture once: aborting a start must never fall back to selecting a point.
-            tag.putBoolean("ManipulatorSelectOnRelease", selection && !resume);
+            tag.putBoolean("ManipulatorSelectOnRelease", selection);
         }
         player.startUsingItem(hand);
     }

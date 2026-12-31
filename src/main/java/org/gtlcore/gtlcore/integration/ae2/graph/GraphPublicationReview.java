@@ -84,9 +84,7 @@ final class GraphPublicationReview implements GraphSnapshots.Task {
         var input = inputs.next();
         var key = input.getKey();
         var amount = input.getValue();
-        var promise = basis.providerEmitted().contains(key)
-                ? amount.subtract(PlanningInventory.exactAmount(basis.stock(), key)).max(BigInteger.ZERO)
-                : BigInteger.ZERO;
+        var promise = basis.providerEmitted().contains(key) ? amount.subtract(PlanningInventory.exactAmount(basis.stock(), key)).max(BigInteger.ZERO) : BigInteger.ZERO;
         required = GraphSubmitCheck.requiredStockExact(service, key, amount, promise);
         if (required.signum() <= 0) return false;
         var inventory = grid.getStorageService().getInventory();

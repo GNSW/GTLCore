@@ -55,9 +55,9 @@ import appeng.menu.me.common.IncrementalUpdateHelper;
 import appeng.menu.me.crafting.CraftAmountMenu;
 import appeng.menu.me.crafting.CraftConfirmMenu;
 import appeng.menu.me.crafting.CraftingPlanSummary;
+import com.llamalad7.mixinextras.injector.ModifyExpressionValue;
 import org.cgse.core.EngineInfo;
 import org.jetbrains.annotations.Nullable;
-import com.llamalad7.mixinextras.injector.ModifyExpressionValue;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
@@ -186,7 +186,8 @@ public abstract class CraftConfirmMenuMixin extends AEBaseMenu implements IConfi
                            at = @At(value = "INVOKE", target = "Ljava/util/concurrent/Future;isDone()Z", remap = false))
     private boolean gtlcore$settledCalculation(boolean done) {
         if (!done || !(job instanceof GraphPlanningRequest request) ||
-                !request.isCompletedExceptionally() || request.isCancelled()) return done;
+                !request.isCompletedExceptionally() || request.isCancelled())
+            return done;
         // Unexpected errors still use AE's native failure path.
         gtlcore$releaseInventoryReservation();
         try {
@@ -699,8 +700,8 @@ public abstract class CraftConfirmMenuMixin extends AEBaseMenu implements IConfi
 
     @Unique
     private ICraftingSubmitResult gtlcore$submitPlan(ICraftingService craftingService, ICraftingPlan plan,
-                                                    ICraftingRequester requester, ICraftingCPU target,
-                                                    boolean prioritizePower, IActionSource source) {
+                                                     ICraftingRequester requester, ICraftingCPU target,
+                                                     boolean prioritizePower, IActionSource source) {
         TransfiniteCraftingCPU missingCraftCpu = ConfigHolder.INSTANCE.ae.enableAe2MissingCrafting && plan.simulation() ?
                 gtlcore$findMissingCraftCpu(plan) : null;
         ICraftingCPU submittedTarget = missingCraftCpu == null ? target : missingCraftCpu;

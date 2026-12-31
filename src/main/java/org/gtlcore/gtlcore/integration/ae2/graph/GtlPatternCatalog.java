@@ -1251,16 +1251,19 @@ public final class GtlPatternCatalog {
             if (structure.catalog().registry() != null) {
                 var index = tracker.gtlcore$patternSources();
                 if (index == null || index.changes != structure.catalog().registry() ||
-                        (epoch != current && index.changes.mayAffect(epoch, current, structure.resources(), readSet.families()))) return true;
+                        (epoch != current && index.changes.mayAffect(epoch, current, structure.resources(), readSet.families())))
+                    return true;
             } else if (current != epoch) return true;
             if (!readSet.physical() || (!quantities && readSet.families().isEmpty())) return false;
             IStorageService storage = grid.getStorageService();
             if (readSet.storage() != null && readSet.storage().get() != storage) return true;
             if (!(storage instanceof InventorySnapshotVersion versions)) return true;
             if (quantities && (readSet.reserved() || !impreciseStock.isEmpty() ||
-                    ManualCraftingInventoryLock.hasReservations(storage.getInventory()))) return true;
+                    ManualCraftingInventoryLock.hasReservations(storage.getInventory())))
+                return true;
             if ((quantities ? readSet.requiresProbe() : readSet.requiresSourceProbe()) ||
-                    requiresProbe(versions.gtlcore$physicalCheck(), structure, readSet.families(), quantities)) return true;
+                    requiresProbe(versions.gtlcore$physicalCheck(), structure, readSet.families(), quantities))
+                return true;
             return versions.gtlcore$inventorySnapshot().mayHaveChangesSince(readSet.inventory(),
                     key -> relevant(key, structure, readSet.families(), quantities));
         }
@@ -1286,7 +1289,8 @@ public final class GtlPatternCatalog {
                         .equals(PlanningInventory.exactAmount(other.stock, key).min(need)))
                     return true;
                 if (plan.missingExact().containsKey(key) &&
-                        impreciseStock.contains(key) != other.impreciseStock.contains(key)) return true;
+                        impreciseStock.contains(key) != other.impreciseStock.contains(key))
+                    return true;
             }
             return false;
         }

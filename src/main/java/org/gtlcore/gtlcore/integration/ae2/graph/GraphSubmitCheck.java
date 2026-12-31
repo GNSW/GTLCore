@@ -43,13 +43,14 @@ final class GraphSubmitCheck {
     }
 
     static @Nullable IPatternDetails resolve(CraftingService service, Level level, GraphRecipe<AEKey> recipe,
-                                            @Nullable IPatternDetails captured) {
+                                             @Nullable IPatternDetails captured) {
         var check = new GraphSubmitCheck(null);
         return check.live(service, level, recipe, captured);
     }
 
-    @Nullable IPatternDetails live(CraftingService service, Level level, GraphRecipe<AEKey> recipe,
-                                   @Nullable IPatternDetails captured) {
+    @Nullable
+    IPatternDetails live(CraftingService service, Level level, GraphRecipe<AEKey> recipe,
+                         @Nullable IPatternDetails captured) {
         reset();
         return find(service, level, recipe, captured, true, null);
     }
@@ -61,9 +62,10 @@ final class GraphSubmitCheck {
 
     // Dispatch already consumes the current provider iterator for capacity
     // and rotates it once. Only intake and publication require a prior probe.
-    @Nullable IPatternDetails find(CraftingService service, Level level, GraphRecipe<AEKey> recipe,
-                                   @Nullable IPatternDetails captured, boolean requireProvider,
-                                   @Nullable Set<String> scannedBindings) {
+    @Nullable
+    IPatternDetails find(CraftingService service, Level level, GraphRecipe<AEKey> recipe,
+                         @Nullable IPatternDetails captured, boolean requireProvider,
+                         @Nullable Set<String> scannedBindings) {
         List<IPatternDetails> candidates = new ArrayList<>();
         Set<IPatternDetails> seen = null;
         for (AEKey key : recipe.executionOutputs().keySet()) {

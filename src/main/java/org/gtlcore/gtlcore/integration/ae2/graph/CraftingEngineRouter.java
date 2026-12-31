@@ -262,8 +262,7 @@ public final class CraftingEngineRouter {
                         review.complete(basis);
                         return;
                     }
-                    boolean stockOnly = (RequestWork.preview(selected) || work.previousPreview != null)
-                            && !basis.sourcesNeedReview(grid, service);
+                    boolean stockOnly = (RequestWork.preview(selected) || work.previousPreview != null) && !basis.sourcesNeedReview(grid, service);
                     if (stockOnly && lastReview && RequestWork.preview(selected)) {
                         // This bill belongs to a single captured inventory. Keep
                         // its original amounts, including the funded quantities.
@@ -470,8 +469,7 @@ public final class CraftingEngineRouter {
 
         private static boolean preview(GraphPlan<AEKey> plan) {
             return plan != null && (plan.conditionalPreview() ||
-                    plan.result() == GraphPlan.Result.MISSING_INPUT || plan.result() == GraphPlan.Result.MISSING_SEED)
-                    && !plan.missingExact().isEmpty();
+                    plan.result() == GraphPlan.Result.MISSING_INPUT || plan.result() == GraphPlan.Result.MISSING_SEED) && !plan.missingExact().isEmpty();
         }
 
         private boolean completeReview() {
@@ -487,7 +485,8 @@ public final class CraftingEngineRouter {
             // another physical bill. Keep the first checked word instead
             // of sending a proof about inventory which has already moved.
             if (sameSources && previousPreview != null &&
-                    (pendingProof != null || selected.result() == GraphPlan.Result.INFEASIBLE)) return restorePreview();
+                    (pendingProof != null || selected.result() == GraphPlan.Result.INFEASIBLE))
+                return restorePreview();
             if (snapshot == updated || sameSources && (historical ||
                     (selected == null || !selected.feasible()) && !snapshot.affectsPreview(updated, selected))) {
                 if (historical && snapshot != updated && !snapshot.sameStock(updated)) witnessOnly = true;
@@ -552,7 +551,8 @@ public final class CraftingEngineRouter {
             Throwable cause = error;
             while (seen.add(cause)) {
                 if (cause instanceof java.util.concurrent.CancellationException ||
-                        cause instanceof Error || cause instanceof GraphSnapshotChanged) break;
+                        cause instanceof Error || cause instanceof GraphSnapshotChanged)
+                    break;
                 Throwable next = cause.getCause();
                 if (next == null) break;
                 cause = next;

@@ -36,7 +36,8 @@ public final class RegisteredPatternIndex {
         for (var pattern : patterns) {
             var declared = declarations.get(pattern);
             if (declared == null || declared.outputs().isEmpty() ||
-                    declared.outputs().size() > Changes.CAPACITY - keys.size()) return null;
+                    declared.outputs().size() > Changes.CAPACITY - keys.size())
+                return null;
             keys.addAll(declared.outputs());
         }
         return List.copyOf(keys);
@@ -50,6 +51,7 @@ public final class RegisteredPatternIndex {
     static final class Changes {
 
         private static final int CAPACITY = 512;
+
         private record Edit(long revision, List<AEKey> keys) {}
 
         private final Deque<Edit> recent = new ArrayDeque<>();

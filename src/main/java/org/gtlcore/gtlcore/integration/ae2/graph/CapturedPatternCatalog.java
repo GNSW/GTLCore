@@ -65,9 +65,11 @@ public final class CapturedPatternCatalog {
             if (!(obj instanceof Source other) || bounded != other.bounded || slots.size() != other.slots.size() ||
                     !additionalReturns.equals(other.additionalReturns) || !values.type().equals(other.values.type()) ||
                     values.external() != other.values.external() || !values.outputs().equals(other.values.outputs()) ||
-                    values.inputs().size() != other.values.inputs().size()) return false;
+                    values.inputs().size() != other.values.inputs().size())
+                return false;
             if (!values.type().equals(AEProcessingPattern.class.getName()) &&
-                    !values.definition().equals(other.values.definition())) return false;
+                    !values.definition().equals(other.values.definition()))
+                return false;
             for (int i = 0; i < values.inputs().size(); i++) {
                 var a = values.inputs().get(i);
                 var b = other.values.inputs().get(i);
@@ -93,7 +95,8 @@ public final class CapturedPatternCatalog {
 
         private static boolean sameCandidate(CapturedRecipe.Candidate<AEKey> left, CapturedRecipe.Candidate<AEKey> right) {
             if (!left.stack().equals(right.stack()) || !Objects.equals(left.remaining(), right.remaining()) ||
-                    left.configuration() != right.configuration() || left.reusable() != right.reusable()) return false;
+                    left.configuration() != right.configuration() || left.reusable() != right.reusable())
+                return false;
             // GT's ID captures the rule. The exact key fixes initial wear and charge.
             return left.family() == right.family() ||
                     (left.family() instanceof GtlToolStateFamily && right.family() instanceof GtlToolStateFamily &&

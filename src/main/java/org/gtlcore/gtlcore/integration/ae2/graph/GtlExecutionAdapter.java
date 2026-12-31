@@ -452,7 +452,7 @@ public final class GtlExecutionAdapter implements GraphJobRuntime.Adapter<AEKey>
     // shared AE cursor can rotate the list without changing its order.
     // Materialize the matching prefix only if a member or order changes.
     private static List<ICraftingProvider> rotation(@Nullable Route known, ICraftingProvider first,
-                                                     Iterator<? extends ICraftingProvider> live) {
+                                                    Iterator<? extends ICraftingProvider> live) {
         var order = known == null ? List.<ICraftingProvider>of() : known.ordered;
         if (!live.hasNext()) return order.size() == 1 && order.get(0) == first ? order : List.of(first);
         int start = known == null || known.direct == null ? -1 : known.direct.getOrDefault(first, -1);

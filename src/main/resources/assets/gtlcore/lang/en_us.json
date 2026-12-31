@@ -116,8 +116,6 @@
   "config.gtlcore.option.appLayout.comment": "App IDs in grid order. Empty entries represent unused cells.",
   "config.gtlcore.option.appAnchor": "Start arranging apps from",
   "config.gtlcore.option.appAnchor.comment": "Arrange home screen apps starting in the selected corner.",
-  "gtlcore.terminal.wiki.title": "Wiki",
-  "gtlcore.terminal.wiki.open": "Open the GTL Wiki home page in your browser",
   "gtlcore.terminal.games.title": "Arcade",
   "gtlcore.terminal.games.sweep": "Mine Survey",
   "gtlcore.terminal.games.drop": "Ore Crusher",

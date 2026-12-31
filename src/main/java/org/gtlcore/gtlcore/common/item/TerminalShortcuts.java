@@ -16,7 +16,6 @@ public final class TerminalShortcuts {
     public static final String BUILD = register(new ResourceLocation("gtlcore", "build"));
     public static final String AE = register(new ResourceLocation("gtlcore", "ae"));
     public static final String GAMES = register(new ResourceLocation("gtlcore", "games"));
-    public static final String WIKI = register(new ResourceLocation("gtlcore", "wiki"));
 
     private TerminalShortcuts() {}
 

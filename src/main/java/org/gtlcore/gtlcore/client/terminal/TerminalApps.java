@@ -3,13 +3,10 @@ package org.gtlcore.gtlcore.client.terminal;
 import org.gtlcore.gtlcore.common.data.machines.AdvancedMultiBlockMachineA;
 import org.gtlcore.gtlcore.common.item.TerminalShortcuts;
 
-import net.minecraft.Util;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.GuiGraphics;
-import net.minecraft.client.gui.screens.ConfirmLinkScreen;
 import net.minecraft.network.chat.Component;
 import net.minecraft.world.item.ItemStack;
-import net.minecraft.world.item.Items;
 
 import appeng.core.definitions.AEBlocks;
 import com.google.common.base.Suppliers;
@@ -27,7 +24,6 @@ import static org.gtlcore.gtlcore.client.terminal.TerminalPanelScreen.*;
 /** Client-side icons and open actions. Register the matching ID in TerminalShortcuts on both sides first. */
 public final class TerminalApps {
 
-    private static final String WIKI_URL = "https://gtl.huijiwiki.com/wiki/%E9%A6%96%E9%A1%B5";
     private static final Map<String, App> APPS = new LinkedHashMap<>();
 
     static {
@@ -40,8 +36,6 @@ public final class TerminalApps {
         register(new App(TerminalShortcuts.GAMES, tr("games.title"), tr("games.choose"),
                 (g, hover) -> drawGamesIcon(g, 0, 0, hover),
                 home -> Minecraft.getInstance().setScreen(new TerminalGamesScreen(home)), true));
-        register(new App(TerminalShortcuts.WIKI, tr("wiki.title"), tr("wiki.open"),
-                itemIcon(() -> new ItemStack(Items.KNOWLEDGE_BOOK)), TerminalApps::openWiki, true));
     }
 
     private TerminalApps() {}
@@ -105,13 +99,5 @@ public final class TerminalApps {
             g.pose().scale(44f / 16, 44f / 16, 1);
             g.renderItem(stack.get(), 0, 0);
         };
-    }
-
-    private static void openWiki(GtlTerminalScreen home) {
-        if (Minecraft.getInstance().options.chatLinksPrompt().get()) {
-            ConfirmLinkScreen.confirmLinkNow(WIKI_URL, home, true);
-        } else {
-            Util.getPlatform().openUri(WIKI_URL);
-        }
     }
 }

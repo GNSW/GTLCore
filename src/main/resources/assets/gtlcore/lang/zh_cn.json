@@ -116,8 +116,6 @@
   "config.gtlcore.option.appLayout.comment": "长按拖动图标后自动保存，空项代表空格",
   "config.gtlcore.option.appAnchor": "应用自动排列起点",
   "config.gtlcore.option.appAnchor.comment": "从所选角落开始自动排列终端主界面的应用。",
-  "gtlcore.terminal.wiki.title": "Wiki",
-  "gtlcore.terminal.wiki.open": "在浏览器中打开 GTL Wiki 首页",
   "gtlcore.terminal.games.title": "小游戏",
   "gtlcore.terminal.games.sweep": "矿区扫雷",
   "gtlcore.terminal.games.drop": "矿石落块",

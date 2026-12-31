@@ -73,7 +73,9 @@ public final class GtlTerminalConfig {
     }
 
     public String shortcut(int slot) {
-        return validSlot(slot) ? tag.getCompound("Shortcuts").getString(Integer.toString(slot)) : "";
+        if (!validSlot(slot)) return "";
+        String id = tag.getCompound("Shortcuts").getString(Integer.toString(slot));
+        return TerminalShortcuts.registered(id) ? id : "";
     }
 
     public int slotOf(String id) {

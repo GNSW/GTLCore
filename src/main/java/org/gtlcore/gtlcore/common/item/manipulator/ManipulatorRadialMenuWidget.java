@@ -23,6 +23,7 @@ import com.mojang.blaze3d.vertex.DefaultVertexFormat;
 import com.mojang.blaze3d.vertex.Tesselator;
 import com.mojang.blaze3d.vertex.VertexFormat;
 import org.jetbrains.annotations.NotNull;
+import org.jetbrains.annotations.Nullable;
 import org.lwjgl.glfw.GLFW;
 
 import java.util.BitSet;
@@ -81,6 +82,8 @@ public final class ManipulatorRadialMenuWidget extends Widget {
     private String title = "";
     private Runnable back;
     private boolean needsSync;
+    private Supplier<Component> noticeSupplier;
+    private @Nullable Component notice;
 
     public ManipulatorRadialMenuWidget(ItemStack tool) {
         super(0, 0, 320, 219);
@@ -89,11 +92,26 @@ public final class ManipulatorRadialMenuWidget extends Widget {
 
     public void showMenu(String title, List<Entry> entries, Runnable back) {
         this.title = title;
+        noticeSupplier = null;
+        notice = null;
         this.entries = List.copyOf(entries);
         this.labels = entries.stream().map(entry -> entry.text().get()).toList();
         this.selected = selection();
         this.back = back;
         needsSync = true;
+    }
+
+    /** A read-only message replaces the sectors while its supplier returns a value. */
+    void setNotice(Supplier<Component> supplier) {
+        noticeSupplier = supplier;
+        notice = supplier.get();
+    }
+
+    @Override
+    @OnlyIn(Dist.CLIENT)
+    public void updateScreen() {
+        super.updateScreen();
+        if (noticeSupplier != null) notice = noticeSupplier.get();
     }
 
     public void setBack(Runnable back) {
@@ -169,6 +187,8 @@ public final class ManipulatorRadialMenuWidget extends Widget {
     }
 
     private void select(int index, int button) {
+        // Check the current state on the server too, even for clicks sent before the notice appeared.
+        if (noticeSupplier != null && noticeSupplier.get() != null) return;
         if (index >= 0 && index < entries.size()) entries.get(index).action().accept(button);
     }
 
@@ -199,7 +219,7 @@ public final class ManipulatorRadialMenuWidget extends Widget {
         double dy = mouseY - position.y;
         double radius = Math.hypot(dx, dy);
         if (radius <= CENTER_RADIUS) return -1;
-        if (radius > RADIUS || entries.isEmpty()) return -2;
+        if (notice != null || radius > RADIUS || entries.isEmpty()) return -2;
         double angle = (Math.atan2(dy, dx) - startAngle() + Math.PI * 2) % (Math.PI * 2);
         return (int) (angle / angleStep());
     }
@@ -237,28 +257,38 @@ public final class ManipulatorRadialMenuWidget extends Widget {
         float halfWidth = (RADIUS - CENTER_RADIUS) / 2f;
         graphics.flush();
         circle.draw(graphics, mouseX, mouseY, position.x - RADIUS, position.y - RADIUS, RADIUS * 2, RADIUS * 2);
-        for (int i = 0; i < labels.size(); i++) {
+        int sectors = notice == null ? labels.size() : 0;
+        for (int i = 0; i < sectors; i++) {
             if (hovered == i || selected.get(i)) drawSector(graphics, position, i);
         }
         (hovered == -1 && back != null ? centerHover : center).draw(graphics, mouseX, mouseY, position.x - CENTER_RADIUS, position.y - CENTER_RADIUS, CENTER_RADIUS * 2, CENTER_RADIUS * 2);
-        for (int i = 0; i < labels.size(); i++) {
+        if (notice != null) drawLabel(graphics, notice, position.x, position.y - 52, 120, 40, ACTIVE_TEXT_COLOR);
+        for (int i = 0; i < sectors; i++) {
             double angle = -Math.PI / 2 + i * angleStep();
             int x = position.x + (int) (Math.cos(angle) * middleRadius);
             int y = position.y + (int) (Math.sin(angle) * middleRadius);
             int width = (int) Math.min(halfWidth * 2 - TEXT_PADDING * 2, 2 * middleRadius * Math.sin(angleStep() / 2) - TEXT_PADDING * 2);
-            List<FormattedCharSequence> lines = font.split(labels.get(i), width);
-            float scale = Math.min(1, (halfWidth * 2 - TEXT_PADDING * 2) / (lines.size() * font.lineHeight));
-            graphics.pose().pushPose();
-            graphics.pose().translate(x, y, 0);
-            graphics.pose().scale(scale, scale, 1);
-            for (int line = 0; line < lines.size(); line++) {
-                graphics.drawCenteredString(font, lines.get(line), 0, line * font.lineHeight - lines.size() * font.lineHeight / 2, hovered == i ? HOVER_TEXT_COLOR : selected.get(i) ? ACTIVE_TEXT_COLOR : TEXT_COLOR);
-            }
-            graphics.pose().popPose();
+            int color = hovered == i ? HOVER_TEXT_COLOR : selected.get(i) ? ACTIVE_TEXT_COLOR : TEXT_COLOR;
+            drawLabel(graphics, labels.get(i), x, y, width, halfWidth * 2 - TEXT_PADDING * 2, color);
         }
         icon.draw(graphics, mouseX, mouseY, position.x - ICON_SIZE / 2f, position.y - ICON_SIZE / 2f - font.lineHeight / 2f, ICON_SIZE, ICON_SIZE);
         graphics.drawCenteredString(font, Component.translatable(back == null ? "mm.menu.modes" : "mm.menu.back"), position.x, position.y + ICON_SIZE / 2, TEXT_COLOR);
-        graphics.drawCenteredString(font, Component.translatable("mm.menu.hint"), position.x, getPosition().y + HINT_Y, TEXT_COLOR);
+        String hint = notice == null ? "mm.menu.hint" : "mm.menu.back_hint";
+        graphics.drawCenteredString(font, Component.translatable(hint), position.x, getPosition().y + HINT_Y, TEXT_COLOR);
+    }
+
+    @OnlyIn(Dist.CLIENT)
+    private static void drawLabel(GuiGraphics graphics, Component label, int x, int y, int width, float height, int color) {
+        var font = Minecraft.getInstance().font;
+        List<FormattedCharSequence> lines = font.split(label, width);
+        float scale = Math.min(1, height / (lines.size() * font.lineHeight));
+        graphics.pose().pushPose();
+        graphics.pose().translate(x, y, 0);
+        graphics.pose().scale(scale, scale, 1);
+        for (int line = 0; line < lines.size(); line++) {
+            graphics.drawCenteredString(font, lines.get(line), 0, line * font.lineHeight - lines.size() * font.lineHeight / 2, color);
+        }
+        graphics.pose().popPose();
     }
 
     @OnlyIn(Dist.CLIENT)

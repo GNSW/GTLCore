@@ -1,6 +1,6 @@
 {
   "parent": "minecraft:item/generated",
   "textures": {
-    "layer0": "gtlcore:item/ultimate_terminal"
+    "layer0": "gtlcore:item/gtl_terminal"
   }
 }

@@ -26,7 +26,7 @@ import java.util.Arrays;
 import java.util.List;
 
 /**
- * Structure detection shared by the ultimate terminal: reports the first mismatching position of an unformed
+ * The GTL terminal reports the first mismatching position of an unformed
  * multiblock, honouring the terminal's mirror switch and repetition count.
  */
 public final class StructureDetection {

@@ -66,6 +66,11 @@ public class GTLItems {
             .model(NonNullBiConsumer.noop())
             .register();
 
+    public static final ItemEntry<GtlTerminalItem> GTL_TERMINAL = REGISTRATE
+            .item("gtl_terminal", GtlTerminalItem::new)
+            .lang("GTL Terminal")
+            .register();
+
     public static final ItemEntry<RulerItem> RULER = REGISTRATE
             .item("ruler", RulerItem::new)
             .properties(p -> p.stacksTo(1))
@@ -463,16 +468,6 @@ public class GTLItems {
             .properties(stack -> stack.stacksTo(16))
             .onRegister(attach(new TooltipBehavior(lines -> {
                 lines.add(Component.translatable("gtlcore.item.ultimate_tea.tooltip").withStyle(ChatFormatting.GOLD, ChatFormatting.BOLD, ChatFormatting.ITALIC));
-            })))
-            .register();
-
-    public static ItemEntry<ComponentItem> ULTIMATE_TERMINAL = REGISTRATE
-            .item("ultimate_terminal", ComponentItem::create)
-            .properties((p) -> p.stacksTo(1))
-            .onRegister(GTItems.attach(new UltimateTerminalBehavior(), new TooltipBehavior(lines -> {
-                lines.add(Component.translatable("gtlcore.item.ultimate_terminal.tooltip.0").withStyle(ChatFormatting.GRAY));
-                lines.add(Component.translatable("gtlcore.item.ultimate_terminal.tooltip.1").withStyle(ChatFormatting.GRAY));
-                lines.add(Component.translatable("gtlcore.item.ultimate_terminal.tooltip.2").withStyle(ChatFormatting.GRAY));
             })))
             .register();
 

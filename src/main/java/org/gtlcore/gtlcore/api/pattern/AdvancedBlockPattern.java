@@ -1,7 +1,6 @@
 package org.gtlcore.gtlcore.api.pattern;
 
-import org.gtlcore.gtlcore.common.item.UltimateTerminalBehavior;
-import org.gtlcore.gtlcore.integration.ae2.WirelessTerminalGridResolver;
+import org.gtlcore.gtlcore.common.item.TerminalBuildBehavior;
 import org.gtlcore.gtlcore.integration.ae2.wireless.CuriosCompat;
 import org.gtlcore.gtlcore.integration.terminal.StableBlockCandidates;
 import org.gtlcore.gtlcore.mixin.gtm.api.machine.IMultiblockStateInvoker;
@@ -164,9 +163,8 @@ public class AdvancedBlockPattern extends BlockPattern {
     }
 
     public void autoBuild(Player player, MultiblockState worldState,
-                          UltimateTerminalBehavior.AutoBuildSetting autoBuildSetting) {
+                          TerminalBuildBehavior.AutoBuildSetting autoBuildSetting) {
         Level world = player.level();
-        int minZ = -centerOffset[4];
         // Terminal probes must not clear the state used by the asynchronous structure checker.
         MultiblockState buildState = new MultiblockState(world, worldState.controllerPos);
         clearWorldState(buildState);
@@ -200,9 +198,9 @@ public class AdvancedBlockPattern extends BlockPattern {
         int[] repeat = getConfiguredRepetitions(autoBuildSetting.getRepeatCount());
 
         int[] order = this.groups.sliceOrder(repeat);
-        // 有组时控制器之前的深度随份数变化，-centerOffset[4] 只对应最大深度；按实际序列重新定位。
+        // Repeated slices before the controller affect its offset even without repeat groups.
         int startDepth = controllerDepth(order);
-        if (this.groups.isGrouped() && startDepth >= 0) minZ = -startDepth;
+        int minZ = startDepth >= 0 ? -startDepth : -centerOffset[4];
 
         for (int step = 0, z = minZ; step < order.length; step++, z++) {
             int c = order[step];
@@ -215,6 +213,7 @@ public class AdvancedBlockPattern extends BlockPattern {
                             centerPos.getX() + basisX.getX() * x + basisY.getX() * y + basisZ.getX() * z,
                             centerPos.getY() + basisX.getY() * x + basisY.getY() * y + basisZ.getY() * z,
                             centerPos.getZ() + basisX.getZ() * x + basisY.getZ() * y + basisZ.getZ() * z);
+                    if (!world.isLoaded(pos) || world.isOutsideBuildHeight(pos) || !world.mayInteract(player, pos)) continue;
                     updateWorldState(buildState, pos, predicate);
                     ItemStack itemStack = null;
                     if (!world.isEmptyBlock(pos)) {
@@ -297,6 +296,7 @@ public class AdvancedBlockPattern extends BlockPattern {
                     IItemHandler handler = null;
                     int foundSlot = -1;
                     for (ItemStack candidate : candidates) {
+                        if (candidate.isEmpty()) continue;
                         net.minecraft.world.level.material.Fluid fluid = getFluid(candidate);
                         if (fluid != null) {
                             if (aeMode && aeInventory != null &&
@@ -355,7 +355,7 @@ public class AdvancedBlockPattern extends BlockPattern {
                     }
 
                     if (autoBuildSetting.isReplaceMode() && itemStack != null) {
-                        world.removeBlock(pos, true);
+                        if (!world.removeBlock(pos, true)) continue;
                         if (!insertItemIntoAE(aeInventory, itemStack, source) && holderHandler != null) {
                             holderHandler.insertItem(holderSlot, itemStack, false);
                         }
@@ -363,8 +363,7 @@ public class AdvancedBlockPattern extends BlockPattern {
 
                     if (fluidToPlace != null) {
                         BlockState state = fluidToPlace.defaultFluidState().createLegacyBlock();
-                        if (!state.isAir()) {
-                            world.setBlock(pos, state, 3);
+                        if (!state.isAir() && world.setBlock(pos, state, 3)) {
                             placeBlockPos.add(pos);
                             blocks.put(pos, state);
                             if (fluidFromAE) {
@@ -375,7 +374,7 @@ public class AdvancedBlockPattern extends BlockPattern {
                         BlockPlaceContext context = new BlockPlaceContext(world, player, InteractionHand.MAIN_HAND,
                                 found, BlockHitResult.miss(player.getEyePosition(0), Direction.UP, pos));
                         InteractionResult interactionResult = itemBlock.place(context);
-                        if (interactionResult != InteractionResult.FAIL) {
+                        if (interactionResult.consumesAction()) {
                             placeBlockPos.add(pos);
                             if (foundFromAE) {
                                 aeInventory.extract(AEItemKey.of(aeItemToExtract), 1, Actionable.MODULATE, source);
@@ -421,7 +420,7 @@ public class AdvancedBlockPattern extends BlockPattern {
     }
 
     public void dismantleMultiblock(IMultiController controller, Player player,
-                                    UltimateTerminalBehavior.AutoBuildSetting autoBuildSetting) {
+                                    TerminalBuildBehavior.AutoBuildSetting autoBuildSetting) {
         var level = player.level();
         // 仅在服务端执行
         if (level.isClientSide()) return;
@@ -472,7 +471,7 @@ public class AdvancedBlockPattern extends BlockPattern {
                             .offset(centerPos.getX(), centerPos.getY(), centerPos.getZ());
 
                     // 避开控制器本身
-                    if (pos.equals(centerPos)) continue;
+                    if (pos.equals(centerPos) || !level.isLoaded(pos) || !level.mayInteract(player, pos)) continue;
 
                     BlockState blockState = level.getBlockState(pos);
                     if (blockState.isAir()) continue;
@@ -484,20 +483,21 @@ public class AdvancedBlockPattern extends BlockPattern {
                     if (!blockState.isAir()) {
                         if (level instanceof ServerLevel serverLevel) {
                             if (blockState.getBlock() instanceof LiquidBlock) {
-                                if (aeInventory != null) {
+                                if (level.setBlock(pos, Blocks.AIR.defaultBlockState(), 3) &&
+                                        aeInventory != null && blockState.getFluidState().isSource()) {
                                     aeInventory.insert(AEFluidKey.of(sourceFluid(blockState.getFluidState().getType())),
                                             FluidType.BUCKET_VOLUME, Actionable.MODULATE, source);
                                 }
-                                level.setBlock(pos, Blocks.AIR.defaultBlockState(), 3);
                                 continue;
                             }
 
                             // 1. 获取方块原本应掉落的物品列表
                             List<ItemStack> drops = Block.getDrops(blockState, serverLevel, pos, serverLevel.getBlockEntity(pos), player, player.getMainHandItem());
                             // 2. 直接移除方块
-                            level.setBlock(pos, Blocks.AIR.defaultBlockState(), 3);
+                            if (!level.setBlock(pos, Blocks.AIR.defaultBlockState(), 3)) continue;
                             // 3. 将物品存入玩家物品栏（优先嵌套容器，其次原生背包，最后掉落）
                             for (ItemStack drop : drops) {
+                                if (drop.isEmpty()) continue;
                                 ItemStack remainder = drop;
                                 if (aeInventory != null) {
                                     long inserted = aeInventory.insert(AEItemKey.of(remainder), remainder.getCount(), Actionable.MODULATE, source);
@@ -793,17 +793,14 @@ public class AdvancedBlockPattern extends BlockPattern {
         return false;
     }
 
+    @Nullable
     private IGrid findBestGrid(Level level, Player player, @Nullable GlobalPos boundCoord) {
-        if (boundCoord != null) {
-            if (boundCoord.dimension().equals(level.dimension())) {
-                BlockEntity be = level.getBlockEntity(boundCoord.pos());
-                IGridNode node = getGridNode(be);
-                if (node != null && node.getGrid() != null) {
-                    return node.getGrid();
-                }
-            }
+        if (boundCoord != null && boundCoord.dimension().equals(level.dimension()) &&
+                level.hasChunkAt(boundCoord.pos()) && level.mayInteract(player, boundCoord.pos())) {
+            IGridNode node = getGridNode(level.getBlockEntity(boundCoord.pos()));
+            if (node != null && node.isActive()) return node.getGrid();
         }
-        return WirelessTerminalGridResolver.find(player, level);
+        return null;
     }
 
     private boolean canInsertItemIntoAE(@Nullable MEStorage aeInventory, ItemStack stack, IActionSource source) {

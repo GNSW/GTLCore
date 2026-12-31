@@ -2,7 +2,7 @@ package org.gtlcore.gtlcore.client;
 
 import org.gtlcore.gtlcore.GTLCore;
 import org.gtlcore.gtlcore.client.fix.ShaderHighlightOverlay;
-import org.gtlcore.gtlcore.common.item.UltimateTerminalBehavior;
+import org.gtlcore.gtlcore.common.item.TerminalBuildBehavior;
 import org.gtlcore.gtlcore.network.GTLNetworkHandler;
 import org.gtlcore.gtlcore.network.packet.CStructureDetect;
 
@@ -19,10 +19,7 @@ import net.minecraftforge.client.event.InputEvent;
 import net.minecraftforge.eventbus.api.SubscribeEvent;
 import net.minecraftforge.fml.common.Mod;
 
-/**
- * Sprint key + right-click with the ultimate terminal runs the structure detection instead of opening the build
- * settings.
- */
+/** Sprint + right-click on a controller runs detection for the GTL terminal. */
 @Mod.EventBusSubscriber(modid = GTLCore.MOD_ID, value = Dist.CLIENT)
 @OnlyIn(Dist.CLIENT)
 public final class StructureDetectClient {
@@ -34,8 +31,8 @@ public final class StructureDetectClient {
         if (!event.isUseItem() || event.getHand() != InteractionHand.MAIN_HAND) return;
         var mc = Minecraft.getInstance();
         if (mc.player == null || mc.level == null || mc.screen != null) return;
-        if (!UltimateTerminalBehavior.isUltimateTerminal(mc.player.getMainHandItem())) return;
         if (!isControlDown(mc) || mc.player.isShiftKeyDown()) return;
+        if (!TerminalBuildBehavior.canDetect(mc.player)) return;
         if (!(mc.hitResult instanceof BlockHitResult hitResult)) return;
         BlockPos pos = hitResult.getBlockPos();
         if (!(MetaMachine.getMachine(mc.level, pos) instanceof IMultiController)) return;

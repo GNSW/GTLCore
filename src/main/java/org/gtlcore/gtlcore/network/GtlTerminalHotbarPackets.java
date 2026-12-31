@@ -10,6 +10,7 @@ import org.gtlcore.gtlcore.common.item.TerminalShortcuts;
 import org.gtlcore.gtlcore.integration.ae2.TerminalAeLinks;
 import org.gtlcore.gtlcore.integration.ae2.TerminalAeNetworkInfo;
 import org.gtlcore.gtlcore.integration.ae2.TerminalAeNetworkInfo.Hatch;
+import org.gtlcore.gtlcore.integration.terminal.TerminalAccess;
 
 import net.minecraft.client.Minecraft;
 import net.minecraft.core.BlockPos;
@@ -39,6 +40,7 @@ import net.minecraftforge.network.simple.SimpleChannel;
 
 import appeng.api.networking.IGrid;
 import appeng.api.networking.IGridNode;
+import org.jetbrains.annotations.Nullable;
 
 import java.lang.ref.WeakReference;
 import java.util.ArrayList;
@@ -56,8 +58,8 @@ public final class GtlTerminalHotbarPackets {
     private static final int SCAN_RANGE = 16;
     private static final int MAX_RESULTS = 4096;
     private static final int DIRECTORY_TTL = 20 * 60;
-    // Server thread only. Permissions are player-specific and a directory must not keep a grid alive.
-    private static final Map<ServerPlayer, HatchDirectory> DIRECTORIES = new WeakHashMap<>();
+    // Neither pending packets nor cached directories hold a strong reference to a player or grid.
+    private static final Map<ServerPlayer, AeState> AE_STATES = new WeakHashMap<>();
     private static final SimpleChannel CHANNEL = NetworkRegistry.newSimpleChannel(GTLCore.id("terminal_hotbar"),
             () -> VERSION, GtlTerminalHotbarPackets::accepts, GtlTerminalHotbarPackets::accepts);
 
@@ -101,7 +103,10 @@ public final class GtlTerminalHotbarPackets {
                     var config = GtlTerminalConfig.get(player);
                     if ("ShareAeEnabled".equals(packet.key())) TerminalAeLinks.refresh(player, config);
                     config.update(packet.key(), packet.value());
-                    if ("AeEnabled".equals(packet.key()) && config.aeEnabled()) TerminalAeLinks.refresh(player, config);
+                    if ("AeEnabled".equals(packet.key())) {
+                        if (config.aeEnabled()) TerminalAeLinks.refresh(player, config);
+                        else aeState(player).requests.cancelConnect();
+                    }
                 }
                 // Echo rejected edits too, so optimistic client state cannot outlive a rejected action.
                 sync(player);
@@ -120,8 +125,7 @@ public final class GtlTerminalHotbarPackets {
             var context = supplier.get();
             context.enqueueWork(() -> {
                 ServerPlayer player = context.getSender();
-                if (player == null || !canEdit(player) || !GtlTerminalConfig.get(player).aeEnabled()) return;
-                CHANNEL.send(PacketDistributor.PLAYER.with(() -> player), new ScanResult(scan(player)));
+                if (player != null) aeState(player).requests.requestScan();
             });
             context.setPacketHandled(true);
         }, Optional.of(NetworkDirection.PLAY_TO_SERVER));
@@ -151,22 +155,12 @@ public final class GtlTerminalHotbarPackets {
             var context = supplier.get();
             context.enqueueWork(() -> {
                 ServerPlayer player = context.getSender();
-                if (player == null) return;
-                if (canEdit(player)) {
-                    var config = GtlTerminalConfig.get(player);
-                    if (config.aeEnabled() && !packet.enabled()) {
-                        config.setAeNode(null);
-                    } else if (config.aeEnabled() && packet.enabled() && packet.pos() != null) {
-                        var node = accessibleNode(player, config, packet.pos());
-                        if (node != null) {
-                            config.setAeNode(savedPosition(player, config, packet.pos(), node.getGrid()));
-                            TerminalAeLinks.refresh(player, config);
-                        } else {
-                            player.sendSystemMessage(Component.translatable("gtlcore.terminal.ae.connect_failed"));
-                        }
-                    }
-                }
-                sync(player);
+                if (player == null || !canEdit(player) || (packet.enabled() && packet.pos() == null)) return;
+                var config = GtlTerminalConfig.get(player);
+                if (!config.aeEnabled()) return;
+                // Clear the binding at once. A newer request also supersedes a queued connect.
+                if (!packet.enabled()) config.setAeNode(null);
+                aeState(player).requests.requestConnect(packet);
             });
             context.setPacketHandled(true);
         }, Optional.of(NetworkDirection.PLAY_TO_SERVER));
@@ -179,10 +173,7 @@ public final class GtlTerminalHotbarPackets {
             context.enqueueWork(() -> {
                 var player = context.getSender();
                 if (player == null || packet.offset() < 0) return;
-                var config = GtlTerminalConfig.get(player);
-                var node = canEdit(player) && config.aeEnabled() ? accessibleNode(player, config, packet.pos()) : null;
-                var info = node == null ? null : inspect(player, node.getGrid(), packet);
-                CHANNEL.send(PacketDistributor.PLAYER.with(() -> player), new Info(packet.pos(), packet.requestId(), info));
+                aeState(player).requests.requestInspect(packet);
             });
             context.setPacketHandled(true);
         }, Optional.of(NetworkDirection.PLAY_TO_SERVER));
@@ -229,7 +220,10 @@ public final class GtlTerminalHotbarPackets {
                     context.enqueueWork(() -> {
                         var player = context.getSender();
                         if (player == null) return;
-                        if (canEdit(player)) GtlTerminalConfig.get(player).forgetAe(packet.pos());
+                        if (canEdit(player)) {
+                            aeState(player).requests.cancelConnect();
+                            GtlTerminalConfig.get(player).forgetAe(packet.pos());
+                        }
                         sync(player);
                     });
                     context.setPacketHandled(true);
@@ -345,7 +339,7 @@ public final class GtlTerminalHotbarPackets {
     }
 
     private static IGridNode nodeAt(ServerPlayer player, Level level, BlockPos pos) {
-        if (level == null || !level.hasChunkAt(pos) || !level.mayInteract(player, pos)) return null;
+        if (!TerminalAccess.canInteract(player, level, pos)) return null;
         var node = AdvancedBlockPattern.getGridNode(level.getBlockEntity(pos));
         return node != null && node.getGrid() != null ? node : null;
     }
@@ -355,24 +349,68 @@ public final class GtlTerminalHotbarPackets {
         return pos.dimension().equals(player.level().dimension()) ? validNode(player, pos.pos()) : null;
     }
 
-    private static TerminalAeNetworkInfo inspect(ServerPlayer player, IGrid grid, Inspect request) {
+    private static AeState aeState(ServerPlayer player) {
+        return AE_STATES.computeIfAbsent(player, ignored -> new AeState());
+    }
+
+    private static void processRequests(ServerPlayer player, AeState state) {
+        long tick = player.server.overworld().getGameTime();
+        var requests = state.requests;
+        if (state.directory != null && (tick - state.directory.collectedAt() >= DIRECTORY_TTL || !canEdit(player))) {
+            state.directory = null;
+        }
+        if (requests.takeScan(tick)) {
+            boolean enabled = canEdit(player) && GtlTerminalConfig.get(player).aeEnabled();
+            CHANNEL.send(PacketDistributor.PLAYER.with(() -> player), new ScanResult(enabled ? scan(player) : List.of()));
+        }
+        var connect = requests.takeConnect(tick);
+        if (connect != null) {
+            var config = GtlTerminalConfig.get(player);
+            if (connect.enabled() && canEdit(player) && config.aeEnabled()) {
+                var node = accessibleNode(player, config, connect.pos());
+                if (node != null) {
+                    config.setAeNode(savedPosition(player, config, connect.pos(), node.getGrid()));
+                    TerminalAeLinks.refresh(player, config);
+                } else {
+                    player.sendSystemMessage(Component.translatable("gtlcore.terminal.ae.connect_failed"));
+                }
+            }
+            sync(player);
+        }
+        var inspect = requests.takeInspect(tick);
+        if (inspect != null) {
+            var config = GtlTerminalConfig.get(player);
+            var node = canEdit(player) && config.aeEnabled() ? accessibleNode(player, config, inspect.pos()) : null;
+            var info = node == null ? null : tryInspect(player, node.getGrid(), inspect, state, tick);
+            if (node != null && info == null) {
+                // A rebuild is cooling down. Retry with fresh permissions unless a newer request replaces it.
+                requests.requestInspect(inspect);
+                return;
+            }
+            CHANNEL.send(PacketDistributor.PLAYER.with(() -> player), new Info(inspect.pos(), inspect.requestId(), info));
+        }
+    }
+
+    /** Returns null only when a directory rebuild must wait for the next collection interval. */
+    @Nullable
+    private static TerminalAeNetworkInfo tryInspect(ServerPlayer player, IGrid grid, Inspect request, AeState state, long tick) {
         // Pairing only checks whether the target is accessible.
         if (request.requestId() == 0) return TerminalAeNetworkInfo.from(grid, List.of(), 0);
-        var cached = DIRECTORIES.get(player);
-        if (cached != null && cached.requestId() == request.requestId() && cached.pos().equals(request.pos()) &&
-                cached.grid().get() == grid) {
+        var cached = state.directory;
+        boolean canCollect = state.requests.canCollect(tick);
+        if (cached != null && cached.grid().get() == grid && (!canCollect || cached.requestId() == request.requestId())) {
             var page = TerminalAeNetworkInfo.from(grid, cached.entries(), request.offset());
             if (page.canView(player)) {
-                DIRECTORIES.put(player, new HatchDirectory(request.pos(), request.requestId(), cached.grid(), cached.entries(), player.tickCount));
+                if (cached.requestId() != request.requestId()) {
+                    state.directory = new HatchDirectory(request.requestId(), cached.grid(), cached.entries(), cached.collectedAt());
+                }
                 return page;
             }
         }
+        if (!canCollect) return null;
+        state.requests.collected(tick);
         var entries = TerminalAeNetworkInfo.collectHatches(grid, player);
-        if (entries.size() > TerminalAeNetworkInfo.PAGE_SIZE) {
-            DIRECTORIES.put(player, new HatchDirectory(request.pos(), request.requestId(), new WeakReference<>(grid), entries, player.tickCount));
-        } else {
-            DIRECTORIES.remove(player);
-        }
+        state.directory = new HatchDirectory(request.requestId(), new WeakReference<>(grid), entries, tick);
         return TerminalAeNetworkInfo.from(grid, entries, request.offset());
     }
 
@@ -445,11 +483,13 @@ public final class GtlTerminalHotbarPackets {
 
     @SubscribeEvent
     public static void resetOnSpectating(TickEvent.PlayerTickEvent event) {
-        if (event.phase == TickEvent.Phase.END && event.player instanceof ServerPlayer player && player.tickCount % 20 == 0) {
-            var directory = DIRECTORIES.get(player);
-            if (directory != null && (!canEdit(player) || player.tickCount - directory.lastAccess() >= DIRECTORY_TTL)) DIRECTORIES.remove(player);
-            var config = GtlTerminalConfig.get(player);
-            if (config.aeEnabled() && TerminalAeLinks.refresh(player, config)) sync(player);
+        if (event.phase == TickEvent.Phase.END && event.player instanceof ServerPlayer player) {
+            var state = AE_STATES.get(player);
+            if (state != null) processRequests(player, state);
+            if (player.tickCount % 20 == 0) {
+                var config = GtlTerminalConfig.get(player);
+                if (config.aeEnabled() && TerminalAeLinks.refresh(player, config)) sync(player);
+            }
         }
         if (event.phase == TickEvent.Phase.START && (event.player.isSpectator() || !event.player.isAlive())) {
             var hotbar = GtlTerminalHotbar.of(event.player.getInventory());
@@ -476,7 +516,13 @@ public final class GtlTerminalHotbarPackets {
 
     private record ScanResult(List<GlobalPos> nodes) {}
 
-    private record HatchDirectory(GlobalPos pos, int requestId, WeakReference<IGrid> grid, List<Hatch> entries, int lastAccess) {}
+    private static final class AeState {
+
+        private final TerminalAeRequests<Connect, Inspect> requests = new TerminalAeRequests<>();
+        private HatchDirectory directory;
+    }
+
+    private record HatchDirectory(int requestId, WeakReference<IGrid> grid, List<Hatch> entries, long collectedAt) {}
 
     private record Inspect(GlobalPos pos, int requestId, int offset) {}
 

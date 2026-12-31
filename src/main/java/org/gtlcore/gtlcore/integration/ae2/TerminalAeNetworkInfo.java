@@ -1,6 +1,7 @@
 package org.gtlcore.gtlcore.integration.ae2;
 
 import org.gtlcore.gtlcore.common.machine.multiblock.part.ae.MEExtendedOutputPartMachineBase;
+import org.gtlcore.gtlcore.integration.terminal.TerminalAccess;
 
 import com.gregtechceu.gtceu.api.machine.MetaMachine;
 import com.gregtechceu.gtceu.integration.ae2.machine.MEBusPartMachine;
@@ -61,7 +62,7 @@ public record TerminalAeNetworkInfo(int channels, double stored, double capacity
         for (var hatch : hatches) {
             var level = player.server.getLevel(hatch.pos().dimension());
             var pos = hatch.pos().pos();
-            if (level == null || !level.hasChunkAt(pos) || !level.mayInteract(player, pos)) return false;
+            if (!TerminalAccess.canInteract(player, level, pos)) return false;
         }
         return true;
     }
@@ -77,7 +78,7 @@ public record TerminalAeNetworkInfo(int channels, double stored, double capacity
                     continue;
                 var pos = machine.getPos();
                 if (!visited.computeIfAbsent(level.dimension(), key -> new LongOpenHashSet()).add(pos.asLong())) continue;
-                if (!level.hasChunkAt(pos) || !level.mayInteract(player, pos)) continue;
+                if (!TerminalAccess.canInteract(player, level, pos)) continue;
                 hatches.add(new Hatch(GlobalPos.of(level.dimension(), pos.immutable()), machine.getDefinition().getBlock()));
             }
         }

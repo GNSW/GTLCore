@@ -3,6 +3,7 @@ package org.gtlcore.gtlcore.network.packet;
 import org.gtlcore.gtlcore.api.pattern.StructureDetection;
 import org.gtlcore.gtlcore.common.item.GtlTerminalConfig;
 import org.gtlcore.gtlcore.common.item.TerminalBuildBehavior;
+import org.gtlcore.gtlcore.integration.terminal.TerminalAccess;
 
 import com.gregtechceu.gtceu.api.machine.MetaMachine;
 import com.gregtechceu.gtceu.api.machine.feature.multiblock.IMultiController;
@@ -45,7 +46,7 @@ public class CStructureDetect implements IMessage<CStructureDetect> {
         if (!(player instanceof ServerPlayer) || pos == null || !player.isAlive() || player.isSpectator()) return;
         if (!TerminalBuildBehavior.canDetect(player)) return;
         var level = player.level();
-        if (!level.isLoaded(pos)) return;
+        if (!TerminalAccess.canInteract(player, level, pos)) return;
         if (player.getEyePosition().distanceToSqr(Vec3.atCenterOf(pos)) > MAX_DETECT_DISTANCE * MAX_DETECT_DISTANCE) return;
         if (MetaMachine.getMachine(level, pos) instanceof IMultiController controller) {
             var config = GtlTerminalConfig.get(player);

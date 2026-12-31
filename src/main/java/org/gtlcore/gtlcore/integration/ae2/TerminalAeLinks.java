@@ -3,6 +3,7 @@ package org.gtlcore.gtlcore.integration.ae2;
 import org.gtlcore.gtlcore.api.pattern.AdvancedBlockPattern;
 import org.gtlcore.gtlcore.common.item.GtlTerminalConfig;
 import org.gtlcore.gtlcore.integration.ae2.wireless.CuriosCompat;
+import org.gtlcore.gtlcore.integration.terminal.TerminalAccess;
 
 import net.minecraft.client.Minecraft;
 import net.minecraft.core.GlobalPos;
@@ -30,16 +31,16 @@ public final class TerminalAeLinks {
         GlobalPos bound = config.boundAE();
         GlobalPos old = config.sharedAePoint();
         GlobalPos point = null;
-        if (!config.aeEnabled()) return false;
+        if (!player.isAlive() || player.isSpectator() || !config.aeEnabled()) return false;
         if (bound != null) {
             var level = player.server.getLevel(bound.dimension());
             // A temporarily unloaded network must not erase a saved preference or force-load chunks.
             if (level != null && !level.hasChunkAt(bound.pos())) return false;
-            if (level != null && level.mayInteract(player, bound.pos())) {
+            if (TerminalAccess.canInteract(player, level, bound.pos())) {
                 var entity = level.getBlockEntity(bound.pos());
                 var node = AdvancedBlockPattern.getGridNode(entity);
                 if (node != null && node.getGrid() != null) {
-                    point = entity instanceof IWirelessAccessPoint ? bound : findPoint(node.getGrid(), old);
+                    point = entity instanceof IWirelessAccessPoint ? bound : findPoint(player, node.getGrid(), old);
                 }
             }
         }
@@ -49,10 +50,11 @@ public final class TerminalAeLinks {
     }
 
     @Nullable
-    private static GlobalPos findPoint(IGrid grid, @Nullable GlobalPos previous) {
+    private static GlobalPos findPoint(ServerPlayer player, IGrid grid, @Nullable GlobalPos previous) {
         GlobalPos first = null;
         for (var access : grid.getMachines(WirelessAccessPointBlockEntity.class)) {
             var location = access.getLocation();
+            if (!TerminalAccess.canInteract(player, location.getLevel(), location.getPos())) continue;
             GlobalPos point = GlobalPos.of(location.getLevel().dimension(), location.getPos());
             if (point.equals(previous)) return previous;
             if (first == null) first = point;
@@ -68,12 +70,25 @@ public final class TerminalAeLinks {
         if (server != null && server.isSameThread()) {
             for (ServerPlayer player : server.getPlayerList().getPlayers()) {
                 GlobalPos point = carriedLink(player, stack);
-                if (point != null) return point;
+                if (point != null && canUsePoint(player, point)) return point;
             }
         } else if (FMLEnvironment.dist == Dist.CLIENT) {
             return Client.lookup(stack);
         }
         return null;
+    }
+
+    // A saved address can outlive a claim change or a grid split between periodic refreshes.
+    private static boolean canUsePoint(ServerPlayer player, GlobalPos point) {
+        GlobalPos bound = GtlTerminalConfig.get(player).boundAE();
+        if (bound == null) return false;
+        var level = player.server.getLevel(bound.dimension());
+        if (!TerminalAccess.canInteract(player, level, bound.pos())) return false;
+        var node = AdvancedBlockPattern.getGridNode(level.getBlockEntity(bound.pos()));
+        if (node == null || node.getGrid() == null) return false;
+        var target = player.server.getLevel(point.dimension());
+        return TerminalAccess.canInteract(player, target, point.pos()) &&
+                target.getBlockEntity(point.pos()) instanceof IWirelessAccessPoint access && access.getGrid() == node.getGrid();
     }
 
     @Nullable

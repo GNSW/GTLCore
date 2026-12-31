@@ -2,6 +2,7 @@ package org.gtlcore.gtlcore.common.item;
 
 import org.gtlcore.gtlcore.api.event.TerminalBuildEvent;
 import org.gtlcore.gtlcore.api.pattern.AdvancedBlockPattern;
+import org.gtlcore.gtlcore.integration.terminal.TerminalAccess;
 
 import com.gregtechceu.gtceu.api.machine.IMachineBlockEntity;
 import com.gregtechceu.gtceu.api.machine.MetaMachine;
@@ -61,8 +62,7 @@ public final class TerminalBuildBehavior {
     public static InteractionResult useOnServer(UseOnContext context, Player player, CompoundTag tag) {
         var level = context.getLevel();
         var blockPos = context.getClickedPos();
-        if (level.isClientSide || !player.isAlive() || player.isSpectator() || !player.mayBuild() ||
-                !level.mayInteract(player, blockPos))
+        if (!TerminalAccess.canInteract(player, level, blockPos) || !TerminalAccess.canEdit(player, level, blockPos))
             return InteractionResult.PASS;
         var metaMachine = MetaMachine.getMachine(level, blockPos);
         if (!(metaMachine instanceof IMultiController controller)) return InteractionResult.PASS;

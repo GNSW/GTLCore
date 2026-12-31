@@ -3,6 +3,7 @@ package org.gtlcore.gtlcore.api.pattern;
 import org.gtlcore.gtlcore.common.item.TerminalBuildBehavior;
 import org.gtlcore.gtlcore.integration.ae2.wireless.CuriosCompat;
 import org.gtlcore.gtlcore.integration.terminal.StableBlockCandidates;
+import org.gtlcore.gtlcore.integration.terminal.TerminalAccess;
 import org.gtlcore.gtlcore.mixin.gtm.api.machine.IMultiblockStateInvoker;
 import org.gtlcore.gtlcore.utils.DirectionalBlockStates;
 
@@ -213,7 +214,7 @@ public class AdvancedBlockPattern extends BlockPattern {
                             centerPos.getX() + basisX.getX() * x + basisY.getX() * y + basisZ.getX() * z,
                             centerPos.getY() + basisX.getY() * x + basisY.getY() * y + basisZ.getY() * z,
                             centerPos.getZ() + basisX.getZ() * x + basisY.getZ() * y + basisZ.getZ() * z);
-                    if (!world.isLoaded(pos) || world.isOutsideBuildHeight(pos) || !world.mayInteract(player, pos)) continue;
+                    if (!TerminalAccess.canEdit(player, world, pos)) continue;
                     updateWorldState(buildState, pos, predicate);
                     ItemStack itemStack = null;
                     if (!world.isEmptyBlock(pos)) {
@@ -299,6 +300,7 @@ public class AdvancedBlockPattern extends BlockPattern {
                         if (candidate.isEmpty()) continue;
                         net.minecraft.world.level.material.Fluid fluid = getFluid(candidate);
                         if (fluid != null) {
+                            if (!TerminalAccess.canEditFluid(player, world, pos)) continue;
                             if (aeMode && aeInventory != null &&
                                     aeInventory.extract(AEFluidKey.of(fluid), FluidType.BUCKET_VOLUME, Actionable.SIMULATE, source) >= FluidType.BUCKET_VOLUME) {
                                 fluidToPlace = fluid;
@@ -373,6 +375,7 @@ public class AdvancedBlockPattern extends BlockPattern {
                     } else if (found != null && found.getItem() instanceof BlockItem itemBlock) {
                         BlockPlaceContext context = new BlockPlaceContext(world, player, InteractionHand.MAIN_HAND,
                                 found, BlockHitResult.miss(player.getEyePosition(0), Direction.UP, pos));
+                        if (!pos.equals(context.getClickedPos())) continue;
                         InteractionResult interactionResult = itemBlock.place(context);
                         if (interactionResult.consumesAction()) {
                             placeBlockPos.add(pos);
@@ -396,7 +399,7 @@ public class AdvancedBlockPattern extends BlockPattern {
             // adjust facing
             var pos = entry.getKey();
             var block = entry.getValue();
-            if (!(block instanceof IMultiController)) {
+            if (!(block instanceof IMultiController) && TerminalAccess.canEdit(player, world, pos)) {
                 if (block instanceof BlockState && placeBlockPos.contains(pos)) {
                     resetFacing(pos, (BlockState) block, frontFacing, (p, f) -> {
                         Object object = blocks.get(p.relative(f));
@@ -415,8 +418,11 @@ public class AdvancedBlockPattern extends BlockPattern {
             }
         }));
         // 精确 state 的候选（楼梯/活板门/灯）要在 resetFacing 之后再落一次，否则朝向会被按控制器重算。
-        exactStates.forEach((pos, state) -> world.setBlock(pos,
-                DirectionalBlockStates.toActualState(state, frontFacing), 3));
+        exactStates.forEach((pos, state) -> {
+            if (TerminalAccess.canEdit(player, world, pos)) {
+                world.setBlock(pos, DirectionalBlockStates.toActualState(state, frontFacing), 3);
+            }
+        });
     }
 
     public void dismantleMultiblock(IMultiController controller, Player player,
@@ -471,7 +477,7 @@ public class AdvancedBlockPattern extends BlockPattern {
                             .offset(centerPos.getX(), centerPos.getY(), centerPos.getZ());
 
                     // 避开控制器本身
-                    if (pos.equals(centerPos) || !level.isLoaded(pos) || !level.mayInteract(player, pos)) continue;
+                    if (pos.equals(centerPos) || !TerminalAccess.canEdit(player, level, pos)) continue;
 
                     BlockState blockState = level.getBlockState(pos);
                     if (blockState.isAir()) continue;
@@ -483,6 +489,7 @@ public class AdvancedBlockPattern extends BlockPattern {
                     if (!blockState.isAir()) {
                         if (level instanceof ServerLevel serverLevel) {
                             if (blockState.getBlock() instanceof LiquidBlock) {
+                                if (!TerminalAccess.canEditFluid(player, level, pos)) continue;
                                 if (level.setBlock(pos, Blocks.AIR.defaultBlockState(), 3) &&
                                         aeInventory != null && blockState.getFluidState().isSource()) {
                                     aeInventory.insert(AEFluidKey.of(sourceFluid(blockState.getFluidState().getType())),
@@ -706,6 +713,7 @@ public class AdvancedBlockPattern extends BlockPattern {
                 if (predicate.isAny()) continue;
                 BlockPos pos = setActualRelativeOffset(x, y, z, facing, upwardsFacing, isFlipped)
                         .offset(centerPos.getX(), centerPos.getY(), centerPos.getZ());
+                if (!level.hasChunkAt(pos) || level.isOutsideBuildHeight(pos)) continue;
                 BlockState blockState = level.getBlockState(pos);
                 if (!blockState.isAir() && isBlockValid(blockState, pos, predicate, probeState)) score++;
             }
@@ -796,7 +804,7 @@ public class AdvancedBlockPattern extends BlockPattern {
     @Nullable
     private IGrid findBestGrid(Level level, Player player, @Nullable GlobalPos boundCoord) {
         if (boundCoord != null && boundCoord.dimension().equals(level.dimension()) &&
-                level.hasChunkAt(boundCoord.pos()) && level.mayInteract(player, boundCoord.pos())) {
+                TerminalAccess.canInteract(player, level, boundCoord.pos())) {
             IGridNode node = getGridNode(level.getBlockEntity(boundCoord.pos()));
             if (node != null && node.isActive()) return node.getGrid();
         }

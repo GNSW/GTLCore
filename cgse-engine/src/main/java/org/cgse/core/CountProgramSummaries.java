@@ -44,7 +44,6 @@ final class CountProgramSummaries<K> implements AutoCloseable {
     }
 
     synchronized void put(PlanStep program, SequenceSummary<K> summary) {
-        if (budget.availableBytes() < budget.reservedBytes()) return;
         budget.prepareCache("count_program_reuse", () -> retain(program, summary));
     }
 
@@ -58,7 +57,7 @@ final class CountProgramSummaries<K> implements AutoCloseable {
             for (var amount : amounts.values()) {
                 bytes += (amount.bitLength() + 7L) / 8;
             }
-        if (bytes > budget.availableBytes() / 16 || !budget.tryReserve(bytes)) return;
+        if (bytes > budget.availableBytes() / 16 || !budget.tryReserveSpare(bytes)) return;
         if (entries.size() == 16) {
             var iterator = entries.values().iterator();
             budget.release(iterator.next().bytes);
@@ -67,8 +66,12 @@ final class CountProgramSummaries<K> implements AutoCloseable {
         entries.put(program, new Entry<>(summary, bytes));
     }
 
-    synchronized void trim() {
-        if (budget.availableBytes() < budget.reservedBytes()) close();
+    synchronized void trim(long request) {
+        var it = entries.values().iterator();
+        while (it.hasNext() && budget.shortage(request) > 0) {
+            budget.release(it.next().bytes);
+            it.remove();
+        }
     }
 
     @Override

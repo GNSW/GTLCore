@@ -32,7 +32,6 @@ public final class PlanVerification<K> implements AutoCloseable {
     private final SummaryComputation<K> computation;
     private PlanCountComputation counts;
     private Map<String, BigInteger> multiplicities;
-    private long refillWorkFloor = -1;
     private SequenceSummary<K> summary;
     private Iterator<K> keys;
     private Iterator<Map.Entry<String, BigInteger>> patterns;
@@ -42,7 +41,7 @@ public final class PlanVerification<K> implements AutoCloseable {
     private final Output output;
     private Map<K, BigInteger> totals;
     private int phase;
-    private boolean checkingSeeds, exactTarget;
+    private boolean checkingSeeds, exactTarget, loansListed = true;
 
     public PlanVerification(GraphPlan<K> plan, PlanningBudget budget) {
         this(plan, budget, null);
@@ -73,14 +72,6 @@ public final class PlanVerification<K> implements AutoCloseable {
         return new PlanVerification<>(funded, budget, null, Output.NONE, known);
     }
 
-    /** Replay the historical accounting policy for paired measurements. A
-     * search owner chooses the evidence it needs before it begins a replay. */
-    static <K> PlanVerification<K> refillAfterWork(GraphPlan<K> funded, PlanningBudget budget, long floor) {
-        var verification = new PlanVerification<K>(funded, budget);
-        verification.refillWorkFloor = floor;
-        return verification;
-    }
-
     /** Internal assembly owns this exact immutable word and its bindings. The
      * completed fold replaces arithmetic only; goals/seeds and production
      * bookkeeping still use the new plan. Public verification never trusts a
@@ -90,14 +81,6 @@ public final class PlanVerification<K> implements AutoCloseable {
         var known = new IdentityHashMap<PlanStep, SequenceSummary<K>>();
         known.put(word, summary);
         return new PlanVerification<>(plan, budget, null, Output.ALL, known);
-    }
-
-    /** The refill owner preserves the original suffix and all its bindings. */
-    static <K> PlanVerification<K> refillAfterWork(GraphPlan<K> funded, PlanningBudget budget, long floor,
-                                                   PlanStep suffix, SequenceSummary<K> summary) {
-        var verification = folded(funded, budget, suffix, summary);
-        verification.refillWorkFloor = floor;
-        return verification;
     }
 
     /** Only the exact immutable plan produced by this assembly can reuse its
@@ -136,6 +119,8 @@ public final class PlanVerification<K> implements AutoCloseable {
             throw failure;
         }
     }
+
+    boolean expanded() { return phase == 0 && computation.expanded(); }
 
     private boolean stepMeasured() {
         // Summary, key and count iterators own their charges. Only the
@@ -188,7 +173,7 @@ public final class PlanVerification<K> implements AutoCloseable {
         // entry (including zero changes for returned tools). Remaining initial
         // keys have zero need/change/goal and are already nonnegative in GraphPlan,
         // so checking unused inventory again cannot reject another plan.
-        for (int operation = 0; operation < 32; operation++) {
+        do {
             budget.check();
             K key;
             if (keys.hasNext()) {
@@ -200,21 +185,20 @@ public final class PlanVerification<K> implements AutoCloseable {
             } else {
                 keys = null;
                 if (output == Output.NONE || output == Output.FORCED &&
-                        (targetDelta.signum() <= 0 || targetDelta.compareTo(BigInteger.valueOf(plan.amount())) >= 0) ||
-                        refillWorkFloor >= 0 && budget.nodes() >= refillWorkFloor) {
+                        (targetDelta.signum() <= 0 || targetDelta.compareTo(BigInteger.valueOf(plan.amount())) >= 0)) {
                     phase = 4;
                     return;
                 }
                 // The paid index contains only firing multiplicities of this
                 // exact immutable word. Gross outputs use the current bindings.
-                // A refill quality pass still owns its existing scheduling floor.
-                var known = refillWorkFloor < 0 ? plan.knownPatternTimes() : null;
+                var known = plan.knownPatternTimes();
                 if (known != null) beginProduction(known);
                 else { counts = new PlanCountComputation(plan.steps()); phase = 2; }
                 return;
             }
             BigInteger goal = BigInteger.valueOf(plan.seeds().getOrDefault(key, 0L));
             BigInteger delta = summary.delta(key);
+            if (delta.signum() >= 0 && summary.required(key).compareTo(goal) > 0) loansListed = false;
             boolean target = key.equals(plan.target());
             if (target) {
                 goal = goal.add(BigInteger.valueOf(plan.amount()));
@@ -224,7 +208,7 @@ public final class PlanVerification<K> implements AutoCloseable {
             BigInteger initial = plan.initialExact().getOrDefault(key, BigInteger.ZERO);
             if (target) exactTarget = initial.equals(required);
             if (initial.compareTo(required) < 0) throw new IllegalArgumentException("Unfunded prefix: " + key);
-        }
+        } while (budget.continueTurn());
     }
 
     SequenceSummary<K> summary() {
@@ -247,12 +231,20 @@ public final class PlanVerification<K> implements AutoCloseable {
         return java.util.Objects.equals(key, plan.target()) ? targetDelta : checked.delta(key);
     }
 
-    boolean provesNetPrefix(GraphPlan<K> subject) {
+    // A private funded copy clears the invoice while retaining its exact
+    // opening. This covers physical replay only. Bill publication still
+    // checks the missing vector against the actual request inventory.
+    boolean sameFunding(GraphPlan<K> subject) {
         return checkedFold(subject) != null && java.util.Objects.equals(plan.target(), subject.target()) &&
                 plan.amount() == subject.amount() && plan.preserveSeeds() == subject.preserveSeeds() &&
-                plan.seeds() == subject.seeds() && plan.initialExact() == subject.initialExact() &&
-                targetDelta.compareTo(BigInteger.valueOf(plan.amount())) >= 0;
+                plan.seeds() == subject.seeds() && plan.initialExact() == subject.initialExact();
     }
+
+    boolean provesNetPrefix(GraphPlan<K> subject) {
+        return sameFunding(subject) && targetDelta.compareTo(BigInteger.valueOf(plan.amount())) >= 0;
+    }
+
+    boolean loansListed() { return phase == 4 && loansListed; }
 
     boolean exactTarget() { return phase == 4 && exactTarget; }
 

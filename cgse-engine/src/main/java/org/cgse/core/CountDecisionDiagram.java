@@ -19,11 +19,14 @@ final class CountDecisionDiagram implements CountContinuation.WithProof {
     }
 
     private final List<ExactLinearProgram.Constraint> source;
-    private List<ExactLinearProgram.Constraint> rows;
+    private List<ExactLinearProgram.Constraint> rows = new ArrayList<>();
     private BitSet support;
     private int cursor;
     private boolean projecting;
     private int active, widest;
+    private int boundRow, upperValue;
+    private boolean bounded;
+    private boolean recordable;
     // Retain the partially read row across all three scans. Its sum
     // belongs to projection, root setup or witness verification in turn.
     private Iterator<Map.Entry<Integer, BigInteger>> terms;
@@ -37,8 +40,7 @@ final class CountDecisionDiagram implements CountContinuation.WithProof {
     private Node other;
     private final BigInteger[] lower, upper;
     private final PlanningBudget budget;
-    private long allowance;
-    private final long retentionLimit;
+    private long stepStart;
     private int[] order, widths;
     private BigInteger[][] minimum, maximum, coefficients;
     private List<Node> frontier = new ArrayList<>();
@@ -49,58 +51,23 @@ final class CountDecisionDiagram implements CountContinuation.WithProof {
     private BigInteger[] counts;
     private boolean complete, infeasible;
 
-    CountDecisionDiagram(List<ExactLinearProgram.Constraint> rows, BigInteger[] lower, BigInteger[] upper, PlanningBudget budget, long maximumWork) {
-        this.source = this.rows = rows;
+    CountDecisionDiagram(List<ExactLinearProgram.Constraint> rows, BigInteger[] lower, BigInteger[] upper, PlanningBudget budget) {
+        this.source = rows;
         this.lower = lower;
         this.upper = upper;
         this.budget = budget;
-        retentionLimit = budget.availableBytes() / 8;
-        allowance = Math.min(maximumWork, budget.remainingWork() / 16);
-        if (allowance < 2048) {
-            complete = true;
-            return;
-        }
         int n = lower.length;
-        if (within(n, rows.size()) && spans()) {
-            long bytes = storage(n, rows.size());
-            if (budget.tryReserve(bytes)) {
-                memory = bytes;
-                return;
-            }
-        }
-        // CountReduction retains explicit bounds as inequalities. Count the
-        // residual rows and the dimensions they actually couple before
-        // declaring a diagram too large. Scan only on failed admission.
-        long scratch = 4096L + 16L * n + 8L * Math.min(rows.size(), 512);
-        if (n > 16384 || n + (long) rows.size() > allowance || scratch > retentionLimit || !budget.tryReserve(scratch)) {
+        // Projection uses storage linear in the input. Only allocate dense
+        // suffix tables for live rows and coordinates after box propagation.
+        long scratch = 4096L + 32L * n + 16L * rows.size();
+        if (n + (long) rows.size() > Integer.MAX_VALUE || !budget.tryReserve(scratch)) {
             complete = true;
             return;
         }
         memory = scratch;
         projecting = true;
         support = new BitSet(n);
-        this.rows = new ArrayList<>();
         widths = new int[n];
-    }
-
-    private static long storage(int n, int m) {
-        return 2048L + 256L * (n + 1) * m;
-    }
-
-    private static boolean within(int n, int m) {
-        return n <= 128 && m <= 512 && (long) n * m <= 32768;
-    }
-
-    private boolean spans() {
-        int n = lower.length;
-        widths = new int[n];
-        for (int i = 0; i < lower.length; i++) {
-            if (upper[i] == null) return false;
-            BigInteger width = upper[i].subtract(lower[i]);
-            if (width.signum() < 0 || width.compareTo(BigInteger.valueOf(n > 12 ? 8 : 64)) > 0) return false;
-            widths[i] = width.intValueExact();
-        }
-        return true;
     }
 
     private boolean readRow(ExactLinearProgram.Constraint row, BigInteger[] point) {
@@ -124,42 +91,45 @@ final class CountDecisionDiagram implements CountContinuation.WithProof {
     }
 
     private boolean project() {
-        for (int i = 0; cursor < source.size() && i < 32; i++, cursor++) {
+        for (; cursor < source.size(); cursor++) {
             var row = source.get(cursor);
             if (!marking) {
-                if (terms == null && !charge()) return true;
-                if (!readRow(row, null)) return true;
+                if (terms == null && !charge()) return false;
+                if (!readRow(row, null)) return false;
                 if (sum.compareTo(row.upper()) <= 0) continue;
                 marking = true;
                 terms = row.terms().entrySet().iterator();
             }
             while (terms.hasNext()) {
-                if (!charge()) return true;
+                if (!charge()) return false;
                 int id = terms.next().getKey();
                 if (support.get(id) || lower[id].equals(upper[id])) continue;
                 if (upper[id] == null) return complete = true;
                 BigInteger width = upper[id].subtract(lower[id]);
-                if (width.signum() < 0 || width.compareTo(BigInteger.valueOf(64)) > 0) return complete = true;
+                if (width.signum() < 0 || width.bitLength() > 31) return complete = true;
                 widths[id] = width.intValue();
                 widest = Math.max(widest, widths[id]);
                 support.set(id);
                 active++;
-                if (active > 128 || active > 12 && widest > 8) return complete = true;
             }
             terms = null;
             marking = false;
             rows.add(row);
-            if (!within(active, rows.size())) return complete = true;
         }
-        if (cursor < source.size()) return false;
         // Lift missing coordinates to their lower endpoint. Even an unused
         // column must have a nonempty domain for that lift to be legal.
         while (cursor - source.size() < lower.length) {
-            if (!charge()) return true;
+            if (!charge()) return false;
             int i = cursor++ - source.size();
             if (upper[i] != null && upper[i].compareTo(lower[i]) < 0) return complete = true;
         }
-        reserve(storage(active, rows.size()));
+        if (rows.size() == source.size()) rows = source;
+        if ((long) active * rows.size() > Integer.MAX_VALUE) return complete = true;
+        reserve(2048L + 256L * (active + 1L) * rows.size());
+        // The legacy Diagram codec and its independent replay verifier use
+        // these ranges. Outside them solving remains valid, but an archive
+        // must explicitly report an incomplete proof instead of invalid data.
+        recordable = lower.length <= 16384 && rows.size() <= 512 && active <= 128 && widest <= 64;
         projecting = false;
         cursor = 0;
         return false;
@@ -168,21 +138,21 @@ final class CountDecisionDiagram implements CountContinuation.WithProof {
     private boolean prepared;
 
     private boolean prepare() {
-        int n = support == null ? lower.length : active, m = rows.size();
+        int n = active, m = rows.size();
         if (order == null) {
             if (degrees == null) {
-                if (!charge()) return true;
+                if (!charge()) return false;
                 degrees = new int[lower.length];
                 residual = new ArrayList<>(m);
             }
             // Compute the ordering and the residuals in the same walk.
             while (residual.size() < m) {
                 var row = rows.get(residual.size());
-                if (!readRow(row, lower)) return true;
+                if (!readRow(row, lower)) return false;
                 residual.add(row.upper().subtract(sum));
             }
             var ids = new ArrayList<Integer>();
-            for (int i = 0; i < lower.length; i++) if (support == null || support.get(i)) ids.add(i);
+            for (int i = 0; i < lower.length; i++) if (support.get(i)) ids.add(i);
             ids.sort(Comparator.<Integer>comparingInt(i -> -degrees[i]).thenComparingInt(i -> i));
             order = ids.stream().mapToInt(Integer::intValue).toArray();
             degrees = null;
@@ -193,7 +163,7 @@ final class CountDecisionDiagram implements CountContinuation.WithProof {
             Arrays.fill(maximum[n], BigInteger.ZERO);
         }
         while (cursor < n * m) {
-            if (!charge()) return true;
+            if (!charge()) return false;
             int at = n - 1 - cursor / m, r = cursor++ % m;
             BigInteger a = rows.get(r).terms().getOrDefault(order[at], BigInteger.ZERO);
             coefficients[at][r] = a;
@@ -203,7 +173,7 @@ final class CountDecisionDiagram implements CountContinuation.WithProof {
         }
         var root = List.copyOf(residual);
         frontier.add(new Node(root, null, 0));
-        if (budget.proofJournal() != null) proofLayers.add(List.of(root));
+        if (recordable && budget.proofJournal() != null) proofLayers.add(List.of(root));
         residual = null;
         cursor = 0;
         prepared = true;
@@ -211,24 +181,32 @@ final class CountDecisionDiagram implements CountContinuation.WithProof {
     }
 
     public boolean step() {
-        if (complete || paused) return true;
+        stepStart = work;
+        if (complete) return true;
         try {
             budget.checkpoint();
-            if (retaining && work >= allowance) return paused = true;
             if (projecting) return project();
             if (!prepared) return prepare();
             if (layer == order.length) return verify();
             // Opening a group of transitions costs one unit only once,
             // even when the caller resumes with one unit at a time.
             if (edgesLeft == 0) {
-                if (!charge()) return true;
+                if (!charge()) return false;
                 edgesLeft = 32;
             }
             while (edgesLeft > 0 && parent < frontier.size()) {
                 Node previous = frontier.get(parent);
+                if (!bounded && !bound(previous)) return false;
+                if (value > upperValue) {
+                    parent++;
+                    value = 0;
+                    bounded = false;
+                    edgesLeft--;
+                    continue;
+                }
                 if (residual == null) residual = new ArrayList<>();
                 while (residual.size() < rows.size()) {
-                    if (!charge()) return true;
+                    if (!charge()) return false;
                     int r = residual.size();
                     BigInteger b = previous.residual.get(r).subtract(coefficients[layer][r].multiply(BigInteger.valueOf(value)));
                     if (b.compareTo(minimum[layer + 1][r]) < 0) {
@@ -237,20 +215,23 @@ final class CountDecisionDiagram implements CountContinuation.WithProof {
                     }
                     residual.add(b.min(maximum[layer + 1][r]));
                 }
-                if (residual != null && !insert(previous)) return true;
+                if (residual != null && !insert(previous)) return false;
                 residual = null;
                 edgesLeft--;
-                if (++value > widths[order[layer]]) {
+                if (value == upperValue) {
                     parent++;
                     value = 0;
-                }
+                    bounded = false;
+                } else value++;
             }
             if (parent == frontier.size()) {
                 frontier = new ArrayList<>(next.values());
                 next.clear();
                 parent = value = edgesLeft = 0;
                 layer++;
-                if (budget.proofJournal() != null) proofLayers.add(frontier.stream().map(Node::residual).toList());
+                if (frontier.size() > 65536) recordable = false;
+                if (recordable && budget.proofJournal() != null)
+                    proofLayers.add(frontier.stream().map(Node::residual).toList());
                 // Closing the last edge and recording its proof are one transition.
                 if (frontier.isEmpty()) {
                     infeasible = true;
@@ -264,6 +245,34 @@ final class CountDecisionDiagram implements CountContinuation.WithProof {
             close();
             throw failure;
         }
+    }
+
+    // A transition x must satisfy a*x + min(suffix) <= residual for
+    // each row. Intersect these bounds while preserving the cursor across
+    // turns. Binary coordinates use the ordinary edge scan directly.
+    private boolean bound(Node node) {
+        int width = widths[order[layer]];
+        if (boundRow == 0) upperValue = width;
+        if (width > 1) {
+            while (boundRow < rows.size() && value <= upperValue) {
+                if (!charge()) return false;
+                int r = boundRow++;
+                var a = coefficients[layer][r];
+                var room = node.residual.get(r).subtract(minimum[layer + 1][r]);
+                if (a.signum() >= 0 && room.signum() < 0) upperValue = -1;
+                else if (a.signum() > 0) {
+                    var high = room.divide(a);
+                    if (high.bitLength() <= 31) upperValue = Math.min(upperValue, high.intValue());
+                } else if (a.signum() < 0 && room.signum() < 0) {
+                    var low = room.negate().subtract(BigInteger.ONE).divide(a.negate()).add(BigInteger.ONE);
+                    if (low.bitLength() > 31) upperValue = -1;
+                    else value = Math.max(value, low.intValue());
+                }
+            }
+        }
+        bounded = true;
+        boundRow = 0;
+        return true;
     }
 
     // Greater capacity on every row dominates the same suffix. The next
@@ -297,7 +306,6 @@ final class CountDecisionDiagram implements CountContinuation.WithProof {
             }
         }
         pending = null;
-        if (created >= 16384) throw new Stop();
         reserve(160L + 96L * rows.size());
         created++;
         var key = List.copyOf(residual);
@@ -307,7 +315,7 @@ final class CountDecisionDiagram implements CountContinuation.WithProof {
 
     private boolean verify() {
         if (witness == null) {
-            if (!charge()) return true;
+            if (!charge()) return false;
             for (Node node : frontier) {
                 if (node.residual.stream().anyMatch(v -> v.signum() < 0)) continue;
                 witness = lower.clone();
@@ -324,7 +332,7 @@ final class CountDecisionDiagram implements CountContinuation.WithProof {
         }
         while (cursor < source.size()) {
             var row = source.get(cursor);
-            if (!readRow(row, witness)) return true;
+            if (!readRow(row, witness)) return false;
             if (sum.compareTo(row.upper()) > 0) throw new IllegalStateException("Decision diagram witness violates original constraint");
             cursor++;
         }
@@ -334,7 +342,7 @@ final class CountDecisionDiagram implements CountContinuation.WithProof {
 
     private boolean finish(String detail) {
         if (infeasible) budget.exportProof(sink -> {
-            if (proofLayers.size() != layer + 1) {
+            if (!recordable || proofLayers.size() != layer + 1) {
                 // Late attachment (or a disabled layer) omits part of the
                 // replay. It does not invalidate the live frontier proof.
                 sink.markIncomplete();
@@ -347,11 +355,11 @@ final class CountDecisionDiagram implements CountContinuation.WithProof {
             var high = upper.clone();
             var permutation = new ArrayList<Integer>(lower.length);
             for (int id : order) permutation.add(id);
-            if (support != null) for (int i = 0; i < high.length; i++) if (!support.get(i)) {
+            for (int i = 0; i < high.length; i++) if (!support.get(i)) {
                 if (high[i] == null) high[i] = lower[i];
                 permutation.add(i);
             }
-            sink.add(new CountProof.Diagram(support == null ? "integer_decision_diagram" : "integer_interval_diagram",
+            sink.add(new CountProof.Diagram(order.length == lower.length ? "integer_decision_diagram" : "integer_interval_diagram",
                     lower.length, rows.stream().map(CountProof::row).toList(), Arrays.asList(lower),
                     Arrays.asList(high), permutation, proofLayers));
         });
@@ -361,18 +369,14 @@ final class CountDecisionDiagram implements CountContinuation.WithProof {
     }
 
     private boolean charge() {
-        if (work >= allowance) {
-            if (!retaining) throw new Stop();
-            paused = true;
-            return false;
-        }
+        if (work > stepStart && budget.yieldRequested()) return false;
         budget.check();
         work++;
         return true;
     }
 
     private void reserve(long bytes) {
-        if (retaining && bytes > retentionLimit - memory || !budget.tryReserve(bytes)) throw new Stop();
+        if (!budget.tryReserve(bytes)) throw new Stop();
         memory += bytes;
     }
 
@@ -385,10 +389,6 @@ final class CountDecisionDiagram implements CountContinuation.WithProof {
         return infeasible;
     }
 
-    private boolean retaining, paused;
-
-    CountDecisionDiagram retained() { retaining = true; return this; }
-    public boolean paused() { return paused; }
     public long work() { return work; }
     // Growing a frontier is paid work, not evidence that a witness is nearer.
     // Reward completed layers rather than exponential state accumulation.
@@ -396,16 +396,9 @@ final class CountDecisionDiagram implements CountContinuation.WithProof {
     public boolean matches(List<ExactLinearProgram.Constraint> rows, BigInteger[] low, BigInteger[] high) {
         return source.equals(rows) && Arrays.equals(lower, low) && Arrays.equals(upper, high);
     }
-    public void resume(long quantum) {
-        if (!paused || complete) throw new IllegalStateException("CountDecisionDiagram is not paused");
-        allowance = CountContinuation.deadline(work, quantum, budget);
-        paused = false;
-    }
-
     @Override
     public void close() {
         complete = true;
-        paused = false;
         terms = null;
         pending = null;
         other = null;

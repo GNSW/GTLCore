@@ -4,6 +4,7 @@
 package org.cgse.core;
 
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -18,22 +19,22 @@ final class CapturedFixedTools<K> implements AutoCloseable {
     private final Map<K, Long> stock;
     private final Set<K> external;
     private final PlanningBudget budget;
-    private final long started, allowance;
     private final List<CapturedCatalog.Entry<K>> selected = new ArrayList<>();
     private List<CapturedRecipe.Input<K>> changed;
+    // Simultaneous slots in one firing cannot each claim the same tool.
+    // Retain the original choices where a stocked projection runs out.
+    private Map<K, Long> claimed;
     private List<CapturedRecipe.Candidate<K>> fixed;
     private int slot, candidate;
     private long bytes;
     private boolean matched;
 
     CapturedFixedTools(List<CapturedCatalog.Entry<K>> sources, Map<K, Long> stock,
-                       Set<K> external, PlanningBudget budget, long allowance) {
+                       Set<K> external, PlanningBudget budget) {
         this.sources = sources;
         this.stock = stock;
         this.external = external;
         this.budget = budget;
-        this.started = budget.nodes();
-        this.allowance = allowance;
     }
 
     static boolean possible(CapturedRecipe.Input<?> input, CapturedRecipe.Candidate<?> value) {
@@ -45,12 +46,12 @@ final class CapturedFixedTools<K> implements AutoCloseable {
         if (!possible(input, value)) return false;
         var key = value.stack().what();
         var family = value.family();
-        return !external.contains(key) && stock.getOrDefault(key, 0L) >= input.multiplier() &&
+        return !external.contains(key) && stock.getOrDefault(key, 0L) -
+                (claimed == null ? 0L : claimed.getOrDefault(key, 0L)) >= input.multiplier() &&
                 family.accepts(key) && family.capacity(key) == Long.MAX_VALUE && key.equals(family.nominalAfterOne(key));
     }
 
     boolean step() {
-        if (remaining() < 1024) return true;
         budget.compilationCheck();
         if (bytes == 0 && !reserve(256L + 24L * sources.size())) return true;
         if (selected.size() == sources.size()) return true;
@@ -73,7 +74,13 @@ final class CapturedFixedTools<K> implements AutoCloseable {
                 if (changed == null) {
                     if (!reserve(384L + 144L * recipe.inputs().size())) return true;
                     changed = new ArrayList<>(recipe.inputs());
+                    claimed = new HashMap<>();
                 }
+                // Reserve one admissible representative, not all alternatives.
+                // The physical solve remains responsible for the joint binding.
+                var key = fixed.get(0).stack().what();
+                if (!claimed.containsKey(key) && !reserve(128)) return true;
+                claimed.merge(key, input.multiplier(), Math::addExact);
                 changed.set(slot, new CapturedRecipe.Input<>(input.multiplier(), fixed, input.mode()));
             }
             fixed = null;
@@ -85,7 +92,7 @@ final class CapturedFixedTools<K> implements AutoCloseable {
                 selected.add(new CapturedCatalog.Entry<>(source.id(), source.binding(),
                         new CapturedRecipe<>(changed, recipe.outputs(), recipe.external(), true)));
                 matched = true;
-                changed = null;
+                changed = null; claimed = null;
             }
             slot = 0;
         }
@@ -93,10 +100,8 @@ final class CapturedFixedTools<K> implements AutoCloseable {
     }
 
     List<CapturedCatalog.Entry<K>> result() {
-        return matched && selected.size() == sources.size() && remaining() >= 1024 ? selected : null;
+        return matched && selected.size() == sources.size() ? selected : null;
     }
-
-    long remaining() { return allowance - (budget.nodes() - started); }
 
     private boolean reserve(long extra) {
         if (!budget.tryReserve(extra)) return false;
@@ -108,7 +113,7 @@ final class CapturedFixedTools<K> implements AutoCloseable {
         if (bytes > 0) budget.release(bytes);
         bytes = 0;
         selected.clear();
-        changed = null;
+        changed = null; claimed = null;
         fixed = null;
     }
 }

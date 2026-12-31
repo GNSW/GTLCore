@@ -55,7 +55,7 @@ final class SeedStartupGuard<K> implements AutoCloseable {
     private K current, scanRoot;
     private long minimum, memory;
     private boolean rootProducers, selfRequired;
-    private enum Phase { INDEX, ROOTS, PROPAGATE, DEFICITS, CONVERSION, DONE }
+    private enum Phase { PROBE, INDEX, ROOTS, PROPAGATE, DEFICITS, CONVERSION, DONE }
     private Phase phase = Phase.INDEX;
     private int visitedCapacity;
     private Set<K> transfers = new HashSet<>();
@@ -63,6 +63,7 @@ final class SeedStartupGuard<K> implements AutoCloseable {
     private Iterator<K> debits;
     private Set<K> lotGains = new HashSet<>();
     private boolean targetChecked;
+    private K pendingRoot;
     private StartupDebit<K, GraphRecipe<K>> indirect;
     private CapturedStateReturnClosure<K> wear;
 
@@ -81,13 +82,16 @@ final class SeedStartupGuard<K> implements AutoCloseable {
         this.amount = amount; this.budget = budget;
         catalog = excluded.isEmpty() && available instanceof GraphRecipeCatalog<K> indexed ? indexed : null;
         recipes = available.iterator();
+        if (catalog != null && catalog.producerIndexAvailable() && catalog.startup() == null) {
+            phase = Phase.PROBE;
+            keys = summary.required().keySet().iterator();
+        }
     }
 
     boolean step() {
-        budget.check();
-        // A wide recipe or high-fanout material must not monopolize the
-        // caller's continuation. Retain cursors for every adjacency scan.
-        for (int work = 0; work < 24; work++) if (advance()) return true;
+        do {
+            if (advance()) return true;
+        } while (budget.continueTurn());
         return false;
     }
 
@@ -198,16 +202,27 @@ final class SeedStartupGuard<K> implements AutoCloseable {
                 }
                 finishIndex();
             }
-        } else if (phase == Phase.ROOTS) {
+        } else if (phase == Phase.PROBE || phase == Phase.ROOTS) {
             // Only consumed, produced inputs can lose a restart token. If the
             // candidate spends only terminal material, the closure cannot add
             // a seed obligation. Inspect each key once before building it.
-            if (keys.hasNext() || !targetChecked && !summary.required().containsKey(target)) {
+            if (pendingRoot != null || keys.hasNext() || !targetChecked && !summary.required().containsKey(target)) {
                 K key;
-                if (keys.hasNext()) key = keys.next();
+                if (pendingRoot != null) { key = pendingRoot; pendingRoot = null; }
+                else if (keys.hasNext()) key = keys.next();
                 else { key = target; targetChecked = true; }
-                if (!external.contains(key) && spendsAfterDelivery(summary, key, target, amount) && producers.containsKey(key) &&
-                        (wear == null || !wear.isolatedWear(key))) {
+                if (!external.contains(key) && spendsAfterDelivery(summary, key, target, amount)) {
+                    // Every net-growing producer has a physical output. If none
+                    // of the consumed keys has one, building the full startup
+                    // index cannot discover a root. A hit only requests indexing.
+                    if (phase == Phase.PROBE) {
+                        if (catalog.hasProducer(key)) {
+                            phase = Phase.INDEX;
+                            pendingRoot = key;
+                        }
+                        return false;
+                    }
+                    if (!producers.containsKey(key) || wear != null && wear.isolatedWear(key)) return false;
                     if (unresolvedRoots.add(key)) reserve(48);
                     enqueueScan(key);
                     // A finite intermediate stock may enable a conversion
@@ -611,7 +626,8 @@ final class SeedStartupGuard<K> implements AutoCloseable {
 
     private void finishIndex() {
         recipes = null; indexing = null; indexedOutputs = debits = null;
-        keys = summary.required().keySet().iterator(); phase = Phase.ROOTS;
+        if (keys == null) keys = summary.required().keySet().iterator();
+        phase = Phase.ROOTS;
     }
 
     private void borrowIndex(GraphRecipeCatalog.Startup<K> index) {
@@ -699,6 +715,7 @@ final class SeedStartupGuard<K> implements AutoCloseable {
         pending.clear(); supplied.clear(); enabled.clear(); waiting.clear(); actions.clear(); blocked.clear(); visited.clear(); unlimited.clear();
         scanned.clear(); scanKeys.clear(); scanPending.clear(); unresolvedRoots.clear();
         indexedOutputs = null; enabledOutputs = null; scannedInputs = null; walkedInputs = null; walkedRecipes = null;
+        keys = null; recipes = null; pendingRoot = null;
         activeConsumers = null; indexing = null; scanning = null; enabling = null; suppliedKey = null;
     }
 }

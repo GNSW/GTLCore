@@ -55,8 +55,7 @@ final class SeriesBatchAllocation<K> implements AutoCloseable {
     private final Set<K> external;
     private final boolean force, preserve;
     private final PlanningBudget budget;
-    private final long start, allowance, compileAllowance;
-    private final PlanningBudget.Meter service = new PlanningBudget.Meter();
+    private final long start;
     private final Map<K, Node> nodes = new LinkedHashMap<>();
     private final ArrayDeque<Node> pending = new ArrayDeque<>();
     private final ArrayList<Node> order = new ArrayList<>();
@@ -72,8 +71,8 @@ final class SeriesBatchAllocation<K> implements AutoCloseable {
     private Node current;
     private List<Lot<K>> options;
     private BigInteger need;
-    private RefillBatchCounts<K> pair;
-    private BatchCoverSearch cover;
+    private InputLotCover<K> cover;
+    private boolean split, pricedIntermediate, projectedCurrencies;
     private AllocationSearch.Candidate<K> assembly;
     private GraphPlan<K> result;
     private long memory;
@@ -99,7 +98,7 @@ final class SeriesBatchAllocation<K> implements AutoCloseable {
     }
 
     boolean directBill() {
-        return !claimed && (blend != null || routed) && !minimum && assembly != null && assembly.terminalDeficits() &&
+        return !claimed && (blend != null || routed || split) && !minimum && assembly != null && assembly.terminalDeficits() &&
                 assembly.checkedBill(result, compiler, stock, external);
     }
 
@@ -116,8 +115,6 @@ final class SeriesBatchAllocation<K> implements AutoCloseable {
         this.preserve = preserve;
         this.budget = budget;
         this.start = start;
-        allowance = budget.remainingWork() / 8;
-        compileAllowance = budget.remainingCompilationWork() / 8;
     }
 
     private boolean reserve(long bytes) {
@@ -143,12 +140,6 @@ final class SeriesBatchAllocation<K> implements AutoCloseable {
 
     boolean step() {
         if (done) return true;
-        try (var turn = service.enter(budget)) {
-            return advance();
-        }
-    }
-
-    private boolean advance() {
         budget.checkpoint();
         if (memory == 0) {
             if (!reserve(1024)) return true;
@@ -162,15 +153,11 @@ final class SeriesBatchAllocation<K> implements AutoCloseable {
                 item.required = item.required.add(BigInteger.valueOf(seed.getValue()));
             }
         }
-        // The scout allowance is for finding counts. Once the complete word
-        // exists, finish normal physical validation under the shared budget.
-        if (phase != Phase.VERIFY && phase != Phase.PACK && phase != Phase.ROUTE &&
-                (service.search() >= allowance || service.compilation() >= compileAllowance)) return done = true;
         switch (phase) {
             case DISCOVER -> discover();
             case SHIP -> shipment.step();
             case ROUTE -> {
-                if (!routing.step(allowance - service.search())) return false;
+                if (!routing.step()) return false;
                 if (routing.best == null || !preview && routing.paid()) {
                     routing.close();
                     routing = null;
@@ -226,26 +213,27 @@ final class SeriesBatchAllocation<K> implements AutoCloseable {
             }
             case PRICE -> price();
             case MIX -> {
-                if (pair != null) {
-                    if (!pair.step()) return false;
-                    if (pair.firstCount() == null) return done = true;
-                } else {
+                if (at < options.size()) {
                     budget.check();
-                    if (!cover.step()) return false;
-                    if (!cover.complete()) return done = true;
+                    var option = options.get(at++);
+                    if (!nodes.get(option.input()).sources.isEmpty()) pricedIntermediate = true;
+                    if (!cover.add(option.input(), option.output(), option.cost())) return done = true;
+                    return false;
                 }
+                if (!cover.step()) return false;
+                if (!cover.complete()) return done = true;
+                split |= cover.multiple();
+                projectedCurrencies |= pricedIntermediate && cover.multiple();
                 at = 0;
                 phase = Phase.EMIT;
             }
             case EMIT -> {
                 var option = options.get(at);
-                BigInteger count = pair != null ? (at == 0 ? pair.firstCount() : pair.secondCount()) :
-                        cover != null ? cover.count(at) : ZERO;
+                BigInteger count = cover != null ? cover.count(at) : ZERO;
                 emit(current.sources.get(at), count.multiply(option.runs()).add(option.free()));
                 if (++at == options.size()) {
                     if (cover != null) cover.close();
                     cover = null;
-                    pair = null;
                     options = null;
                     groups++;
                     phase = Phase.DEMAND;
@@ -262,8 +250,8 @@ final class SeriesBatchAllocation<K> implements AutoCloseable {
                 var plan = assembly.plan;
                 // Admission may hit the deadline. Expose nothing to the
                 // interrupt handler until the whole bill is transferable.
-                minimum = shipment == null && !routed && exactShortfall(plan);
-                if (!minimum && (routed || blend != null) && PlanRetention.preview(plan)) {
+                minimum = !split && shipment == null && !routed && exactShortfall(plan);
+                if (!minimum && (routed || split || blend != null) && PlanRetention.preview(plan)) {
                     if (routed && !assembly.terminalDeficits()) return done = true;
                     long needed = assembly.witnessBytes() - memory;
                     if (needed > 0 && !reserve(needed)) return done = true;
@@ -633,6 +621,7 @@ final class SeriesBatchAllocation<K> implements AutoCloseable {
             phase = Phase.BLEND;
         } else {
             options = new ArrayList<>(current.sources.size());
+            pricedIntermediate = false;
             at = 0;
             phase = Phase.PRICE;
         }
@@ -640,8 +629,13 @@ final class SeriesBatchAllocation<K> implements AutoCloseable {
 
     private void verify() {
         Collections.reverse(batches);
+        // A private chain which cannot be contracted leaves an intermediate
+        // unit. Unlike a raw feed it may compete with the other feeds further
+        // upstream. Try the physical word on stock, never price one of those
+        // currencies in isolation. A single common input keeps its exact floor.
+        boolean allowPurchases = split ? preview && !projectedCurrencies : routed ? preview : shipment == null;
         assembly = new AllocationSearch.Candidate<>(new PlanStep.Sequence(batches), bindings, target, amount,
-                stock, seeds, external, preserve, force, routed ? preview : shipment == null, budget, start, compiler.mode())
+                stock, seeds, external, preserve, force, allowPurchases, budget, start, compiler.mode())
                 .startupCatalog(compiler.mode() == GraphMode.FULL ? compiler.verificationCatalog() :
                         compiler.catalog(), Set.of());
         phase = Phase.VERIFY;
@@ -651,7 +645,7 @@ final class SeriesBatchAllocation<K> implements AutoCloseable {
         budget.check();
         var recipe = current.sources.get(at++);
         var option = lot(current, recipe);
-        if (option == null || !options.isEmpty() && !option.input().equals(options.get(0).input())) {
+        if (option == null) {
             done = true;
             return;
         }
@@ -667,15 +661,11 @@ final class SeriesBatchAllocation<K> implements AutoCloseable {
             phase = Phase.EMIT;
         } else if (at == current.sources.size()) {
             at = 0;
-            if (options.size() == 2) {
-                var a = options.get(0);
-                var b = options.get(1);
-                pair = new RefillBatchCounts<>(a.output(), a.cost(), b.output(), b.cost(), need, budget);
-            } else {
-                if (!reserve(1024L * options.size())) return;
-                cover = new BatchCoverSearch(need, budget, budget.availableBytes() / 4);
-                for (var o : options) { budget.check(); cover.add(o.output(), o.cost()); }
-            }
+            // An independent balance caps each other feed. For a common
+            // feed the projected minimum is unconditional. With multiple
+            // feeds this is only a proposal for the joint inventory model.
+            cover = new InputLotCover<>(need, null, k ->
+                    PlanningInventory.exactAmount(stock, k).subtract(nodes.get(k).required), budget);
             phase = Phase.MIX;
         }
     }

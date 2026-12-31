@@ -52,9 +52,10 @@ final class CountScheduleReady<K> implements AutoCloseable {
         var groups = topology.singleResource();
         if (groups == null || !available()) return;
         long bytes = 256L + 48L * topology.largestGroup() + (head.length + 7L) / 8;
-        if (!budget.tryReserve(bytes)) return;
-        memory += bytes;
         try {
+            // Cancellation here must release the base index built above.
+            if (!budget.tryReserve(bytes)) return;
+            memory += bytes;
             singleResource = new BitSet(head.length);
             var order = new ArrayList<Integer>(topology.largestGroup());
             for (int k = groups.nextSetBit(0); k >= 0; k = groups.nextSetBit(k + 1)) {
@@ -279,7 +280,7 @@ final class CountScheduleReady<K> implements AutoCloseable {
                 if (external.contains(key)) continue;
                 var stock = held.getOrDefault(key, BigInteger.ZERO);
                 var limit = stock.compareTo(port.getValue()) < 0 ? BigInteger.ZERO :
-                        CountSchedule.batchLimit(available, stock, port.getValue(), actions.get(id).delta(key));
+                        SequenceSummary.batchLimit(available, stock, port.getValue(), actions.get(id).delta(key));
                 if (limit.signum() == 0 || complete && limit.compareTo(available) < 0) {
                     // Only the first unpaid port can unblock this action.
                     // Recheck every port when that material arrives.

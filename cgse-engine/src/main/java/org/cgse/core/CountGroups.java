@@ -24,13 +24,14 @@ final class CountGroups implements AutoCloseable {
     private BigInteger[] counts;
     private long memory;
     private boolean prepared, complete, infeasible;
-    private final List<CountConflict> learned = new ArrayList<>();
+    private final CountMapping.Archive learned;
 
     CountGroups(List<ExactLinearProgram.Constraint> rows, BigInteger[] lower, BigInteger[] upper, PlanningBudget budget) {
         original = rows;
         this.lower = lower;
         this.upper = upper;
         this.budget = budget;
+        learned = new CountMapping.Archive(budget);
     }
 
     boolean step() {
@@ -51,7 +52,7 @@ final class CountGroups implements AutoCloseable {
             solving = null;
             return complete = true;
         }
-        if (result == null) collect(solving.learnedConflicts());
+        if (result == null && !learned.collect(solving, solving::learnedConflicts, this::pullback)) return false;
         solving.close();
         solving = null;
         complete = true;
@@ -88,14 +89,14 @@ final class CountGroups implements AutoCloseable {
         return true;
     }
 
-    private void collect(List<CountConflict> conflicts) {
-        if (conflicts.isEmpty()) return;
+    private CountMapping pullback() {
         var columns = new ArrayList<List<Integer>>();
-        for (int i = 0; i <= Arrays.stream(mapping).max().orElse(-1); i++) columns.add(new ArrayList<>());
+        int last = Arrays.stream(mapping).max().orElse(-1);
+        for (int i = 0; i <= last; i++) columns.add(new ArrayList<>());
         for (int i = 0; i < mapping.length; i++) columns.get(mapping[i]).add(i);
         BigInteger[] shifts = new BigInteger[lower.length];
         Arrays.fill(shifts, BigInteger.ZERO);
-        memory += CountMapping.retain(learned, CountMapping.sums(columns, shifts).conflicts(conflicts, budget), budget);
+        return CountMapping.sums(columns, shifts);
     }
 
     private boolean prepare() {
@@ -220,12 +221,13 @@ final class CountGroups implements AutoCloseable {
     }
 
     List<CountConflict> learnedConflicts() {
-        return List.copyOf(learned);
+        return learned.snapshot();
     }
 
     @Override
     public void close() {
         if (solving != null) solving.close();
+        learned.close();
         budget.release(memory);
         memory = 0;
     }

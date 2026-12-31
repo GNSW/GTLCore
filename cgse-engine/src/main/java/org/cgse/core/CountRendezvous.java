@@ -75,8 +75,7 @@ final class CountRendezvous<K> implements CountShellCompilation.Proposal {
     }
 
     @Override
-    public boolean step(long remainingWork) {
-        if (remainingWork <= 0) return true;
+    public boolean step() {
         budget.check();
         if (scan < counts.length) return !inspect(scan++);
         if (bit < keys.size()) return !boundary(keys.get(bit++));
@@ -147,7 +146,7 @@ final class CountRendezvous<K> implements CountShellCompilation.Proposal {
         BigInteger stock = PlanningInventory.exactAmount(model.stock, key);
         BigInteger need = shell.remainingGoals().getOrDefault(key, BigInteger.ZERO);
         if (feeds.containsKey(key)) {
-            if (stock.compareTo(need) < 0 || stock.bitLength() > CountShellCompilation.MAX_BITS) return false;
+            if (stock.compareTo(need) < 0) return false;
             budget.operation(PlanningBudget.Operation.INTEGER, stock.bitLength());
             BigInteger allowed = stock.subtract(need).divide(BigInteger.valueOf(feeds.get(key)));
             maximum = Math.min(maximum, ExactAmounts.capped(allowed));

@@ -21,7 +21,7 @@ public final class GraphPlan<K> {
     private final SeedOptimality seedOptimality;
     private final RefillOptimality refillOptimality;
     private volatile boolean netProductionVerified;
-    private volatile boolean netPrefixVerified, targetAdvanceVerified;
+    private volatile boolean netPrefixVerified, targetAdvanceVerified, loansListed;
     // This instance only. Never read from a save, inherited by a copy,
     // or inferred from the planner's net production or refill proofs.
     private volatile boolean fundingChecked;
@@ -29,7 +29,9 @@ public final class GraphPlan<K> {
     private MissingSource defaultMissingSource = MissingSource.UNASSESSED;
     private Map<K, MissingSource> missingSources = Map.of();
     private java.util.List<java.util.List<GraphRecipe<K>>> refillCycles = java.util.List.of();
-    private java.util.List<GraphPlan<K>> alternatives = java.util.List.of();
+    private ReceiptOptions<K> alternatives = ReceiptOptions.empty();
+    private boolean alternativesLimited;
+    private boolean alternativesCompared;
     private volatile Map<K, Long> initialView, missingView;
     private volatile Map<String, BigInteger> exactTimes;
     private volatile ExecutionDependencies<K> executionDependencies;
@@ -209,8 +211,11 @@ public final class GraphPlan<K> {
         seeds = original.seeds; missing = original.missing; result = status;
         searchNodes = work; planningNanos = nanos;
         seedOptimality = proof; alternatives = original.alternatives;
+        alternativesLimited = original.alternativesLimited;
+        alternativesCompared = original.alternativesCompared;
         netProductionVerified = original.netProductionVerified;
         netPrefixVerified = original.netPrefixVerified;
+        loansListed = original.loansListed;
         targetAdvanceVerified = original.targetAdvanceVerified;
         initialView = original.initialView; missingView = original.missingView; exactTimes = original.exactTimes;
         shape = original.shape;
@@ -281,14 +286,38 @@ public final class GraphPlan<K> {
         return new GraphPlan<>(this, proof);
     }
 
-    /** Verified incomparable material/seed choices. Entries never contain a recursive frontier. */
+    /** Additional verified material/seed choices. The search may be unfinished,
+     * including a pending dominance comparison. A proof on this word is not
+     * evidence of coverage of the entire Pareto frontier. Entries are flat. */
     public java.util.List<GraphPlan<K>> alternatives() {
         return alternatives;
     }
 
     GraphPlan<K> withAlternatives(java.util.List<GraphPlan<K>> options) {
         GraphPlan<K> copy = new GraphPlan<>(this);
-        copy.alternatives = java.util.List.copyOf(options);
+        copy.alternatives = ReceiptOptions.copy(options);
+        if (copy.alternatives != alternatives) copy.alternativesCompared = false;
+        return copy;
+    }
+
+    /** True only for a singleton or a completed dominance sweep over this
+     * archive. This is a property of the retained set, not an optimality proof. */
+    public boolean alternativesCompared() { return alternatives.isEmpty() || alternativesCompared; }
+
+    GraphPlan<K> comparedAlternatives(ReceiptOptions<K> options) {
+        var copy = withAlternatives(options);
+        copy.alternativesCompared = true;
+        return copy;
+    }
+
+    /** True if the archive explicitly had to shed options for lack of space.
+     * False does not assert complete enumeration of the feasible set. */
+    public boolean alternativesLimited() { return alternativesLimited; }
+
+    GraphPlan<K> withLimitedAlternatives() {
+        if (alternativesLimited) return this;
+        GraphPlan<K> copy = new GraphPlan<>(this);
+        copy.alternativesLimited = true;
         return copy;
     }
 
@@ -297,6 +326,22 @@ public final class GraphPlan<K> {
         return ownedRefill(this, steps, recipes, initial, missing,
                 feasible() ? Result.FEASIBLE_NOT_PROVEN_OPTIMAL : Result.INCOMPLETE_MODEL, searchNodes)
                 .initializeSources(this);
+    }
+
+    // A blanket terminal label summarizes one producer index. When
+    // crossing catalogues carry only per-key explanations whose keys
+    // were visited, never the default inferred for the old domain.
+    GraphPlan<K> projectedChoice() {
+        var copy = restrictedChoice();
+        copy.defaultMissingSource = MissingSource.UNASSESSED;
+        return copy;
+    }
+
+    GraphPlan<K> restrictedArchive() {
+        var primary = projectedChoice();
+        if (alternatives.isEmpty()) return primary;
+        var view = ReceiptOptions.restricted(alternatives);
+        return alternativesCompared ? primary.comparedAlternatives(view) : primary.withAlternatives(view);
     }
 
     /**
@@ -347,9 +392,10 @@ public final class GraphPlan<K> {
         this.preserveSeeds = preserveSeeds;
         this.steps = steps;
         this.recipes = Collections.unmodifiableMap(new LinkedHashMap<>(recipes));
-        this.initial = ExactAmounts.copy(initial);
-        this.seeds = GraphRecipe.amounts(seeds);
-        this.missing = ExactAmounts.copy(missing);
+        boolean receipt = !missing.isEmpty();
+        this.initial = ExactAmounts.copy(initial, receipt);
+        this.seeds = GraphRecipe.amounts(seeds, receipt);
+        this.missing = ExactAmounts.copy(missing, receipt);
         this.result = result;
         this.seedOptimality = null;
         this.refillOptimality = null;
@@ -406,9 +452,10 @@ public final class GraphPlan<K> {
         this.preserveSeeds = original.preserveSeeds;
         this.steps = steps;
         this.recipes = recipes == original.recipes ? recipes : Collections.unmodifiableMap(recipes);
-        this.initial = initial == original.initial ? initial : Collections.unmodifiableMap(initial);
+        this.initial = initial == original.initial ? initial : ReceiptAmounts.freeze(initial);
         this.seeds = original.seeds;
-        this.missing = missing == original.missing ? missing : Collections.unmodifiableMap(missing);
+        this.alternativesLimited = original.alternativesLimited;
+        this.missing = missing == original.missing ? missing : ReceiptAmounts.freeze(missing);
         this.result = result;
         this.seedOptimality = null;
         this.refillOptimality = null;
@@ -419,6 +466,7 @@ public final class GraphPlan<K> {
         boolean sameProgram = steps == original.steps && recipes == original.recipes && initial == original.initial;
         this.netProductionVerified = sameProgram && original.netProductionVerified;
         this.netPrefixVerified = sameProgram && original.netPrefixVerified;
+        this.loansListed = sameProgram && original.loansListed;
         this.targetAdvanceVerified = sameProgram && original.targetAdvanceVerified;
         if (steps == original.steps) {
             exactTimes = original.exactTimes;
@@ -440,9 +488,11 @@ public final class GraphPlan<K> {
         if (replay.provesNetPrefix(this)) {
             netPrefixVerified = true;
             if (replay.exactTarget()) targetAdvanceVerified = true;
+            if (replay.loansListed()) loansListed = true;
         }
     }
 
+    boolean loansListed() { return loansListed; }
     boolean netPrefixVerified() { return netPrefixVerified; }
 
     // A target advance must equal max(prefix, final goal - gain). Mere
@@ -451,7 +501,8 @@ public final class GraphPlan<K> {
 
     void markNetProductionVerified(PlanVerification<K> paid) {
         if (!paid.provesNetPrefix(this)) return;
-        netProductionVerified = true;
+        netProductionVerified = netPrefixVerified = true;
+        if (paid.loansListed()) loansListed = true;
         if (paid.exactTarget()) targetAdvanceVerified = true;
     }
 

@@ -23,17 +23,45 @@ final class CountScheduleTopology<K> implements AutoCloseable {
     private long memory;
     private boolean done;
     private long[] slack, peakReturn;
+    private boolean ordering;
+    private int firstStocked;
+
+    private final boolean netSupply;
+    private enum Configuration { FIXED, EXTERNAL, ORDER_ONLY, NET_SUPPLY }
+
+    /** Only for ranking active firings. A returned input with zero net
+     * production cannot reopen a closed input threshold. */
+    static <K> CountScheduleTopology<K> netSupply(CountScheduleInput<K> model, BigInteger[] counts, PlanningBudget budget) {
+        return new CountScheduleTopology<>(model, counts, budget, Configuration.NET_SUPPLY);
+    }
+
+    boolean connected(int recipe, K key) {
+        var material = keys.get(key);
+        return material != null && available() && component[recipe] == component[material];
+    }
 
     CountScheduleTopology(CountScheduleInput<K> model, BigInteger[] counts, PlanningBudget budget) {
-        this(model, counts, budget, false);
+        this(model, counts, budget, Configuration.FIXED);
     }
 
     CountScheduleTopology(CountScheduleInput<K> model, BigInteger[] counts, PlanningBudget budget,
                           boolean allowExternalConfiguration) {
+        this(model, counts, budget, allowExternalConfiguration ? Configuration.EXTERNAL : Configuration.FIXED);
+    }
+
+    /** Finite per-push debits can guide an order. They cannot justify
+     * fixed-count cycle, seed or impossibility reasoning. */
+    static <K> CountScheduleTopology<K> batchOrder(CountScheduleInput<K> model, BigInteger[] counts, PlanningBudget budget) {
+        return new CountScheduleTopology<>(model, counts, budget, Configuration.ORDER_ONLY).forOrdering();
+    }
+
+    private CountScheduleTopology(CountScheduleInput<K> model, BigInteger[] counts, PlanningBudget budget,
+                                  Configuration configuration) {
         this.model = model; this.counts = counts; this.budget = budget;
-        if (!allowExternalConfiguration) {
+        netSupply = configuration == Configuration.NET_SUPPLY;
+        if (configuration == Configuration.FIXED) {
             if (model.batchSensitive(counts)) { done = true; return; }
-        } else {
+        } else if (configuration == Configuration.EXTERNAL) {
             // Unused recipes and unlimited configuration supplies introduce no
             // finite per-push resource constraint in this proposed multiset.
             for (int i = 0; i < counts.length; i++) {
@@ -66,20 +94,7 @@ final class CountScheduleTopology<K> implements AutoCloseable {
     /** Only the ordering heuristic can ignore fully funded dependencies.
      * Cycle and seed analysis require the original physical graph. */
     CountScheduleTopology<K> forOrdering() {
-        if (done || slack != null || model.graphMode != GraphMode.FULL ||
-                model.stock.isEmpty()) return this;
-        long bytes = 64L + 16L * next.length;
-        try {
-            if (budget.tryReserve(bytes)) {
-                memory += bytes;
-                slack = new long[next.length];
-                peakReturn = new long[next.length];
-            }
-        } catch (RuntimeException cancelled) {
-            // Chained construction has not handed ownership to the caller yet.
-            close();
-            throw cancelled;
-        }
+        ordering = model.graphMode == GraphMode.FULL;
         return this;
     }
 
@@ -102,6 +117,7 @@ final class CountScheduleTopology<K> implements AutoCloseable {
                 }
                 for (K key : rule.outputs().keySet()) {
                     budget.check();
+                    if (netSupply && rule.outputs().get(key) <= rule.inputs().getOrDefault(key, 0L)) continue;
                     if (!model.external.contains(key)) link(id, node(key));
                 }
             } else if (component == null) {
@@ -128,7 +144,22 @@ final class CountScheduleTopology<K> implements AutoCloseable {
         Integer old = keys.get(key);
         if (old != null) return old;
         // The bounded transfer view is a lower bound even on a wide inventory.
-        if (slack != null) slack[nodes - counts.length] = model.stock.getOrDefault(key, 0L);
+        if (ordering) {
+            long amount = model.stock.getOrDefault(key, 0L);
+            // The earlier nodes had zero stock. They cannot pay any input
+            // before a producer runs. Never enumerate the entire inventory
+            // to decide if an order-only edge reduction might be useful.
+            if (slack == null && amount > 0) {
+                long bytes = 64L + 16L * next.length;
+                if (budget.tryReserve(bytes)) {
+                    memory += bytes;
+                    firstStocked = nodes;
+                    slack = new long[next.length];
+                    peakReturn = new long[next.length];
+                } else ordering = false;
+            }
+            if (slack != null) slack[nodes - counts.length] = amount;
+        }
         keys.put(key, nodes);
         return nodes++;
     }
@@ -180,7 +211,7 @@ final class CountScheduleTopology<K> implements AutoCloseable {
             head[id] = next[edge];
             int child = to[edge];
             // Drop the supply edge only. Physical actions still pay all debits.
-            if (slack != null && child >= counts.length &&
+            if (slack != null && child >= firstStocked &&
                     slack[child - counts.length] >= peakReturn[child - counts.length]) return;
             if (index[child] == 0) visit(child);
             else if (component[child] == 0) low[id] = Math.min(low[id], index[child]);

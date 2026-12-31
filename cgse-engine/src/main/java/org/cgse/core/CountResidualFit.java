@@ -30,8 +30,7 @@ final class CountResidualFit implements AutoCloseable {
 
     static CountResidualFit create(List<ExactLinearProgram.Constraint> rows,
                                    BigInteger[] low, BigInteger[] high, PlanningBudget budget) {
-        if (budget.proofJournal() != null || rows.size() <= low.length ||
-                !CountJump.supportsSize(low.length, rows.size(), 0)) return null;
+        if (budget.proofJournal() != null || rows.size() <= low.length) return null;
         // A double must distinguish nearby counts to produce a useful seed.
         boolean wideDomain = false;
         for (int i = 0; i < low.length; i++) {
@@ -47,8 +46,7 @@ final class CountResidualFit implements AutoCloseable {
             entries += row.terms().size();
             if (row.terms().size() >= 2) count++;
         }
-        if (count <= low.length || !CountJump.supportsSize(low.length, rows.size(), entries) ||
-                !CountModelViews.admissible(low.length, rows.size(), entries, budget)) return null;
+        if (count <= low.length || !CountModelViews.representable(low.length, rows.size(), entries)) return null;
         long bytes = 1024L + 160L * low.length + 128L * count + 16L * entries;
         if (!budget.tryReserve(bytes)) return null;
         try {
@@ -185,7 +183,7 @@ final class CountResidualFit implements AutoCloseable {
         for (int i = 0; i < n; i++) seed[i] = BigInteger.valueOf(Math.round(point[i]));
         budget.note("count_residual_fit", "rows=" + rows.length + "; variables=" + n +
                 "; iterations=" + iteration + "; integer_repair");
-        repair = new CountJump(original, low, high, budget, CountPortfolioPolicy.MAX_QUANTUM, seed);
+        repair = new CountJump(original, low, high, budget, seed);
         return false;
     }
 

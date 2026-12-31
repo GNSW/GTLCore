@@ -9,7 +9,7 @@ import java.util.List;
 import java.util.function.ToIntBiFunction;
 import java.util.function.ToLongBiFunction;
 
-/** Bounded negative-cycle cancellation on an already feasible entity flow.
+/** Incremental negative-cycle cancellation on an already feasible entity flow.
  * Equal-size whole-key slots may use unit cohorts, without splitting any slot.
  * Every atomic update preserves slot totals and owned supply. A cutoff keeps
  * the last feasible allocation; no infeasibility or optimality claim escapes. */
@@ -28,9 +28,9 @@ final class StateEntityMinCost<K> implements AutoCloseable {
     private final int[] wholeChoices;
     private final int[] parent, cycle;
     private final int width, reservoir;
-    private final long allowance, started;
     private long memory;
-    private int cycles;
+    private int row, round, changed = -1;
+    private boolean improved;
     private boolean done;
 
     static <K> StateEntityMinCost<K> create(List<StateEntityAllocation.Demand> demands,
@@ -51,9 +51,7 @@ final class StateEntityMinCost<K> implements AutoCloseable {
             List<StateEntityAllocation.Supply<K>> supplies, boolean[] allowed, long[] flow, BigInteger[] remaining, int[] choices,
             ToIntBiFunction<StateEntityAllocation.Demand, K> preference,
             ToLongBiFunction<StateEntityAllocation.Demand, K> cost, PlanningBudget budget) {
-        long allowance = Math.min(4096, budget.remainingWork() / 32);
-        if (demands.size() < 2 || demands.size() > 32 || supplies.size() < 2 || supplies.size() > 256 ||
-                allowed.length > 1024 || allowance < 128) return null;
+        if (demands.size() < 2 || supplies.size() < 2) return null;
         long cohort = 0;
         if (choices != null && choices.length != demands.size()) return null;
         for (var demand : demands) {
@@ -66,7 +64,7 @@ final class StateEntityMinCost<K> implements AutoCloseable {
         long bytes = 1024L + 160L * allowed.length + 256L * (demands.size() + supplies.size() + 1);
         if (choices != null) bytes += 128L + 8L * allowed.length + 96L * supplies.size();
         if (!budget.tryReserve(bytes)) return null;
-        try { return new StateEntityMinCost<>(demands, supplies, allowed, flow, remaining, choices, cohort, preference, cost, budget, allowance, bytes); }
+        try { return new StateEntityMinCost<>(demands, supplies, allowed, flow, remaining, choices, cohort, preference, cost, budget, bytes); }
         catch (Stop declined) { budget.release(bytes); return null; }
         catch (RuntimeException | Error failure) { budget.release(bytes); throw failure; }
     }
@@ -74,9 +72,9 @@ final class StateEntityMinCost<K> implements AutoCloseable {
     private StateEntityMinCost(List<StateEntityAllocation.Demand> demands, List<StateEntityAllocation.Supply<K>> supplies,
             boolean[] allowed, long[] flow, BigInteger[] remaining, int[] choices, long cohort,
             ToIntBiFunction<StateEntityAllocation.Demand, K> preference,
-            ToLongBiFunction<StateEntityAllocation.Demand, K> cost, PlanningBudget budget, long allowance, long bytes) {
+            ToLongBiFunction<StateEntityAllocation.Demand, K> cost, PlanningBudget budget, long bytes) {
         this.demands = demands; this.supplies = supplies; this.allowed = allowed;
-        this.budget = budget; this.allowance = allowance; started = budget.nodes(); memory = bytes;
+        this.budget = budget; memory = bytes;
         width = supplies.size(); reservoir = demands.size() + width;
         wholeChoices = choices; wholeRemaining = choices == null ? null : remaining;
         quantum = choices == null ? null : BigInteger.valueOf(cohort);
@@ -85,10 +83,10 @@ final class StateEntityMinCost<K> implements AutoCloseable {
         cohortStock = choices == null ? null : new BigInteger[width];
         if (choices != null) {
             for (int s = 0; s < width; s++) {
-                charge(); cohortStock[s] = supplies.get(s).count().divide(quantum);
+                budget.check(); cohortStock[s] = supplies.get(s).count().divide(quantum);
                 this.remaining[s] = remaining[s].divide(quantum);
             }
-            for (int d = 0; d < choices.length; d++) { charge(); this.flow[d * width + choices[d]] = 1; }
+            for (int d = 0; d < choices.length; d++) { budget.check(); this.flow[d * width + choices[d]] = 1; }
         }
         flow = this.flow;
         prices = new BigInteger[flow.length]; distance = new BigInteger[reservoir + 1];
@@ -96,12 +94,9 @@ final class StateEntityMinCost<K> implements AutoCloseable {
         var ranks = new int[flow.length]; var losses = new long[flow.length];
         BigInteger total = BigInteger.ZERO; long maxLoss = 0; boolean penalized = false;
         for (int d = 0; d < demands.size(); d++) {
-            charge(); var demand = demands.get(d); total = total.add(BigInteger.valueOf(amount(d)));
+            budget.check(); var demand = demands.get(d); total = total.add(BigInteger.valueOf(amount(d)));
             for (int s = 0; s < width; s++) {
-                charge(); int edge = d * width + s; if (!allowed[edge]) continue;
-                // Includes the protected-rule score/cost callbacks in this
-                // optional allowance, not just the residual-graph visits.
-                if (budget.nodes() - started + 16 > allowance) throw new Stop();
+                budget.check(); int edge = d * width + s; if (!allowed[edge]) continue;
                 K state = supplies.get(s).state();
                 ranks[edge] = preference == null ? 0 : preference.applyAsInt(demand, state);
                 losses[edge] = cost == null ? 0 : cost.applyAsLong(demand, state);
@@ -114,33 +109,46 @@ final class StateEntityMinCost<K> implements AutoCloseable {
         if (!penalized) throw new Stop();
         BigInteger scale = total.multiply(BigInteger.valueOf(maxLoss)).add(BigInteger.ONE);
         for (int edge = 0; edge < flow.length; edge++) {
-            charge(); if (allowed[edge]) prices[edge] = scale.multiply(BigInteger.valueOf(ranks[edge])).add(BigInteger.valueOf(losses[edge]));
+            budget.check(); if (allowed[edge]) prices[edge] = scale.multiply(BigInteger.valueOf(ranks[edge])).add(BigInteger.valueOf(losses[edge]));
         }
     }
 
     boolean step() {
         budget.checkpoint(); if (done) return true;
         try {
-            Arrays.fill(distance, BigInteger.ZERO); Arrays.fill(parent, -1); int changed = -1;
-            for (int round = 0; round < distance.length; round++) {
-                changed = -1;
-                for (int d = 0; d < demands.size(); d++) for (int s = 0; s < width; s++) {
-                    charge(); int edge = d * width + s, node = demands.size() + s; if (!allowed[edge]) continue;
+            if (round == 0 && row == 0) {
+                Arrays.fill(distance, BigInteger.ZERO);
+                Arrays.fill(parent, -1);
+            }
+            while (row < demands.size()) {
+                int d = row++;
+                for (int s = 0; s < width; s++) {
+                    budget.check(); int edge = d * width + s, node = demands.size() + s;
+                    if (!allowed[edge]) continue;
                     if (flow[edge] < amount(d) && relax(d, node, prices[edge])) changed = node;
                     if (flow[edge] > 0 && relax(node, d, prices[edge].negate())) changed = d;
                 }
-                for (int s = 0; s < width; s++) {
-                    charge(); int node = demands.size() + s;
-                    if (remaining[s].signum() > 0 && relax(node, reservoir, BigInteger.ZERO)) changed = reservoir;
-                    if (remaining[s].compareTo(stock(s)) < 0 && relax(reservoir, node, BigInteger.ZERO)) changed = node;
-                }
-                if (changed < 0) { done = true; return true; }
+                if (budget.yieldRequested()) return false;
             }
+            for (int s = 0; s < width; s++) {
+                budget.check(); int node = demands.size() + s;
+                if (remaining[s].signum() > 0 && relax(node, reservoir, BigInteger.ZERO)) changed = reservoir;
+                if (remaining[s].compareTo(stock(s)) < 0 && relax(reservoir, node, BigInteger.ZERO)) changed = node;
+            }
+            if (changed < 0) return done = true;
+            // A checked negative residual cycle can improve the assignment
+            // immediately. An unfinished path just needs another relaxation.
             int start = changed;
-            for (int i = 0; i < distance.length; i++) { charge(); start = parent[start]; if (start < 0) throw new Stop(); }
+            changed = -1;
+            row = 0;
+            round++;
+            for (int i = 0; i < distance.length; i++) {
+                budget.check(); start = parent[start];
+                if (start < 0) return done = round >= distance.length;
+            }
             int at = start, size = 0; BigInteger delta = null, price = BigInteger.ZERO;
             do {
-                charge(); if (size == cycle.length || parent[at] < 0) throw new Stop();
+                budget.check(); if (size == cycle.length || parent[at] < 0) throw new Stop();
                 cycle[size++] = at; int from = parent[at]; BigInteger capacity;
                 if (at == reservoir) capacity = remaining[from - demands.size()];
                 else if (from == reservoir) capacity = stock(at - demands.size()).subtract(remaining[at - demands.size()]);
@@ -153,11 +161,11 @@ final class StateEntityMinCost<K> implements AutoCloseable {
                 }
                 delta = delta == null ? capacity : delta.min(capacity); at = from;
             } while (at != start);
-            if (price.signum() >= 0 || delta == null || delta.signum() <= 0) throw new Stop();
+            if (price.signum() >= 0 || delta == null || delta.signum() <= 0) return done = round >= distance.length;
             long amount = delta.longValueExact();
             BigInteger physicalDelta = quantum == null ? null : quantum.multiply(delta);
             // The checked cycle preserves conservation. Keep this update atomic:
-            // cancellation / optional work limits apply before or after it.
+            // cancellation and request limits apply before or after it.
             for (int i = 0; i < size; i++) {
                 int to = cycle[i], from = parent[to];
                 if (to == reservoir) {
@@ -172,8 +180,9 @@ final class StateEntityMinCost<K> implements AutoCloseable {
                 }
                 else flow[to * width + from - demands.size()] -= amount;
             }
-            if (++cycles == 1) budget.note("state_matching", "improved_assignment; negative_proofs=false");
-            if (cycles == 8) done = true;
+            round = 0;
+            if (!improved) budget.note("state_matching", "improved_assignment; negative_proofs=false");
+            improved = true;
         } catch (Stop cutoff) { done = true; }
         return done;
     }
@@ -185,7 +194,6 @@ final class StateEntityMinCost<K> implements AutoCloseable {
     }
     private long amount(int demand) { return wholeChoices == null ? demands.get(demand).amount() : 1; }
     private BigInteger stock(int supply) { return cohortStock == null ? supplies.get(supply).count() : cohortStock[supply]; }
-    private void charge() { if (budget.nodes() - started >= allowance) throw new Stop(); budget.check(); }
     @Override public void close() {
         budget.release(memory); memory = 0; Arrays.fill(prices, null); Arrays.fill(distance, null);
         if (cohortStock != null) { Arrays.fill(cohortStock, null); Arrays.fill(remaining, null); }

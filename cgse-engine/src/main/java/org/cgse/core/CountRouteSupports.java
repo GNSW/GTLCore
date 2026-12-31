@@ -20,7 +20,6 @@ final class CountRouteSupports implements CountContinuation {
     private final BigInteger[] lo, hi;
     private final BitSet tight;
     private final PlanningBudget budget;
-    private final long cap;
     private final int n;
     private final Row[] rows;
     private final ArrayDeque<Row> pending = new ArrayDeque<>();
@@ -32,21 +31,17 @@ final class CountRouteSupports implements CountContinuation {
     private long[] scratch;
     private long[][] layers;
     private int at, reach, arity, useful, remaining;
-    private boolean done, closed, paused, conflict, initialized;
-    private long memory, limit, depth, conflicts;
+    private boolean done, closed, conflict, initialized;
+    private long memory, depth, conflicts;
     private int certified, count;
     private boolean stale;
     private BigInteger[] result;
 
     static CountRouteSupports open(List<Constraint> rows, BitSet tight, BigInteger[] low, BigInteger[] high,
-            PlanningBudget budget, long cap, long quantum) {
-        if (cap <= 0 || quantum <= 0 || tight == null || tight.isEmpty() || tight.length() > rows.size()
-                || low.length != high.length)
+                                   PlanningBudget budget) {
+        if (tight == null || tight.isEmpty() || tight.length() > rows.size() || low.length != high.length)
             return null;
         long start = budget.threadSearchTicks();
-        int active = 0;
-        long grant = min(cap, budget.remainingWork());
-        if (grant < 4L * low.length + rows.size()) return null;
         budget.wordOperations(2 * low.length, low.length);
         long wide = 0;
         for (int j = 0; j < low.length; j++) {
@@ -58,18 +53,12 @@ final class CountRouteSupports implements CountContinuation {
             }
             BigInteger span = high[j].subtract(low[j]);
             if (span.signum() < 0 || span.bitLength() > 5) return null;
-            if (span.signum() > 0) active++;
         }
-        // When there are as many tight rows as live columns, keep the
-        // existing low-dimensional face traversal first. This arm looks
-        // for sparse, jointly constrained choices on the remaining face.
-        if (active <= tight.cardinality()) return null;
         long bytes = 2048L + wide + 224L * low.length + 128L * rows.size();
         if (!budget.tryReserveSpare(bytes)) return null;
         try {
-            var s = new CountRouteSupports(rows, tight, low, high, budget, grant, bytes);
+            var s = new CountRouteSupports(rows, tight, low, high, budget, bytes);
             s.meter.includeSearchTicks(budget.threadSearchTicks() - start);
-            s.limit = CountContinuation.deadline(0, quantum, budget);
             return s;
         } catch (RuntimeException | Error failure) {
             budget.release(bytes);
@@ -79,10 +68,9 @@ final class CountRouteSupports implements CountContinuation {
 
     @SuppressWarnings("unchecked")
     private CountRouteSupports(List<Constraint> rows, BitSet tight, BigInteger[] low, BigInteger[] high,
-            PlanningBudget b, long cap, long bytes) {
+                               PlanningBudget b, long bytes) {
         this.budget = b;
         memory = bytes;
-        this.cap = cap;
         n = low.length;
         budget.wordOperations(2 * n, 6 * n + rows.size());
         this.tight = (BitSet) tight.clone();
@@ -118,7 +106,6 @@ final class CountRouteSupports implements CountContinuation {
     private static final class Row {
         int[] ids, amount;
         int rhs, weight = 1, words;
-        long quote;
         double delta, variance, price;
         boolean dirty = true, paid;
         boolean exact;
@@ -137,10 +124,7 @@ final class CountRouteSupports implements CountContinuation {
         BigInteger right = c.upper();
         int k = c.terms().size();
         long bytes = 192L + 40L * k;
-        if (k > room() || !claim(bytes)) {
-            done = true;
-            return;
-        }
+        if (!claim(bytes)) return;
         var row = new Row();
         int[] ids = new int[k], amount = new int[k];
         // Remove the fixed origin first. Only the remaining columns count
@@ -199,7 +183,6 @@ final class CountRouteSupports implements CountContinuation {
         row.ids = Arrays.copyOf(ids, k);
         row.amount = Arrays.copyOf(amount, k);
         row.rhs = right.intValueExact();
-        row.quote = 5L * k;
         rows[count++] = row;
         if (tight.get(i)) {
             if (target > tot) {
@@ -211,16 +194,10 @@ final class CountRouteSupports implements CountContinuation {
                 for (int a = 0; a < k; a++) row.amount[a] = -amount[a];
                 row.rhs = negateExact(row.rhs);
             }
-            int words = (target >>> 6) + 1;
-            long visits = 0;
-            for (int j : row.ids) visits += width[j] + 1;
-            // Upper estimate per initial projection. A wide load or a
-            // crowded row must not take the following strategy's grant.
-            row.quote = (2L * visits + 4L * k + 1) * words + 12L * k;
-            if (row.quote > room()) {
-                done = true;
-                return;
-            }
+            // With two columns the second value is forced by the first. A
+            // dense support table would grow with the coefficients, even
+            // though there are at most 32 possible values to check.
+            int words = k <= 2 ? 0 : (target >>> 6) + 1;
             row.exact = true;
             // Narrow contributions first keep intermediate support windows small.
             for (int h = 1; h < k; h++) {
@@ -232,10 +209,6 @@ final class CountRouteSupports implements CountContinuation {
                     z--;
                 }
                 budget.wordOperations(2 * (h - z + 1), h - z + 1);
-                if (work() >= cap) {
-                    done = true;
-                    return;
-                }
                 row.amount[z] = a;
                 row.ids[z] = j;
             }
@@ -257,7 +230,7 @@ final class CountRouteSupports implements CountContinuation {
     private long bandBytes() { return 1280L + 4L * n; }
 
     private void enterBand() {
-        if (room() < count + 4L * n || !budget.tryReserveSpare(bandBytes())) return;
+        if (!budget.tryReserveSpare(bandBytes())) return;
         memory += bandBytes();
         band = new CountBatchBand(width, budget);
         if (!band.align(lo)) dropBand();
@@ -321,7 +294,7 @@ final class CountRouteSupports implements CountContinuation {
             if (k < arity) stride[k] = max(stride[k], stride[k + 1]);
             cells += stride[k];
         }
-        if (cells > room() || cells > Integer.MAX_VALUE) {
+        if (cells > Integer.MAX_VALUE) {
             done = true;
             return;
         }
@@ -355,39 +328,13 @@ final class CountRouteSupports implements CountContinuation {
         return true;
     }
 
-    // At a late wakeup the original quote can still price a long
-    // support table even if only two small terms are unfixed. Pay
-    // for a fresh upper estimate only if the original one no longer fits.
-    private boolean affordable(Row r) {
-        if (r.quote <= room()) return true;
-        int n = r.ids.length;
-        if (!r.exact || room() < 12L * n) return false;
-        budget.wordOperations(5 * n, n);
-        long visits = 0;
-        int span = 0, terms = 0;
-        for (int i = 0; i < n; i++) {
-            int bits = mask[r.ids[i]];
-            if (fixed(bits)) continue;
-            visits += Integer.bitCount(bits);
-            terms++;
-            span += abs(r.amount[i]) * (maxVal(bits) - minVal(bits));
-        }
-        // The shorter tail ends no later than half the current span.
-        int words = min(r.words, ((span / 2) >>> 6) + 1);
-        return (2L * visits + 4L * terms + 1) * words + 12L * n <= room();
-    }
-
     private void propagate(Row row) {
-        if (!affordable(row)) {
-            done = true;
-            return;
-        }
         row.queued = false;
         row.dirty = true;
         budget.wordOperations(0, row.ids.length);
         for (int k = 0; k < row.ids.length; k++) before[k] = mask[row.ids[k]];
         if (row.exact ? CountMessagePaths.tight(row.ids, row.amount, row.rhs, mask, layers, scratch, budget) < 0
-                      : !upper(row)) {
+                : !upper(row)) {
             row.weight++;
             conflict = true;
             return;
@@ -526,7 +473,6 @@ final class CountRouteSupports implements CountContinuation {
         for (Row row : adjacent[f.id]) enqueue(row);
     }
 
-    private long room() { return min(cap - work(), budget.remainingWork()); }
     private void release(long bytes) {
         memory -= bytes;
         budget.release(bytes);
@@ -555,10 +501,9 @@ final class CountRouteSupports implements CountContinuation {
     }
 
     public boolean step() {
-        if (paused || closed || done) return true;
+        if (closed || done) return true;
         try (var ignored = meter.enter(budget)) {
             budget.checkpoint();
-            if (room() <= 0) return done = true;
             if (at < source.size())
                 compile(at++);
             else if (!initialized)
@@ -583,8 +528,7 @@ final class CountRouteSupports implements CountContinuation {
                 propagate(pending.removeFirst());
             else
                 choose();
-            if (!done) paused = work() >= limit;
-            return paused || done;
+            return done;
         } catch (ArithmeticException unavailable) {
             return done = true;
         } catch (RuntimeException | Error e) {
@@ -596,19 +540,8 @@ final class CountRouteSupports implements CountContinuation {
         return source.equals(rows) && Arrays.equals(lo, lower) && Arrays.equals(hi, upper);
     }
     public long work() { return meter.search(); }
-    public boolean paused() { return paused; }
     public long progress() { return (long) at + certified + depth + (long) sqrt(conflicts); }
     public BigInteger[] counts() { return result; }
-    public void resume(long quantum) {
-        if (done || closed || !paused) throw new IllegalStateException();
-        try {
-            limit = CountContinuation.deadline(work(), quantum, budget);
-            paused = false;
-        } catch (RuntimeException | Error failure) {
-            close();
-            throw failure;
-        }
-    }
     public void close() {
         if (closed) return;
         closed = true;

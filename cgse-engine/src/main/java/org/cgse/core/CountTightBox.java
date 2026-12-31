@@ -14,18 +14,17 @@ import org.cgse.core.ExactLinearProgram.Constraint;
 final class CountTightBox implements CountContinuation {
     private final PlanningBudget.Meter meter = new PlanningBudget.Meter();
     private final PlanningBudget budget;
-    private final long cap;
     private final List<Constraint> rows;
     private final BitSet tight;
     private final BigInteger[] lo, hi, low, high;
     private BigInteger[] point;
     private int row, remaining;
-    private long limit, memory, edits;
-    private boolean paused, done, changed, checking;
+    private long memory, edits;
+    private boolean done, changed, checking;
 
     static CountTightBox open(List<Constraint> rows, BitSet tight, BigInteger[] lo, BigInteger[] hi,
-                              PlanningBudget budget, long cap, long quantum) {
-        if (cap <= 0 || quantum <= 0 || tight.isEmpty() || tight.length() > rows.size()
+                              PlanningBudget budget) {
+        if (tight.isEmpty() || tight.length() > rows.size()
                 || lo.length != hi.length) return null;
         long before = budget.threadTicks();
         budget.wordOperations(lo.length,lo.length);
@@ -38,9 +37,8 @@ final class CountTightBox implements CountContinuation {
         }
         if (!budget.tryReserveSpare(bytes)) return null;
         try {
-            var arm = new CountTightBox(rows,tight,lo,hi,budget,cap,bytes,unfixed);
+            var arm = new CountTightBox(rows,tight,lo,hi,budget,bytes,unfixed);
             arm.meter.includeSearchTicks(budget.threadTicks()-before);
-            arm.limit = CountContinuation.deadline(arm.work(),quantum,budget);
             return arm;
         } catch (RuntimeException | Error fail) {
             budget.release(bytes);
@@ -49,10 +47,9 @@ final class CountTightBox implements CountContinuation {
     }
 
     private CountTightBox(List<Constraint> rows, BitSet tight, BigInteger[] lo, BigInteger[] hi,
-                          PlanningBudget budget, long cap, long bytes, int free) {
+                          PlanningBudget budget, long bytes, int free) {
         this.rows = rows;
         this.budget = budget;
-        this.cap = cap;
         budget.wordOperations(0,4*lo.length+(tight.length()>>>6));
         this.lo = lo.clone();
         this.hi = hi.clone();
@@ -93,11 +90,9 @@ final class CountTightBox implements CountContinuation {
     }
 
     @Override public boolean step() {
-        if (done || paused) return true;
+        if (done) return true;
         try (var ignored = meter.enter(budget)) {
             budget.checkpoint();
-            if (work() >= cap) return done = true;
-            if (work() >= limit) return paused = true;
             int k = row++;
             budget.wordOperations(0,1);
             var r = rows.get(k);
@@ -127,24 +122,12 @@ final class CountTightBox implements CountContinuation {
     @Override public BigInteger[] counts() { return point; }
     @Override public long progress() { return edits; }
     @Override public long work() { return meter.search(); }
-    @Override public boolean paused() { return paused; }
-    @Override public void resume(long quantum) {
-        if (done) return;
-        try {
-            limit = CountContinuation.deadline(work(),quantum,budget);
-            paused = false;
-        } catch (RuntimeException | Error fail) {
-            close();
-            throw fail;
-        }
-    }
     @Override public boolean matches(List<Constraint> rows, BigInteger[] lower, BigInteger[] upper) {
         return memory != 0 && this.rows == rows && Arrays.equals(lo,lower) && Arrays.equals(hi,upper);
     }
     @Override public void close() {
         budget.release(memory);
         memory = 0;
-        paused = false;
         done = true;
     }
 }

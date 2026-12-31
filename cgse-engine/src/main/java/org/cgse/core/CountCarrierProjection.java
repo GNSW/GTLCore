@@ -24,24 +24,19 @@ final class CountCarrierProjection implements CountContinuation {
     private int width, cursor;
     private enum Stage { SIGNS, DOMAIN, BUILD, COMPLETE, TABLE, DONE }
     private Stage stage = Stage.SIGNS;
-    private boolean closed, paused;
+    private boolean closed;
     private final PlanningBudget.Meter service = new PlanningBudget.Meter();
-    private long held, until;
+    private long held;
     private CountCarrierTable table;
 
     static CountCarrierProjection create(List<Constraint> rows, BigInteger[] low, BigInteger[] high,
-                                         PlanningBudget budget, long quantum) {
-        return create(rows,low,high,budget,quantum,null);
-    }
-
-    static CountCarrierProjection create(List<Constraint> rows, BigInteger[] low, BigInteger[] high,
-                                         PlanningBudget budget, long quantum, BitSet mirror) {
-        if (low.length != high.length || low.length < 2 || rows.size() < 2 || quantum <= 0) return null;
+                                         PlanningBudget budget, BitSet mirror) {
+        if (low.length != high.length || low.length < 2 || rows.size() < 2) return null;
         long bytes = 1536L + 96L * low.length + 32L * rows.size();
         if (mirror != null) bytes += 64L + (low.length+7L)/8;
         if (!budget.tryReserve(bytes)) return null;
         try {
-            var arm = new CountCarrierProjection(rows, low, high, budget, bytes, quantum);
+            var arm = new CountCarrierProjection(rows, low, high, budget, bytes);
             if (mirror != null) {
                 try (var ignored = arm.service.enter(budget)) {
                     budget.wordOperations(0,1 + (low.length >>> 6));
@@ -56,7 +51,7 @@ final class CountCarrierProjection implements CountContinuation {
     }
 
     private CountCarrierProjection(List<Constraint> rows, BigInteger[] low, BigInteger[] high,
-                                   PlanningBudget budget, long bytes, long quantum) {
+                                   PlanningBudget budget, long bytes) {
         long setup = budget.threadSearchTicks();
         held = bytes;
         this.budget = budget;
@@ -69,7 +64,6 @@ final class CountCarrierProjection implements CountContinuation {
         left = new BigInteger[low.length];
         right = new BigInteger[low.length];
         reduced = new ArrayList<>(rows.size());
-        until = CountContinuation.deadline(0, quantum, budget);
         service.includeSearchTicks(budget.threadSearchTicks() - setup);
     }
 
@@ -78,7 +72,7 @@ final class CountCarrierProjection implements CountContinuation {
     }
 
     public boolean step() {
-        if (closed || paused || stage == Stage.DONE) return true;
+        if (closed || stage == Stage.DONE) return true;
         try (var ignored = service.enter(budget)) {
             budget.checkpoint();
             switch (stage) {
@@ -95,9 +89,7 @@ final class CountCarrierProjection implements CountContinuation {
             close();
             throw failure;
         }
-        if (stage == Stage.DONE) return true;
-        paused = work() >= until;
-        return paused;
+        return stage == Stage.DONE;
     }
 
     private void decline() {
@@ -232,7 +224,7 @@ final class CountCarrierProjection implements CountContinuation {
             }
             budget.wordOperations(0, 2 * width);
             table = CountCarrierTable.create(reduced, Arrays.copyOf(left, width), Arrays.copyOf(right, width),
-                    budget, Long.MAX_VALUE, null);
+                budget);
             if (table == null) decline();
             else stage = Stage.TABLE;
             return;
@@ -252,10 +244,6 @@ final class CountCarrierProjection implements CountContinuation {
 
     private void seek() {
         if (!table.step()) return;
-        if (table.paused()) {
-            table.resume(Long.MAX_VALUE);
-            return;
-        }
         var local = table.counts();
         if (local == null) {
             decline();
@@ -279,21 +267,8 @@ final class CountCarrierProjection implements CountContinuation {
     }
 
     public long work() { return service.search(); }
-    public boolean paused() { return paused; }
-    boolean buildingBlocks() { return table != null && table.buildingBlocks(); }
     public long progress() { return table == null ? 0 : table.progress(); }
     public BigInteger[] counts() { return stage != Stage.DONE || point == null ? null : point.clone(); }
-
-    public void resume(long quantum) {
-        if (!paused || closed || stage == Stage.DONE) throw new IllegalStateException();
-        try {
-            until = CountContinuation.deadline(work(), quantum, budget);
-            paused = false;
-        } catch (RuntimeException | Error failure) {
-            close();
-            throw failure;
-        }
-    }
 
     public void close() {
         if (closed) return;

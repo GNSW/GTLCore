@@ -8,220 +8,228 @@ import java.util.*;
 
 /** Checks a completed witness's production obligation; failure only rejects that witness. */
 final class ForceCraftProof<K> implements AutoCloseable {
-    private final PlanningBudget.Charges charges = new PlanningBudget.Charges();
-
     enum Outcome {
-        PROVED, NON_PRODUCTIVE, OUTPUT_SHORTFALL, MODEL_LIMIT, BATCH_SEMANTICS,
-        WORK_LIMIT, MEMORY_LIMIT, RELAXATION_INCONCLUSIVE
+        PROVED, NON_PRODUCTIVE, OUTPUT_SHORTFALL, BATCH_SEMANTICS,
+        MEMORY_LIMIT, RELAXATION_INCONCLUSIVE
     }
 
+    private enum Phase { RATIO, RECIPE, BALANCES, PROPAGATE, STARTUP, COUNTEREXAMPLE, DONE }
     private final PlanningBudget budget;
-    private final long allowance;
-    private CountQuickSolve counterexample;
-    private CountBounds propagating;
+    private final GraphPlan<K> plan;
+    private final Map<K, Long> mandatory;
+    private final BigInteger net, amount, cap;
     private final List<GraphRecipe<K>> recipes = new ArrayList<>();
     private final List<ExactLinearProgram.Constraint> rows = new ArrayList<>();
+    private final Map<K, Map<Integer, BigInteger>> consumed = new LinkedHashMap<>();
+    private final Map<Integer, BigInteger> produced = new LinkedHashMap<>();
     private final BitSet startup = new BitSet();
-    private Map<K, BigInteger> initial;
+    private Map<String, BigInteger> counts;
+    private Iterator<Map.Entry<String, BigInteger>> patterns;
+    private Iterator<Map.Entry<K, Map<Integer, BigInteger>>> balances;
+    private Iterator<Map.Entry<K, Long>> inputs;
+    private CountQuickSolve counterexample;
+    private CountBounds propagating;
     private BigInteger[] low, high;
-    private long memory, work;
-    private boolean complete, proved;
-    private Outcome outcome = Outcome.RELAXATION_INCONCLUSIVE;
+    private long memory, terms;
+    private int index;
+    private boolean sufficient = true, batched, added;
+    private Phase phase = Phase.RATIO;
+    private Outcome outcome;
 
     ForceCraftProof(GraphPlan<K> plan, PlanVerification<K> verified, Map<K, Long> mandatorySeeds, PlanningBudget budget) {
+        this.plan = plan;
+        this.budget = budget;
+        mandatory = mandatorySeeds;
+        amount = BigInteger.valueOf(plan.amount());
+        cap = amount.subtract(BigInteger.ONE);
         try (var costs = budget.trace(PlanningCostTrace.Stage.FORCE_CHECK)) {
-            this.budget = budget;
-            allowance = Math.min(65536, budget.remainingWork() / 8);
-            BigInteger amount = BigInteger.valueOf(plan.amount());
-            BigInteger net = verified.verifiedDelta(plan.target());
-            // Net target gain is physical output minus non-reusable target
-            // consumption, so it cannot exceed gross physical production.
-            // This sufficient proof needs no source-count or output-total pass.
-            if (net.compareTo(amount) >= 0) {
-                complete = proved = true;
-                return;
-            }
-            // Returned configuration tokens are not physical production. A zero
-            // gain loop cannot discharge an ordinary forced crafting request.
-            if (net.signum() <= 0 || verified.physicalProduced(plan.target()).compareTo(amount) < 0) {
-                outcome = net.signum() <= 0 ? Outcome.NON_PRODUCTIVE : Outcome.OUTPUT_SHORTFALL;
-                complete = true;
-                return;
-            }
-            var counts = verified.patternCounts();
-            // A submultiset with fewer physical outputs has at most amount-1
-            // outputs. It cannot use any firing larger than this cap. If every
-            // remaining positive gain/output ratio is strictly below net/cap,
-            // no mix preserves the gain. change() relaxes configuration debits
-            // for every partition of the same counts into machine pushes.
-            BigInteger cap = amount.subtract(BigInteger.ONE);
-            boolean sufficient = counts.size() <= allowance;
-            for (var id : counts.keySet()) {
-                if (!sufficient) break;
-                budget.check();
-                work++;
-                var recipe = plan.recipes().get(id);
-                long gain = RecipeCountModel.change(recipe, plan.target());
-                long output = recipe.executionOutputs().getOrDefault(plan.target(), 0L);
-                sufficient = gain <= 0 || output >= plan.amount() || BigInteger.valueOf(gain).multiply(cap)
-                        .compareTo(net.multiply(BigInteger.valueOf(output))) < 0;
-            }
-            if (sufficient) {
-                complete = proved = true;
-                return;
-            }
-            long terms = counts.keySet().stream().map(plan.recipes()::get).mapToLong(r -> r.inputs().size() + r.outputs().size()).sum();
-            if (counts.size() > 96 || terms > 2048 || allowance < 2048 ||
-                    counts.keySet().stream().map(plan.recipes()::get).anyMatch(GraphRecipe::batchSensitiveInputs)) {
-                outcome = counts.size() > 96 || terms > 2048 ? Outcome.MODEL_LIMIT : allowance < 2048 ? Outcome.WORK_LIMIT : Outcome.BATCH_SEMANTICS;
-                complete = true;
-                return;
-            }
-            long bytes = 2048L + 512L * counts.size() + 384L * terms;
-            if (!budget.tryReserve(bytes)) {
-                outcome = Outcome.MEMORY_LIMIT;
-                complete = true;
-                return;
-            }
-            memory = bytes;
-            long before = budget.threadTicks();
-            try {
-                Map<K, Map<Integer, BigInteger>> consumed = new LinkedHashMap<>();
-                Map<Integer, BigInteger> produced = new LinkedHashMap<>();
-                low = new BigInteger[counts.size()];
-                high = new BigInteger[counts.size()];
-                initial = plan.initialExact();
-                Arrays.fill(low, BigInteger.ZERO);
-                int id = 0;
-                for (var entry : counts.entrySet()) {
-                    budget.check();
-                    var recipe = plan.recipes().get(entry.getKey());
-                    recipes.add(recipe);
-                    high[id] = entry.getValue();
-                    for (var input : recipe.inputs().entrySet()) {
-                        budget.check();
-                        consumed.computeIfAbsent(input.getKey(), unused -> new LinkedHashMap<>()).merge(id, BigInteger.valueOf(input.getValue()), BigInteger::add);
-                    }
-                    for (var output : recipe.outputs().entrySet()) {
-                        budget.check();
-                        consumed.computeIfAbsent(output.getKey(), unused -> new LinkedHashMap<>()).merge(id, BigInteger.valueOf(output.getValue()).negate(), BigInteger::add);
-                    }
-                    long actual = recipe.executionOutputs().getOrDefault(plan.target(), 0L);
-                    if (actual > 0) produced.put(id, BigInteger.valueOf(actual));
-                    id++;
-                }
-                // Ask if fewer target outputs could preserve this witness's target
-                // gain using a submultiset and the same initial inventory. Genuine
-                // surplus from indivisible productive batches is not turnover.
-                // Optional coproducts are NOT goals: preserving them would make a
-                // wasteful loop look mandatory merely because it also made a bonus.
-                consumed.computeIfAbsent(plan.target(), unused -> new LinkedHashMap<>());
-                for (K key : mandatorySeeds.keySet()) consumed.computeIfAbsent(key, unused -> new LinkedHashMap<>());
-                for (var entry : consumed.entrySet()) {
-                    budget.check();
-                    BigInteger goal = BigInteger.valueOf(mandatorySeeds.getOrDefault(entry.getKey(), 0L));
-                    if (entry.getKey().equals(plan.target()))
-                        goal = goal.add(amount).max(plan.initialExact().getOrDefault(plan.target(), BigInteger.ZERO).add(net));
-                    rows.add(new ExactLinearProgram.Constraint(entry.getValue(), plan.initialExact().getOrDefault(entry.getKey(), BigInteger.ZERO).subtract(goal)));
-                }
-                rows.add(new ExactLinearProgram.Constraint(produced, cap));
-                for (int i = 0; i < high.length; i++) rows.add(new ExactLinearProgram.Constraint(Map.of(i, BigInteger.ONE), high[i]));
-                propagating = CountBounds.propagateInto(low, high, rows, budget);
-            } catch (RuntimeException | Error failure) {
-                close();
-                throw failure;
-            } finally {
-                work += charges.add(budget, before);
+            if (!verified.sameFunding(plan)) throw new IllegalArgumentException("Unverified production word");
+            net = verified.verifiedDelta(plan.target());
+            // Physical net gain cannot exceed gross output. Reusable returns
+            // alone cannot discharge even one unit of a fresh order.
+            if (net.compareTo(amount) >= 0) finish(Outcome.PROVED);
+            else if (net.signum() <= 0) finish(Outcome.NON_PRODUCTIVE);
+            else if (verified.physicalProduced(plan.target()).compareTo(amount) < 0) finish(Outcome.OUTPUT_SHORTFALL);
+            else {
+                counts = verified.patternCounts();
+                patterns = counts.entrySet().iterator();
             }
         }
     }
 
     boolean step() {
+        if (phase == Phase.DONE) return true;
         try (var costs = budget.trace(PlanningCostTrace.Stage.FORCE_CHECK)) {
-            return stepMeasured();
-        }
-    }
-
-    private boolean stepMeasured() {
-        if (complete) return true;
-        long before = budget.threadTicks();
-        try {
-            if (work >= allowance) {
-                outcome = Outcome.WORK_LIMIT;
-                complete = true;
-                return true;
-            }
-            if (propagating != null) {
-                if (!propagating.step()) return false;
-                if (propagating.blocked()) {
-                    complete = proved = true;
-                    return true;
-                }
-                propagating.close();
-                propagating = null;
-                boolean added = false;
-                for (int i = 0; i < recipes.size(); i++) if (!startup.get(i) && low[i].signum() > 0) {
-                    startup.set(i);
-                    // Before a recipe's FIRST firing its own returned inputs
-                    // cannot fund startup. Only other recipes' positive net
-                    // gains can augment the captured initial material. The
-                    // row is unconditional only when propagation proved that
-                    // this recipe must occur in every counterexample.
-                    for (var input : recipes.get(i).inputs().entrySet()) {
-                        budget.check();
-                        if (work + charges.pending(budget, before) >= allowance) {
-                            outcome = Outcome.WORK_LIMIT;
-                            complete = true;
-                            return true;
-                        }
-                        BigInteger shortage = BigInteger.valueOf(input.getValue()).subtract(initial.getOrDefault(input.getKey(), BigInteger.ZERO));
-                        if (shortage.signum() <= 0) continue;
-                        Map<Integer, BigInteger> gains = new LinkedHashMap<>();
-                        for (int j = 0; j < recipes.size(); j++) if (j != i) {
-                            budget.check();
-                            if (work + charges.pending(budget, before) >= allowance) {
-                                outcome = Outcome.WORK_LIMIT;
-                                complete = true;
-                                return true;
-                            }
-                            var recipe = recipes.get(j);
-                            BigInteger gain = BigInteger.valueOf(recipe.outputs().getOrDefault(input.getKey(), 0L))
-                                    .subtract(BigInteger.valueOf(recipe.inputs().getOrDefault(input.getKey(), 0L)));
-                            if (gain.signum() > 0) gains.put(j, gain.negate());
-                        }
-                        long bytes = 128L + 96L * gains.size();
-                        if (!budget.tryReserve(bytes)) {
-                            outcome = Outcome.MEMORY_LIMIT;
-                            complete = true;
-                            return true;
-                        }
-                        memory += bytes;
-                        rows.add(new ExactLinearProgram.Constraint(gains, shortage.negate()));
-                        added = true;
+            budget.checkpoint();
+            do {
+                switch (phase) {
+                    case RATIO -> ratio();
+                    case RECIPE -> recipe();
+                    case BALANCES -> balance();
+                    case PROPAGATE -> {
+                        if (!propagating.step()) return false;
+                        if (propagating.blocked()) return finish(Outcome.PROVED);
+                        if (propagating.declined()) return finish(Outcome.MEMORY_LIMIT);
+                        propagating.close();
+                        propagating = null;
+                        index = 0;
+                        added = false;
+                        phase = Phase.STARTUP;
                     }
+                    case STARTUP -> startup();
+                    case COUNTEREXAMPLE -> {
+                        if (!counterexample.step()) return false;
+                        // This relaxation can only refute a smaller submultiset
+                        // of the checked word. No counts leave this proof.
+                        return finish(counterexample.infeasible() ? Outcome.PROVED : Outcome.RELAXATION_INCONCLUSIVE);
+                    }
+                    default -> throw new IllegalStateException();
                 }
-                if (added) propagating = CountBounds.propagateInto(low, high, rows, budget);
-                else counterexample = new CountQuickSolve(rows, low, high, budget, false, false, 8192);
-                return false;
-            }
-            if (!counterexample.step()) return false;
-            // The relaxation ignores execution ordering, so infeasibility is
-            // sufficient. Feasibility or a cutoff is deliberately inconclusive.
-            proved = counterexample.infeasible();
-            complete = true;
-            return true;
-        } finally {
-            work += charges.add(budget, before);
+            } while (phase != Phase.DONE && budget.continueTurn());
+            return phase == Phase.DONE;
         }
     }
 
-    boolean proved() {
-        return complete && proved;
+    private void ratio() {
+        if (patterns.hasNext()) {
+            budget.check();
+            var recipe = plan.recipes().get(patterns.next().getKey());
+            terms += recipe.inputs().size() + (long) recipe.outputs().size();
+            batched |= recipe.batchSensitiveInputs();
+            if (!sufficient) return;
+            // A firing above cap cannot occur in a smaller submultiset.
+            // If every remaining gain/output ratio is below net/cap,
+            // no combination can preserve this gain.
+            long gain = RecipeCountModel.change(recipe, plan.target());
+            long output = recipe.executionOutputs().getOrDefault(plan.target(), 0L);
+            sufficient = gain <= 0 || output >= plan.amount() || BigInteger.valueOf(gain).multiply(cap)
+                    .compareTo(net.multiply(BigInteger.valueOf(output))) < 0;
+            return;
+        }
+        if (sufficient) { finish(Outcome.PROVED); return; }
+        if (batched) { finish(Outcome.BATCH_SEMANTICS); return; }
+        long fixed = 2048L + 512L * counts.size() + 192L * mandatory.size();
+        if (terms > (Long.MAX_VALUE - fixed) / 384 || !reserve(fixed + 384L * terms)) {
+            finish(Outcome.MEMORY_LIMIT);
+            return;
+        }
+        low = new BigInteger[counts.size()];
+        high = new BigInteger[counts.size()];
+        patterns = counts.entrySet().iterator();
+        phase = Phase.RECIPE;
     }
+
+    private void recipe() {
+        if (!patterns.hasNext()) {
+            consumed.computeIfAbsent(plan.target(), unused -> new LinkedHashMap<>());
+            for (K key : mandatory.keySet()) {
+                budget.check();
+                consumed.computeIfAbsent(key, unused -> new LinkedHashMap<>());
+            }
+            balances = consumed.entrySet().iterator();
+            phase = Phase.BALANCES;
+            return;
+        }
+        budget.check();
+        var pattern = patterns.next();
+        var recipe = plan.recipes().get(pattern.getKey());
+        int id = recipes.size();
+        recipes.add(recipe);
+        // Both propagation and integer replay own these exact endpoints.
+        low[id] = BigInteger.ZERO;
+        high[id] = pattern.getValue();
+        for (var input : recipe.inputs().entrySet()) {
+            budget.check();
+            consumed.computeIfAbsent(input.getKey(), unused -> new LinkedHashMap<>())
+                    .put(id, BigInteger.valueOf(input.getValue()));
+        }
+        for (var output : recipe.outputs().entrySet()) {
+            budget.check();
+            consumed.computeIfAbsent(output.getKey(), unused -> new LinkedHashMap<>())
+                    .merge(id, BigInteger.valueOf(output.getValue()).negate(), BigInteger::add);
+        }
+        long actual = recipe.executionOutputs().getOrDefault(plan.target(), 0L);
+        if (actual > 0) produced.put(id, BigInteger.valueOf(actual));
+    }
+
+    private void balance() {
+        if (!balances.hasNext()) {
+            rows.add(new ExactLinearProgram.Constraint(produced, cap));
+            propagate();
+            return;
+        }
+        budget.check();
+        var entry = balances.next();
+        K key = entry.getKey();
+        BigInteger initial = plan.initialExact().getOrDefault(key, BigInteger.ZERO);
+        // An optional coproduct cannot make a turnover loop mandatory.
+        BigInteger goal = BigInteger.valueOf(mandatory.getOrDefault(key, 0L));
+        if (key.equals(plan.target())) goal = goal.add(amount).max(initial.add(net));
+        rows.add(new ExactLinearProgram.Constraint(entry.getValue(), initial.subtract(goal)));
+    }
+
+    private void propagate() {
+        propagating = CountBounds.propagateInto(low, high, rows, budget);
+        phase = Phase.PROPAGATE;
+    }
+
+    private void startup() {
+        if (index == recipes.size()) {
+            if (added) propagate();
+            else {
+                counterexample = new CountQuickSolve(rows, low, high, budget, false, false);
+                phase = Phase.COUNTEREXAMPLE;
+            }
+            return;
+        }
+        if (inputs == null) {
+            budget.operation(PlanningBudget.Operation.SCAN, 0);
+            if (startup.get(index) || low[index].signum() == 0) { index++; return; }
+            startup.set(index);
+            inputs = recipes.get(index).inputs().entrySet().iterator();
+        }
+        if (!inputs.hasNext()) {
+            inputs = null;
+            index++;
+            return;
+        }
+        budget.check();
+        var input = inputs.next();
+        BigInteger shortage = BigInteger.valueOf(input.getValue())
+                .subtract(plan.initialExact().getOrDefault(input.getKey(), BigInteger.ZERO));
+        if (shortage.signum() <= 0) return;
+        // Only other producers can fund this required recipe's first firing.
+        // Reuse the exact sparse incidence row for this input.
+        var gains = new LinkedHashMap<Integer, BigInteger>();
+        if (!reserve(128)) { finish(Outcome.MEMORY_LIMIT); return; }
+        for (var term : consumed.get(input.getKey()).entrySet()) {
+            budget.check();
+            if (term.getKey() != index && term.getValue().signum() < 0) {
+                if (!reserve(96)) { finish(Outcome.MEMORY_LIMIT); return; }
+                gains.put(term.getKey(), term.getValue());
+            }
+        }
+        rows.add(new ExactLinearProgram.Constraint(gains, shortage.negate()));
+        added = true;
+    }
+
+    private boolean reserve(long bytes) {
+        if (!budget.tryReserveSpare(bytes)) return false;
+        memory += bytes;
+        return true;
+    }
+
+    private boolean finish(Outcome result) {
+        phase = Phase.DONE;
+        outcome = result;
+        return true;
+    }
+
+    boolean proved() { return outcome == Outcome.PROVED; }
 
     Outcome outcome() {
-        if (!complete) throw new IllegalStateException("Production proof is still running");
-        return proved ? Outcome.PROVED : outcome;
+        if (phase != Phase.DONE) throw new IllegalStateException("Production proof is still running");
+        return outcome;
     }
 
     CandidateFeedback feedback() {

@@ -120,18 +120,28 @@ public final class ExecutionProof {
             for (long used = 0; result == null && used < maximumWork; used++) {
                 // Charge before changing a cursor, including on a worker handoff.
                 charged.accept(1);
-                if (phase == 0) validate();
-                else if (phase == 1) validateMark();
-                else if (forward) forward();
-                else if (proof.kind == Kind.STARTUP_BOX) startup();
-                else backward();
+                advanceCursor();
             }
             return result != null;
         }
 
-        // Yield to the owning search, without changing its total entitlement.
-        boolean stepWithin(long remaining, java.util.function.LongConsumer charged) {
-            return step(Math.min(1024, remaining), charged);
+        /** One or more indivisible checks, with a durable cursor at every handoff. */
+        long replay(PlanningBudget budget) {
+            long checked = 0;
+            while (result == null && (checked == 0 || budget.continueTurn())) {
+                budget.check();
+                checked++;
+                advanceCursor();
+            }
+            return checked;
+        }
+
+        private void advanceCursor() {
+            if (phase == 0) validate();
+            else if (phase == 1) validateMark();
+            else if (forward) forward();
+            else if (proof.kind == Kind.STARTUP_BOX) startup();
+            else backward();
         }
 
         CountProof.Verdict result() { return result; }

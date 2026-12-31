@@ -27,6 +27,7 @@ public final class CatalogIndex<K> {
     }
 
     public boolean step(PlanningBudget budget) {
+        if (result != null) { budget.checkCancellation(); return true; }
         budget.compilationCheck();
         if (cursor < catalog.size()) {
             GraphRecipe<K> recipe = catalog.get(cursor);
@@ -47,8 +48,9 @@ public final class CatalogIndex<K> {
                 entry.setValue(List.copyOf(entry.getValue()));
             } else {
                 var index = Collections.unmodifiableMap(producers);
-                result = parent == null ? new GraphCompiler<>(catalog, index) :
-                        new GraphCompiler<>(catalog, index, parent.mode(), parent.verificationCatalog());
+                var frozen = new GraphRecipeCatalog<>(catalog, index);
+                result = new GraphCompiler<>(frozen, index, parent == null ? GraphMode.FULL : parent.mode(),
+                        parent == null ? null : parent.verificationCatalog());
                 ids.clear();
                 return true;
             }

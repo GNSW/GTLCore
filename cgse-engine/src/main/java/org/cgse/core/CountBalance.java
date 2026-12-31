@@ -83,6 +83,7 @@ final class CountBalance implements AutoCloseable {
     private Iterator<Map.Entry<Integer, BigInteger>> terms;
     private BigInteger scale, multiplier, gcd, residual;
     private BatchCoverSearch cover;
+    private long coverStarted = -1;
     private BigInteger turn, unpaid, capacity, available;
     private boolean unit, freeSupply;
     private Iterator<Row> sharing;
@@ -194,6 +195,16 @@ final class CountBalance implements AutoCloseable {
         if (!success || solveFor == null || history.isEmpty()) return null;
         var next = history.pop();
         return new Equation(next.subject, next.rhs, next.terms);
+    }
+
+    // A residue graph pays just one row of the triangular system. When
+    // that row alone has cost as much as all preceding work, offer a turn
+    // to the joint model. Keep small covers and their traceback together.
+    // The enclosing flow's local clock excludes work on other frontiers.
+    boolean preferCounts(long service) {
+        if (phase != Phase.COVER || !cover.enumerating()) return false;
+        if (coverStarted < 0) coverStarted = service;
+        return service - coverStarted >= coverStarted;
     }
 
     /** The owner supplies an existing, shared allowance for the proposal. */
@@ -581,6 +592,7 @@ final class CountBalance implements AutoCloseable {
     }
 
     private void startCover() {
+        coverStarted = -1;
         suppliers.clear();
         capacity = residual.abs().divide(turn);
         gcd = ZERO;
@@ -599,7 +611,7 @@ final class CountBalance implements AutoCloseable {
             // the unscaled demand if a per-period payment is impossible.
             if (a.signum() == residual.signum() && a.abs().compareTo(capacity) <= 0) {
                 gcd = gcd.gcd(a);
-                if (cover == null) cover = new BatchCoverSearch(capacity, budget, budget.availableBytes());
+                if (cover == null) cover = new BatchCoverSearch(capacity, budget);
                 cover.add(a.abs(), a.abs());
                 suppliers.add(id);
             }

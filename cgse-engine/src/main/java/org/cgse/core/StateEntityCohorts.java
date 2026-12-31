@@ -114,7 +114,7 @@ final class StateEntityCohorts<K> implements AutoCloseable {
     boolean possible() { return done && possible; }
     int failedSlot() { return demands.get(root).slot(); }
 
-    /** A small checked support can be exported even from a larger matching.
+    /** Export the checked support of the unsuccessful augmentation.
      * This is a cohort deficit, not an ordinary physical-entity Hall deficit. */
     Deficit deficit() {
         if (!done || possible || memory == 0) return null;
@@ -122,7 +122,6 @@ final class StateEntityCohorts<K> implements AutoCloseable {
         for (int d = 0; d < active; d++) {
             budget.check();
             if (parentDemand[d] != -1) {
-                if (slots.size() == 32) return null;
                 slots.add(demands.get(d).slot());
             }
         }

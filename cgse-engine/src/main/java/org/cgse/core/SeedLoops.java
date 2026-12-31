@@ -17,11 +17,16 @@ final class SeedLoops<K> {
     private final Set<K> walked = new HashSet<>();
     private K root;
     private Iterator<K> keys;
+    private Iterator<GraphRecipe<K>> choices;
+    private Iterator<K> inputs;
     private Map<K, BigInteger> lost;
 
     void include(GraphRecipe<K> recipe) {
-        for (K key : recipe.executionOutputs().keySet())
-            producers.computeIfAbsent(key, ignored -> new ArrayList<>()).add(recipe);
+        for (K key : recipe.executionOutputs().keySet()) include(key, recipe);
+    }
+
+    private void include(K key, GraphRecipe<K> recipe) {
+        producers.computeIfAbsent(key, ignored -> new ArrayList<>()).add(recipe);
     }
 
     boolean produces(K key) {
@@ -40,6 +45,7 @@ final class SeedLoops<K> {
     }
 
     boolean inspect(SequenceSummary<K> fold, Map<K, Long> retained, Set<K> external, PlanningBudget budget) {
+        if (root == null) budget.check();
         if (keys == null) keys = fold.required().keySet().iterator();
         if (root != null) {
             K key = root;
@@ -68,23 +74,28 @@ final class SeedLoops<K> {
         walked.add(key);
     }
 
-    /** Advance one vertex. A positive answer closes the current query. */
+    /** A vertex can have many producers and each can have many inputs.
+     * Keep both cursors so a handoff never restarts an adjacency list. */
     boolean advance(PlanningBudget budget) {
-        if (todo.isEmpty()) {
-            root = null;
-            return false;
-        }
-        K key = todo.removeFirst();
-        for (GraphRecipe<K> recipe : producers.getOrDefault(key, List.of())) {
-            for (K input : recipe.inputs().keySet()) {
-                budget.check();
-                if (input.equals(root)) {
-                    root = null;
-                    todo.clear();
-                    return true;
-                }
-                if (walked.add(input)) todo.add(input);
+        if (inputs != null && inputs.hasNext()) {
+            budget.check();
+            K input = inputs.next();
+            if (input.equals(root)) {
+                inputs = null;
+                choices = null;
+                root = null;
+                todo.clear();
+                return true;
             }
+            if (walked.add(input)) todo.add(input);
+        } else if (choices != null && choices.hasNext()) {
+            budget.operation(PlanningBudget.Operation.SCAN, 0);
+            inputs = choices.next().inputs().keySet().iterator();
+        } else {
+            budget.check();
+            inputs = null;
+            choices = todo.isEmpty() ? null : producers.getOrDefault(todo.removeFirst(), List.of()).iterator();
+            if (choices == null) root = null;
         }
         return false;
     }
@@ -97,6 +108,8 @@ final class SeedLoops<K> {
         private final SeedLoops<K> loops = new SeedLoops<>();
         private PlanCountComputation index;
         private Iterator<String> rows;
+        private GraphRecipe<K> row;
+        private Iterator<K> outputs;
         private long indexBytes, edgeBytes;
 
         Word(GraphPlan<K> plan, PlanningBudget budget) {
@@ -116,24 +129,30 @@ final class SeedLoops<K> {
                 if (live == null) return false;
                 rows = live.iterator();
                 index = null;
+                if (budget.yieldRequested()) return false;
             }
-            for (int i = 0; i < 24; i++) {
-                budget.check();
-                if (rows != null && rows.hasNext()) {
-                    GraphRecipe<K> row = plan.recipes().get(rows.next());
+            do {
+                if (outputs != null && outputs.hasNext()) {
+                    budget.operation(PlanningBudget.Operation.SCAN, 0);
+                    loops.include(outputs.next(), row);
+                } else if (rows != null && rows.hasNext()) {
+                    budget.check();
+                    row = plan.recipes().get(rows.next());
                     long bytes = indexBytes(row);
                     budget.reserve(bytes);
                     edgeBytes += bytes;
-                    loops.include(row);
+                    outputs = row.executionOutputs().keySet().iterator();
                 } else {
                     if (rows != null) {
+                        row = null;
+                        outputs = null;
                         rows = null;
                         budget.release(indexBytes);
                         indexBytes = 0;
                     }
                     if (loops.inspect(summary, plan.seeds(), external, budget)) return true;
                 }
-            }
+            } while (budget.continueTurn());
             return false;
         }
 

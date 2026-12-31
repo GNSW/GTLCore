@@ -39,8 +39,14 @@ final class CountLatticeEnumeration implements AutoCloseable {
                             ExactRational[] norms, PlanningBudget budget) {
         this.rows = rows; this.lower = lower; this.upper = upper; this.point = point;
         this.basis = basis; this.mu = mu; this.norms = norms; this.budget = budget;
-        long bytes = 4096L + 2048L * (lower.length + basis.size()) + 32L * lower.length * basis.size();
-        if (basis.size() < 2 || basis.size() > 48 || lower.length > 128 || !budget.tryReserve(bytes)) {
+        int d = basis.size(), n = lower.length;
+        if (d < 2 || d > n) { complete = true; return; }
+        long bytes;
+        try {
+            // Three d-by-n geometry arrays, the d-by-d factors and vectors.
+            bytes = Math.addExact(4096L + 2048L * (n + (long) d), Math.multiplyExact(32L * n, d));
+        } catch (ArithmeticException overflow) { complete = true; return; }
+        if (!budget.tryReserve(bytes)) {
             complete = true; return;
         }
         memory = bytes;

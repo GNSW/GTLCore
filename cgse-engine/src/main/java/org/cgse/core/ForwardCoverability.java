@@ -8,15 +8,11 @@ import java.util.*;
 
 /** Bounded explicit coverability with persistent sets, visibility and the DFS cycle proviso. */
 final class ForwardCoverability<K> implements AutoCloseable {
-    static final long MINIMUM_WORK = 1024;
     private final PlanningBudget.Charges charges = new PlanningBudget.Charges();
 
     private static final class Stop extends RuntimeException {
-        final boolean workLimit;
-
-        Stop(boolean workLimit) {
+        Stop() {
             super(null, null, false, false);
-            this.workLimit = workLimit;
         }
     }
 
@@ -43,71 +39,74 @@ final class ForwardCoverability<K> implements AutoCloseable {
 
     private final List<K> keys;
     private final List<GraphRecipe<K>> recipes;
-    private final List<BackwardCoverability.Action<K>> actions;
+    private List<BackwardCoverability.Action<K>> actions;
     private final List<BigInteger> initial, goal;
     private final Deque<Frame> stack = new ArrayDeque<>();
     private final Set<List<BigInteger>> visited = new LinkedHashSet<>(), active = new HashSet<>();
     private final PlanningBudget budget;
-    private final PartialOrder<K> order;
-    private long[] requiredCoordinates;
+    private final boolean reduce;
+    private PartialOrder<K> order;
+    private PartialOrder<K>.Closure closure;
+    private BitSet proposed;
+    private int inspecting;
+    private BitSet[] requiredCoordinates;
     private int indexedAction, indexedCoordinate;
-    private long nonIncreasing, decreasing;
+    private final Map<K, Integer> positions = new HashMap<>();
+    private final BitSet changing = new BitSet();
+    private Iterator<Map.Entry<K, BigInteger>> entries;
+    private boolean effects;
+    private final BitSet increasing = new BitSet(), decreasing = new BitSet();
     private int dominanceCoordinate = -1;
     private final Map<List<BigInteger>, BigInteger> covered = new HashMap<>();
     private final List<BigInteger> initialGroup = new ArrayList<>();
     private int initialCoordinate;
     private boolean indexed;
     private long dominated;
-    private long allowance;
     private long work, memory, omitted, cycleExpansions;
-    private long sliceStarted;
-    private boolean retained, paused, closed;
-    private ExecutionProof.Certificate certificate;
-    private ExecutionProof.Replay checking;
+    private CoverabilityBoundary<K> checking;
     private BackwardCoverability.Result result;
     private PlanStep witness;
 
     ForwardCoverability(List<GraphRecipe<K>> recipes, List<K> keys, List<BigInteger> initial, List<BigInteger> goal,
-                        List<BackwardCoverability.Action<K>> actions, PlanningBudget budget, long maximumWork) {
-        this(recipes, keys, initial, goal, actions, budget, maximumWork, true);
+                        List<BackwardCoverability.Action<K>> actions, PlanningBudget budget) {
+        this(recipes, keys, initial, goal, actions, budget, true);
     }
 
     ForwardCoverability(List<GraphRecipe<K>> recipes, List<K> keys, List<BigInteger> initial, List<BigInteger> goal,
-                        List<BackwardCoverability.Action<K>> actions, PlanningBudget budget, long maximumWork,
-                        boolean reduce) {
+                        List<BackwardCoverability.Action<K>> actions, PlanningBudget budget, boolean reduce) {
         this.recipes = recipes;
         this.keys = keys;
         this.initial = initial;
         this.goal = goal;
-        this.actions = List.copyOf(actions);
+        this.reduce = reduce;
         this.budget = budget;
-        allowance = Math.min(maximumWork, budget.remainingWork() / 32);
-        order = reduce ? new PartialOrder<>(actions.stream().map(BackwardCoverability.Action::summary).toList(), budget) : null;
-        if (keys.size() > 32 || actions.size() > 64 || allowance < MINIMUM_WORK || recipes.stream().anyMatch(GraphRecipe::batchSensitiveInputs)) {
+        if (recipes.stream().anyMatch(GraphRecipe::batchSensitiveInputs)) {
             result = BackwardCoverability.Result.UNKNOWN;
             return;
         }
         try {
-            // The bounded search has at most 32 coordinates. Index requirements
-            // once; zero requirements cannot disable a nonnegative state.
-            long bytes = 64L + actions.size() * 8L + recipes.size() * 64L;
-            if (!budget.tryReserve(bytes)) throw new Stop(false);
+            long bytes = indexBytes(keys.size(), actions.size());
+            if (!budget.tryReserveSpare(bytes)) throw new Stop();
             memory += bytes;
-            requiredCoordinates = new long[actions.size()];
-            nonIncreasing = (1L << keys.size()) - 1;
-            push(initial, null);
+            this.actions = List.copyOf(actions);
+            requiredCoordinates = new BitSet[actions.size()];
+            push(initial, -1);
         } catch (Stop stopped) {
             result = BackwardCoverability.Result.UNKNOWN;
+        } catch (RuntimeException | Error failure) {
+            // push() can be cancelled after the coordinate index was reserved.
+            close();
+            throw failure;
         }
     }
 
     boolean step() {
         if (result != null) return true;
         long before = budget.threadTicks();
-        sliceStarted = before;
         try {
-            charge();
-            indexRequirements();
+            if (checking != null) return closeReachability();
+            budget.checkpoint();
+            if (!indexed && !indexRequirements()) return false;
             indexInitial();
             if (stack.isEmpty()) return closeReachability();
             Frame frame = stack.peek();
@@ -115,6 +114,7 @@ final class ForwardCoverability<K> implements AutoCloseable {
                 charge();
                 if (frame.stock.get(frame.goalCoordinate).compareTo(goal.get(frame.goalCoordinate)) < 0) frame.belowGoal = true;
                 frame.goalCoordinate++;
+                if (budget.yieldRequested()) return false;
             }
             if (!frame.belowGoal) {
                 var path = new ArrayList<PlanStep>();
@@ -124,7 +124,13 @@ final class ForwardCoverability<K> implements AutoCloseable {
                 witness = new PlanStep.Sequence(path);
                 return finish(BackwardCoverability.Result.WITNESS);
             }
-            if (frame.todo == null) frame.todo = order == null ? enabled(frame) : persistent(frame.stock);
+            if (frame.todo == null) {
+                if (frame.action >= 0 && !enabled(frame)) return false;
+                frame.todo = !reduce || frame.enabled.cardinality() < 2 ? frame.enabled : persistent(frame);
+                if (frame.todo == null) return false;
+                proposed = null;
+                frame.next = null;
+            }
             int id = frame.todo.nextSetBit(0);
             if (id < 0) {
                 stack.pop();
@@ -135,11 +141,14 @@ final class ForwardCoverability<K> implements AutoCloseable {
             while (frame.next.size() < keys.size()) {
                 charge();
                 int k = frame.next.size();
-                frame.next.add(frame.stock.get(k).add(actions.get(id).summary().delta(keys.get(k))));
+                var delta = actions.get(id).summary().delta(keys.get(k));
+                var held = frame.stock.get(k);
+                frame.next.add(delta.signum() == 0 ? held : held.add(delta));
+                if (budget.yieldRequested()) return false;
             }
             var next = List.copyOf(frame.next);
             if (!visited.contains(next)) {
-                if (dominanceCoordinate < 0) push(next, actions.get(id).program());
+                if (dominanceCoordinate < 0) push(next, id);
                 else {
                     if (frame.nextGroup == null) frame.nextGroup = new ArrayList<>(keys.size() - 1);
                     while (frame.groupCoordinate < keys.size()) {
@@ -152,48 +161,70 @@ final class ForwardCoverability<K> implements AutoCloseable {
                     var value = next.get(dominanceCoordinate);
                     if (maximum != null && maximum.compareTo(value) >= 0) dominated++;
                     else {
-                        push(next, actions.get(id).program());
+                        push(next, id);
                         covered.put(List.copyOf(frame.nextGroup), value);
                     }
                 }
             }
             // Do not consume an edge until its successor has been retained.
-            // A local stop midway through construction must not omit a firing.
             frame.todo.clear(id);
             frame.next = null;
             frame.nextGroup = null;
             frame.groupCoordinate = 0;
             return false;
         } catch (Stop stopped) {
-            paused = retained && stopped.workLimit;
             return finish(BackwardCoverability.Result.UNKNOWN);
         } finally {
             work += charges.add(budget, before);
         }
     }
 
-    private void indexRequirements() {
+    private boolean indexRequirements() {
+        while (indexedCoordinate < keys.size()) {
+            charge();
+            int k = indexedCoordinate++;
+            if (positions.put(keys.get(k), k) != null) throw new IllegalArgumentException("Duplicate material");
+            if (budget.yieldRequested()) return false;
+        }
         while (indexedAction < actions.size()) {
-            while (indexedCoordinate < keys.size()) {
+            var summary = actions.get(indexedAction).summary();
+            if (entries == null) {
                 charge();
-                if (actions.get(indexedAction).summary().required(keys.get(indexedCoordinate)).signum() > 0)
-                    requiredCoordinates[indexedAction] |= 1L << indexedCoordinate;
-                int sign = actions.get(indexedAction).summary().delta(keys.get(indexedCoordinate)).signum();
-                if (sign > 0) nonIncreasing &= ~(1L << indexedCoordinate);
-                else if (sign < 0) decreasing |= 1L << indexedCoordinate;
-                indexedCoordinate++;
+                requiredCoordinates[indexedAction] = new BitSet(keys.size());
+                entries = summary.required().entrySet().iterator();
             }
-            indexedCoordinate = 0;
-            indexedAction++;
+            while (entries.hasNext()) {
+                charge();
+                var term = entries.next();
+                Integer k = positions.get(term.getKey());
+                int sign = term.getValue().signum();
+                if (k != null && sign != 0) {
+                    if (effects) {
+                        changing.set(indexedAction);
+                        if (sign > 0) increasing.set(k);
+                        else decreasing.set(k);
+                    } else if (sign > 0) requiredCoordinates[indexedAction].set(k);
+                }
+                if (budget.yieldRequested()) return false;
+            }
+            if (!effects) {
+                effects = true;
+                entries = summary.delta().entrySet().iterator();
+            } else {
+                effects = false;
+                entries = null;
+                indexedAction++;
+                if (budget.yieldRequested()) return false;
+            }
         }
-        if (!indexed) {
-            // Equal control states with more of one consumable resource cover
-            // states with less. Keep actual reachable states (never fabricate
-            // an accelerated witness); replay proves the downward closure.
-            long candidates = order == null ? nonIncreasing & decreasing : 0;
-            if (candidates != 0) dominanceCoordinate = Long.numberOfTrailingZeros(candidates);
-            indexed = true;
+        if (!reduce) positions.clear();
+        // Equal control states with more of one consumable resource cover
+        // states with less. Replay checks closure over all original actions.
+        if (!reduce) {
+            decreasing.andNot(increasing);
+            dominanceCoordinate = decreasing.nextSetBit(0);
         }
+        return indexed = true;
     }
 
     private void indexInitial() {
@@ -208,82 +239,91 @@ final class ForwardCoverability<K> implements AutoCloseable {
         initialCoordinate++;
     }
 
-    private BitSet enabled(Frame frame) {
-        while (frame.action < actions.size()) {
-            int coordinate = Long.numberOfTrailingZeros(requiredCoordinates[frame.action] & (-1L << frame.coordinate));
-            if (coordinate >= keys.size()) {
-                charge();
+    private boolean enabled(Frame frame) {
+        // A zero effect in all tracked coordinates cannot enable another
+        // transition. The certificate still includes every original arc.
+        while ((frame.action = changing.nextSetBit(frame.action)) >= 0) {
+            int k = requiredCoordinates[frame.action].nextSetBit(frame.coordinate);
+            charge();
+            if (k < 0) {
                 frame.enabled.set(frame.action++);
                 frame.coordinate = 0;
-                continue;
-            }
-            charge();
-            if (frame.stock.get(coordinate).compareTo(actions.get(frame.action).summary().required(keys.get(coordinate))) < 0) {
+            } else if (frame.stock.get(k).compareTo(actions.get(frame.action).summary().required(keys.get(k))) < 0) {
                 frame.action++;
                 frame.coordinate = 0;
-            } else frame.coordinate = coordinate + 1;
+            } else frame.coordinate = k + 1;
+            if (budget.yieldRequested()) return false;
         }
-        return frame.enabled;
+        return true;
     }
 
-    private BitSet persistent(List<BigInteger> stock) {
-        var enabled = new BitSet();
-        for (int a = 0; a < actions.size(); a++) {
-            boolean can = true;
-            long required = requiredCoordinates[a];
-            while (required != 0) {
-                charge();
-                int k = Long.numberOfTrailingZeros(required);
-                if (stock.get(k).compareTo(actions.get(a).summary().required(keys.get(k))) < 0) {
-                    can = false;
-                    break;
-                }
-                required &= required - 1;
-            }
-            charge();
-            if (can) enabled.set(a);
+    private BitSet persistent(Frame frame) {
+        // Only the current frame is under consideration. No successor is
+        // installed before the visibility and cycle checks have run to completion.
+        if (proposed == null) {
+            if (order == null) order = new PartialOrder<>(actions.size(), i -> actions.get(i).summary(), budget);
+            if (closure == null) closure = order.new Closure(changing, frame.enabled, key -> {
+                Integer k = positions.get(key);
+                return k == null ? BigInteger.ZERO : frame.stock.get(k);
+            }, Set.of());
+            proposed = closure.step();
+            if (proposed == null) return null;
+            closure = null;
+            if (proposed.isEmpty() || proposed.equals(frame.enabled)) return frame.enabled;
+            inspecting = proposed.nextSetBit(0);
         }
-        // Full traversal is useful when looking for an independently replayable
-        // closed boundary. A persistent-set traversal need not visit that boundary.
-        if (order == null) return enabled;
-        var all = new BitSet();
-        all.set(0, actions.size());
-        var held = new LinkedHashMap<K, BigInteger>();
-        for (int k = 0; k < keys.size(); k++) held.put(keys.get(k), stock.get(k));
-        BitSet reduced = order.persistent(all, enabled, held, Set.of());
-        if (reduced.isEmpty() || reduced.equals(enabled)) return enabled;
-        for (int a = reduced.nextSetBit(0); a >= 0; a = reduced.nextSetBit(a + 1)) {
-            // Invisible transitions preserve the coverability predicate.
-            for (int k = 0; k < keys.size(); k++) {
+        while (inspecting >= 0) {
+            if (frame.next == null) frame.next = new ArrayList<>(keys.size());
+            var action = actions.get(inspecting).summary();
+            while (frame.next.size() < keys.size()) {
                 charge();
-                if (goal.get(k).signum() > 0 && actions.get(a).summary().delta(keys.get(k)).signum() != 0) return enabled;
+                int k = frame.next.size();
+                var change = action.delta(keys.get(k));
+                if (goal.get(k).signum() > 0 && change.signum() != 0) return frame.enabled;
+                frame.next.add(frame.stock.get(k).add(change));
+                if (budget.yieldRequested()) return null;
             }
-            if (active.contains(successor(stock, actions.get(a).summary()))) {
+            if (active.contains(frame.next)) {
                 cycleExpansions++;
-                return enabled;
+                return frame.enabled;
             }
+            frame.next = null;
+            inspecting = proposed.nextSetBit(inspecting + 1);
         }
-        omitted += enabled.cardinality() - reduced.cardinality();
-        return reduced;
+        omitted += frame.enabled.cardinality() - proposed.cardinality();
+        return proposed;
     }
 
-    private List<BigInteger> successor(List<BigInteger> stock, SequenceSummary<K> action) {
-        var next = new ArrayList<BigInteger>();
-        for (int k = 0; k < keys.size(); k++) {
-            charge();
-            next.add(stock.get(k).add(action.delta(keys.get(k))));
-        }
-        return List.copyOf(next);
+    private static long bitBytes(int size) {
+        return 8L * ((size + 63L) / 64);
     }
 
-    private void push(List<BigInteger> stock, PlanStep edge) {
-        if (visited.size() >= 4096) throw new Stop(false);
-        long bytes = 384L + keys.size() * 128L + (order == null ? 256L + keys.size() * 32L : 0);
-        if (!budget.tryReserve(bytes)) throw new Stop(false);
+    static long indexBytes(int dimensions, int actions) {
+        return 384L + 96L * dimensions + 4 * bitBytes(dimensions) + actions * (64L + bitBytes(dimensions));
+    }
+
+    static long frameBytes(int dimensions, int actions, boolean reduced, int changed) {
+        // Unchanged coordinates share the immutable parent values. Every
+        // marking retains its own references and the changed magnitudes.
+        return 384L + 16L * dimensions + 112L * changed + 4 * bitBytes(actions) +
+                (reduced ? 0 : 256L + dimensions * 32L);
+    }
+
+    private void push(List<BigInteger> stock, int index) {
+        var action = index < 0 ? null : actions.get(index);
+        int changed = action == null ? 0 : Math.min(keys.size(), action.summary().delta().size());
+        long bytes = frameBytes(keys.size(), actions.size(), reduce, changed);
+        if (!budget.tryReserveSpare(bytes)) {
+            // Pairwise commutation is only a cache. It must never displace
+            // a concrete successor. Previously selected edges stay valid.
+            if (order == null) throw new Stop();
+            order.close();
+            if (!budget.tryReserveSpare(bytes)) throw new Stop();
+        }
         memory += bytes;
         visited.add(stock);
         active.add(stock);
-        var frame = new Frame(stock, edge, stack.peek());
+        var frame = new Frame(stock, action == null ? null : action.program(), stack.peek());
         // Short prefixes tend to preserve more consumable stock. In the common
         // unit-fuel case, breadth-first discovery reaches each control state
         // with its maximum fuel first, avoiding a ladder of improved revisits.
@@ -292,37 +332,24 @@ final class ForwardCoverability<K> implements AutoCloseable {
     }
 
     private boolean closeReachability() {
-        if (checking == null) {
-            var in = new ArrayList<List<BigInteger>>();
-            var out = new ArrayList<List<BigInteger>>();
-            for (var recipe : recipes) {
-                in.add(keys.stream().map(key -> BigInteger.valueOf(recipe.inputs().getOrDefault(key, 0L))).toList());
-                out.add(keys.stream().map(key -> BigInteger.valueOf(recipe.outputs().getOrDefault(key, 0L))).toList());
-            }
-            certificate = new ExecutionProof.Certificate(order == null ? "forward_original_closure" : "forward_por_original_closure",
+        if (checking == null)
+            checking = new CoverabilityBoundary<>(budget,
+                    order == null ? "forward_original_closure" : "forward_por_original_closure",
                     dominanceCoordinate < 0 ? ExecutionProof.Kind.FORWARD_BOUNDARY : ExecutionProof.Kind.FORWARD_DOMINANCE,
-                    initial, goal, in, out, List.copyOf(visited), Set.of());
-            checking = new ExecutionProof.Replay(certificate);
-        }
-        // A reduced traversal alone is never an absence certificate. Require
-        // explicit closure under all original transitions before exporting DEAD.
-        long remaining = allowance - work - charges.pending(budget, sliceStarted);
-        if (remaining <= 0) throw new Stop(true);
-        if (!checking.stepWithin(remaining, budget::charge)) return false;
-        if (checking.result() != CountProof.Verdict.VERIFIED)
-            return finish(BackwardCoverability.Result.UNKNOWN);
-        budget.exportProof(sink -> sink.add(certificate));
+                    keys, initial, goal, recipes, visited);
+        // A reduced traversal alone is never an absence certificate.
+        if (!checking.step()) return false;
+        if (!checking.verified()) return finish(BackwardCoverability.Result.UNKNOWN);
         return finish(BackwardCoverability.Result.CLOSED);
     }
 
     private void charge() {
-        if (work + charges.pending(budget, sliceStarted) >= allowance) throw new Stop(true);
         budget.check();
     }
 
     private boolean finish(BackwardCoverability.Result value) {
         result = value;
-        budget.note(order == null ? "forward_original" : "forward_por", "result=" + value + "; states=" + visited.size() + "; dominated=" + dominated + "; omitted=" + omitted + "; cycle_expansions=" + cycleExpansions + "; work=" + work + "; retained=" + paused + "; checking=" + (checking != null));
+        budget.note(order == null ? "forward_original" : "forward_por", "result=" + value + "; states=" + visited.size() + "; dominated=" + dominated + "; omitted=" + omitted + "; cycle_expansions=" + cycleExpansions + "; work=" + work + "; checking=" + (checking != null));
         return true;
     }
 
@@ -334,38 +361,18 @@ final class ForwardCoverability<K> implements AutoCloseable {
         return witness;
     }
 
-    ForwardCoverability<K> retained() {
-        if (order != null) throw new IllegalStateException("Only full original-state traversal retains its frontier");
-        retained = true;
-        return this;
-    }
-
-    boolean paused() { return paused && !closed; }
-
-    /** Only the independently checked, already finite boundary can earn a final grant. */
-    long proofCompletionWork() {
-        if (closed || checking == null || !stack.isEmpty()) return 0;
-        // Conservative checker cost, bounded by the search's admitted dimensions
-        // and state cap. This is a scheduling estimate, never proof evidence.
-        return 16L + (2L + 2L * recipes.size()) * keys.size() +
-                (long) visited.size() * (3L * keys.size() + 8L + recipes.size() * (3L * keys.size() + 5L));
-    }
-
-    void resume(long additionalWork) {
-        if (!paused() || additionalWork <= 0) throw new IllegalStateException("No retained forward frontier");
-        long extra = Math.min(additionalWork, budget.remainingWork());
-        allowance = work + Math.min(extra, Long.MAX_VALUE - work);
-        paused = false;
-        result = null;
-        budget.note("forward_resume", "states=" + visited.size() + "; work=" + work + "; allowance=" + allowance + "; checking=" + (checking != null));
-    }
-
     @Override
     public void close() {
-        closed = true;
-        certificate = null;
+        if (checking != null) checking.close();
+        if (order != null) order.close();
+        order = null;
+        closure = null;
+        proposed = null;
         checking = null;
+        actions = null;
         requiredCoordinates = null;
+        positions.clear();
+        entries = null;
         covered.clear();
         initialGroup.clear();
         stack.clear();

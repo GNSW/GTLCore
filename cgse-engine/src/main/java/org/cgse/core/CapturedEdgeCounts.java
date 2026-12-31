@@ -33,8 +33,6 @@ final class CapturedEdgeCounts<K> implements AutoCloseable {
     private final PlanningBudget budget;
     private final List<Group<K>> groups = new ArrayList<>();
     private final Map<K, BigInteger> available = new LinkedHashMap<>();
-    private final PlanningBudget.Meter service = new PlanningBudget.Meter();
-    private long allowance, idle;
     private long memory, retained;
     private String declined;
     private BigInteger lower = ZERO, upper, limit;
@@ -49,28 +47,16 @@ final class CapturedEdgeCounts<K> implements AutoCloseable {
     private boolean modelReserved;
     private boolean commonUnit = true;
 
-    CapturedEdgeCounts(List<CapturedStackMatching.Row<K>> rows, Map<K, BigInteger> left, PlanningBudget budget, long allowance) {
+    CapturedEdgeCounts(List<CapturedStackMatching.Row<K>> rows, Map<K, BigInteger> left, PlanningBudget budget) {
         this.rows = rows;
         this.left = left;
         this.budget = budget;
-        this.allowance = allowance;
     }
-
-    private long remaining() { return allowance - service.work(); }
-
-    void allowStockWork(long spare) { idle = spare; }
-
-    private long generalTicket(int count) { return 1024L + 8L * count + 4L * available.size(); }
 
     boolean step(CapturedEdgeCounts<K> previous) {
-        try (var turn = service.enter(budget)) { return advance(previous); }
-    }
-
-    private boolean advance(CapturedEdgeCounts<K> previous) {
         if (best == null && !prepare(previous)) return true;
         if (repricing != null) {
             if (!repricing.step()) return false;
-            repricing.finishStockWork();
             repricing.close();
             repricing = null;
         } else if (flow != null) {
@@ -88,7 +74,15 @@ final class CapturedEdgeCounts<K> implements AutoCloseable {
                 if (repricing != null) return false;
             }
         } else if (solver != null) {
-            if (!solver.step()) return false;
+            if (!solver.step()) {
+                // Repeated implications can still be tightening stock bounds.
+                // Only hand a speculative search back after actual branch
+                // conflicts. This never excludes stock or proves optimality.
+                if (trialBytes != 0 || !solver.conflictingSearch()) return false;
+                solver.close();
+                solver = null;
+                return restore(false);
+            }
             var result = solver.counts();
             boolean excluded = solver.infeasible();
             solver.close();
@@ -110,10 +104,6 @@ final class CapturedEdgeCounts<K> implements AutoCloseable {
         if (trialBytes != 0) return false;
         if (commonUnit && lower.signum() > 0 && !settled()) improve();
         if (upper.equals(lower)) return restore(true);
-        long remaining = remaining();
-        if (remaining < generalTicket(edges)) return restore(false);
-        // Test the cheapest possible bill first (usually zero), then
-        // bisect. An interrupted search keeps the constructive incumbent.
         limit = limit == null ? lower : lower.add(upper).shiftRight(1);
         if (!admit()) return restore(false);
         solve();
@@ -183,7 +173,6 @@ final class CapturedEdgeCounts<K> implements AutoCloseable {
         }
         memory = bytes;
         // Leave the original assignment and terminal balance scans funded.
-        idle = Math.max(0, idle - 2L * n - rows.size() - left.size());
         var pooled = new LinkedHashMap<Map<K, BigInteger>, Group<K>>();
         K first = rows.get(0).choices.iterator().next();
         var stockTotal = ZERO;
@@ -242,7 +231,7 @@ final class CapturedEdgeCounts<K> implements AutoCloseable {
             long space = 1536L + 384L * edges + 512L * available.size() + 512L * groups.size();
             if (budget.tryReserve(space)) {
                 try {
-                    best = new CapturedPairTree<>(groups, budget, this::remaining, commonUnit)
+                    best = new CapturedPairTree<>(groups, budget, commonUnit)
                             .tryPoint(edges, available);
                     if (best != null) {
                         lower = upper = deficit(best);
@@ -280,14 +269,9 @@ final class CapturedEdgeCounts<K> implements AutoCloseable {
         if (repeated && groups.size() > 1 && upper.compareTo(lower) > 0) tryProportional();
         if (groups.size() > 1 && !settled()) {
             long scratch = 512L + 320L * available.size() + 512L * groups.size() + 128L * edges;
-            long remaining = remaining();
-            if (remaining >= 16L * edges && budget.tryReserve(scratch)) {
-                // Keep room for building the integer model if augmentations
-                // stall or leave split stacks. Preserve the old unpriced slice.
+            if (budget.tryReserve(scratch)) {
                 flow = new ScaledFlow(scratch);
-                long general = generalTicket(edges);
-                long slice = Math.max(remaining / 4, remaining - general);
-                if (!flow.prepare(slice)) {
+                if (!flow.prepare()) {
                     boolean price = flow.unscaled && !flow.projected && !settled();
                     flow.close();
                     flow = null;
@@ -389,8 +373,7 @@ final class CapturedEdgeCounts<K> implements AutoCloseable {
         int edges = group.prices.size();
         record Discount(int index, BigInteger cost) {}
         long bytes = 128L + 160L * edges;
-        long work = (6L + 2L * (32 - Integer.numberOfLeadingZeros(edges))) * edges;
-        if (work > remaining() || !budget.tryReserve(bytes)) return false;
+        if (!budget.tryReserve(bytes)) return false;
         try {
             var discounts = new ArrayList<Discount>();
             int i = group.offset;
@@ -422,7 +405,7 @@ final class CapturedEdgeCounts<K> implements AutoCloseable {
     private void tryPair(Group<K> x, Group<K> y, Map<K, BigInteger> free, BigInteger[] candidate) {
         record Exchange(int index, BigInteger dx, BigInteger dy, BigInteger maxY) {}
         long bytes = 256L + 512L * edges;
-        if (16L * edges > remaining() || !budget.tryReserve(bytes)) return;
+        if (!budget.tryReserve(bytes)) return;
         try {
             if (candidate == null) candidate = new BigInteger[edges];
             var exchanges = new HashMap<K, Exchange>();
@@ -484,7 +467,7 @@ final class CapturedEdgeCounts<K> implements AutoCloseable {
             BigInteger cost = ZERO, copies = ZERO;
         }
         long bytes = 512L + 384L * available.size() + 192L * (groups.size() + (long) edges);
-        if (16L * edges > remaining() || !budget.tryReserve(bytes)) return;
+        if (!budget.tryReserve(bytes)) return;
         try {
             var shares = new LinkedHashMap<K, Share>();
             // Complete incidence already tells us there are no private keys.
@@ -566,23 +549,9 @@ final class CapturedEdgeCounts<K> implements AutoCloseable {
     }
 
     private void reprice() {
-        // Keep the unrestricted model's ticket. The remaining envelope
-        // should fund the price scan and a first whole-stack trial on at
-        // least one arc per row. Neither is required to prove infeasibility.
-        long ceiling = CountLcg.searchAllowance(budget);
-        long room = Math.min(remaining(), ceiling);
-        long minimum = 4L * edges + 4L * available.size() + generalTicket(groups.size());
-        long grant = room - generalTicket(edges);
-        // If the ordinary pass couldn't start a price trial, preserve
-        // its entire visit, including any paid-plan improvement.
-        if (grant < minimum) grant = 0;
-        idle = Math.min(idle, ceiling - room);
-        grant += idle;
-        if (grant < minimum) return;
         long bytes = 1536L + 128L * edges + 1536L * groups.size() + 1792L * available.size();
         if (budget.tryReserve(bytes)) {
-            allowance += idle;
-            repricing = new Reprice(bytes, remaining() - grant);
+            repricing = new Reprice(bytes);
         }
     }
 
@@ -597,7 +566,7 @@ final class CapturedEdgeCounts<K> implements AutoCloseable {
 
             BigInteger numerator() { return weight[owner]; }
         }
-        private final long bytes, keep;
+        private final long bytes;
         private final Map<K, Price> prices = new LinkedHashMap<>();
         private final List<List<K>> tight = new ArrayList<>();
         private final List<Map<K, BigInteger>> assigned = new ArrayList<>();
@@ -608,24 +577,13 @@ final class CapturedEdgeCounts<K> implements AutoCloseable {
         private BigInteger gap;
         private Map<K, BigInteger> funded;
 
-        Reprice(long bytes, long keep) {
+        Reprice(long bytes) {
             this.bytes = bytes;
-            this.keep = keep;
-        }
-
-        long grant() { return remaining() - keep; }
-
-        // A trial can use the unused terminal share only while restoring
-        // stock. Keep actual work metered, return the unspent part once.
-        private void finishStockWork() {
-            allowance -= Math.min(idle, Math.max(0, grant()));
-            idle = 0;
         }
 
         boolean step() {
-            if (grant() <= 0) return true;
             if (match == null) return !label();
-            if (!match.step(grant())) return false;
+            if (!match.step()) return false;
             if (match.declined() != null) return true;
             if (integral) {
                 if (!lift(true) && commonUnit && upper.compareTo(ONE) > 0 && (overfull || gap.signum() > 0))
@@ -636,7 +594,6 @@ final class CapturedEdgeCounts<K> implements AutoCloseable {
             if (match.deficit() == null && (lift(false) || whole(false))) return true;
             // The integral reroute may buy missing stacks even on
             // a balanced price face. Keep it on the ordinary ticket.
-            finishStockWork();
             match.close();
             match = null;
             return !route(true);
@@ -652,7 +609,6 @@ final class CapturedEdgeCounts<K> implements AutoCloseable {
                     // Different physical units share no magnitude ordering.
                     if (weight[i] == null) weight[i] = commonUnit ? row.minimum : ONE;
                     for (var e : row.prices.entrySet()) {
-                        if (grant() <= 0) return false;
                         var price = prices.computeIfAbsent(e.getKey(), k -> new Price());
                         var c = e.getValue();
                         budget.check();
@@ -671,7 +627,6 @@ final class CapturedEdgeCounts<K> implements AutoCloseable {
                 var choices = new ArrayList<K>();
                 tight.add(choices);
                 for (var e : row.prices.entrySet()) {
-                    if (grant() <= 0) return false;
                     var price = prices.get(e.getKey());
                     cross(weight[i], price, e.getValue());
                     if (weight[i].multiply(price.b).equals(price.numerator().multiply(e.getValue())))
@@ -680,7 +635,6 @@ final class CapturedEdgeCounts<K> implements AutoCloseable {
                 if (choices.isEmpty()) return raise(List.of(i));
             }
             for (var e : prices.entrySet()) {
-                if (grant() <= 0) return false;
                 var rate = e.getValue();
                 var stock = available.get(e.getKey());
                 budget.operation(PlanningBudget.Operation.RATIONAL, stock.bitLength() + rate.numerator().bitLength());
@@ -692,7 +646,6 @@ final class CapturedEdgeCounts<K> implements AutoCloseable {
             if (gap.signum() > 0) {
                 // A positive all-edge gap rules out stock on this component.
                 // Keep the spare time for stock only, not another paid tie.
-                finishStockWork();
                 if (!margins()) return false;
             }
             return route(false);
@@ -704,7 +657,6 @@ final class CapturedEdgeCounts<K> implements AutoCloseable {
             var first = ZERO;
             var ceiling = ONE;
             for (var rate : prices.values()) {
-                if (grant() <= 0) return false;
                 int bits = rate.numerator().bitLength() + rate.b.bitLength();
                 budget.operation(PlanningBudget.Operation.INTEGER, bits);
                 var t = rate.remainder.add(rate.numerator());
@@ -735,11 +687,9 @@ final class CapturedEdgeCounts<K> implements AutoCloseable {
 
         private boolean route(boolean integral) {
             this.integral = integral;
-            if (grant() <= 0) return false;
             var all = ZERO;
             var cuts = ZERO;
             if (integral && gap.signum() > 0) for (var rate : prices.values()) {
-                if (grant() <= 0) return false;
                 budget.check();
                 all = all.add(rate.coupon);
                 if (rate.remainder.signum() > 0) cuts = cuts.add(rate.coupon);
@@ -747,18 +697,15 @@ final class CapturedEdgeCounts<K> implements AutoCloseable {
             var balance = new LinkedHashMap<K, BigInteger>();
             if (!commonUnit && integral && gap.signum() > 0) funded = balance;
             for (var e : prices.entrySet()) {
-                if (grant() <= 0) return false;
                 budget.check();
                 var q = e.getValue();
                 q.advanced = integral && gap.signum() > 0 &&
                         (gap.equals(all) || q.remainder.signum() > 0 && gap.equals(cuts));
                 balance.put(e.getKey(), q.advanced ? q.capacity.add(q.coupon) : q.capacity);
             }
-            if (grant() <= 0) return false;
             assigned.clear();
-            match = new CapturedStackMatching<>(balance, budget, null, grant());
+            match = new CapturedStackMatching<>(balance, budget);
             for (int i = 0; i < groups.size(); i++) {
-                if (grant() <= 0) return false;
                 budget.check();
                 assigned.add(new LinkedHashMap<>());
                 var demand = groups.get(i).need;
@@ -773,11 +720,9 @@ final class CapturedEdgeCounts<K> implements AutoCloseable {
             BigInteger a = null, b = null;
             var marked = new boolean[weight.length];
             for (int i : cut) {
-                if (grant() <= 0) return false;
                 budget.check();
                 marked[i] = true;
                 for (K key : tight.get(i)) {
-                    if (grant() <= 0) return false;
                     budget.check();
                     // A reached supplier retains a tight owner in the
                     // rising set. Every other supplier retains its old
@@ -788,7 +733,6 @@ final class CapturedEdgeCounts<K> implements AutoCloseable {
                 }
             }
             for (int i : cut) for (var e : groups.get(i).prices.entrySet()) {
-                if (grant() <= 0) return false;
                 var price = prices.get(e.getKey());
                 budget.check();
                 if (marked[price.owner]) continue;
@@ -807,13 +751,12 @@ final class CapturedEdgeCounts<K> implements AutoCloseable {
             for (int i = 0; i < weight.length; i++) {
                 var scale = marked[i] ? a : b;
                 int bits = weight[i].bitLength() + scale.bitLength();
-                if (grant() <= 0 || bits > ExactRational.MAX_BITS) return false;
+                if (bits > ExactRational.MAX_BITS) return false;
                 budget.operation(PlanningBudget.Operation.RATIONAL, bits);
                 updated[i] = weight[i].multiply(scale);
                 gcd = gcd.gcd(updated[i]);
             }
             for (int i = 0; i < weight.length; i++) {
-                if (grant() <= 0) return false;
                 budget.operation(PlanningBudget.Operation.INTEGER, updated[i].bitLength());
                 updated[i] = updated[i].divide(gcd);
             }
@@ -826,18 +769,14 @@ final class CapturedEdgeCounts<K> implements AutoCloseable {
         // has one integer weight per slot. Give it to the whole-copy
         // restorer without a second component, price scan or nested LP.
         private boolean whole(boolean refill) {
-            if ((!refill && gap.signum() > 0) || grant() < groups.size()) return false;
+            if (!refill && gap.signum() > 0) return false;
             int active = 0;
             for (var row : tight) {
                 budget.check();
                 active += row.size();
             }
-            long close = 2L * edges + active + prices.size();
-            long setup = active + prices.size();
-            if (grant() < setup + close + CountSlotSupply.transferFloor(active, groups.size(), prices.size())) return false;
             long space = 1536L + 1088L * active + 640L * groups.size() + 512L * prices.size();
             if (!budget.tryReserveSpare(space)) return false;
-            long extension = -1;
             try {
                 var uses = new LinkedHashMap<K, Map<Integer, BigInteger>>();
                 var constraints = slotRows(uses, null, weight, tight);
@@ -852,29 +791,21 @@ final class CapturedEdgeCounts<K> implements AutoCloseable {
                     var residue = ZERO;
                     var unit = ZERO;
                     for (var w : item.getValue().values()) {
-                        if (grant() <= close) return false;
                         budget.check();
                         unit = unit.gcd(w);
                         if (unit.equals(ONE)) break;
                     }
                     if (!unit.equals(ONE)) {
-                        if (grant() <= close) return false;
                         budget.operation(PlanningBudget.Operation.RATIONAL, available.bitLength() + unit.bitLength());
                         residue = available.remainder(unit);
                         slack = slack.subtract(residue);
                         if (!refill && !overfull && slack.signum() < 0) {
                             overfull = true;
-                            if (active == edges || idle <= close) return false;
-                            // The original whole-slot pass ends here. Charge
-                            // its stock-only continuation to the unused ticket,
-                            // protecting the ordinary integral pass in full.
-                            extension = grant();
-                            close += Math.max(0, extension - idle);
+                            if (active == edges) return false;
                         }
                         available = available.subtract(residue);
                     }
                     if (refill) {
-                        if (grant() <= close) return false;
                         budget.operation(PlanningBudget.Operation.INTEGER, rate.b.bitLength() + unit.bitLength());
                         // Buy at most one physical unit per key, only if it
                         // crosses the next whole lot of tight incident weights.
@@ -891,16 +822,14 @@ final class CapturedEdgeCounts<K> implements AutoCloseable {
                 }
                 Shift<K> shift = null;
                 if (refill) {
-                    if (slack.signum() != 0 || !smallerBill(additions, close)) return false;
+                    if (slack.signum() != 0 || !smallerBill(additions)) return false;
                 } else if (slack.signum() < 0) {
                     overfull = true;
-                    shift = useResidue(constraints, slack.negate(), close);
+                    shift = useResidue(constraints, slack.negate());
                     if (shift == null) return false;
                     slack = ZERO;
                 }
-                long keep = close;
-                var point = CountSlotSupply.known(constraints, groups.size(), active, slack, budget,
-                        () -> grant() - keep);
+                var point = CountSlotSupply.known(constraints, groups.size(), active, slack, budget);
                 if (point == null) return false;
                 int column = 0;
                 for (int s = 0; s < groups.size(); s++) {
@@ -912,17 +841,15 @@ final class CapturedEdgeCounts<K> implements AutoCloseable {
                 if (shift != null) assigned.get(shift.group()).put(shift.key(), ONE);
                 return lift(true);
             } finally {
-                if (extension >= 0) idle -= Math.min(idle, Math.max(0, extension - grant()));
                 budget.release(space);
             }
         }
 
         // Every increment is spent when the rounded capacity is saturated.
         // Do not trade a narrower existing bill for fewer physical units.
-        private boolean smallerBill(int additions, long close) {
+        private boolean smallerBill(int additions) {
             if (additions == 0 || upper.compareTo(BigInteger.valueOf(additions)) <= 0) return false;
             if (additions == 1) return true;
-            if (grant() < close + edges + prices.size()) return false;
             for (var free : balances(best).values()) {
                 budget.check();
                 if (free.signum() < 0 && --additions == 0) return true;
@@ -936,14 +863,12 @@ final class CapturedEdgeCounts<K> implements AutoCloseable {
         // solve. The corresponding supplier can lose w - shortage tight
         // units if this is a whole lot and the residue pays the difference.
         // This is just a candidate. lift() checks every original physical debit.
-        private Shift<K> useResidue(List<ExactLinearProgram.Constraint> rows, BigInteger shortage, long close) {
+        private Shift<K> useResidue(List<ExactLinearProgram.Constraint> rows, BigInteger shortage) {
             for (int i = 0; i < groups.size(); i++) {
-                if (grant() <= close) return null;
                 budget.check();
                 var drop = weight[i].subtract(shortage);
                 if (drop.signum() < 0 || tight.get(i).size() == groups.get(i).prices.size()) continue;
                 for (var edge : groups.get(i).prices.entrySet()) {
-                    if (grant() <= close) return null;
                     budget.check();
                     var rate = prices.get(edge.getKey());
                     if (rate.lot.equals(ONE)) continue;
@@ -1033,7 +958,7 @@ final class CapturedEdgeCounts<K> implements AutoCloseable {
 
         ScaledFlow(long bytes) { this.bytes = bytes; }
 
-        boolean prepare(long work) {
+        boolean prepare() {
             boolean fixedPricePerKey = true;
             for (int j = 0; j < groups.size(); j++) {
                 var weight = ZERO;
@@ -1053,19 +978,16 @@ final class CapturedEdgeCounts<K> implements AutoCloseable {
             else if (!integerScale(quantum)) {
                 // With identical supports, proportional rows have identical
                 // primitive price vectors. Only sparse supports need ratios.
-                if (edges == (long) groups.size() * available.size()) return project(work, false);
+                if (edges == (long) groups.size() * available.size()) return project(false);
                 long extra = 512L + 192L * edges + 1536L * groups.size() + 512L * available.size();
-                if (!budget.tryReserve(extra)) return project(work, false);
+                if (!budget.tryReserve(extra)) return project(false);
                 bytes += extra;
-                long at = budget.threadTicks();
                 try {
                     quantum.clear();
-                    if (!ratioScale(at, work, quantum)) return project(work - budget.workSince(at), true);
+                    if (!ratioScale(quantum)) return project(true);
                 } catch (ExactRational.PrecisionLimit exhausted) {
-                    return project(work - budget.workSince(at), true);
+                    return project(true);
                 }
-                work -= budget.workSince(at);
-                if (work <= 0) return false;
             }
             long space = 128L + 144L * capacity.size();
             if (budget.tryReserve(space)) {
@@ -1091,9 +1013,7 @@ final class CapturedEdgeCounts<K> implements AutoCloseable {
             // With surplus, do not preempt the relaxed path unless the
             // remaining service can at least index and project a whole seed.
             if (grain != null && !fixedPricePerKey && balanced(total.negate())) return false;
-            long remaining = remaining();
-            if (remaining <= 0) return false;
-            matching = new CapturedStackMatching<>(capacity, budget, null, Math.min(work, remaining));
+            matching = new CapturedStackMatching<>(capacity, budget);
             if (grain != null) matching.prices = this::price;
             for (int j = 0; j < groups.size(); j++) {
                 var group = groups.get(j);
@@ -1110,11 +1030,8 @@ final class CapturedEdgeCounts<K> implements AutoCloseable {
         // Each extra raw item increases the sum of these capacities by at most one.
         // This bound uses every edge. The restricted matching below is a proposal
         // only: never infer a bound from its price, its failure or a partial row.
-        private boolean project(long work, boolean ratioWorkspace) {
+        private boolean project(boolean ratioWorkspace) {
             unscaled = true;
-            // Allow for price and support scans, then lift to the original debits.
-            if (Math.min(work, remaining()) < 4L * edges + available.size()) return false;
-            long start = budget.threadTicks();
             if (!ratioWorkspace) {
                 long space = 512L + 256L * available.size() + 48L * edges + 192L * groups.size();
                 if (!budget.tryReserve(space)) return false;
@@ -1136,8 +1053,7 @@ final class CapturedEdgeCounts<K> implements AutoCloseable {
                 quantum.put(e.getKey(), qr[0]);
                 gap = gap.subtract(qr[0]);
             }
-            boolean unit = true, mixed = false;
-            int selected = 0;
+            boolean unit = true;
             var choices = new ArrayList<List<K>>(groups.size());
             for (int i = 0; i < groups.size(); i++) {
                 var group = groups.get(i);
@@ -1157,14 +1073,12 @@ final class CapturedEdgeCounts<K> implements AutoCloseable {
                 }
                 if (active.isEmpty()) return false;
                 unit &= ONE.equals(weights[i]);
-                mixed |= !weights[0].equals(weights[i]);
                 var debit = weights[i].multiply(group.need);
                 gap = gap.add(debit);
                 for (var key : active) {
                     budget.check();
                     quantum.put(key, quantum.get(key).subtract(debit));
                 }
-                selected += active.size();
                 choices.add(active);
             }
             if (!commonUnit && gap.signum() > 0) return false;
@@ -1183,13 +1097,9 @@ final class CapturedEdgeCounts<K> implements AutoCloseable {
             }
             quantum.clear();
             if (commonUnit) lower = lower.max(gap);
-            long grant = Math.min(remaining() - 2L * edges - available.size(), work - budget.workSince(start));
-            // Reserve the unrestricted trial before starting another mixed
-            // search. Estimate its first ticket on the active graph before
-            // partitioning. Uniform rows use only the augmenting matcher.
-            if (settled() || grant <= 0 || mixed && grant / 2 < generalTicket(selected)) return false;
+            if (settled()) return false;
             projected = true;
-            matching = new CapturedStackMatching<>(capacity, budget, null, grant);
+            matching = new CapturedStackMatching<>(capacity, budget);
             if (unit) matching.prices = this::price;
             for (int i = 0; i < groups.size(); i++) {
                 budget.check();
@@ -1205,8 +1115,6 @@ final class CapturedEdgeCounts<K> implements AutoCloseable {
         private boolean tried;
 
         private boolean balanced(BigInteger gap) {
-            if (gap.signum() < 0 && remaining() - edges - capacity.size() <
-                    CountSlotSupply.transferFloor(edges, groups.size(), capacity.size())) return false;
             if (gap.signum() > 0) {
                 K pick = null;
                 BigInteger minimum = null;
@@ -1293,11 +1201,10 @@ final class CapturedEdgeCounts<K> implements AutoCloseable {
         // Reuse the same model for a constructive transfer and, on a tight
         // cheapest bill, a resumable bounded equality search.
         private void normalized(boolean beforeFlow) {
-            var remaining = remaining();
             boolean tighten = !beforeFlow && commonUnit &&
-                    added.equals(lower) && spare.signum() == 0 && remaining > 8L * edges + 1024;
+                    added.equals(lower) && spare.signum() == 0;
             boolean propose = beforeFlow || !tried;
-            if ((!tighten && !propose) || remaining < edges) return;
+            if (!tighten && !propose) return;
             long space = 2048L + 1088L * edges + 640L * groups.size() + 512L * available.size();
             if (!budget.tryReserve(space)) return;
             try {
@@ -1312,7 +1219,7 @@ final class CapturedEdgeCounts<K> implements AutoCloseable {
                 }
                 if (propose) {
                     var trial = CountSlotSupply.known(constraints, groups.size(), edges,
-                            spare, budget, CapturedEdgeCounts.this::remaining);
+                            spare, budget);
                     if (trial != null) {
                         consider(trial, !commonUnit);
                         if (!commonUnit && !credits.isEmpty()) lower = ONE;
@@ -1362,9 +1269,7 @@ final class CapturedEdgeCounts<K> implements AutoCloseable {
                 }
                 constraints.add(new ExactLinearProgram.Constraint(reverse, row.upper().negate()));
             }
-            long remaining = remaining();
-            if (remaining < 1024) return false;
-            solver = CountLcg.proposal(constraints, low, high, budget, remaining, false);
+            solver = CountLcg.proposal(constraints, low, high, budget, false);
             solver.guide(guide);
             return true;
         }
@@ -1414,7 +1319,7 @@ final class CapturedEdgeCounts<K> implements AutoCloseable {
         // each key's incidence list once, checking all alternate paths.
         // This component is connected by construction. Clearing denominators
         // yields integer row weights even if some key scales are fractional.
-        private boolean ratioScale(long at, long work, Map<K, BigInteger> quantum) {
+        private boolean ratioScale(Map<K, BigInteger> quantum) {
             var owners = new HashMap<K, List<Integer>>();
             indexPrices(owners);
             var ratios = new ExactRational[groups.size()];
@@ -1423,7 +1328,6 @@ final class CapturedEdgeCounts<K> implements AutoCloseable {
             queue.add(0);
             var lcm = ONE;
             while (!queue.isEmpty()) {
-                if (budget.workSince(at) >= work) return false;
                 int i = queue.removeFirst();
                 var ratio = ratios[i];
                 budget.operation(PlanningBudget.Operation.RATIONAL, lcm.bitLength());
@@ -1435,7 +1339,6 @@ final class CapturedEdgeCounts<K> implements AutoCloseable {
                     if (peers == null) continue;
                     for (int j : peers) {
                         if (i == j) continue;
-                        if (budget.workSince(at) >= work) return false;
                         budget.operation(PlanningBudget.Operation.RATIONAL,
                                 Math.max(ratio.numerator().bitLength(), d.bitLength()));
                         var price = groups.get(j).prices.get(e.getKey());
@@ -1452,11 +1355,9 @@ final class CapturedEdgeCounts<K> implements AutoCloseable {
             grain = null;
             var common = ExactRational.of(lcm);
             for (int j = 0; j < groups.size(); j++) {
-                if (budget.workSince(at) >= work) return false;
                 budget.operation(PlanningBudget.Operation.RATIONAL, lcm.bitLength());
                 weights[j] = ratios[j].multiply(common).numerator();
                 for (K key : groups.get(j).prices.keySet()) {
-                    if (budget.workSince(at) >= work) return false;
                     budget.operation(PlanningBudget.Operation.INTEGER, weights[j].bitLength());
                     quantum.merge(key, weights[j], BigInteger::gcd);
                 }
@@ -1528,7 +1429,6 @@ final class CapturedEdgeCounts<K> implements AutoCloseable {
         // remaining rows their exact residual stock. If just one row
         // split, free the row eligible for the largest number of split keys.
         private void repair(BigInteger[] candidate, int split, int other) {
-            if (remaining() < 20L * edges) return;
             if (other < 0) {
                 int bestOverlap = 0;
                 for (int j = 0; j < groups.size(); j++) {
@@ -1602,7 +1502,6 @@ final class CapturedEdgeCounts<K> implements AutoCloseable {
     // cost. As in the one-group case, only the first missing copy of
     // each supplier can receive a discount.
     private void improve() {
-        if (remaining() < 7L * edges + available.size()) return;
         var balance = new HashMap<>(available);
         for (var group : groups) {
             int i = group.offset;
@@ -1615,7 +1514,6 @@ final class CapturedEdgeCounts<K> implements AutoCloseable {
         var free = new HashMap<K, BigInteger>();
         for (int index = groups.size() - 1; index >= 0; index--) {
             var group = groups.get(index);
-            if (remaining() < 5L * group.prices.size() + edges) break;
             int i = group.offset;
             for (var e : group.prices.entrySet()) {
                 budget.check();
@@ -1670,7 +1568,7 @@ final class CapturedEdgeCounts<K> implements AutoCloseable {
         }
         if (refill > 0) constraints.add(new ExactLinearProgram.Constraint(bill, limit));
         if (!commonUnit && refill == 0) stockRows = new StockRows(constraints, low, high);
-        solver = CountLcg.proposal(constraints, low, high, budget, remaining(), false);
+        solver = CountLcg.proposal(constraints, low, high, budget, false);
     }
 
     // Reuse the original stock model once. Holding every charged key to its
@@ -1679,10 +1577,7 @@ final class CapturedEdgeCounts<K> implements AutoCloseable {
     // independent of units. This local proposal exports no lower bound.
     private boolean improveReceipt() {
         int size = stockRows.rows().size() + 1;
-        long close = 3L * edges + rows.size() + available.size();
-        long service = Math.min(remaining(), CountLcg.searchAllowance(budget));
-        if (service < generalTicket(edges) + close ||
-                !CountModelViews.admissible(edges, size, 4L * edges, budget)) return false;
+        if (!CountModelViews.admissible(edges, size, 4L * edges, budget)) return false;
         long bytes = 512L + 320L * edges + 192L * size;
         if (budget.availableBytes() < bytes + CountLcg.workspaceBytes(edges, size, 4L * edges) ||
                 !budget.tryReserveSpare(bytes)) return false;
@@ -1715,7 +1610,7 @@ final class CapturedEdgeCounts<K> implements AutoCloseable {
                 budget.check();
                 guide[i] = best[i].doubleValue();
             }
-            solver = CountLcg.proposal(base, stockRows.low(), stockRows.high(), budget, remaining() - close, false);
+            solver = CountLcg.proposal(base, stockRows.low(), stockRows.high(), budget, false);
             solver.guide(guide);
             trialBytes = bytes;
             return true;

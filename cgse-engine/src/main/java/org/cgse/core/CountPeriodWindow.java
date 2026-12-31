@@ -151,8 +151,13 @@ final class CountPeriodWindow<K> implements AutoCloseable {
     }
 
     static <K> CountPeriodWindow<K> create(CountScheduleInput<K> model, BigInteger[] counts,
-                                           long incidences, int maxLength, BigInteger minimumRepeat, PlanningBudget budget) {
+                                           long incidences, BigInteger minimumRepeat, PlanningBudget budget) {
         BigInteger divisor = BigInteger.ZERO, sum = BigInteger.ZERO;
+        // Integer arrays must address a whole lifted word. Let actual memory
+        // and array indices bound it, including the extra terminal prefix.
+        long base = 1576L + 160L * counts.length + 352L * incidences;
+        if (base >= budget.memoryLimitBytes()) return null;
+        int maxLength = (int) Math.min(Integer.MAX_VALUE - 8L, (budget.memoryLimitBytes() - base) / 128L);
         BigInteger limit = BigInteger.valueOf(maxLength);
         for (var count : counts) if (count.signum() > 0) {
             budget.check();
@@ -166,7 +171,7 @@ final class CountPeriodWindow<K> implements AutoCloseable {
         if (divisor.signum() == 0 || divisor.compareTo(minimumRepeat) < 0) return null;
         var period = sum.divide(divisor);
         if (period.compareTo(limit) > 0) return null;
-        long bytes = 1576L + 160L * counts.length + 352L * incidences + 128L * period.intValue();
+        long bytes = base + 128L * period.intValue();
         if (!budget.tryReserve(bytes)) return null;
         try {
             return new CountPeriodWindow<>(model, counts, divisor, period.intValueExact(), maxLength, budget, bytes);
@@ -229,7 +234,8 @@ final class CountPeriodWindow<K> implements AutoCloseable {
                     // N = (q-1)k + (k+r). An isolated r may be too small
                     // to start. Admit one longer final block instead.
                     if (qr[0].compareTo(BigInteger.ONE) > 0) bulk = PlanStep.repeat(body, qr[0].subtract(BigInteger.ONE));
-                    return restart(span + qr[1].intValueExact());
+                    int rest = qr[1].intValueExact();
+                    return rest > maxSpan - span || restart(span + rest);
                 }
             }
             return true;
@@ -562,7 +568,7 @@ final class CountPeriodWindow<K> implements AutoCloseable {
         // If reversing direction left more recipes unfinished despite
         // reaching every layer, try spacing starts across the period.
         // Reuse the reverse levels for ties. This is still a forward
-        // simulation with the original debits, stock and work allowance.
+        // simulation with the original debits, stock and request accounting.
         if (order == Order.EARLY && reachable && !layers.byCompletion &&
                 unfinished > layers.lateUnfinished && !repetitions.equals(BigInteger.ONE)) {
             layers.byCompletion = true;
@@ -1047,7 +1053,7 @@ final class CountPeriodWindow<K> implements AutoCloseable {
             p.out *= k;
             if (p.hold != null) p.hold.peak = p.low + k * (p.hold.peak - p.low);
         }
-        budget.charge((side.reverse ? 2 : 1) * side.steps.size());
+        budget.charge((side.reverse ? 2L : 1L) * side.steps.size());
         if (side.reverse) Collections.reverse(side.steps);
         var body = new PlanStep.Sequence(side.steps);
         reset(front);
@@ -1201,9 +1207,9 @@ final class CountPeriodWindow<K> implements AutoCloseable {
         // Probe it at the same conservative endpoint inventory.
         if (span == 1 && size > 1 && size < maxSpan && bulk == null) {
             budget.operation(PlanningBudget.Operation.INTEGER, repetitions.bitLength());
-            int tail = size + repetitions.remainder(BigInteger.valueOf(size)).intValue();
+            long tail = size + repetitions.remainder(BigInteger.valueOf(size)).longValueExact();
             if (tail > size && tail <= maxSpan && repetitions.remainder(BigInteger.valueOf(tail)).signum() == 0)
-                size = tail;
+                size = (int) tail;
         }
         if (size > maxSpan) return true;
         if (journal != null) {

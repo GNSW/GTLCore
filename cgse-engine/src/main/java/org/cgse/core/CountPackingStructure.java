@@ -9,7 +9,9 @@ import java.util.*;
 /** Immutable analysis of one declared compiler view. Prices only propose exact row combinations.
  * Original rows remain authoritative. A capacity summary can only guide candidates. */
 final class CountPackingStructure implements AutoCloseable {
-    private static final int MAX_COLUMNS = 512, MAX_CAPACITIES = 32;
+    // The propagation and exchange kernels encode one bit per active
+    // row, including the demand. Cuts and distance rows are optional.
+    private static final int MAX_CAPACITIES = Long.SIZE - 1;
     final long entries;
     final List<ExactLinearProgram.Constraint> rows;
     final BigInteger[] lower, upper;
@@ -37,8 +39,8 @@ final class CountPackingStructure implements AutoCloseable {
         // term changes. This only proposes groups, never proves dominance.
         private static boolean near(long[] a, long b, long[] c, long d, PlanningBudget budget) {
             int n = a.length;
-            budget.wordOperations(3, 2);
-            if (Math.abs(b - d) * n > b + d) return false;
+            // Caller checked the exact right-hand side interval.
+            budget.wordOperations(2, 0);
             long room = (b + d) / ((long) n * n);
             int j = 0;
             while (j < n && Math.abs(a[j] - c[j]) <= room) j++;
@@ -66,7 +68,7 @@ final class CountPackingStructure implements AutoCloseable {
 
         private static long joint(List<long[]> rows, List<Long> bounds, long[] span,
                                   long mask, long[] sum, PlanningBudget budget) {
-            // At most 32 nonnegative rows, each with L1 norm below 2^50.
+            // Fewer than 64 rows with L1 norm below 2^50 sum to less than 2^56.
             long rhs = 0;
             int n = sum.length, count = Long.bitCount(mask);
             Arrays.fill(sum, 0);
@@ -84,18 +86,29 @@ final class CountPackingStructure implements AutoCloseable {
             // Multiplying this back by gcd/count and adding all positive
             // deviations bounds the original row throughout the box.
             long normalized = rhs / gcd;
-            long base = (gcd / count) * normalized;
+            long excess = Long.MIN_VALUE;
             for (long left = mask; left != 0; left &= left - 1) {
                 int k = Long.numberOfTrailingZeros(left);
                 long[] part = rows.get(k);
-                long upper = base, bound = bounds.get(k);
-                for (int j = 0; j < n; j++) upper += Math.max(0, part[j] - sum[j] / count);
-                budget.wordOperations(3 * n, 2 * n);
+                long deviation = 0, bound = bounds.get(k);
+                // Let C = sum/gcd in primitive units. If this capacity
+                // dominates k*C, nonnegativity gives C*x <= floor(b/k).
+                // C*x is integral even for shifted boxes: primitive()
+                // divides coefficients of x, before multiplication by span.
+                long kappa = Long.MAX_VALUE;
+                for (int j = 0; j < n; j++) {
+                    deviation += Math.max(0, part[j] - sum[j] / count);
+                    if (sum[j] != 0) kappa = Math.min(kappa, part[j] / (sum[j] / gcd));
+                }
+                if (kappa > 0) normalized = Math.min(normalized, bound / kappa);
+                budget.wordOperations(6 * n, 2 * n);
                 // Nonpositive excess gives exact equivalence. Otherwise
                 // rounding the excess up in primitive units may cost at
                 // most one mean item, and only in this candidate view.
-                if (upper - bound > (gcd / count) * (normalized / n)) return 0;
+                excess = Math.max(excess, deviation - bound);
             }
+            long scale = gcd / count;
+            if (scale * normalized + excess > scale * (normalized / n)) return 0;
             int first = Long.numberOfTrailingZeros(mask);
             long[] target = rows.get(first);
             for (int j = 0; j < n; j++) target[j] = sum[j] / gcd;
@@ -104,19 +117,40 @@ final class CountPackingStructure implements AutoCloseable {
             return gcd;
         }
 
-        static Bundles collect(List<long[]> rows, List<Long> bounds, long[] span, PlanningBudget budget) {
-            int m = rows.size(), n = rows.get(0).length, next = 0;
-            int[] axis = new int[m];
-            long[] divisor = new long[m], sum = new long[n];
-            long taken = 0, tried = 0;
-            budget.wordOperations(m, 4 * m);
-            for (int i = 0; i < m; i++) {
+        static final class Scan {
+            private final int[] axis;
+            private final long[] divisor, sum;
+            private long taken, tried;
+            private int cursor, next;
+
+            Scan(int rows, int columns, PlanningBudget budget) {
+                axis = new int[rows];
+                divisor = new long[rows];
+                sum = new long[columns];
+                budget.wordOperations(rows, 4 * rows);
+            }
+
+            boolean step(List<long[]> rows, List<Long> bounds, long[] span, PlanningBudget budget) {
+                if (cursor == rows.size()) return true;
+                int i = cursor++, m = rows.size();
                 long bit = 1L << i, group = bit;
-                if ((taken & bit) != 0) continue;
-                if ((tried & bit) == 0)
-                    for (int k = i + 1; k < m; k++)
-                        if ((tried & 1L << k) == 0 && near(rows.get(i), bounds.get(i), rows.get(k), bounds.get(k), budget))
-                            group |= 1L << k;
+                if ((taken & bit) != 0) return false;
+                if ((tried & bit) == 0 && i + 1 < m) {
+                    // |b-d| <= (b+d)/n iff d lies in this integer interval.
+                    // Its largest admissible d bounds all coordinate radii.
+                    // Screen with one column before comparing whole vectors.
+                    int n = sum.length;
+                    long b = bounds.get(i), lo = b - 2 * b / (n + 1L), hi = b + 2 * b / (n - 1L);
+                    long room = (b + hi) / ((long) n * n);
+                    long low = rows.get(i)[0] - room, high = rows.get(i)[0] + room;
+                    budget.wordOperations(10, 5 * (m - i - 1));
+                    for (int k = i + 1; k < m; k++) {
+                        if ((tried & 1L << k) != 0) continue;
+                        long d = bounds.get(k);
+                        if (d < lo || d > hi || rows.get(k)[0] < low || rows.get(k)[0] > high) continue;
+                        if (near(rows.get(i), b, rows.get(k), d, budget)) group |= 1L << k;
+                    }
+                }
                 tried |= group; // each row pays for at most one collective check
                 long scale = group == bit ? 0 : joint(rows, bounds, span, group, sum, budget);
                 if (scale == 0) group = bit;
@@ -125,187 +159,264 @@ final class CountPackingStructure implements AutoCloseable {
                 rows.set(next, rows.get(i));
                 bounds.set(next, bounds.get(i));
                 divisor[next++] = Math.max(1, scale);
+                return false;
             }
-            if (next == m) return null;
-            rows.subList(next, m).clear();
-            bounds.subList(next, m).clear();
-            return new Bundles(axis, divisor);
+
+            Bundles finish(List<long[]> rows, List<Long> bounds) {
+                if (next == rows.size()) return null;
+                rows.subList(next, rows.size()).clear();
+                bounds.subList(next, bounds.size()).clear();
+                return new Bundles(axis, divisor);
+            }
         }
     }
 
-    static CountPackingStructure create(CountModelViews.View view, CountModelViews.Domains domains,
-                                   PlanningBudget budget) {
-        return new CountPackingAdmission().resolve(view, domains, budget);
-    }
+    /** The sparse capture is immutable. Temporary projection memory and
+     * its cursor belong to the same offer until publication or refusal. */
+    static final class Builder implements AutoCloseable {
+        private final CountModelViews.View view;
+        private final CountModelViews.Domains domains;
+        private final PlanningBudget budget;
+        private final CountPackingAdmission admission;
+        private final ArrayList<Integer> ids = new ArrayList<>(), sources = new ArrayList<>();
+        private final ArrayList<long[]> packed = new ArrayList<>();
+        private final ArrayList<Long> bounds = new ArrayList<>();
+        private BigInteger[] low, high;
+        private int[] map;
+        private long[] span, vector, gross;
+        private Set<Integer> previous;
+        private int cursor, grossRow = -1;
+        private long maxWords = 1, wide, rowBytes, bytes, scratch;
+        private long pending, reconsider, threshold, support;
+        private boolean shifted, mixed;
+        private long[] occupancy;
+        private int earlier, later = 1;
+        private boolean comparing;
+        private Directions directions;
+        private boolean oriented;
+        private boolean[] reversed;
+        private Bundles.Scan scan;
 
-    static boolean supports(CountModelViews.View view) {
-        return fitsRows(view) && (supportsSize(view.lower().length) || supportsProjection(view));
-    }
+        Builder(CountModelViews.View view, CountModelViews.Domains domains,
+                PlanningBudget budget, CountPackingAdmission admission) {
+            this.view = view;
+            this.domains = domains;
+            this.budget = budget;
+            this.admission = admission;
+        }
 
-    static CountPackingStructure compile(CountModelViews.View view, CountModelViews.Domains domains,
-                                         PlanningBudget budget, CountPackingAdmission admission) {
-        int n = domains.size();
-        if (n != view.lower().length) return null;
-        // A row violated by the declared zero corner cannot be box-redundant.
-        // Besides capacity rows there is one demand and, at most, a separate
-        // gross demand implied by the net one. A tightened box may differ.
-        if (domains.declaredLower(view) && view.shape().zeroCornerViolations() > MAX_CAPACITIES + 2) return null;
-        // The view owns its sparse rows. Keep references, cloned bounds
-        // and column maps here. Charge each retained dense row separately,
-        // including sparse inputs with only one coefficient per row.
-        long bytes = 1024L + 40L * n + 8L * view.rows().size();
-        long scratch = 4096L + 96L * n;
-        if (!admission.reserve(budget, bytes + scratch, 0)) return null;
-        try {
-            // This pair of private copies becomes the retained box on success.
-            var low = domains.lower(); var high = domains.upper();
-            if (high.length != n) return null;
-            var ids = new ArrayList<Integer>();
-            boolean shifted = false;
-            long wide = 0, maxWords = 1;
-            for (int i = 0; i < n; i++) {
-                budget.check();
-                if (low[i] == null || high[i] == null || low[i].signum() < 0 ||
-                        low[i].compareTo(high[i]) > 0) return null;
-                long limbs = words(high[i].bitLength());
-                maxWords = Math.max(maxWords, limbs);
-                if (!low[i].equals(high[i])) {
-                    wide += 8 * (limbs - 1);
-                    shifted |= high[i].compareTo(BigInteger.ONE) > 0;
-                    if (ids.size() == MAX_COLUMNS) return null;
-                    ids.add(i);
+        // Yield between coordinates and between rows. No row is published
+        // until its offsets and the cost/benefit orientation are complete.
+        boolean step() {
+            if (low == null && !open()) return true;
+            do {
+                if (map == null && cursor < low.length) {
+                    int i = cursor++;
+                    budget.check();
+                    if (low[i] == null || high[i] == null || low[i].signum() < 0 ||
+                            low[i].compareTo(high[i]) > 0) return true;
+                    long limbs = words(high[i].bitLength());
+                    maxWords = Math.max(maxWords, limbs);
+                    if (!low[i].equals(high[i])) {
+                        wide += 8 * (limbs - 1);
+                        shifted |= high[i].compareTo(BigInteger.ONE) > 0;
+                        ids.add(i);
+                    }
+                } else if (map == null) {
+                    if (!coordinates()) return true;
+                    cursor = 0;
+                } else if (directions == null && (comparing || packed.size() == Long.SIZE)) {
+                    // Check one pair per resumable visit at mask pressure.
+                    if (!compact()) return true;
+                } else if (cursor < view.rows().size()) {
+                    if (!collect(cursor++)) return true;
+                } else if (!oriented) {
+                    if (!orient()) return true;
+                    oriented = true;
+                } else if (scan == null || scan.step(packed, bounds, span, budget)) {
+                    admission.publish(finish());
+                    return true;
                 }
-            }
-            if (ids.size() < 2) return null;
+            } while (!budget.yieldRequested());
+            return false;
+        }
+
+        private boolean open() {
+            int n = domains.size();
+            if (n != view.lower().length || n < 2) return false;
+            long owned = 1024L + 40L * n + 8L * view.rows().size();
+            long temporary = 4096L + 128L * n;
+            if (!admission.reserve(budget, owned + temporary, 0)) return false;
+            bytes = owned;
+            scratch = temporary;
+            if (view.rows().size() >= Long.SIZE) occupancy = new long[Long.SIZE];
+            low = domains.lower();
+            high = domains.upper();
+            return high.length == n;
+        }
+
+        private boolean coordinates() {
+            if (ids.size() < 2) return false;
             // Lifted values may have a large common origin. Reserve only
             // the additional limbs of active coordinates and one row sum.
             long offsetBytes = wide + 48L * (maxWords - 1);
             if (offsetBytes != 0) {
-                if (!admission.reserve(budget, offsetBytes, bytes + scratch)) return null;
+                if (!admission.reserve(budget, offsetBytes, bytes + scratch)) return false;
                 bytes += offsetBytes;
             }
-            long[] span = shifted ? new long[ids.size()] : null;
-            // Prefer the exact engines for boxes small enough to
-            // enumerate in a single population epoch. Division avoids
-            // overflow and keeps admission independent of the time slice.
-            long epoch = CountPackingPopulation.EPOCH;
+            span = shifted ? new long[ids.size()] : null;
             if (shifted) for (int j = 0; j < ids.size(); j++) {
                 int i = ids.get(j);
                 budget.wordOperations(words(high[i].bitLength()), 0);
                 var width = high[i].subtract(low[i]);
-                if (width.bitLength() > 50) return null;
+                if (width.bitLength() > 50) return false;
                 span[j] = width.longValueExact();
-                epoch /= 1 + span[j];
             }
-            if (shifted && epoch != 0) return null;
-            int[] map = new int[n]; Arrays.fill(map, -1);
+            map = new int[low.length]; Arrays.fill(map, -1);
             for (int i = 0; i < ids.size(); i++) map[ids.get(i)] = i;
-            var packed = new ArrayList<long[]>();
-            var bounds = new ArrayList<Long>();
-            var sources = new ArrayList<Integer>();
-            Directions directions = null;
-            long pending = 0, reconsider = 0;
-            boolean mixed = false;
-            int grossRow = -1;
-            long[] gross = null;
-            long threshold = 0, support = 0;
-            long rowBytes = 48L + 8L * ids.size();
-            long[] vector = null;
-            for (int rowId = 0; rowId < view.rows().size(); rowId++) {
-                var row = view.rows().get(rowId);
-                var bound = row.upper();
-                if (words(bound.bitLength()) > maxWords) {
-                    long extra = 48L * (words(bound.bitLength()) - maxWords);
-                    if (!admission.reserve(budget, extra, bytes + scratch)) return null;
-                    scratch += extra;
-                    maxWords = words(bound.bitLength());
-                }
-                if (vector == null) vector = new long[ids.size()];
-                else Arrays.fill(vector, 0);
-                // At most 512 signed terms, each smaller than 2^50.
-                long min = 0, max = 0, negative = 0;
-                int folded = 0;
-                for (var term : row.terms().entrySet()) {
-                    budget.check();
-                    int id = term.getKey(), column = map[id];
-                    var a = term.getValue();
-                    if (a.abs().bitLength() > 45) return null;
-                    if (low[id].signum() != 0) {
-                        budget.wordOperations(words(Math.max(bound.bitLength(), low[id].bitLength())), 0);
-                        bound = bound.subtract(a.multiply(low[id]));
-                    }
-                    if (column < 0) continue;
-                    if (span != null) {
-                        budget.operation(PlanningBudget.Operation.INTEGER, a.bitLength());
-                        a = a.multiply(BigInteger.valueOf(span[column]));
-                        if (a.abs().bitLength() > 50) return null;
-                    }
-                    long coefficient = vector[column] = a.longValueExact();
-                    if (coefficient > 0) max += coefficient;
-                    else if (coefficient < 0) {
-                        min += coefficient;
-                        negative |= 1L << column;
-                        folded++;
-                    }
-                }
-                if (folded > 0) budget.wordOperations(2 * folded, 0);
-                if (bound.compareTo(BigInteger.valueOf(max)) >= 0) continue;
-                if (max - min >= 1L << 50 || bound.compareTo(BigInteger.valueOf(min)) < 0) return null;
-                if (max == 0 && gross != null) {
-                    long other = -bound.longValueExact();
-                    // Domination requires support containment. Folding column
-                    // numbers modulo 64 can hide a mismatch, never invent one.
-                    budget.wordOperations(2, 0);
-                    int direction = (support & ~negative) != 0 && (negative & ~support) != 0 ?
-                            0 : compareDemand(gross, threshold, vector, other, budget);
-                    if (direction < 0) continue;
-                    if (direction > 0) {
-                        budget.wordOperations(gross.length, gross.length);
-                        for (int i = 0; i < gross.length; i++) gross[i] = -vector[i];
-                        grossRow = rowId;
-                        // Previously incomparable rows only need comparing
-                        // again if the winning demand has changed since then.
-                        reconsider = pending;
-                        support = negative;
-                        threshold = other;
-                        continue;
-                    }
-                    // Two incomparable requirements may both follow from
-                    // a later demand. Retain the undecided rows until the
-                    // best candidate is known before orienting this suffix.
-                    pending |= 1L << packed.size();
-                }
-                if (!admission.reserve(budget, rowBytes, bytes + scratch)) return null;
-                bytes += rowBytes;
-                // A forced-production view can contain a gross demand in
-                // addition to the net production constraint. Keep it aside
-                // until all signs are known, regardless of row order.
-                if (max == 0 && gross == null) {
-                    support = negative;
-                    gross = vector;
-                    budget.wordOperations(gross.length, gross.length);
-                    for (int i = 0; i < gross.length; i++) gross[i] = -gross[i];
-                    grossRow = rowId;
-                    threshold = -bound.longValueExact();
-                    vector = null;
-                    continue;
-                }
-                if (packed.size() == MAX_CAPACITIES + 1) return null;
-                if (directions == null && min < 0) {
-                    long extra = 768L + 24L * ids.size();
-                    if (!admission.reserve(budget, extra, bytes + scratch)) return null;
-                    scratch += extra;
-                    directions = new Directions(ids.size(), map);
-                    for (int r = 0; r < packed.size(); r++)
-                        if (!directions.add(r, packed.get(r), view.rows().get(sources.get(r)), bounds, budget)) return null;
-                }
-                bounds.add(bound.longValueExact());
-                mixed |= min < 0 && max > 0;
-                if (pending == 0 && directions != null && !directions.add(packed.size(), vector, row, bounds, budget)) return null;
-                sources.add(rowId);
-                packed.add(vector);
-                vector = null;
+            rowBytes = 48L + 8L * ids.size();
+            return true;
+        }
+
+        private boolean collect(int rowId) {
+            var row = view.rows().get(rowId);
+            var bound = row.upper();
+            if (words(bound.bitLength()) > maxWords) {
+                long extra = 48L * (words(bound.bitLength()) - maxWords);
+                if (!admission.reserve(budget, extra, bytes + scratch)) return false;
+                scratch += extra;
+                maxWords = words(bound.bitLength());
             }
+            // Long lists of sparse box bounds often simplify away. Reuse
+            // their scratch row by clearing just the preceding incidence.
+            if (vector == null) vector = new long[ids.size()];
+            else if (previous.size() < vector.length) {
+                budget.wordOperations(0, previous.size());
+                for (int id : previous) if (map[id] >= 0) vector[map[id]] = 0;
+            } else {
+                budget.wordOperations(0, vector.length);
+                Arrays.fill(vector, 0);
+            }
+            previous = row.terms().keySet();
+            // Check the accumulated row range before any long addition can overflow.
+            long min = 0, max = 0, negative = 0, positive = 0;
+            int folded = 0;
+            for (var term : row.terms().entrySet()) {
+                budget.check();
+                int id = term.getKey(), column = map[id];
+                var a = term.getValue();
+                if (low[id].signum() != 0) {
+                    budget.wordOperations(words(Math.max(bound.bitLength(), low[id].bitLength())), 0);
+                    bound = bound.subtract(a.multiply(low[id]));
+                }
+                if (column < 0) continue;
+                if (span != null) {
+                    budget.operation(PlanningBudget.Operation.INTEGER, a.bitLength());
+                    a = a.multiply(BigInteger.valueOf(span[column]));
+                }
+                if (a.abs().bitLength() > 50) return false;
+                long coefficient = vector[column] = a.longValueExact();
+                if (coefficient > 0) { max += coefficient; positive |= 1L << column; }
+                else if (coefficient < 0) {
+                    min += coefficient;
+                    negative |= 1L << column;
+                    folded++;
+                }
+                if (max - min >= 1L << 50) return false;
+            }
+            if (folded > 0) budget.wordOperations(2 * folded, 0);
+            if (bound.compareTo(BigInteger.valueOf(max)) >= 0) return true;
+            if (bound.compareTo(BigInteger.valueOf(min)) < 0) return false;
+            if (max == 0 && gross != null) {
+                long other = -bound.longValueExact();
+                // Domination requires support containment. Folding column
+                // numbers modulo 64 can hide a mismatch, never invent one.
+                budget.wordOperations(2, 0);
+                int direction = (support & ~negative) != 0 && (negative & ~support) != 0 ?
+                        0 : compare(gross, threshold, vector, other, false, budget);
+                if (direction < 0) return true;
+                if (direction > 0) {
+                    budget.wordOperations(gross.length, gross.length);
+                    for (int i = 0; i < gross.length; i++) gross[i] = -vector[i];
+                    grossRow = rowId;
+                    // Previously incomparable rows only need comparing
+                    // again if the winning demand has changed since then.
+                    reconsider = pending;
+                    support = negative;
+                    threshold = other;
+                    return true;
+                }
+                // Two incomparable requirements may both follow from
+                // a later demand. Retain the undecided rows until the
+                // best candidate is known before orienting this suffix.
+                if (packed.size() == Long.SIZE) return false;
+                pending |= 1L << packed.size();
+            }
+            if (!admission.reserve(budget, rowBytes, bytes + scratch)) return false;
+            bytes += rowBytes;
+            // A forced-production view can contain a gross demand in
+            // addition to the net production constraint. Keep it aside
+            // until all signs are known, regardless of row order.
+            if (max == 0 && gross == null) {
+                support = negative;
+                gross = vector;
+                budget.wordOperations(gross.length, gross.length);
+                for (int i = 0; i < gross.length; i++) gross[i] = -gross[i];
+                grossRow = rowId;
+                threshold = -bound.longValueExact();
+                vector = null;
+                return true;
+            }
+            if (packed.size() == Long.SIZE) return false;
+            if (occupancy != null) occupancy[packed.size()] = positive;
+            if (directions == null && min < 0) {
+                long extra = 768L + 24L * ids.size();
+                if (!admission.reserve(budget, extra, bytes + scratch)) return false;
+                scratch += extra;
+                directions = new Directions(ids.size(), map);
+                for (int r = 0; r < packed.size(); r++)
+                    if (!directions.add(r, packed.get(r), view.rows().get(sources.get(r)), bounds, budget)) return false;
+            }
+            bounds.add(bound.longValueExact());
+            mixed |= min < 0 && max > 0;
+            if (pending == 0 && directions != null && !directions.add(packed.size(), vector, row, bounds, budget)) return false;
+            sources.add(rowId);
+            packed.add(vector);
+            vector = null;
+            return true;
+        }
+
+        // On a nonnegative box, p*x <= t implies q*x <= u whenever
+        // p_j/t >= q_j/u on every coordinate. Drop only the implied row
+        // from the proposal. Keep the exact surviving source (including
+        // its scale) for price explanations and replay every original row.
+        private boolean compact() {
+            if (later == packed.size()) {
+                comparing = false;
+                return later < Long.SIZE;
+            }
+            comparing = true;
+            budget.wordOperations(2, 2);
+            long left = occupancy[earlier], right = occupancy[later];
+            int order = (left & ~right) != 0 && (right & ~left) != 0 ? 0 :
+                    compare(packed.get(earlier), bounds.get(earlier),
+                            packed.get(later), bounds.get(later), true, budget);
+            if (order != 0) {
+                int remove = order < 0 ? later : earlier;
+                packed.remove(remove); bounds.remove(remove); sources.remove(remove);
+                int tail = packed.size() - remove;
+                budget.wordOperations(0, 4 * tail);
+                System.arraycopy(occupancy, remove + 1, occupancy, remove, tail);
+                budget.release(rowBytes);
+                bytes -= rowBytes;
+                if (remove == later) earlier = 0;
+                else later--;
+            } else earlier++;
+            if (earlier == later) { earlier = 0; later++; }
+            return true;
+        }
+
+        private boolean orient() {
             if (pending != 0) {
                 int first = Long.numberOfTrailingZeros(pending);
                 // The already oriented prefix cannot contain pending rows.
@@ -314,7 +425,7 @@ final class CountPackingStructure implements AutoCloseable {
                     int k = Long.SIZE - 1 - Long.numberOfLeadingZeros(pending);
                     pending ^= 1L << k;
                     if ((reconsider & 1L << k) != 0 &&
-                            compareDemand(gross, threshold, packed.get(k), -bounds.get(k), budget) < 0) {
+                            compare(gross, threshold, packed.get(k), -bounds.get(k), false, budget) < 0) {
                         budget.wordOperations(0, 3 * (packed.size() - k));
                         packed.remove(k);
                         bounds.remove(k);
@@ -325,23 +436,22 @@ final class CountPackingStructure implements AutoCloseable {
                 }
                 if (!mixed) directions = null;
                 else for (int r = first; r < packed.size(); r++)
-                    if (!directions.add(r, packed.get(r), view.rows().get(sources.get(r)), bounds, budget)) return null;
+                    if (!directions.add(r, packed.get(r), view.rows().get(sources.get(r)), bounds, budget)) return false;
             }
-            boolean[] reversed = null;
             if (directions != null) {
                 int declared = -1;
                 if (gross != null && !directions.implies(packed, gross, threshold, budget)) {
-                    if (packed.size() == MAX_CAPACITIES + 1) return null;
+                    if (packed.size() == MAX_CAPACITIES + 1) return false;
                     budget.wordOperations(gross.length, gross.length);
                     for (int i = 0; i < gross.length; i++) gross[i] = -gross[i];
                     bounds.add(-threshold);
-                    if (!directions.add(packed.size(), gross, view.rows().get(grossRow), bounds, budget)) return null;
+                    if (!directions.add(packed.size(), gross, view.rows().get(grossRow), bounds, budget)) return false;
                     sources.add(grossRow);
                     declared = packed.size();
                     packed.add(gross);
                 }
                 int demand = directions.demand(declared, budget);
-                if (demand < 0) return null;
+                if (demand < 0) return false;
                 reversed = directions.reversed(demand, budget);
                 gross = packed.remove(demand);
                 grossRow = sources.remove(demand);
@@ -352,29 +462,30 @@ final class CountPackingStructure implements AutoCloseable {
                 if (span == null) {
                     span = new long[ids.size()];
                     Arrays.fill(span, 1);
-                    for (int j = 0; j < span.length; j++) epoch /= 2;
-                    if (epoch != 0) return null;
                 }
             }
-            if (gross == null || packed.isEmpty() || packed.size() > MAX_CAPACITIES) return null;
-            Bundles bundles = null;
+            if (gross == null || packed.isEmpty() || packed.size() > MAX_CAPACITIES) return false;
             int m = packed.size(), free = ids.size();
-            long retained = 160L + 16L * m;
-            // One comparison per row pair, then at most one integer
-            // combination, normalization and box certificate per row.
-            long quote = (long) m * (m - 1) / 2 * (free + 3) + (long) m * (6 * free + 2 * Long.SIZE);
-            if (m > 1 && budget.remainingWork() >= quote &&
-                    budget.tryReserveSpare(retained + 24L + 8L * free)) {
-                scratch += retained + 24L + 8L * free;
-                bundles = Bundles.collect(packed, bounds, span, budget);
-                if (bundles != null) {
-                    // The original sparse rows and their identifiers stay
-                    // live. Release only discarded dense coefficient arrays.
-                    long kept = retained - (m - packed.size()) * 8L * free;
-                    bytes += kept;
-                    scratch -= kept;
-                    budget.note("count_packing_bundle", "rows=" + m + "->" + packed.size());
-                }
+            long temporary = bundleBytes(m) + 24L + 8L * free;
+            if (m > 1 && budget.tryReserveSpare(temporary)) {
+                scratch += temporary;
+                scan = new Bundles.Scan(m, free, budget);
+            }
+            return true;
+        }
+
+        private static long bundleBytes(int rows) { return 160L + 16L * rows; }
+
+        private CountPackingStructure finish() {
+            int m = packed.size();
+            Bundles bundles = scan == null ? null : scan.finish(packed, bounds);
+            if (bundles != null) {
+                // The original sparse rows and their identifiers stay
+                // live. Release only discarded dense coefficient arrays.
+                long kept = bundleBytes(m) - (m - packed.size()) * 8L * ids.size();
+                bytes += kept;
+                scratch -= kept;
+                budget.note("count_packing_bundle", "rows=" + m + "->" + packed.size());
             }
             var result = new CountPackingStructure(view.rows(), low, high,
                     ids.stream().mapToInt(Integer::intValue).toArray(), packed.toArray(long[][]::new),
@@ -382,18 +493,29 @@ final class CountPackingStructure implements AutoCloseable {
                     sources.stream().mapToInt(Integer::intValue).toArray(), grossRow, span, reversed, budget, bytes, view.shape().terms(), bundles);
             bytes = 0;
             return result;
-        } finally { budget.release(bytes + scratch); }
+        }
+
+        @Override public void close() {
+            budget.release(bytes + scratch);
+            bytes = scratch = 0;
+        }
     }
 
-    // For y >= 0, p*y >= t implies q*y >= u if every p_j/t <= q_j/u.
-    // Keep the harder requirement in either order. Both thresholds are
-    // positive after fixed substitutions. Each cross product fits 100 bits.
-    private static int compareDemand(long[] p, long t, long[] negative, long u, PlanningBudget budget) {
+    // Sign of the tighter row on nonnegative coordinates (negative keeps
+    // p). Compare demands p*y >= t and -q*y >= u, or capacities p*y <= t
+    // and q*y <= u. Each scaled product fits in 100 bits. At zero capacity
+    // a positive coefficient forces its column to zero, independent of scale.
+    private static int compare(long[] p, long t, long[] q, long u, boolean capacity, PlanningBudget budget) {
         int direction = 0;
         for (int j = 0; j < p.length; j++) {
-            long a = p[j], c = -negative[j];
-            int cmp = Long.compare(Math.multiplyHigh(a, u), Math.multiplyHigh(c, t));
-            if (cmp == 0) cmp = Long.compareUnsigned(a * u, c * t);
+            long a = p[j], c = capacity ? q[j] : -q[j];
+            int cmp;
+            if (t == 0 || u == 0)
+                cmp = Integer.compare(a == 0 ? 0 : t == 0 ? 2 : 1, c == 0 ? 0 : u == 0 ? 2 : 1);
+            else {
+                cmp = Long.compare(Math.multiplyHigh(a, u), Math.multiplyHigh(c, t));
+                if (cmp == 0) cmp = Long.compareUnsigned(a * u, c * t);
+            }
             if (cmp == 0) continue;
             if (direction != 0 && cmp != direction) {
                 budget.wordOperations(6 * (j + 1), 2 * (j + 1));
@@ -402,14 +524,14 @@ final class CountPackingStructure implements AutoCloseable {
             direction = cmp;
         }
         budget.wordOperations(6 * p.length, 2 * p.length);
-        return direction == 0 ? -1 : direction;
+        return direction == 0 ? -1 : capacity ? -direction : direction;
     }
 
     private static int words(int bits) {
         return (int) Math.max(1, (bits + 63L) / 64);
     }
 
-    /** At most 32 resources plus one demand. For each column, the demand
+    /** One word of support per sign and column. For each column the demand
      * must be a singleton sign on mixed incidences and cannot be one of
      * multiple incidences of the same sign. No sign pattern is enumerated. */
     private static final class Directions {
@@ -516,21 +638,6 @@ final class CountPackingStructure implements AutoCloseable {
         ranks = rankColumns();
     }
 
-    private static boolean fitsRows(CountModelViews.View view) {
-        return view.rows().size() <= 2048 && view.shape().terms() <= 32768;
-    }
-
-    // Keep the raw indexing limits. The dense packing matrix contains
-    // only free columns. Recheck its actual width while constructing it.
-    static boolean supportsProjection(CountModelViews.View view) {
-        int n = view.lower().length, free = view.shape().unfixed();
-        return n > MAX_COLUMNS && free >= 2 && free <= MAX_COLUMNS && fitsRows(view) &&
-                CountModelViews.representable(n, view.rows().size(), view.shape().terms());
-    }
-
-    static boolean supportsSize(int choices) {
-        return choices >= 64 && choices <= MAX_COLUMNS;
-    }
 
     static long priceWeight(double price) {
         return price > 0 && Double.isFinite(price) && price * 65536 <= 1e12 ? Math.round(price * 65536) : 0;
@@ -590,31 +697,31 @@ final class CountPackingStructure implements AutoCloseable {
 
     private int[] rankColumns() {
         int n = columns.length, m = matrix.length;
-        // Store the order of the rows, not a second copy of the
-        // (capacity, coefficient) pairs for every column.
-        var signatures = new byte[n][m];
-        for (int i = 0; i < n; i++) {
-            final int column = i;
-            var order = new Integer[m]; for (int r = 0; r < m; r++) order[r] = r;
-            Arrays.sort(order, (a, b) -> {
-                budget.operation(PlanningBudget.Operation.SCAN, 0);
-                int compared = Long.compare(rhs[a], rhs[b]);
-                return compared != 0 ? compared : Long.compare(matrix[a][column], matrix[b][column]);
-            });
-            budget.wordOperations(0, m);
-            for (int r = 0; r < m; r++) signatures[i][r] = order[r].byteValue();
-        }
+        // Capacity order is shared. Only ties in both profit and bounds
+        // need a column-specific sort of the coefficient sequence.
+        var rows = new Integer[m];
+        for (int r = 0; r < m; r++) rows[r] = r;
+        Arrays.sort(rows, (a, b) -> {
+            budget.operation(PlanningBudget.Operation.SCAN, 0);
+            return Long.compare(rhs[a], rhs[b]);
+        });
+        boolean tied = false;
+        for (int r = 1; r < m; r++) tied |= rhs[rows[r - 1]] == rhs[rows[r]];
+        budget.wordOperations(0, 2 * m + n);
+        var signatures = tied ? new byte[n][] : null;
         var order = new Integer[n]; for (int i = 0; i < n; i++) order[i] = i;
         Arrays.sort(order, (a, b) -> {
             budget.operation(PlanningBudget.Operation.SCAN, 0);
             int compared = Long.compare(profit[b], profit[a]);
             if (compared != 0) return compared;
+            if (signatures != null) {
+                if (signatures[a] == null) signatures[a] = signature(rows, a);
+                if (signatures[b] == null) signatures[b] = signature(rows, b);
+            }
             for (int j = 0; j < m; j++) {
                 budget.operation(PlanningBudget.Operation.SCAN, 0);
-                int l = signatures[a][j], r = signatures[b][j];
-                compared = Long.compare(rhs[l], rhs[r]);
-                if (compared != 0) return compared;
-                budget.operation(PlanningBudget.Operation.SCAN, 0);
+                int l = signatures == null ? rows[j] : signatures[a][j];
+                int r = signatures == null ? rows[j] : signatures[b][j];
                 compared = Long.compare(matrix[l][a], matrix[r][b]);
                 if (compared != 0) return compared;
             }
@@ -622,6 +729,22 @@ final class CountPackingStructure implements AutoCloseable {
         });
         var ranks = new int[n]; for (int i = 0; i < n; i++) ranks[order[i]] = i;
         return ranks;
+    }
+
+    private byte[] signature(Integer[] rows, int column) {
+        var order = rows.clone();
+        var result = new byte[rows.length];
+        budget.wordOperations(0, 3 * rows.length);
+        for (int start = 0, end; start < order.length; start = end) {
+            end = start + 1;
+            while (end < order.length && rhs[rows[end]] == rhs[rows[start]]) end++;
+            if (end != start + 1) Arrays.sort(order, start, end, (a, b) -> {
+                budget.operation(PlanningBudget.Operation.SCAN, 0);
+                return Long.compare(matrix[a][column], matrix[b][column]);
+            });
+        }
+        for (int r = 0; r < order.length; r++) result[r] = order[r].byteValue();
+        return result;
     }
 
     @Override public void close() { budget.release(memory); memory = 0; }

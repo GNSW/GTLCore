@@ -6,230 +6,202 @@ package org.cgse.core;
 import java.math.BigInteger;
 import java.util.*;
 
-/** Deletes redundant turnover only after proving prefix and net-resource dominance. */
-final class PlanFlowPruning<K> {
-
-    private static final class Stop extends RuntimeException {
-
-        Stop() {
-            super(null, null, false, false);
-        }
-    }
-
-    private static final class Frame {
-
-        final PlanStep step;
-        int next;
-        List<PlanStep> result;
-
-        Frame(PlanStep step) {
-            this.step = step;
-        }
-    }
-
+/**
+ * Suggest lower counts by tracing obligations backwards through a contiguous
+ * block of batches. A block may replace its parent only when it needs no more
+ * opening stock and delivers at least the same net output on every port.
+ * A full plan still has to pass the normal funding and execution checks.
+ */
+final class PlanFlowPruning<K> extends PlanTransform.Nodes {
     private final Map<String, GraphRecipe<K>> recipes;
-    private final PlanningBudget budget;
-    private final long started, allowance;
-    private long memory;
-    private int pruned;
+    private List<PlanStep> members;
+    private ArrayList<PlanStep> result;
+    private Run current;
+    private int at, end;
+    private boolean changed;
 
-    private PlanFlowPruning(Map<String, GraphRecipe<K>> recipes, PlanningBudget budget) {
+    PlanFlowPruning(PlanStep original, Map<String, GraphRecipe<K>> recipes, PlanningBudget budget) {
+        super(original, budget);
         this.recipes = recipes;
-        this.budget = budget;
-        // The rewrite is synchronous, including summaries, on one count worker.
-        started = budget.threadTicks();
-        allowance = Math.min(32_768, budget.remainingWork() / 32);
     }
 
-    static <K> PlanStep optimize(PlanStep original, Map<String, GraphRecipe<K>> recipes, PlanningBudget budget) {
-        if (original instanceof PlanStep.Batch || budget.remainingWork() < 16_384) return original;
-        var pruning = new PlanFlowPruning<>(recipes, budget);
-        PlanStep result = original;
-        try {
-            result = pruning.rewrite(original);
-        } catch (Stop limit) { /* Retain the unmodified word. */ }
-        finally {
-            budget.release(pruning.memory);
+    @Override public PlanStep rewrite(PlanStep node) {
+        if (!(node instanceof PlanStep.Sequence sequence) || sequence.children().size() < 2) return node;
+        if (members == null) {
+            members = sequence.children();
+            output(96L + 8L * members.size());
+            result = new ArrayList<>(members.size());
+            at = end = 0;
+            changed = false;
         }
-        return result;
+        if (current != null) {
+            if (current.step()) {
+                changed |= current.accepted;
+                current.close();
+                current = null;
+                at = end;
+            }
+            return null;
+        }
+        if (end < members.size() && members.get(end) instanceof PlanStep.Batch batch &&
+                !recipes.get(batch.recipe()).batchSensitiveInputs()) {
+            end++;
+            return null;
+        }
+        if (end > at) {
+            if (end == at + 1) result.add(members.get(at++));
+            else current = new Run(members.subList(at, end));
+            return null;
+        }
+        if (end < members.size()) {
+            // A consumed configuration is a physical batch boundary.
+            result.add(members.get(end++));
+            at = end;
+            return null;
+        }
+        members = null;
+        var replacement = changed ? FrozenPlanSteps.owned(result) : node;
+        result = null;
+        return replacement;
     }
 
-    /** Batches are immutable atoms. Only compound nodes can change or be
-     * shared rewrites; visit each maximal atomic run once in its parent. */
-    private int runEnd(List<PlanStep> children, int at) {
-        while (at < children.size() && children.get(at) instanceof PlanStep.Batch) {
-            charge();
-            at++;
-        }
-        return at;
-    }
+    private enum Phase { SUMMARY, DEMAND, BATCH, OUTPUTS, DEBIT, CREDIT, REVERSE, REPLAY, CHECK, COPY }
 
-    private PlanStep rewrite(PlanStep original) {
-        int firstEnd = 0;
-        if (original instanceof PlanStep.Sequence sequence) {
-            firstEnd = runEnd(sequence.children(), 0);
-            if (firstEnd > 256 && firstEnd == sequence.children().size()) return original;
+    private final class Run implements AutoCloseable {
+        final List<PlanStep> original;
+        final List<PlanStep> kept;
+        final Map<K, BigInteger> demand = new HashMap<>();
+        SummaryComputation<K> fold;
+        SequenceSummary<K> before, after;
+        Iterator<K> keys;
+        Iterator<Map.Entry<K, Long>> ports;
+        Phase phase = Phase.SUMMARY;
+        int index;
+        PlanStep.Batch batch;
+        GraphRecipe<K> recipe;
+        BigInteger needed;
+        boolean shorter, accepted;
+        long bytes;
+
+        Run(List<PlanStep> run) {
+            original = run;
+            index = run.size();
+            bytes = 512L + 64L * run.size();
+            reserve(bytes);
+            kept = new ArrayList<>(index);
+            fold = summary(run);
         }
-        var memo = new IdentityHashMap<PlanStep, PlanStep>();
-        var stack = new ArrayDeque<Frame>();
-        reserve(128);
-        var root = new Frame(original);
-        stack.push(root);
-        while (!stack.isEmpty()) {
-            charge();
-            Frame frame = stack.peek();
-            PlanStep result = frame.step;
-            if (result instanceof PlanStep.Repeat repeat) {
-                var body = repeat.body();
-                if (!(body instanceof PlanStep.Batch)) {
-                    var next = memo.get(body);
-                    if (next == null) {
-                        reserve(128);
-                        stack.push(new Frame(body));
-                        continue;
-                    }
-                    if (next != body) result = new PlanStep.Repeat(next, repeat.times());
+
+        private SummaryComputation<K> summary(List<PlanStep> run) {
+            return SummaryComputation.borrowed(FrozenPlanSteps.owned(run), recipes, budget);
+        }
+
+        boolean step() {
+            switch (phase) {
+                case SUMMARY -> {
+                    if (!fold.step()) return false;
+                    before = fold.result();
+                    long entries = 512L * before.delta().size();
+                    reserve(entries);
+                    bytes += entries;
+                    keys = before.delta().keySet().iterator();
+                    phase = Phase.DEMAND;
                 }
-            } else if (result instanceof PlanStep.Sequence sequence) {
-                var children = sequence.children();
-                int at = frame.next;
-                if (at < children.size()) {
-                    var child = children.get(at);
-                    if (child instanceof PlanStep.Batch) {
-                        int end = frame == root && at == 0 ? firstEnd : runEnd(children, at);
-                        var run = children.subList(at, end);
-                        var replacement = prune(run);
-                        if (replacement != run || frame.result != null)
-                            collect(frame, children).addAll(replacement);
-                        frame.next = end;
+                case DEMAND -> {
+                    if (keys.hasNext()) {
+                        K key = keys.next();
+                        demand.put(key, before.delta(key).max(BigInteger.ZERO));
+                    } else phase = Phase.BATCH;
+                }
+                case BATCH -> {
+                    if (index == 0) {
+                        if (shorter) {
+                            fold.close();
+                            phase = Phase.REVERSE;
+                        } else phase = Phase.COPY;
+                        return false;
+                    }
+                    batch = (PlanStep.Batch) original.get(--index);
+                    recipe = recipes.get(batch.recipe());
+                    ports = recipe.outputs().entrySet().iterator();
+                    needed = BigInteger.ZERO;
+                    phase = Phase.OUTPUTS;
+                }
+                case OUTPUTS -> {
+                    if (ports.hasNext()) {
+                        var port = ports.next();
+                        var key = port.getKey();
+                        long gain = port.getValue() - recipe.inputs().getOrDefault(key, 0L);
+                        if (gain > 0) needed = needed.max(CheckedAmounts.ceilDiv(
+                                demand.getOrDefault(key, BigInteger.ZERO), BigInteger.valueOf(gain)));
                     } else {
-                        var next = memo.get(child);
-                        if (next == null) {
-                            reserve(128);
-                            stack.push(new Frame(child));
-                            continue;
+                        needed = needed.min(BigInteger.valueOf(batch.runs()));
+                        long runs = needed.longValueExact();
+                        shorter |= runs != batch.runs();
+                        if (runs == 0) phase = Phase.BATCH;
+                        else {
+                            if (runs != batch.runs()) output(48);
+                            kept.add(runs == batch.runs() ? batch : new PlanStep.Batch(batch.recipe(), runs));
+                            ports = recipe.inputs().entrySet().iterator();
+                            phase = Phase.DEBIT;
                         }
-                        if (next != child || frame.result != null) collect(frame, children).add(next);
-                        frame.next++;
                     }
-                    continue;
                 }
-                if (frame.result != null) result = FrozenPlanSteps.owned(frame.result);
-            }
-            memo.put(frame.step, result);
-            stack.pop();
-        }
-        if (pruned > 0) budget.note("plan_flow_pruning", "proven_reductions=" + pruned + "; work=" + (budget.workSince(started)));
-        return memo.get(original);
-    }
-
-    private List<PlanStep> collect(Frame frame, List<PlanStep> children) {
-        if (frame.result == null) {
-            reserve(64L + 16L * children.size());
-            frame.result = new ArrayList<>(children.size());
-            for (int i = 0; i < frame.next; i++) {
-                charge();
-                frame.result.add(children.get(i));
-            }
-        }
-        return frame.result;
-    }
-
-    private List<PlanStep> prune(List<PlanStep> run) {
-        if (run.size() < 2 || run.size() > 256) return run;
-        int entries = 0;
-        for (var step : run) {
-            var recipe = recipes.get(((PlanStep.Batch) step).recipe());
-            // Some configurations are consumed once per dispatch, not per run.
-            // Their batch boundaries are part of the material contract.
-            if (recipe.batchSensitiveInputs()) return run;
-            entries += recipe.inputs().size() + recipe.outputs().size();
-            if (entries > 4096) return run;
-        }
-        long bytes = 512L + entries * 384L;
-        reserve(bytes);
-        try {
-            // Ordinary chains cannot contain a turnover. Avoid constructing any
-            // exact summaries for them, regardless of order quantity.
-            Set<K> consumed = new HashSet<>();
-            boolean feedback = false;
-            for (var step : run) {
-                var recipe = recipes.get(((PlanStep.Batch) step).recipe());
-                for (K key : recipe.inputs().keySet()) {
-                    charge();
-                    consumed.add(key);
+                case DEBIT, CREDIT -> {
+                    if (ports.hasNext()) {
+                        var port = ports.next();
+                        var value = needed.multiply(BigInteger.valueOf(port.getValue()));
+                        if (phase == Phase.DEBIT) demand.merge(port.getKey(), value, BigInteger::add);
+                        else demand.compute(port.getKey(), (key, count) ->
+                                (count == null ? BigInteger.ZERO : count.subtract(value)).max(BigInteger.ZERO));
+                    } else if (phase == Phase.DEBIT) {
+                        ports = recipe.outputs().entrySet().iterator();
+                        phase = Phase.CREDIT;
+                    } else phase = Phase.BATCH;
                 }
-                for (K key : recipe.outputs().keySet()) {
-                    charge();
-                    feedback |= consumed.contains(key);
+                case REVERSE -> {
+                    if (index < kept.size() / 2) {
+                        Collections.swap(kept, index, kept.size() - 1 - index);
+                        index++;
+                    } else {
+                        index = 0;
+                        fold = summary(kept);
+                        phase = Phase.REPLAY;
+                    }
+                }
+                case REPLAY -> {
+                    if (!fold.step()) return false;
+                    after = fold.result();
+                    keys = before.delta().keySet().iterator();
+                    phase = Phase.CHECK;
+                }
+                case CHECK -> {
+                    if (keys.hasNext()) {
+                        K key = keys.next();
+                        if (after.required(key).compareTo(before.required(key)) > 0 ||
+                                after.delta(key).compareTo(before.delta(key)) < 0) phase = Phase.COPY;
+                    } else {
+                        accepted = true;
+                        phase = Phase.COPY;
+                    }
+                }
+                case COPY -> {
+                    var from = accepted ? kept : original;
+                    if (index == from.size()) return true;
+                    result.add(from.get(index++));
                 }
             }
-            if (!feedback) return run;
-            var original = summarize(new PlanStep.Sequence(run));
-            Map<K, BigInteger> demand = new HashMap<>();
-            original.delta().forEach((key, value) -> demand.put(key, value.max(BigInteger.ZERO)));
-            var kept = new ArrayList<PlanStep>();
-            boolean changed = false;
-            for (int i = run.size() - 1; i >= 0; i--) {
-                charge();
-                var batch = (PlanStep.Batch) run.get(i);
-                var recipe = recipes.get(batch.recipe());
-                BigInteger needed = BigInteger.ZERO;
-                for (var output : recipe.outputs().entrySet()) {
-                    charge();
-                    BigInteger gain = BigInteger.valueOf(output.getValue()).subtract(BigInteger.valueOf(recipe.inputs().getOrDefault(output.getKey(), 0L)));
-                    if (gain.signum() > 0) needed = needed.max(CheckedAmounts.ceilDiv(demand.getOrDefault(output.getKey(), BigInteger.ZERO), gain));
-                }
-                long runs = needed.min(BigInteger.valueOf(batch.runs())).longValueExact();
-                changed |= runs != batch.runs();
-                if (runs == 0) continue;
-                kept.add(runs == batch.runs() ? batch : new PlanStep.Batch(batch.recipe(), runs));
-                BigInteger count = BigInteger.valueOf(runs);
-                // Add consumed quantities before subtracting outputs, including
-                // returned/configuration inputs. They cancel in the net balance.
-                recipe.inputs().forEach((key, value) -> {
-                    charge();
-                    demand.merge(key, count.multiply(BigInteger.valueOf(value)), BigInteger::add);
-                });
-                recipe.outputs().forEach((key, value) -> {
-                    charge();
-                    demand.put(key, demand.getOrDefault(key, BigInteger.ZERO).subtract(count.multiply(BigInteger.valueOf(value))).max(BigInteger.ZERO));
-                });
-            }
-            if (!changed) return run;
-            Collections.reverse(kept);
-            var replacement = summarize(new PlanStep.Sequence(kept));
-            // The proposal above is only a heuristic. This exact certificate is
-            // required before substituting it in any sequence or repeated body:
-            // no resource needs more startup stock or has a worse final balance.
-            for (K key : original.keys()) {
-                charge();
-                if (replacement.required(key).compareTo(original.required(key)) > 0 ||
-                        replacement.delta(key).compareTo(original.delta(key)) < 0)
-                    return run;
-            }
-            pruned++;
-            return kept;
-        } finally {
-            memory -= bytes;
-            budget.release(bytes);
+            return false;
+        }
+
+        @Override public void close() {
+            fold.close();
+            release(bytes);
         }
     }
 
-    private SequenceSummary<K> summarize(PlanStep program) {
-        try (var computation = SummaryComputation.borrowed(program, recipes, budget)) {
-            while (!computation.step()) charge();
-            return computation.result();
-        }
-    }
-
-    private void charge() {
-        budget.check();
-        if (budget.workSince(started) >= allowance) throw new Stop();
-    }
-
-    private void reserve(long bytes) {
-        if (!budget.tryReserve(bytes)) throw new Stop();
-        memory += bytes;
+    @Override public void close() {
+        if (current != null) { current.close(); current = null; }
+        super.close();
     }
 }

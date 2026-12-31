@@ -98,6 +98,13 @@ final class PlanAssembly<K> implements AutoCloseable {
         return all.iterator();
     }
 
+    // Every prefix and delivery requirement has been priced. The full-domain
+    // startup check can still discover a missing loan, so this is only a
+    // scheduling hint for the current word.
+    boolean fundedStartupPending() {
+        return startup != null && missing.isEmpty();
+    }
+
     boolean step() {
         if (result != null) { budget.checkCancellation(); return true; }
         try (var costs = budget.trace(PlanningCostTrace.Stage.ASSEMBLE)) {
@@ -132,7 +139,8 @@ final class PlanAssembly<K> implements AutoCloseable {
                         var deficit = required.subtract(PlanningInventory.exactAmount(stock, key));
                         if (deficit.signum() > 0) {
                             missing.put(key, deficit);
-                            if (forcedInputs && (!(startupRecipes instanceof GraphRecipeCatalog<?> index) || index.hasProducer(key)))
+                            if (forcedInputs && (!(startupRecipes instanceof GraphRecipeCatalog<?> index) ||
+                            !index.producerIndexAvailable() || index.hasProducer(key)))
                                 forcedInputs = false;
                         }
                     }

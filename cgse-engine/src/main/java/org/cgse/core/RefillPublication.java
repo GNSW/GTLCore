@@ -7,28 +7,39 @@ import java.util.*;
 /**
  * Atomic merge of already completed bills in one request and one recipe view.
  * The previous publication remains usable while replay or comparison yields.
- * Only flat individual words enter the bounded frontier.
+ * Only flat individual words enter the comparison.
  */
 final class RefillPublication<K> implements AutoCloseable {
     private final PlanningBudget budget;
     private final GraphPlan<K> retained;
-    private final Deque<GraphPlan<K>> pending = new ArrayDeque<>();
+    private final GraphPlan<K> proposal;
+    private boolean retainedVerified;
+    private int oldStart, oldEnd;
+    private GraphPlan<K> visible, visiblePrefix;
+    private int visibleAt;
+    private ReceiptOptions<K> pending;
+    private int cursor;
+    private GraphPlan<K> current;
     private RefillFrontier<K> frontier;
     private RefillWitnessCheck<K> check;
-    private boolean comparing, priorFirst;
+    private boolean comparing;
     private boolean terminalTrade;
-    private boolean distinctBill, directDone;
-    private RefillDirectCover<K> direct;
-    private GraphPlan<K> preferred, committed;
+    private GraphPlan<K> committed;
+    private boolean prefer;
     private GraphCompiler<K> terminalSources;
 
     RefillPublication(GraphPlan<K> retained, GraphPlan<K> proposed, PlanningBudget budget) {
         this.budget = budget;
         this.retained = retained;
-        frontier = new RefillFrontier<>(flat(retained), budget);
-        if (proposed != retained) pending.add(flat(proposed));
-        addOptions(retained);
-        if (proposed != retained) addOptions(proposed);
+        this.proposal = proposed;
+        frontier = new RefillFrontier<>(RefillFrontier.flat(retained), budget);
+        pending = ReceiptOptions.empty();
+        if (proposed != retained) pending = pending.append(RefillFrontier.flat(proposed));
+        oldStart = pending.size();
+        pending = pending.concat(ReceiptOptions.copy(retained.alternatives()));
+        oldEnd = pending.size();
+        if (proposed.alternatives() != retained.alternatives())
+            pending = pending.concat(ReceiptOptions.copy(proposed.alternatives()));
     }
 
     /** Both input bundles have been approved in the same inventory and
@@ -38,83 +49,100 @@ final class RefillPublication<K> implements AutoCloseable {
     static <K> RefillPublication<K> merge(GraphPlan<K> previous, GraphPlan<K> offer,
                                           GraphPlan<K> winner, PlanningBudget budget) {
         if (winner != previous && winner != offer) throw new IllegalArgumentException("Unknown leader");
-        var join = new RefillPublication<>(winner, winner == previous ? offer : previous, budget);
-        join.committed = previous;
-        try {
-            var options = new ArrayList<GraphPlan<K>>(RefillFrontier.MAX_OPTIONS);
-            for (var option : join.pending) {
-                if (!addDistinct(options, winner, option)) return join;
-                if (options.size() == RefillFrontier.MAX_OPTIONS) break;
-            }
-            join.committed = options.isEmpty() ? winner : winner.withAlternatives(options);
-        } catch (RuntimeException fault) {
-            PlanRetention.secondaryFailure(budget, "refill_union", fault);
-        }
+        var other = winner == previous ? offer : previous;
+        var join = new RefillPublication<>(winner, other, budget);
+        join.acceptRetained();
+        join.committed = combine(winner, other, budget);
         return join;
     }
 
-    // At an owner limit only checked entries may be supplied. Do not start
-    // a new frontier, scan keys or change the preferred proof or its scope.
-    static <K> GraphPlan<K> interrupted(GraphPlan<K> preferred, GraphPlan<K> other, PlanningBudget budget) {
-        if (preferred.alternatives().size() >= RefillFrontier.MAX_OPTIONS ||
-                PlanRetention.sameArchive(preferred, other)) return preferred;
+    // A cut can preempt the ordinary relation before its first key.
+    // Select from paid summaries only. The estimate cannot discard a
+    // sibling or establish dominance.
+    static <K> GraphPlan<K> interrupted(GraphPlan<K> saved, GraphPlan<K> next, PlanningBudget budget) {
+        var winner = PlanRetention.interruptedRefill(saved, next, budget);
+        return combine(winner, winner == saved ? next : saved, budget);
+    }
+
+    // The owner has already selected a representative. Keep both
+    // archives reachable. A later sweep resolves any duplicates.
+    static <K> GraphPlan<K> combine(GraphPlan<K> preferred, GraphPlan<K> other, PlanningBudget budget) {
+        // A publication may add a proof or report memory pressure
+        // without changing the paid archive. Preserve both facts.
+        boolean shared = preferred.conditionalPreview() == other.conditionalPreview() &&
+                PlanRetention.sameWitness(preferred, other);
+        if (shared) preferred = PlanRetention.join(preferred, other);
         try {
-            var options = new ArrayList<>(preferred.alternatives());
-            addDistinct(options, preferred, other);
-            for (var option : other.alternatives()) {
-                if (options.size() == RefillFrontier.MAX_OPTIONS) break;
-                addDistinct(options, preferred, option);
+            var original = ReceiptOptions.copy(preferred.alternatives());
+            var options = original;
+            if (!shared && !covers(preferred, other, budget) &&
+                    indexOf(options, other, budget, retained -> covers(retained, other, budget)) < 0)
+                options = options.append(RefillFrontier.flat(other));
+            var incoming = ReceiptOptions.copy(other.alternatives());
+            if (!incoming.isEmpty() && original != incoming) {
+                var primary = preferred;
+                int at = indexOf(incoming, primary, budget, sibling -> covers(primary, sibling, budget));
+                if (at >= 0) incoming = incoming.range(0, at).concat(incoming.range(at + 1, incoming.size()));
+                options = options.overlay(incoming, budget);
             }
-            return options.size() == preferred.alternatives().size() ? preferred :
-                    preferred.withAlternatives(options);
+            var next = options == original ? preferred : preferred.withAlternatives(options);
+            return other.alternativesLimited() ? next.withLimitedAlternatives() : next;
         } catch (RuntimeException fault) {
             PlanRetention.secondaryFailure(budget, "refill_union", fault);
-            return preferred;
+            return preferred.withLimitedAlternatives();
         }
     }
 
-    // False means the caller needs a charged comparison. Exact witness
-    // copies are duplicates even when they carry different annotations.
-    private static <K> boolean addDistinct(List<GraphPlan<K>> options, GraphPlan<K> preferred, GraphPlan<K> other) {
-        if (PlanRetention.sameWitness(preferred, other)) return true;
-        if (mayCoincide(preferred, other)) return false;
-        for (var old : options) {
-            if (PlanRetention.sameWitness(old, other)) return true;
-            if (mayCoincide(old, other)) return false;
+    private static int indexOf(ReceiptOptions<?> options, GraphPlan<?> plan, PlanningBudget budget,
+                               java.util.function.Predicate<GraphPlan<?>> match) {
+        int last = options.size() - 1;
+        if (last < 0) return -1;
+        if (match.test(options.get(last))) return last;
+        if (last > 0 && match.test(options.get(0))) return 0;
+        return last <= 1 ? -1 : options.matching(plan, budget,
+                at -> at > 0 && at < last && match.test(options.get(at)));
+    }
+
+    // A conditional copy of the same vector carries no additional
+    // shortage evidence. Never remove the firmer one for the conditional
+    // one, or move an optimality certificate between different words.
+    private static boolean covers(GraphPlan<?> a, GraphPlan<?> b, PlanningBudget budget) {
+        // Pending unions cannot transfer proofs across representatives.
+        if (RefillFrontier.provesMore(a, b) || RefillFrontier.provesMore(b, a) ||
+                a.conditionalPreview() && !b.conditionalPreview()) return false;
+        if (PlanRetention.sameWitness(a, b)) return true;
+        if (a.feasible() != b.feasible()) return false;
+        try {
+            if (ReceiptAmounts.distinct(a.missingExact(), b.missingExact()) ||
+                    ReceiptAmounts.distinct(a.initialExact(), b.initialExact()) ||
+                    ReceiptAmounts.distinct(a.seeds(), b.seeds())) return false;
+            // Only identical references and scalar pairs are known equal from
+            // the indexes above. A hash match never certifies a duplicate.
+            // Deduplication cannot delay a yield or discard a bill based on a checksum.
+            // Leave an interrupted comparison for the regular archive cursor.
+            return equal(a.missingExact(), b.missingExact(), budget)
+                    && equal(a.initialExact(), b.initialExact(), budget) && equal(a.seeds(), b.seeds(), budget);
+        } catch (PlanningBudget.Exhausted stopped) {
+            return false;
+        } catch (RuntimeException fault) {
+            PlanRetention.secondaryFailure(budget, "refill_duplicate", fault);
+            return false;
         }
-        options.add(flat(other));
+    }
+
+    private static boolean equal(Map<?, ?> a, Map<?, ?> b, PlanningBudget budget) {
+        if (a == b || a.size() <= 1) return true; // distinct() already checked the scalar pair
+        for (var entry : a.entrySet()) {
+            if (budget.yieldRequested()) return false;
+            budget.dispatch();
+            if (!entry.getValue().equals(b.get(entry.getKey()))) return false;
+        }
         return true;
-    }
-
-    private static <K> boolean mayCoincide(GraphPlan<K> a, GraphPlan<K> b) {
-        if (different(a.missingExact(), b.missingExact()) ||
-                different(a.initialExact(), b.initialExact())) return false;
-        // Unannotated early copies can name no seeds at all. Two actual
-        // return obligations, however, can describe different choices.
-        return a.seeds().isEmpty() || b.seeds().isEmpty() || !different(a.seeds(), b.seeds());
-    }
-
-    // A single mismatch is conclusive. A match is only a reason to defer
-    // deduplication to the metered comparison. No post-limit map scans.
-    private static <K> boolean different(Map<K, ?> a, Map<K, ?> b) {
-        if (a == b) return false;
-        if (a.size() != b.size()) return true;
-        if (a.isEmpty()) return false;
-        var first = a.entrySet().iterator().next();
-        return !Objects.equals(first.getValue(), b.get(first.getKey()));
-    }
-
-    private static <K> GraphPlan<K> flat(GraphPlan<K> plan) {
-        return plan.alternatives().isEmpty() ? plan : plan.withAlternatives(List.of());
-    }
-
-    private void addOptions(GraphPlan<K> plan) {
-        for (var option : plan.alternatives()) pending.add(flat(option));
     }
 
     /** A tie between incomparable bills can use the caller's terminal-source policy. */
     RefillPublication<K> preferProposal() {
-        preferred = pending.peekFirst();
+        prefer = true;
         return this;
     }
 
@@ -130,15 +158,34 @@ final class RefillPublication<K> implements AutoCloseable {
         return this;
     }
 
-    // If the inventory domain has to be replayed, validate its old
-    // alternatives before promoting a flat boundary proposal. The owner
-    // keeps its previous publication until the new frontier is complete.
-    void restorePrior() {
-        if (check == null) throw new IllegalStateException("Missing archive check");
-        if (!retained.alternatives().isEmpty() && !pending.isEmpty() && !pending.getFirst().feasible()) {
-            pending.addLast(pending.removeFirst());
-            priorFirst = true;
-        }
+    void review(RefillWitnessCheck<K> check, java.util.function.Predicate<GraphPlan<K>> approved) {
+        recheck(check);
+        if (approved.test(retained)) acceptRetained();
+    }
+
+    private void acceptRetained() {
+        retainedVerified = true;
+        if (!retained.alternativesCompared() || oldStart == oldEnd) return;
+        // The same approved antichain is already the comparison base.
+        // No re-import, no prefix smaller than the paid archive.
+        frontier = new RefillFrontier<>(retained, budget);
+        pending = pending.range(0, oldStart).concat(pending.range(oldEnd, pending.size()));
+        oldEnd = oldStart;
+    }
+
+    /** A replayed prefix has already consumed the corresponding input rows.
+     * On interruption only the unvisited, previously approved suffixes may
+     * be joined to it. Rejoining both inputs duplicates receipts and can
+     * even restore rejected rows. The split is persistent and logarithmic. */
+    GraphPlan<K> reviewedPrefix(GraphPlan<K> approved) {
+        if (cursor == 0 || check == null || !PlanRetention.sameWitness(proposal, approved)) return null;
+        var prefix = result();
+        if (prefix.feasible() || cursor == pending.size()) return prefix;
+        var options = ReceiptOptions.copy(prefix.alternatives());
+        int start = Math.max(cursor, oldEnd);
+        if (start < pending.size() && PlanRetention.sameArchive(proposal, approved))
+            options = options.concat(pending.range(start, pending.size()));
+        return options == prefix.alternatives() ? prefix : prefix.withAlternatives(options);
     }
 
     /** The joint price is already tight. Replay only complete raw-material
@@ -149,63 +196,49 @@ final class RefillPublication<K> implements AutoCloseable {
     }
 
     boolean step() {
-        if (direct != null && !directDone) {
-            if (!direct.step()) return false;
-            directDone = true;
-            var improved = direct.result();
-            if (improved == null) return true;
-            // The restricted cover starts at an empty suffix with the same
-            // inventory, exclusions and required returns. Only that child
-            // can supply this receipt, after independent physical replay.
-            if (improved.netPrefixVerified() && improved.netProductionVerified()) {
-                if (improved.feasible()) {
-                    publishFunded(improved);
-                    return true;
-                }
-                committed = interrupted(improved, frontier.result(), budget);
-                frontier.offer(improved);
-                comparing = true;
-            } else pending.add(improved);
-            return false;
-        }
         if (comparing) {
             if (!frontier.step()) return false;
             comparing = false;
-            if (priorFirst && pending.isEmpty()) return false;
-            return finishIfEmpty();
+            if (check != null) committed = null;
+            return cursor == pending.size();
         }
-        if (pending.isEmpty()) return finishIfEmpty();
-        var next = pending.getFirst();
+        if (cursor == pending.size()) return true;
+        if (current == null) current = pending.get(cursor);
+        var next = current;
         if (!retained.target().equals(next.target()) || retained.amount() != next.amount()
                 || retained.preserveSeeds() != next.preserveSeeds()
                 || !next.feasible() && next.missingExact().isEmpty()) {
-            pending.removeFirst();
+            current = null; cursor++;
             return false;
         }
-        if (check != null) {
+        boolean verify = check != null && !(retainedVerified && cursor >= oldStart && cursor < oldEnd);
+        if (verify) {
+            check.compareOpening(frontier.primary());
             if (!check.step(next, terminalTrade)) return false;
             if (!check.accepted()) {
                 check.reset();
                 budget.note("refill_publication", "discarded invalid option");
-                pending.removeFirst();
+                current = null; cursor++;
                 return false;
             }
         }
         // A fully checked funded word wins before cleanup or another slice.
         if (next.feasible() && !frontier.primary().feasible()) {
             publishFunded(next);
-            if (check != null) check.reset();
+            if (verify) check.reset();
             return true;
         }
-        if (check != null) {
+        RefillFrontier.Relation price = null;
+        if (verify) {
+            price = check.relation(frontier.primary());
             check.reset();
-            if (!terminalTrade && retained.missingExact().size() == 1 && !next.feasible() &&
-                    !next.missingExact().containsKey(retained.missingExact().keySet().iterator().next()))
-                distinctBill = true;
-            if (terminalTrade) next = MissingMaterialExpansion.terminalResult(next);
+            if (terminalTrade) next = PlanRetention.terminalResult(next);
+            var paid = frontier.result();
+            committed = price == null ? interrupted(paid, next, budget) : price.provisional(paid, next, false, budget);
         }
-        pending.removeFirst();
-        frontier.offer(next, next == preferred, terminalSources);
+        frontier.offer(next, prefer && cursor == 0, terminalSources);
+        frontier.priced(price);
+        current = null; cursor++;
         terminalSources = null;
         comparing = true;
         return false;
@@ -213,31 +246,31 @@ final class RefillPublication<K> implements AutoCloseable {
 
     private void publishFunded(GraphPlan<K> plan) {
         frontier = new RefillFrontier<>(plan, budget);
-        pending.clear();
-    }
-
-    private boolean finishIfEmpty() {
-        if (!pending.isEmpty()) return false;
-        // A source search can optimize a different material from the retained
-        // bill. Keep the existing priority, then try the winning key once.
-        if (distinctBill && direct == null && frontier.primary().steps() == retained.steps()) {
-            distinctBill = false;
-            direct = check.directCover(frontier.primary());
-            if (direct != null) return false;
-        }
-        return true;
+        cursor = pending.size(); current = null;
     }
 
     GraphPlan<K> result() {
-        var current = frontier.result();
-        if (current.feasible() || committed == null || pending.isEmpty() && !comparing) return current;
-        return committed;
+        var prefix = frontier.result();
+        if (prefix.feasible() || cursor == pending.size() && !comparing) return prefix;
+        if (committed != null) prefix = committed;
+        if (!retainedVerified || oldStart == oldEnd || check == null) return prefix;
+        // Submission advances the input cursor, but an already approved
+        // receipt being compared still belongs to the unmerged suffix.
+        int consumed = comparing && committed == null ? cursor - 1 : cursor;
+        if (consumed >= oldEnd) return prefix;
+        if (consumed <= 0) return retained;
+        if (visibleAt != consumed || visiblePrefix != prefix) {
+            var rest = pending.range(Math.max(oldStart, consumed), oldEnd);
+            visible = prefix.withAlternatives(ReceiptOptions.copy(prefix.alternatives()).concat(rest));
+            visiblePrefix = prefix;
+            visibleAt = consumed;
+        }
+        return visible;
     }
 
     @Override public void close() {
-        if (direct != null) { direct.close(); direct = null; }
         if (check != null) check.reset();
-        pending.clear();
+        pending = null; current = null; visible = visiblePrefix = committed = null;
         frontier = null;
     }
 }

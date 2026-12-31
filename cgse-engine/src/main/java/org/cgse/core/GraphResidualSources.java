@@ -56,7 +56,7 @@ final class GraphResidualSources<K> implements AutoCloseable {
         budget.operation(PlanningBudget.Operation.SCAN, 1);
         if (external.contains(key) || boundaries.containsKey(key) || compiler.producers(key).isEmpty()) return;
         long bytes = boundaries.isEmpty() ? 1280 : 256;
-        if (boundaries.size() >= 512 || !budget.tryReserve(bytes)) return;
+        if (!budget.tryReserve(bytes)) return;
         memory += bytes;
         var boundary = new Boundary(key);
         boundaries.put(key, boundary);
@@ -64,6 +64,8 @@ final class GraphResidualSources<K> implements AutoCloseable {
     }
 
     boolean pending() { return active != null || !pending.isEmpty() || !deferred.isEmpty(); }
+
+    void begin() { begin(WINDOW_SIZE); }
 
     void begin(int maximum) {
         this.maximum = maximum;
@@ -198,9 +200,13 @@ final class GraphResidualSources<K> implements AutoCloseable {
 
     /** Reclaim optional pages before letting them deny the downstream count model. */
     long releaseRankings() {
+        return releaseRankings(Long.MAX_VALUE);
+    }
+
+    long releaseRankings(long need) {
         long before = windowBytes;
-        dropWindows();
-        if (window != null) {
+        while (!windows.isEmpty() && before - windowBytes < need) evictWindow();
+        if (before - windowBytes < need && window != null) {
             while (best.size() > PAGE_SIZE) best.remove();
             int remaining = PAGE_SIZE - emitted;
             if (window.choices.size() > remaining) {
@@ -209,7 +215,7 @@ final class GraphResidualSources<K> implements AutoCloseable {
             }
             releaseBytes(window);
         }
-        return before;
+        return before - windowBytes;
     }
 
     private void releaseBytes(Window value) {

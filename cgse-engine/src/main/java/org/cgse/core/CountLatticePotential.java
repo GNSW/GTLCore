@@ -151,12 +151,12 @@ final class CountLatticePotential implements AutoCloseable {
         return new BigInteger[] {value[0], value[1].signum() == 0 ? value[0] : value[0].add(BigInteger.ONE)};
     }
 
-    private BigInteger down(BigInteger value) {
+    BigInteger down(BigInteger value) {
         integer(value.bitLength(), 1);
         return value.shiftRight(FRACTION_BITS);
     }
 
-    private BigInteger up(BigInteger value) {
+    BigInteger up(BigInteger value) {
         integer(value.bitLength(), 1);
         var floor = value.shiftRight(FRACTION_BITS);
         int lowest = value.getLowestSetBit();

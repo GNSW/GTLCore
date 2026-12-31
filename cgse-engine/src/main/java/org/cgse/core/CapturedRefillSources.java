@@ -27,9 +27,9 @@ final class CapturedRefillSources<K> implements AutoCloseable {
     }
 
     boolean step() {
-        for (int i = 0; i < 64; i++) {
+        do {
+            budget.refillVisit();
             if (missing.hasNext()) {
-                if (!budget.tryRefillDiagnostic()) return true;
                 K key = missing.next();
                 if (!restored.missingExact().get(key).equals(preview.missingExact().get(key))) continue;
                 var source = preview.missingBoundary(key).source();
@@ -38,8 +38,6 @@ final class CapturedRefillSources<K> implements AutoCloseable {
                 if (source == GraphPlan.MissingSource.CYCLE_BOUNDARY) cyclic.add(key);
                 else labels.put(key, source);
             } else if (cyclic.isEmpty() || cycle == preview.refillCycles().size()) {
-                return true;
-            } else if (!budget.tryRefillCycleView()) {
                 return true;
             } else if (recipes == null) {
                 recipes = restored.recipes().values().iterator();
@@ -83,7 +81,7 @@ final class CapturedRefillSources<K> implements AutoCloseable {
                     }
                 }
             }
-        }
+        } while (budget.continueTurn());
         return false;
     }
 
@@ -104,7 +102,7 @@ final class CapturedRefillSources<K> implements AutoCloseable {
     }
 
     private boolean reserve(long bytes) {
-        if (!budget.tryReserve(bytes)) return false;
+        if (!budget.tryReserveSpare(bytes)) return false;
         memory += bytes;
         return true;
     }

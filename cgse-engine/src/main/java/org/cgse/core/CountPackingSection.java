@@ -67,19 +67,11 @@ final class CountPackingSection implements AutoCloseable {
     private int route, width, kept;
     private boolean corrected, found;
 
-    // A successful tight-row fill skips the fit. Center and audit cost
-    // 16n + 27 quarters per row, marking and filling at least 20n + 18
-    // more. Building a gradient and pricing all items is no cheaper.
-    static long setup(int items, int rows) {
-        return ((rows + 1L) * (16L * items + 27) + 20L * items + 18 + 3) / 4;
-    }
-
     static CountPackingSection create(long[][] a, long[] b, long[] profit, long target, int seats, double[] price,
-            PlanningBudget budget, long room) {
+            PlanningBudget budget) {
         int n = profit.length, d = b.length + 2;
-        if (b.length == 0 || seats <= 0 || seats >= n || price == null || price.length != d
-                || Math.min(room, budget.remainingWork()) < setup(n, b.length))
-            return null;
+        if (b.length == 0 || seats <= 0 || seats >= n || price == null || price.length != d ||
+                (n + BLOCK - 1L) / BLOCK > Integer.MAX_VALUE / MASKS) return null;
         int words = (n + BLOCK - 1) / BLOCK;
         // Three column tables, one small Hessian, block sums, two prefix
         // buffers and rank scratch. The marginal correction needs at most
@@ -155,6 +147,12 @@ final class CountPackingSection implements AutoCloseable {
         return s;
     }
 
+    private static int compareProduct(int count, long value, long bound) {
+        if (count == 0) return Long.compare(0, bound);
+        int order = Long.compare(value, Math.floorDiv(bound, count));
+        return order == 0 && bound % count != 0 ? -1 : order;
+    }
+
     // Add an exact count coordinate to the heuristic subproblem. For fixed
     // count K subtracting K times a row mean preserves its residual. Shift
     // the free dual coordinate to leave every initial column logit unchanged.
@@ -166,7 +164,8 @@ final class CountPackingSection implements AutoCloseable {
         long bound = r == m ? -target : capacity[r];
         // Both the k chosen columns and the n-k omitted columns give a
         // lower bound for this row, including the signed delivery row.
-        // These products fit the signed box (n <= 512, row L1 < 2^50).
+        // Compare by division: the count times an extreme coefficient
+        // can overflow even if the original row activity fits in a long.
         // Only the guessed cardinality is abandoned on a contradiction.
         long sum = 0, low = Long.MAX_VALUE, high = Long.MIN_VALUE;
         for (int u = 0; u < n; u++) {
@@ -177,14 +176,16 @@ final class CountPackingSection implements AutoCloseable {
         }
         ops += 3 * n + 5;
         scans += n;
-        if (seats * low > bound || sum - (n - seats) * high > bound) {
+        int minimum = compareProduct(seats, low, bound);
+        int complement = -compareProduct(n - seats, high, sum - bound);
+        if (minimum > 0 || complement > 0) {
             stage = Stage.DONE;
             return;
         }
         // Equality fixes an entire class. Store the forced choices in
         // the order scratch until the first ranking pass takes ownership.
-        if (low != high && (seats * low == bound || sum - (n - seats) * high == bound)) {
-            boolean choose = seats * low != bound;
+        if (low != high && (minimum == 0 || complement == 0)) {
+            boolean choose = minimum != 0;
             int flag = choose ? 1 : -1;
             ops += 4 * n + 6;
             scans += 3 * n;
@@ -774,49 +775,13 @@ final class CountPackingSection implements AutoCloseable {
         stage = Stage.DONE;
     }
 
-    // allowance is the remaining local lifetime, not a new grant or a
-    // scheduler time slice. A call runs at most one charged quantum.
-    boolean advance(long allowance) {
+    boolean advance() {
         if (stage == Stage.DONE) return true;
         budget.checkpoint();
-        long left = Math.min(allowance, budget.remainingWork());
         ops = scans = 0;
-        while (stage != Stage.DONE) {
-            int need = switch (stage) {
-                case CENTER -> 6 * n + 16;
-                case FILL -> 2 * n + 4;
-                case AUDIT -> (5 * n + 7) / 4;
-                case MODEL, FACTOR, NEWTON -> d * (d + 14) + 16;
-                case TERMS -> d * (d + 10) + 20;
-                case UNIT -> 6 * d + 22;
-                case INIT -> n + 32;
-                case CHOOSE, ORDER -> 4 * n + d + 8;
-                case FIX -> 4 * d + (i + 1 == n ? (d * d + 3) / 4 : 0) + 8;
-                case SUFFIX -> (9 * d * d + 16 * d + 28) / 4;
-                case PROJECT -> corrected ? (j == 0 ? (3 * d * d + 1) / 2 : 0)
-                        : 4 * d + BLOCK * (2 * d + 3) + 2 * MASKS;
-                case RANK -> (corrected ? 28 * d : cells + 1) + 48;
-                case SELECT -> 2 * layer.span() + 8;
-                case COPY -> (corrected ? 2 * d : 0) + cells + 20 +
-                        (j + 2 == choices ? 3 * Math.min(width, 2 * kept) : 0);
-                case ROW -> 3 * MASKS;
-                case CHECK -> 2 * cells + 16;
-                case POINT -> kept + 3 * n + 16;
-                case BALANCE -> (5 * choices + 5) / 4;
-                case MOVE -> 3 * d + 8;
-                case DONE -> 0;
-            };
-            int paid = (2 * ops + scans + 3) >>> 2;
-            if (left - paid < need) {
-                stage = Stage.DONE;
-                break;
-            }
-            if (paid + need > CountPortfolioPolicy.MIN_QUANTUM) {
-                // CountPackingStructure currently admits n <= 512, d <= 34.
-                // A wider future domain cannot spin on a zero-progress call.
-                if (paid == 0) stage = Stage.DONE;
-                break;
-            }
+        Stage before = stage;
+        for (int item = 0; item < Long.SIZE && stage != Stage.DONE; item++) {
+            if (stage != before && 2L * ops + scans >= 4) break;
             switch (stage) {
                 case CENTER -> center();
                 case FILL -> fill();
@@ -851,8 +816,6 @@ final class CountPackingSection implements AutoCloseable {
         }
         return stage == Stage.DONE;
     }
-
-    boolean preparing() { return choices == 0; }
 
     boolean[] result() { return found ? pick : null; }
 

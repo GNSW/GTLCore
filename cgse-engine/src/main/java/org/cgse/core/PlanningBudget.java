@@ -91,11 +91,13 @@ public final class PlanningBudget {
     // cumulative across every worker, share memory/time/cancellation, and feed
     // the same local work clock so compilation still yields fairly.
     private final AtomicLong compilationNodes = new AtomicLong();
+    // The first rejecting CAS publishes the exact admitted prefix. Later
+    // requests still contribute their full attempted cost to diagnostics.
+    private long admittedSearchTicks, admittedCompilationTicks;
     // Optional retention has its own small request-wide account. It must never
     // consume search/compilation slices or abort an order when this cap is full.
     static final long CACHE_PREPARATION_WORK = 8192;
     private long cachePreparationTicks;
-    private final RefillAllowance refillAllowance = new RefillAllowance();
     private final AtomicLong refillVisits = new AtomicLong();
     // The common case is a slice running repeatedly on one worker. Workers
     // sharing a request have distinct clocks even when continuations migrate.
@@ -116,8 +118,22 @@ public final class PlanningBudget {
         }
 
         WorkScope scope;
+        AnytimeQueue.Turn turn;
+        Visit visit;
+        WorkerWork priorAccount;
+        long visitStart;
+
+        long serviceTicks() {
+            return searchTicks + compilationTicks + annotations * WORK_SCALE + auxiliaryTicks;
+        }
+
+        boolean yielded(AnytimeQueue.Turn turn) {
+            return turn != null && turn.spent(serviceTicks()) || visit != null && visit.spent();
+        }
+
         Parked parked;
         Retained retained;
+        int projections;
         final PlanningCostTrace.Stack trace = new PlanningCostTrace.Stack();
 
         WorkerWork(Thread thread) { this.thread = thread; }
@@ -144,10 +160,7 @@ public final class PlanningBudget {
     private final AtomicBoolean cancelRequested = new AtomicBoolean();
     private volatile Runnable cancelListener;
     private volatile PlanningBudget sponsor;
-    private final AtomicBoolean lpProximityClaimed = new AtomicBoolean();
-    private final AtomicBoolean lpCoreClaimed = new AtomicBoolean();
     private final AtomicBoolean linkedFlowClaimed = new AtomicBoolean();
-    private final AtomicBoolean terminalProjectionClaimed = new AtomicBoolean();
     private volatile Phase phase = Phase.QUEUED;
     private volatile String failureDetail = "";
     private final Deque<String> diagnostics = new ArrayDeque<>();
@@ -168,14 +181,41 @@ public final class PlanningBudget {
     }
 
     CountProof.Journal proofJournal() {
-        return proofJournal;
+        var journal = proofJournal;
+        return journal != null && workerWork().projections == 0 ? journal : null;
     }
+
+    /** Synchronous counterfactual evaluation. Share work, time and memory,
+     * but neither export local proofs nor reclaim the parent's search state.
+     * Re-enter on the executing worker for each visit. */
+    static final class Projection implements AutoCloseable {
+        private final WorkerWork worker;
+        private final Parked parked;
+        private final Retained retained;
+
+        private Projection(WorkerWork worker) {
+            this.worker = worker;
+            parked = worker.parked;
+            retained = worker.retained;
+            worker.parked = null;
+            worker.retained = null;
+            worker.projections++;
+        }
+
+        @Override public void close() {
+            worker.projections--;
+            worker.parked = parked;
+            worker.retained = retained;
+        }
+    }
+
+    Projection projection() { return new Projection(workerWork()); }
 
     /** Optional export only. A single snapshot is both checked and written,
      * even when a caller replaces the journal while an arm is suspended.
      * Certificate validation and admission of shared cuts stay outside. */
     void exportProof(Consumer<CountProof.Export> append) {
-        var sink = proofJournal;
+        var sink = proofJournal();
         if (sink == null) return;
         try {
             if (!tryProofScans(1) || !sink.hasExportSpace()) {
@@ -205,17 +245,8 @@ public final class PlanningBudget {
         }
     }
 
-    /** One optional root neighborhood per request, shared by views, branches and workers. */
-    boolean claimLpProximity() { return lpProximityClaimed.compareAndSet(false, true); }
-
-    /** One bounded conflict-learning core across all representations and workers. */
-    boolean claimLpCore() { return lpCoreClaimed.compareAndSet(false, true); }
-
     /** Do not repeat speculative lot linking when lowering a captured order to fixed recipes. */
     boolean claimLinkedFlow() { return linkedFlowClaimed.compareAndSet(false, true); }
-
-    /** One structural terminal-boundary tail across all views of this order. */
-    boolean claimTerminalProjection() { return terminalProjectionClaimed.compareAndSet(false, true); }
 
     public PlanningBudget(long milliseconds, long maxNodes, BooleanSupplier cancelled) {
         this(milliseconds, maxNodes, 64L << 20, cancelled, System::nanoTime);
@@ -340,31 +371,13 @@ public final class PlanningBudget {
     /** Independent retention work; excluded from search, compilation and continuation quotas. */
     public synchronized long cachePreparationWork() { return units(cachePreparationTicks); }
 
-    /** A selected bill gets a fresh view allowance. Retain the request's
-     * cancellation, memory, deadline and cumulative accounting across views. */
-    final class RefillAllowance {
-        private final AtomicLong boundaries = new AtomicLong(), paths = new AtomicLong();
-
-        boolean boundary() { return tryRefillAnnotation(boundaries, 2048); }
-        boolean path() { return tryRefillAnnotation(paths, 16_384); }
-    }
-
-    RefillAllowance refillAllowance() { return refillAllowance; }
-    boolean tryRefillDiagnostic() { return refillAllowance.boundary(); }
-    boolean tryRefillCycleView() { return refillAllowance.path(); }
-
-    private boolean tryRefillAnnotation(AtomicLong counter, long limit) {
+    /** Pay each source, edge or receipt visit once. The view is finite
+     * and resumable. Its lifetime is bounded by its inputs, spare storage
+     * and the normal deadline, not by an independent search grant. */
+    void refillVisit() {
         checkpoint();
-        long previous;
-        do {
-            previous = counter.get();
-            if (previous >= limit) return false;
-        } while (!counter.compareAndSet(previous, previous + 1));
         refillVisits.incrementAndGet();
-        // Yield to queued requests without spending solver, compiler or cache
-        // preparation quotas. Metadata cannot displace a later solving view.
         if (countThreadWork) workerWork().annotations++;
-        return true;
     }
 
     /** Completed diagnostic visits, separate from search, compilation and cache preparation. */
@@ -376,24 +389,17 @@ public final class PlanningBudget {
     }
 
     void compilationCharge(long units) {
-        if (units < 0) throw new IllegalArgumentException("Negative work");
-        if (units > Long.MAX_VALUE / WORK_SCALE) {
-            checkpoint();
-            accountCharge(Long.MAX_VALUE - compilationNodes.getAndSet(Long.MAX_VALUE), true);
-            throw exhausted(Limit.SEARCH_LIMIT, "compilation_work_accounting_overflow");
-        }
-        chargeTicks(units * WORK_SCALE, true);
+        chargeTicks(toTicks(units), true);
     }
 
     /** Account bounded independent checker work without a second per-unit loop. */
     void charge(long units) {
+        chargeTicks(toTicks(units));
+    }
+
+    private static long toTicks(long units) {
         if (units < 0) throw new IllegalArgumentException("Negative work");
-        if (units > Long.MAX_VALUE / WORK_SCALE) {
-            checkpoint();
-            accountCharge(Long.MAX_VALUE - nodes.getAndSet(Long.MAX_VALUE), false);
-            throw exhausted(Limit.SEARCH_LIMIT, "work_accounting_overflow");
-        }
-        chargeTicks(units * WORK_SCALE);
+        return units > Long.MAX_VALUE / WORK_SCALE ? Long.MAX_VALUE : units * WORK_SCALE;
     }
 
     /** Returns charged ticks so a local continuation uses the same cost model. */
@@ -427,23 +433,67 @@ public final class PlanningBudget {
     private void chargeTicks(long ticks, boolean compilation) {
         checkpoint();
         AtomicLong account = compilation ? compilationNodes : nodes;
-        long previous, total;
-        while (true) {
+        long cap = tickLimit(compilation);
+        long previous;
+        do {
             previous = account.get();
-            // Reserve one terminal value. Overflow must not publish a negative
-            // count or allow a later addition to reopen the exhausted request.
-            if (previous == Long.MAX_VALUE || ticks >= Long.MAX_VALUE - previous) {
-                if (previous != Long.MAX_VALUE && !account.compareAndSet(previous, Long.MAX_VALUE)) continue;
-                accountCharge(Long.MAX_VALUE - previous, compilation);
-                throw exhausted(Limit.SEARCH_LIMIT, compilation ? "compilation_work_accounting_overflow" : "work_accounting_overflow");
-            }
-            total = previous + ticks;
-            if (account.compareAndSet(previous, total)) break;
-        }
+            if (ticks > cap - previous) throw rejectCharge(account, ticks, cap, compilation);
+        } while (!account.compareAndSet(previous, previous + ticks));
         accountCharge(ticks, compilation);
-        long limit = compilation ? maxCompilationNodes : maxNodes;
-        if (units(total) > limit) throw exhausted(Limit.SEARCH_LIMIT,
-                (compilation ? "compilation_work=" : "search_work=") + units(total) + "/" + limit);
+    }
+
+    private long tickLimit(boolean compilation) {
+        long units = compilation ? maxCompilationNodes : maxNodes;
+        // Long.MAX_VALUE is reserved for sticky accounting overflow.
+        return units > Long.MAX_VALUE / WORK_SCALE ? Long.MAX_VALUE - 1 : units * WORK_SCALE;
+    }
+
+    private Exhausted rejectCharge(AtomicLong account, long ticks, long cap, boolean compilation) {
+        long previous, total;
+        // Only rejected debits serialize. A smaller racing debit can still
+        // commit until the first crossing, so take the prefix from the
+        // successful CAS rather than the caller's failed observation.
+        synchronized (account) {
+            do {
+                previous = account.get();
+                total = previous + Math.min(ticks, Long.MAX_VALUE - previous);
+                if (previous <= cap) {
+                    if (compilation) admittedCompilationTicks = previous;
+                    else admittedSearchTicks = previous;
+                }
+            } while (!account.compareAndSet(previous, total));
+        }
+        accountCharge(total - previous, compilation);
+        return exhausted(Limit.SEARCH_LIMIT, rejectionDetail(total, compilation));
+    }
+
+    /** Prefix actually accepted, excluding rejected attempts in the diagnostic counters.
+     * The crossing CAS publishes its prefix before any reader sees an over-limit total. */
+    long admittedTicks(boolean compilation) {
+        long total = (compilation ? compilationNodes : nodes).get();
+        if (total <= tickLimit(compilation)) return total;
+        return compilation ? admittedCompilationTicks : admittedSearchTicks;
+    }
+
+    private String rejectionDetail(long total, boolean compilation) {
+        long admitted = admittedTicks(compilation);
+        String reason = total == Long.MAX_VALUE ?
+                (compilation ? "compilation_work_accounting_overflow" : "work_accounting_overflow") :
+                (compilation ? "compilation_work=" : "search_work=") + units(total) + "/" +
+                        (compilation ? maxCompilationNodes : maxNodes);
+        return reason + "; admitted_ticks=" + admitted + "; refused_ticks=" + (total - admitted);
+    }
+
+    /** A queued partition has not started any work. Retire it before its
+     * supplier mutates state on an already rejected ledger. Existing workers
+     * still drain and their owner can harvest all completed conclusions. */
+    void checkPartition(Phase phase) {
+        checkpoint();
+        if (phase != Phase.BUILD && phase != Phase.SOLVE) return;
+        boolean compilation = phase == Phase.BUILD;
+        long attempted = (compilation ? compilationNodes : nodes).get();
+        if (attempted > tickLimit(compilation))
+            throw new Exhausted(Limit.SEARCH_LIMIT, rejectionDetail(attempted, compilation));
     }
 
     // The sum of two nonnegative tick counters may need the unsigned high bit.
@@ -466,8 +516,8 @@ public final class PlanningBudget {
     }
 
     /**
-     * Fractional costs belong to the state being resumed. For counters that
-     * also accept integral grants, add only the change in rounded total. A
+     * Fractional costs belong to the state being resumed. Accumulate the
+     * change in the rounded total across visits to the same state. A
      * positive visit can legitimately cost zero more units. Detect stalls
      * with the raw tick mark, never with the rounded delta.
      * Like Meter, mutated by the owner of the continuation only.
@@ -495,15 +545,6 @@ public final class PlanningBudget {
 
         private long pendingTicks(long additional) {
             return combinedUnits(ticks, additional) - combinedUnits(ticks, 0);
-        }
-
-        /** Convert a local integral grant into a request-wide expiry. For
-         * request ticks R and local ticks L on the same ledger, and any later local work x,
-         * floor((R-L)/scale) + ceil((L+x)/scale) <= ceil((R+x)/scale).
-         * Rounding both clocks up independently can grant one extra unit.
-         * Read only between owner visits. Other arms can only shorten it. */
-        long deadline(long request, long allowance) {
-            return Long.divideUnsigned(request - ticks, WORK_SCALE) + combinedUnits(ticks, 0) + allowance;
         }
 
         long addTicks(long additional) {
@@ -574,13 +615,129 @@ public final class PlanningBudget {
 
     // A scheduling slice must yield even when it only prepares caches or
     // presents an incumbent. This clock never debits the solver.
-    long serviceTicks() {
-        WorkerWork worker = measuredWorker();
-        return worker.searchTicks + worker.compilationTicks +
-                worker.annotations * WORK_SCALE + worker.auxiliaryTicks;
+    long serviceTicks() { return measuredWorker().serviceTicks(); }
+
+    /**
+     * One logical FIFO slice, possibly dispatched several times. Switching
+     * accounts keeps service, never search work or resource limits. Only
+     * integer service deltas survive a suspension, never a worker mark.
+     */
+    static final class Visit implements AutoCloseable {
+        private final int limit;
+        private final long nanos;
+        private long deadline, carried;
+        private WorkerWork accounts;
+        private int steps, startSteps;
+
+        Visit(int limit, long nanos) {
+            this.limit = limit;
+            this.nanos = nanos;
+        }
+
+        private boolean partition;
+
+        Visit beginPartition(PlanningBudget account) {
+            partition = true;
+            return begin(account);
+        }
+
+        Visit begin(PlanningBudget initial) {
+            if (accounts != null) throw new IllegalStateException("Overlapping worker visits");
+            startSteps = steps;
+            deadline = System.nanoTime() + nanos;
+            link(initial.measuredWorker());
+            return this;
+        }
+
+        void attach(PlanningBudget budget) {
+            if (accounts == null || accounts.thread != Thread.currentThread())
+                throw new IllegalStateException("Changing account outside a scheduler visit");
+            link(budget.measuredWorker());
+        }
+
+        private void link(WorkerWork worker) {
+            if (worker.visit == this) return;
+            if (worker.visit != null) throw new IllegalStateException("Nested scheduler visit");
+            worker.visit = this;
+            worker.visitStart = worker.serviceTicks();
+            worker.priorAccount = accounts;
+            accounts = worker;
+        }
+
+        private boolean spent() {
+            // Sum unrounded deltas before applying the existing ceil rule.
+            long remaining = (limit - 1L) * WORK_SCALE - carried;
+            for (var w = accounts; w != null; w = w.priorAccount) {
+                long used = w.serviceTicks() - w.visitStart;
+                if (Long.compareUnsigned(used, remaining) > 0) return true;
+                remaining -= used;
+            }
+            return false;
+        }
+
+        boolean finished() {
+            // Wall time gates outer dispatches, not the search trajectory
+            // inside a ticket. Even the shortest visit gets a first dispatch.
+            return steps >= limit || spent() || steps != startSteps && System.nanoTime() - deadline >= 0;
+        }
+        void admitted() { steps++; }
+
+        @Override public void close() {
+            // Only service paid by this request crosses a wall-clock preemption.
+            // A fresh credit on each resume changes which peer is selected next.
+            boolean complete = steps >= limit || spent();
+            while (accounts != null) {
+                var w = accounts;
+                if (!complete) carried += w.serviceTicks() - w.visitStart;
+                accounts = w.priorAccount;
+                w.visitStart = 0;
+                w.priorAccount = null;
+                w.visit = null;
+            }
+            if (complete) {
+                carried = 0;
+                steps = 0;
+            }
+        }
     }
 
     long serviceSince(long mark) { return combinedUnits(serviceTicks() - mark, 0); }
+
+    // A turn lives only on its executing worker. Continuations move between
+    // workers with the ticket's measured service, never with a clock mark.
+    AnytimeQueue.Route route() {
+        var turn = workerWork().turn;
+        return turn == null ? null : turn.route();
+    }
+
+    AnytimeQueue.Turn enterTurn(AnytimeQueue.Turn turn) {
+        var worker = measuredWorker();
+        var outer = worker.turn;
+        worker.turn = turn;
+        return outer;
+    }
+
+    void leaveTurn(AnytimeQueue.Turn turn, AnytimeQueue.Turn outer) {
+        var worker = workerWork();
+        if (worker.turn != turn) throw new IllegalStateException("Wrong owner of scheduling turn");
+        worker.turn = outer;
+    }
+
+    /** Cooperative handoff at a safe cursor boundary. Never a stop condition. */
+    boolean yieldRequested() {
+        var worker = workerWork();
+        return worker.yielded(worker.turn);
+    }
+
+    boolean yieldRequested(AnytimeQueue.Turn turn) {
+        return workerWork().yielded(turn);
+    }
+
+    /** A standalone step has no owner to schedule its next operation. */
+    boolean continueTurn() {
+        var worker = workerWork();
+        return (worker.turn != null || worker.visit != null && worker.visit.partition) && !worker.yielded(worker.turn);
+    }
 
     /** Cumulative display units. Do not subtract two rounded readings. */
     long threadWork() {
@@ -758,7 +915,7 @@ public final class PlanningBudget {
         if (bytes < 0) throw new IllegalArgumentException("Negative memory reservation");
         var denied = admit(bytes);
         if (denied == null) return;
-        if (!expansion && reclaim(bytes, true)) {
+        if (!expansion && reclaim(bytes, Reclaim.REQUIRED)) {
             denied = admit(bytes);
             if (denied == null) return;
         }
@@ -813,14 +970,16 @@ public final class PlanningBudget {
         return memoryAccount == null ? local : Math.max(local, memoryAccount.shortage(bytes));
     }
 
-    private boolean reclaim(long bytes, boolean required) {
+    private enum Reclaim { CACHE_ONLY, OPTIONAL, REQUIRED }
+
+    private boolean reclaim(long bytes, Reclaim mode) {
         if (bytes > memoryLimitBytes() || bytes == 0) return false;
         WorkerWork worker = workers.get(Thread.currentThread());
         if (worker == null) return false;
         var current = worker.retained;
         if (current != null && current.trimming) return false;
         if (current != null && current.depth == 0) current = null;
-        if (current == null && (required || worker.parked == null)) return false;
+        if (current == null && (mode != Reclaim.OPTIONAL || worker.parked == null)) return false;
         long need = shortage(bytes);
         if (need > reservedBytes.get()) return false;
         if (need > 0 && current != null) {
@@ -828,14 +987,14 @@ public final class PlanningBudget {
             current.trimming = true;
             try {
                 current.trim(bytes, Pressure.CACHE);
-                if (required) {
+                if (mode == Reclaim.REQUIRED) {
                     current.trim(bytes, Pressure.CHECKPOINT);
                     current.trim(bytes, Pressure.RETIRE);
                 }
             } finally { current.trimming = false; }
             need = shortage(bytes);
         }
-        if (need > 0 && (required || worker.parked == null || !worker.parked.releaseFor(need))) return false;
+        if (need > 0 && (mode != Reclaim.OPTIONAL || worker.parked == null || !worker.parked.releaseFor(need))) return false;
         checkpoint();
         return true;
     }
@@ -858,10 +1017,15 @@ public final class PlanningBudget {
         return admit(bytes) == null;
     }
 
+    /** Borrow only from reconstructible caches, never from a live search checkpoint. */
+    boolean tryReserveAfterCache(long bytes) {
+        return tryReserveSpare(bytes) || reclaim(bytes, Reclaim.CACHE_ONLY) && admit(bytes) == null;
+    }
+
     /** Optional strategies may decline a workspace without exhausting the order. */
     boolean tryReserve(long bytes) {
         if (tryReserveSpare(bytes)) return true;
-        return reclaim(bytes, false) && admit(bytes) == null;
+        return reclaim(bytes, Reclaim.OPTIONAL) && admit(bytes) == null;
     }
 
     // No callback inside a CAS loop or a shared account lock. Return the
@@ -996,9 +1160,7 @@ public final class PlanningBudget {
     // The last available unit may hold unspent fractional ticks. Only a
     // failed cumulative debit (including saturation) closes this request.
     boolean workRejected() {
-        long search = nodes.get(), compile = compilationNodes.get();
-        return search == Long.MAX_VALUE || compile == Long.MAX_VALUE ||
-                units(search) > maxNodes || units(compile) > maxCompilationNodes;
+        return nodes.get() > tickLimit(false) || compilationNodes.get() > tickLimit(true);
     }
 
     long remainingCompilationWork() {
@@ -1195,7 +1357,7 @@ public final class PlanningBudget {
                 finishedTicks = threadTicks();
                 finishedNanos = System.nanoTime();
                 candidateTotals.get(origin)[1 + outcome.ordinal()]++;
-                if (outcome == CandidateOutcome.ACCEPTED && firstVerifiedSearch < 0) {
+                if (outcome == CandidateOutcome.ACCEPTED && firstVerifiedSearch < 0 && workerWork().projections == 0) {
                     firstVerifiedSearch = searchWork();
                     firstVerifiedCompilation = compilationWork();
                     firstVerifiedNanos = PlanRetention.reportedElapsed(PlanningBudget.this, PlanningBudget.this);

@@ -15,7 +15,8 @@ final class StateChoiceRepair<K> implements AutoCloseable {
     private record Choice<K>(String rule, K state) {}
 
     private final PlanningBudget budget;
-    private final long started, allowance;
+    // Each protected rule occupies one bit in each lexicographic field of score().
+    private static final int FIELD_BITS = (Integer.SIZE - 1) / 2;
     private final List<StateFamily<K>> protectedRules = new ArrayList<>();
     private final Map<Choice<K>, Integer> scores = new HashMap<>();
     private StateFamily<K> costRule, witnessedCostRule;
@@ -23,21 +24,15 @@ final class StateChoiceRepair<K> implements AutoCloseable {
     private long memory = 512;
 
     static <K> StateChoiceRepair<K> create(PlanningBudget budget) {
-        if (budget.remainingWork() < 16_384 || !budget.tryReserve(512)) return null;
+        if (!budget.tryReserve(512)) return null;
         return new StateChoiceRepair<>(budget);
     }
 
     private StateChoiceRepair(PlanningBudget budget) {
-        this(budget, budget.nodes(), Math.min(32_768, budget.remainingWork() / 16));
+        this.budget = budget;
     }
 
-    private StateChoiceRepair(PlanningBudget budget, long started, long allowance) {
-        this.budget = budget; this.started = started; this.allowance = allowance;
-    }
-
-    boolean active() { return memory > 0 && budget.nodes() - started < allowance; }
-
-    long remainingWork() { return memory == 0 ? 0 : Math.max(0, allowance - (budget.nodes() - started)); }
+    boolean active() { return memory > 0; }
 
     /** Isolated preferences for a stock-support replay, sharing the original
      * lifetime. Failed feedback must not mutate the parent's retained prefix. */
@@ -45,7 +40,7 @@ final class StateChoiceRepair<K> implements AutoCloseable {
         long bytes = 512L + 128L * protectedRules.size();
         if (!active() || !budget.tryReserve(bytes)) return null;
         try {
-            var copy = new StateChoiceRepair<K>(budget, started, allowance);
+            var copy = new StateChoiceRepair<K>(budget);
             copy.memory = bytes; copy.protectedRules.addAll(protectedRules);
             // A quantified preference that failed on the old support may work
             // with new physical tools. Reapply it without renewing that trial.
@@ -55,8 +50,6 @@ final class StateChoiceRepair<K> implements AutoCloseable {
         } catch (RuntimeException | Error failure) { budget.release(bytes); throw failure; }
     }
 
-    /** The lifetime bounds choices and speculative restoration. A fully restored
-     * support word may finish verification under its original parent deadline. */
     boolean protect(StateFamily<K> failed) {
         return protect(failed, false);
     }
@@ -65,15 +58,33 @@ final class StateChoiceRepair<K> implements AutoCloseable {
 
     private boolean protect(StateFamily<K> failed, boolean secondary) {
         budget.checkpoint();
-        if (!active() || protectedRules.size() == 8) return false;
+        if (!active() || protectedRules.size() == FIELD_BITS) return false;
         for (var rule : protectedRules) {
             budget.check(); if (rule.id().equals(failed.id())) return false;
         }
         if (!budget.tryReserve(128)) return false;
         memory += 128;
         if (secondary) protectedRules.add(failed); else protectedRules.add(0, failed);
-        long bytes = 160L * scores.size(); scores.clear(); memory -= bytes; budget.release(bytes);
+        resetScores();
         return true;
+    }
+
+    /** A new source changes which of the previous conflicts is binding.
+     * Reorder only the private replay, keeping the parent's failed prefix. */
+    boolean prioritize(StateFamily<K> blocked) {
+        for (int i = 1; i < protectedRules.size(); i++) {
+            budget.check();
+            if (protectedRules.get(i).id().equals(blocked.id())) {
+                protectedRules.add(0, protectedRules.remove(i));
+                resetScores();
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private void resetScores() {
+        long bytes = 160L * scores.size(); scores.clear(); memory -= bytes; budget.release(bytes);
     }
 
     /** Computed before allocation sorting, so a limit cannot change comparator
@@ -95,7 +106,7 @@ final class StateChoiceRepair<K> implements AutoCloseable {
         // Preserve the old eligibility ordering before breaking its ties with
         // guaranteed-use loss. This is one exact transition, not a forecast of
         // arbitrary state trajectories or a reservation of future capacity.
-        int score = (lost << 8) | worn;
+        int score = (lost << FIELD_BITS) | worn;
         if (scores.size() < 512 && budget.tryReserve(160)) {
             scores.put(choice, score); memory += 160;
         }
@@ -106,26 +117,21 @@ final class StateChoiceRepair<K> implements AutoCloseable {
      * distinguish unequal damage to a repeatedly blocked rule. Selected
      * activation keys are samples for admission, never free inventory. */
     boolean refineCosts(StateFamily<K> failed, List<StateFamily<K>> used, List<K> states) {
-        if (costTried || !active() || used.size() > 8 || states.size() > 256) return false;
+        if (costTried || !active()) return false;
         boolean protectedAlready = false;
         for (var rule : protectedRules) {
             budget.check(); protectedAlready |= rule.id().equals(failed.id());
         }
         if (!protectedAlready) return false;
         costTried = true;
-        long limit = Math.min(1024, (allowance - (budget.nodes() - started)) / 8);
-        if (limit < 64) return false;
         long bytes = 256L + 96L * states.size();
         if (!budget.tryReserve(bytes)) return false;
-        long start = budget.nodes();
         try {
             var seen = new HashMap<Integer, Long>();
             for (var rule : used) {
                 if (rule.id().equals(failed.id())) continue;
                 seen.clear();
                 for (K state : states) {
-                    // Leave enough room for a complete immutable score.
-                    if (budget.nodes() - start + protectedRules.size() + 2 > limit) return false;
                     budget.check();
                     if (!rule.accepts(state) || rule.capacity(state) <= 0) continue;
                     int category = score(rule, state);

@@ -8,7 +8,7 @@ import java.util.Arrays;
 import java.util.List;
 
 /** Solve only the suffix boundary, then restore a program over original recipe IDs. */
-final class CountShellSearch<K> implements AutoCloseable {
+final class CountShellSearch<K> implements CountShellCompilation.Proposal {
 
     private final RecipeCountModel<K> original;
     private final CountShellCompilation<K> compilation;
@@ -41,7 +41,7 @@ final class CountShellSearch<K> implements AutoCloseable {
         }
     }
 
-    boolean step() {
+    @Override public boolean step() {
         if (complete) return true;
         try {
             return advance();
@@ -78,11 +78,11 @@ final class CountShellSearch<K> implements AutoCloseable {
         return complete = true;
     }
 
-    BigInteger[] counts() {
+    @Override public BigInteger[] counts() {
         return counts;
     }
 
-    PlanStep witness() {
+    @Override public PlanStep witness() {
         return witness;
     }
 

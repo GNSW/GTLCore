@@ -19,9 +19,11 @@ final class GraphCatalogIndex<K> {
     private final Map<K, Integer> resourceIds;
     private final Map<GraphRecipe<K>, Ports> ports;
     private final int[][] consumers, producers;
+    private final long estimatedBytes;
 
     private GraphCatalogIndex(List<GraphRecipe<K>> catalog, Map<K, Integer> resources,
-                              Map<GraphRecipe<K>, Ports> ports, int[][] consumers, int[][] producers) {
+                              Map<GraphRecipe<K>, Ports> ports, int[][] consumers, int[][] producers, long bytes) {
+        estimatedBytes = bytes;
         this.catalog = catalog;
         this.resources = List.copyOf(resources.keySet());
         resourceIds = Collections.unmodifiableMap(resources);
@@ -39,12 +41,7 @@ final class GraphCatalogIndex<K> {
     }
 
     long estimatedBytes() {
-        long bytes = 256L + 160L * resources.size() + 64L * ports.size();
-        for (var port : ports.values()) bytes += 192L + 28L * port.inputs.length + 12L * port.outputs.length +
-                4L * port.physicalOutputs.length + 64L * port.changed.length;
-        for (int[] row : consumers) bytes += 24L + 4L * row.length;
-        for (int[] row : producers) bytes += 24L + 4L * row.length;
-        return bytes;
+        return estimatedBytes;
     }
 
     K resource(int id) {
@@ -74,48 +71,47 @@ final class GraphCatalogIndex<K> {
 
         private final List<GraphRecipe<K>> catalog;
         private final PlanningBudget budget;
-        private final long allowance;
-        private final PlanningBudget.Charges charges = new PlanningBudget.Charges();
-        private final long workAllowance;
+        // Retained by the compiler across orders. Temporary construction
+        // space is paid separately from this persistent cache limit.
+        private static final long RETAINED_BYTES = 8L << 20;
         private Map<K, Integer> resources = new LinkedHashMap<>();
         private Map<GraphRecipe<K>, Ports> ports = new IdentityHashMap<>();
         private final List<List<Integer>> consumers = new ArrayList<>(), producers = new ArrayList<>();
         private int[][] frozenConsumers, frozenProducers;
         private GraphCatalogIndex<K> result;
-        private int recipes, entries, freezing;
-        private long memory, work, operationStarted;
+        private int recipes, freezing;
+        private long memory, entries, retained = 256;
         private boolean declined;
 
         Builder(List<GraphRecipe<K>> catalog, PlanningBudget budget) {
             this.catalog = catalog;
             this.budget = budget;
-            long before = budget.threadTicks();
-            try {
-                workAllowance = Math.min(262144, budget.remainingWork() / 16);
-                allowance = Math.min(8L << 20, budget.availableBytes() / 8);
-                if (catalog.size() > 8192 || workAllowance < 1024 || !reserve(256L + 32L * catalog.size())) decline();
-            } finally {
-                work += charges.add(budget, before);
-            }
+            if (!budget.tryCacheScan(1) || !reserve(256L + 32L * catalog.size())) decline();
         }
 
-        boolean declined() {
-            return declined;
+        // Prepare at most one catalog row or freeze one resource.
+        // Publication can use only a complete immutable index.
+        boolean prepare(GraphCompiler<K> owner) {
+            if (!declined && recipes < catalog.size()) {
+                add(catalog.get(recipes), recipes);
+                return false;
+            }
+            if (!step()) return false;
+            if (result != null) owner.rememberCatalogIndex(result);
+            return true;
         }
 
         private boolean scan() {
-            if (work + charges.pending(budget, operationStarted) >= workAllowance) {
-                decline();
-                return false;
-            }
-            budget.compilationCheck();
-            return true;
+            if (budget.tryCacheScan(1)) return true;
+            decline();
+            return false;
         }
 
         private int resource(K key) {
             Integer old = resources.get(key);
             if (old != null) return old;
-            if (resources.size() >= 8192 || !reserve(192)) {
+            retained += 208L;
+            if (retained > RETAINED_BYTES || !reserve(208)) {
                 decline();
                 return -1;
             }
@@ -127,21 +123,12 @@ final class GraphCatalogIndex<K> {
         }
 
         void add(GraphRecipe<K> recipe, int id) {
-            operationStarted = budget.threadTicks();
-            try {
-                append(recipe, id);
-            } finally {
-                work += charges.add(budget, operationStarted);
-            }
-        }
-
-        private void append(GraphRecipe<K> recipe, int id) {
             if (declined) return;
             if (id != recipes || recipe != catalog.get(id)) throw new IllegalArgumentException("Catalog indexing order changed");
             recipes++;
             int n = recipe.inputs().size(), m = recipe.outputs().size();
-            entries += n + m;
-            if (entries > 65536 || !reserve(384L + 128L * (n + m))) {
+            entries += (long) n + m;
+            if (!budget.tryCacheScan(1) || !reserve(384L + 128L * ((long) n + m))) {
                 decline();
                 return;
             }
@@ -150,7 +137,10 @@ final class GraphCatalogIndex<K> {
             Map<Integer, BigInteger> changes = new LinkedHashMap<>();
             int at = 0;
             for (var entry : recipe.inputs().entrySet()) {
-                if (!scan()) return;
+                if (!budget.tryCacheOperations(PlanningBudget.Operation.INTEGER, Long.SIZE, 1)) {
+                    decline();
+                    return;
+                }
                 int key = resource(entry.getKey());
                 if (declined) return;
                 inputs[at] = key;
@@ -163,7 +153,10 @@ final class GraphCatalogIndex<K> {
             }
             at = 0;
             for (var entry : recipe.outputs().entrySet()) {
-                if (!scan()) return;
+                if (!budget.tryCacheOperations(PlanningBudget.Operation.INTEGER, Long.SIZE, 1)) {
+                    decline();
+                    return;
+                }
                 int key = resource(entry.getKey());
                 if (declined) return;
                 outputs[at] = key;
@@ -177,24 +170,21 @@ final class GraphCatalogIndex<K> {
                 physical[at++] = index;
                 producers.get(index).add(id);
             }
+            if (!budget.tryCacheScan(changes.size())) {
+                decline();
+                return;
+            }
             changes.values().removeIf(value -> value.signum() == 0);
+            retained += 256L + 32L * n + 12L * m + 8L * physical.length + 64L * changes.size();
+            if (retained > RETAINED_BYTES) {
+                decline();
+                return;
+            }
             ports.put(recipe, new Ports(inputs, inputAmounts, configurations, reusable, outputs, outputAmounts, physical,
                     changes.keySet().stream().mapToInt(Integer::intValue).toArray(), changes.values().toArray(BigInteger[]::new)));
         }
 
         boolean step() {
-            // A compilation can be parked while other source views run, or
-            // resume on another worker. Only this call's work belongs to the
-            // builder; nested resource/freeze scans share this same interval.
-            operationStarted = budget.threadTicks();
-            try {
-                return advance();
-            } finally {
-                work += charges.add(budget, operationStarted);
-            }
-        }
-
-        private boolean advance() {
             if (declined || result != null) return true;
             if (!scan()) return true;
             if (recipes != catalog.size()) throw new IllegalStateException("Incomplete catalog index");
@@ -214,7 +204,11 @@ final class GraphCatalogIndex<K> {
                 freezing++;
                 return false;
             }
-            result = new GraphCatalogIndex<>(catalog, resources, ports, frozenConsumers, frozenProducers);
+            if (!budget.tryCacheScan(resources.size())) {
+                decline();
+                return true;
+            }
+            result = new GraphCatalogIndex<>(catalog, resources, ports, frozenConsumers, frozenProducers, retained);
             resources = null;
             ports = null;
             close();
@@ -235,7 +229,7 @@ final class GraphCatalogIndex<K> {
         }
 
         private boolean reserve(long bytes) {
-            if (bytes > allowance - memory || !budget.tryReserve(bytes)) return false;
+            if (!budget.tryReserveSpare(bytes)) return false;
             memory += bytes;
             return true;
         }

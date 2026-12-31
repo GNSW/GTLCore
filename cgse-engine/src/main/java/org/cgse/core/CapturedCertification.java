@@ -56,6 +56,8 @@ final class CapturedCertification<K> implements AutoCloseable {
     private record Margin<K>(CapturedBounds.LotCut<K> cut, BigInteger excess) {}
     private final List<Margin<K>> margins = new ArrayList<>();
     private CapturedBounds.LotCut<K> cut;
+    private BigInteger linear;
+    private CapturedBounds.Floor<K> floor;
     private CapturedBounds<K>.Units.Lots lots;
     private CapturedBounds<K>.Units units;
     private boolean direct, triedDirect, triedSupport, residual, propagated, pricedStacks, quoted;
@@ -127,6 +129,20 @@ final class CapturedCertification<K> implements AutoCloseable {
 
     CapturedBounds.Facts<K> paid() { return paid; }
 
+    // The entire stock model is already indexed, before attachment to a
+    // specific word. An optimistic closure that still fails after removing
+    // one purchased unit proves tightness for this exact one-key bill.
+    private Map<K, BigInteger> tightBill;
+    boolean tightSingle(Map<K, BigInteger> payment) {
+        if (!early || rules.size() != sourceSize || !paid.has(ORIGINAL_INFEASIBLE) ||
+                payment.size() != 1) return false;
+        var key = payment.keySet().iterator().next();
+        if (order.target().equals(key) || order.external().contains(key) ||
+                !bounds.blocked(payment, key, null)) return false;
+        tightBill = payment;
+        return true;
+    }
+
     Set<K> startupKeys() {
         return checkedStartup && protectedKeys != null && bounds.requiredSeedsCovered(word.seeds()) ? protectedKeys : null;
     }
@@ -141,6 +157,7 @@ final class CapturedCertification<K> implements AutoCloseable {
         early = false;
         bind(verified);
         if (bill.isEmpty()) { phase = Phase.DONE; return; }
+        if (tightBill != null && tightBill.equals(bill)) tight.addAll(bill.keySet());
         keys = bill.keySet().iterator();
         phase = price.present() ? Phase.INVOICE : Phase.TYPES;
     }
@@ -352,23 +369,26 @@ final class CapturedCertification<K> implements AutoCloseable {
                         at++;
                         break;
                     }
+                    // Admit immutable inputs to the proof index under the
+                    // catalogue account. The mathematical closure, including
+                    // an opening-only check, still pays for its own arithmetic.
                     var recipe = source.apply(index);
                     if (recipe == null) return true;
                     if (opening == null && !reserve(640 + 48L * CapturedRecipe.structuralSize(
                             recipe.inputs(), recipe.outputs()))) return declineIndex();
-                    budget.check();
+                    budget.compilationCheck();
                     for (var input : recipe.inputs()) {
-                        budget.check();
+                        budget.compilationCheck();
                         if (input.multiplier() <= 0) return true;
                         for (var c : input.candidates()) {
-                            budget.check();
+                            budget.compilationCheck();
                             if (c.stack().amount() <= 0 || c.reusable() && !c.configuration()) return true;
                             if (opening == null && (!admit(c.stack().what()) ||
                                     c.remaining() != null && !admit(c.remaining()))) return declineIndex();
                         }
                     }
                     for (var output : recipe.outputs()) {
-                        budget.check();
+                        budget.compilationCheck();
                         if (output.amount() < 0) return true;
                         if (opening == null && !admit(output.what())) return declineIndex();
                     }
@@ -392,7 +412,13 @@ final class CapturedCertification<K> implements AutoCloseable {
                 }
             }
             case STOCK -> {
-                if (bounds.blocked(Map.of(), null, null)) {
+                var result = bounds.stockBound(bill);
+                if (result == CapturedBounds.ClosureResult.TIGHT) {
+                    claims.add(ORIGINAL_INFEASIBLE);
+                    claims.add(REFILL_TYPES);
+                    claims.add(REFILL_PARETO);
+                    phase = seedsThen(Phase.DONE);
+                } else if (result == CapturedBounds.ClosureResult.BLOCKED) {
                     claims.add(ORIGINAL_INFEASIBLE);
                     if (bill.isEmpty()) phase = Phase.DONE;
                     else {
@@ -535,7 +561,8 @@ final class CapturedCertification<K> implements AutoCloseable {
                     quote = null;
                     if (price.present() && !checked.contains(price)) {
                         direct = true;
-                        var gap = units.gap(price);
+                        linear = bounds.deficit(price);
+                        var gap = units.gap(price, linear);
                         if (gap.signum() <= 0) {
                             long bytes = 1024L + 1024L * units.rawKeys().size();
                             if (!budget.tryReserveSpare(bytes)) return declinePrice();
@@ -578,7 +605,10 @@ final class CapturedCertification<K> implements AutoCloseable {
                     at++;
                     break;
                 }
-                if (cut == null) cut = new CapturedBounds.LotCut<>(price, units.gap(price), Map.of());
+                if (cut == null) {
+                    linear = bounds.deficit(price);
+                    cut = new CapturedBounds.LotCut<>(price, units.gap(price, linear), Map.of());
+                }
                 if (lots != null) {
                     cut = lots.finish(price, cut.gap());
                     lots = null;
@@ -586,6 +616,7 @@ final class CapturedCertification<K> implements AutoCloseable {
                 if (cut.gap().signum() <= 0) return declinePrice();
                 // This cut already separates the original stock. Publish it
                 // before even inspecting a possibly very large invoice.
+                if (checked.isEmpty() && linear.signum() > 0) floor = new CapturedBounds.Floor<>(price, linear);
                 if (!checked.contains(price)) checked.add(price);
                 pendingPriceBytes = 0; // The accepted valuation stays with this proof.
                 claims.add(ORIGINAL_INFEASIBLE);
@@ -670,7 +701,7 @@ final class CapturedCertification<K> implements AutoCloseable {
 
     private void publish() {
         if (claims.size() != paid.claims().size() || checked.size() != paid.prices().size()) {
-            paid = new CapturedBounds.Facts<>(claims, checked, proved).funded(bill);
+            paid = new CapturedBounds.Facts<>(claims, checked, proved, floor).funded(bill);
             claims.addAll(paid.claims());
         }
     }

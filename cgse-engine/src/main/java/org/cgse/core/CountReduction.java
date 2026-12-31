@@ -17,17 +17,18 @@ final class CountReduction implements AutoCloseable {
     private final BigInteger[] inputLower, inputUpper;
     private final PlanningBudget budget;
     private final BigInteger[] sourceLower, sourceUpper;
-    private final int[] root;
+    private final int[] root, nextAlias;
     private final BigInteger[] factor, offset;
     private final List<Equality> proof = new ArrayList<>();
-    private final Map<Map<Integer, BigInteger>, ExactLinearProgram.Constraint> known = new LinkedHashMap<>();
+    private final Map<ExactLinearProgram.RowKey, ExactLinearProgram.Constraint> known = new LinkedHashMap<>();
     private final int[] partners;
     private final BigInteger[] conserved;
     private BigInteger conservedUpper = BigInteger.ZERO;
     private List<ExactLinearProgram.Constraint> rows;
     private BigInteger[] lower, upper;
     private int[] representatives;
-    private long memory, work, allowance;
+    private long memory;
+    private Saturation saturation;
     private int cursor, saturatedPairs;
     private boolean complete, changed, saturated, implicationsDone, infeasible;
     private CountImplications implications;
@@ -54,6 +55,8 @@ final class CountReduction implements AutoCloseable {
         this.sourceUpper = upper.clone();
         this.budget = budget;
         root = new int[lower.length];
+        nextAlias = new int[lower.length];
+        Arrays.fill(nextAlias, -1);
         factor = new BigInteger[lower.length];
         offset = new BigInteger[lower.length];
         partners = new int[lower.length];
@@ -69,11 +72,10 @@ final class CountReduction implements AutoCloseable {
             if (upper[i] != null) this.source.add(new ExactLinearProgram.Constraint(Map.of(i, BigInteger.ONE), upper[i]));
         }
         long entries = this.source.stream().mapToLong(row -> row.terms().size()).sum();
-        long bytes = 1024 + 416L * lower.length + 200L * this.source.size() + 192L * entries;
-        allowance = Math.min(131_072, budget.remainingWork() / 8);
+        long bytes = 1024 + 420L * lower.length + 200L * this.source.size() + 192L * entries;
         // The count-specific strengthening modules assume nonnegative counts.
         // Signed auxiliary models remain exact in their original coordinates.
-        if (Arrays.stream(lower).anyMatch(value -> value.signum() < 0) || allowance < 1024 || !budget.tryReserve(bytes)) identity();
+        if (!CountBounds.supports(lower) || !budget.tryReserve(bytes)) identity();
         else memory = bytes;
     }
 
@@ -221,13 +223,16 @@ final class CountReduction implements AutoCloseable {
             implications = null;
             implicationsDone = true;
         }
-        if (work >= allowance) {
-            // Keep all choices when compilation runs out of its local budget.
-            identity();
-            return true;
-        }
         if (!saturated) {
-            saturate();
+            saturated = true;
+            beginSaturation(true);
+        }
+        if (saturation != null) {
+            if (!saturation.step()) return false;
+            if (saturation.initial) saturation.finishPairs();
+            budget.release(saturation.bytes);
+            memory -= saturation.bytes;
+            saturation = null;
             return false;
         }
         if (cursor == source.size()) {
@@ -238,10 +243,7 @@ final class CountReduction implements AutoCloseable {
                 // Substitution can expose a shared capacity or cancel a
                 // produced resource. Reuse those consequences before handing
                 // the reduced model to another search strategy.
-                if (work < allowance / 2) {
-                    saturateWeightedCovers();
-                    saturateSums();
-                }
+                beginSaturation(false);
                 return false;
             }
             finish();
@@ -249,9 +251,10 @@ final class CountReduction implements AutoCloseable {
         }
         var row = normalize(project(source.get(cursor++)));
         if (row.terms().isEmpty() && row.upper().signum() >= 0) return false;
-        var same = known.get(row.terms());
+        var identity = row.key();
+        var same = known.get(identity);
         if (same != null && same.upper().compareTo(row.upper()) <= 0) return false;
-        known.put(row.terms(), row);
+        known.put(identity, row);
         if (row.terms().size() == 1 && row.upper().signum() == 0) {
             var term = row.terms().entrySet().iterator().next();
             if (term.getValue().signum() > 0) fixZero(term.getKey());
@@ -259,7 +262,7 @@ final class CountReduction implements AutoCloseable {
         if (row.terms().size() != 2) return false;
         Map<Integer, BigInteger> opposite = new HashMap<>();
         row.terms().forEach((key, value) -> opposite.put(key, value.negate()));
-        var other = known.get(opposite);
+        var other = known.get(new ExactLinearProgram.RowKey(opposite));
         if (other == null || !row.upper().equals(other.upper().negate())) return false;
         var ids = row.terms().keySet().stream().sorted().toList();
         int keep = ids.get(0), remove = ids.get(1);
@@ -280,12 +283,17 @@ final class CountReduction implements AutoCloseable {
         BigInteger shift = row.upper().divide(a);
         if (!safeSubstitution(remove, direction, shift)) return false;
         proof.add(new Equality(remove, keep, direction, shift, row, other));
-        for (int i = 0; i < root.length; i++) if (root[i] == remove) {
-            charge();
+        // Splice exactly the moved aliases into the retained class.
+        int last = remove;
+        for (int i = remove; i >= 0; i = nextAlias[i]) {
+            budget.check();
             offset[i] = offset[i].add(shift.multiply(factor[i]));
             factor[i] = factor[i].multiply(direction);
             root[i] = keep;
+            last = i;
         }
+        nextAlias[last] = nextAlias[keep];
+        nextAlias[keep] = remove;
         changed = true;
         return false;
     }
@@ -296,8 +304,8 @@ final class CountReduction implements AutoCloseable {
         // would amplify arithmetic excessively. Unit substitutions retain the
         // existing wide-domain path.
         if (multiplier.abs().equals(BigInteger.ONE)) return true;
-        for (int i = 0; i < root.length; i++) if (root[i] == remove) {
-            charge();
+        for (int i = remove; i >= 0; i = nextAlias[i]) {
+            budget.check();
             if (factor[i].bitLength() + multiplier.bitLength() > 256 ||
                     offset[i].add(shift.multiply(factor[i])).bitLength() > Math.max(256, sourceLower[i].bitLength() + 32))
                 return false;
@@ -306,87 +314,164 @@ final class CountReduction implements AutoCloseable {
     }
 
     /**
-     * A nonnegative sum of necessary rows can saturate disjoint at-most-one
-     * pairs. Each pair attaining a strictly negative minimum must select one
-     * source. Export that equality to every downstream solver, without fixing
-     * any trial count or assuming the other coupled rows are independent.
+     * Refresh the sparse demand and capacity index after a substitution.
+     * One visit projects a row or evaluates one interacting pair. The
+     * original rows remain in force even if no scratch space is available.
      */
-    private void saturate() {
-        if (cursor < source.size()) {
-            var row = normalize(project(source.get(cursor++)));
-            if (row.upper().signum() < 0 && row.terms().values().stream().allMatch(v -> v.signum() < 0)) {
-                conservedUpper = conservedUpper.add(row.upper());
-                for (var term : row.terms().entrySet()) {
-                    charge();
-                    int id = term.getKey();
-                    conserved[id] = conserved[id].add(term.getValue());
+    private void beginSaturation(boolean initial) {
+        long bytes = 512L + 48L * source.size();
+        boolean coupled = false;
+        for (var row : source) {
+            budget.check();
+            if (row.terms().size() >= 2) {
+                coupled = true;
+                bytes += 512L + 288L * row.terms().size();
+            }
+        }
+        if (!coupled || !budget.tryReserve(bytes)) return;
+        memory += bytes;
+        saturation = new Saturation(initial, bytes);
+    }
+
+    private final class Saturation {
+        private final boolean initial;
+        private final long bytes;
+        private final int end = source.size();
+        private final List<ExactLinearProgram.Constraint> needs = new ArrayList<>(), relaxed = new ArrayList<>();
+        private final List<ExactLinearProgram.Constraint> capacities = new ArrayList<>();
+        private final Map<ExactLinearProgram.RowKey, Integer> capacityIds = new LinkedHashMap<>();
+        private final Map<Integer, List<Integer>> resources = new HashMap<>(), positive = new HashMap<>(), negative = new HashMap<>();
+        private final Set<ExactLinearProgram.Constraint> distinct = new HashSet<>();
+        private final BitSet neighbours = new BitSet(), relevant = new BitSet(), both = new BitSet();
+        private int index, first = -1, second = -1;
+
+        Saturation(boolean initial, long bytes) {
+            this.initial = initial;
+            this.bytes = bytes;
+        }
+
+        boolean step() {
+            if (index < end) {
+                var original = source.get(index++);
+                distinct.add(original);
+                var row = normalize(project(original));
+                if (initial) collect(row);
+                index(row);
+                return false;
+            }
+            if (second >= 0) {
+                pair(second);
+                second = neighbours.nextSetBit(second + 1);
+                return false;
+            }
+            if (++first >= needs.size()) return true;
+            prepare();
+            second = neighbours.nextSetBit(first + 1);
+            return false;
+        }
+
+        private void index(ExactLinearProgram.Constraint row) {
+            if (row.terms().size() < 2) {
+                if (!initial || row.terms().isEmpty() || row.upper().signum() >= 0) return;
+                var term = row.terms().entrySet().iterator().next();
+                if (term.getValue().signum() >= 0 || !binary(term.getKey())) return;
+            }
+            var losses = new LinkedHashMap<Integer, BigInteger>();
+            var limit = row.upper();
+            for (var term : row.terms().entrySet()) {
+                budget.check();
+                if (term.getValue().signum() < 0) losses.put(term.getKey(), term.getValue());
+                else limit = limit.subtract(term.getValue().multiply(sourceLower[term.getKey()]));
+            }
+            if (losses.isEmpty()) {
+                Integer id = capacityIds.putIfAbsent(row.key(), capacities.size());
+                if (id == null) {
+                    for (int k : row.terms().keySet())
+                        resources.computeIfAbsent(k, unused -> new ArrayList<>()).add(capacities.size());
+                    capacities.add(row);
+                } else if (row.upper().compareTo(capacities.get(id).upper()) < 0) capacities.set(id, row);
+                return;
+            }
+            // Replacing a positive term by its proved lower endpoint
+            // gives a necessary inequality in the same coordinates.
+            for (var term : row.terms().entrySet()) {
+                var posting = term.getValue().signum() < 0 ? negative : positive;
+                posting.computeIfAbsent(term.getKey(), unused -> new ArrayList<>()).add(needs.size());
+            }
+            needs.add(row);
+            relaxed.add(losses.size() == row.terms().size() ? row :
+                    normalize(new ExactLinearProgram.Constraint(losses, limit)));
+        }
+
+        private void include(List<Integer> postings, BitSet result) {
+            if (postings != null) for (int id : postings) {
+                budget.check();
+                result.set(id);
+            }
+        }
+
+        private void prepare() {
+            neighbours.clear();
+            relevant.clear();
+            var row = needs.get(first);
+            for (var term : row.terms().entrySet()) {
+                budget.check();
+                int k = term.getKey();
+                if (term.getValue().signum() > 0) include(negative.get(k), neighbours);
+                else {
+                    include(positive.get(k), neighbours);
+                    include(resources.get(k), relevant);
+                    if (initial && partners[k] >= 0) include(negative.get(partners[k]), neighbours);
                 }
             }
-            if (row.terms().size() != 2 || !row.upper().equals(BigInteger.ONE)) return;
-            var ids = row.terms().keySet().iterator();
-            int a = ids.next(), b = ids.next();
-            if (partners[a] >= 0 || partners[b] >= 0 || !binary(a) || !binary(b) ||
-                    !row.terms().get(a).equals(BigInteger.ONE) || !row.terms().get(b).equals(BigInteger.ONE))
-                return;
-            partners[a] = b;
-            partners[b] = a;
-            return;
-        }
-        saturated = true;
-        cursor = 0;
-        saturateCovers();
-        saturateWeightedCovers();
-        saturateSums();
-        saturateLocalPairs();
-        BigInteger minimum = BigInteger.ZERO;
-        for (int i = 0; i < root.length; i++) {
-            charge();
-            if (root[i] < 0 || partners[i] >= 0 && partners[i] < i) continue;
-            if (partners[i] >= 0) minimum = minimum.add(conserved[i].min(conserved[partners[i]]).min(BigInteger.ZERO));
-            else if (conserved[i].signum() != 0) {
-                if (sourceUpper[i] == null) return;
-                minimum = minimum.add(conserved[i].multiply(sourceUpper[i]));
+            for (int c = relevant.nextSetBit(0); c >= 0; c = relevant.nextSetBit(c + 1))
+                for (int k : capacities.get(c).terms().keySet()) include(negative.get(k), neighbours);
+            if (initial) {
+                if (row.upper().signum() < 0 && row.terms().values().stream().allMatch(BigInteger.ONE.negate()::equals))
+                    cover(row);
+                var demand = relaxed.get(first);
+                if (demand.upper().signum() < 0) forcePairs(demand);
             }
         }
-        if (!minimum.equals(conservedUpper)) return;
-        for (int i = 0; i < root.length; i++) if (partners[i] > i && conserved[i].min(conserved[partners[i]]).signum() < 0) {
-            charge();
-            source.add(new ExactLinearProgram.Constraint(Map.of(i, BigInteger.ONE.negate(), partners[i], BigInteger.ONE.negate()),
-                    BigInteger.ONE.negate()));
-            saturatedPairs++;
-        }
-    }
 
-    private boolean binary(int id) {
-        return sourceLower[id].signum() == 0 && BigInteger.ONE.equals(sourceUpper[id]);
-    }
-
-    /** Cancel shared production in combined demand/capacity rows, retaining every loss term. */
-    private void saturateWeightedCovers() {
-        if (root.length > 64 || source.size() > 192) return;
-        var needs = new ArrayList<ExactLinearProgram.Constraint>();
-        var shiftedNeeds = new ArrayList<ExactLinearProgram.Constraint>();
-        var capacities = new ArrayList<ExactLinearProgram.Constraint>();
-        for (var original : source) {
-            var row = normalize(project(original));
-            if (row.terms().size() < 2 || row.terms().size() > 16) continue;
-            if (row.terms().values().stream().allMatch(v -> v.signum() > 0)) capacities.add(row);
-            else if (row.upper().signum() < 0 && row.terms().values().stream().filter(v -> v.signum() < 0).count() >= 2) needs.add(row);
-            // Eliminating x + y = n can turn a negative demand bound into a
-            // positive one. Its negative terms still combine with capacity
-            // rows; the sign of the constant is not an applicability test.
-            else if (row.terms().values().stream().anyMatch(v -> v.signum() < 0)) shiftedNeeds.add(row);
+        private void pair(int other) {
+            var a = needs.get(first);
+            var b = needs.get(other);
+            both.clear();
+            both.or(relevant);
+            for (int k : relaxed.get(other).terms().keySet()) include(resources.get(k), both);
+            if (a.terms().size() > 1 && b.terms().size() > 1) weighted(a, b);
+            var x = relaxed.get(first);
+            var y = relaxed.get(other);
+            boolean exact = !both.isEmpty() && x.terms().size() > 1 && y.terms().size() > 1;
+            boolean local = initial && x.upper().signum() < 0 && y.upper().signum() < 0;
+            if (!exact && !local) return;
+            Map<Integer, BigInteger> sum = new LinkedHashMap<>(x.terms());
+            for (var term : y.terms().entrySet()) {
+                budget.check();
+                sum.merge(term.getKey(), term.getValue(), BigInteger::add);
+            }
+            var bound = x.upper().add(y.upper());
+            if (local) forcePairs(new ExactLinearProgram.Constraint(sum, bound));
+            if (exact) tightSum(x, y, sum, bound);
         }
-        if (needs.size() > 16 || capacities.size() > 32) return;
-        for (var row : shiftedNeeds) if (needs.size() < 16 && !needs.contains(row)) needs.add(row);
-        long started = work;
-        Set<ExactLinearProgram.Constraint> distinct = new HashSet<>(source);
-        for (int a = 0; a < needs.size(); a++) for (int b = a + 1; b < needs.size(); b++) {
-            if (work - started >= 16_384 || work >= allowance / 2) return;
+
+        private boolean retain(ExactLinearProgram.Constraint consequence) {
+            if (distinct.contains(consequence)) return false;
+            long size = 200L + 192L * consequence.terms().size();
+            if (!budget.tryReserve(size)) return false;
+            memory += size;
+            distinct.add(consequence);
+            source.add(consequence);
+            return true;
+        }
+
+        /** Cancel shared production, retaining every residual loss. */
+        private void weighted(ExactLinearProgram.Constraint a, ExactLinearProgram.Constraint b) {
             BigInteger firstScale = BigInteger.ONE, secondScale = BigInteger.ONE;
-            for (var term : needs.get(a).terms().entrySet()) {
-                charge();
-                var other = needs.get(b).terms().get(term.getKey());
+            for (var term : a.terms().entrySet()) {
+                budget.check();
+                var other = b.terms().get(term.getKey());
                 if (other == null || other.signum() == term.getValue().signum() || other.abs().equals(term.getValue().abs())) continue;
                 var gcd = other.gcd(term.getValue());
                 firstScale = other.abs().divide(gcd);
@@ -398,25 +483,25 @@ final class CountReduction implements AutoCloseable {
             // cancels a shared term. Both are necessary consequences.
             int variants = firstScale.equals(BigInteger.ONE) && secondScale.equals(BigInteger.ONE) ? 1 : 2;
             for (int variant = 0; variant < variants; variant++) {
-                if (work - started >= 16_384 || work >= allowance / 2) return;
                 var firstFactor = variant == 0 ? BigInteger.ONE : firstScale;
                 var secondFactor = variant == 0 ? BigInteger.ONE : secondScale;
                 Map<Integer, BigInteger> terms = new LinkedHashMap<>();
-                for (var term : needs.get(a).terms().entrySet()) {
-                    charge();
+                for (var term : a.terms().entrySet()) {
+                    budget.check();
                     terms.put(term.getKey(), term.getValue().multiply(firstFactor));
                 }
-                for (var term : needs.get(b).terms().entrySet()) {
-                    charge();
+                for (var term : b.terms().entrySet()) {
+                    budget.check();
                     terms.merge(term.getKey(), term.getValue().multiply(secondFactor), BigInteger::add);
                 }
-                BigInteger bound = needs.get(a).upper().multiply(firstFactor).add(needs.get(b).upper().multiply(secondFactor));
-                for (var cap : capacities) {
+                BigInteger bound = a.upper().multiply(firstFactor).add(b.upper().multiply(secondFactor));
+                for (int i = both.nextSetBit(0); i >= 0; i = both.nextSetBit(i + 1)) {
+                    var cap = capacities.get(i);
                     BigInteger numerator = null, denominator = null;
                     int cancelled = 0;
                     boolean matches = true;
                     for (var term : cap.terms().entrySet()) {
-                        charge();
+                        budget.check();
                         BigInteger value = terms.getOrDefault(term.getKey(), BigInteger.ZERO);
                         if (value.signum() >= 0) continue;
                         cancelled++;
@@ -432,7 +517,7 @@ final class CountReduction implements AutoCloseable {
                     BigInteger gcd = numerator.gcd(denominator), multiply = denominator.divide(gcd), add = numerator.divide(gcd);
                     terms.replaceAll((id, value) -> value.multiply(multiply));
                     for (var term : cap.terms().entrySet()) {
-                        charge();
+                        budget.check();
                         terms.merge(term.getKey(), term.getValue().multiply(add), BigInteger::add);
                     }
                     terms.values().removeIf(v -> v.signum() == 0);
@@ -447,185 +532,86 @@ final class CountReduction implements AutoCloseable {
                     BigInteger available = bound;
                     if (terms.values().stream().noneMatch(value -> value.compareTo(available) > 0)) continue;
                 }
-                // This row is a nonnegative combination of necessary rows. With
-                // insufficient allowance for even one execution, a loss count is
-                // zero. Preserve any allowance for the other counts in the row.
+                // If one execution exceeds the capacity of this nonnegative
+                // row sum, the loss count must be zero. Preserve the
+                // balance for all other counts.
                 var consequence = normalize(new ExactLinearProgram.Constraint(terms, bound));
-                if (!distinct.add(consequence)) continue;
-                source.add(consequence);
+                if (!retain(consequence)) continue;
                 if (bound.signum() >= 0) for (var term : terms.entrySet())
                     if (term.getValue().compareTo(bound) > 0) fixZero(term.getKey());
                 budget.note("count_weighted_cover", "necessary_loss_bound=" + consequence);
             }
         }
-    }
 
-    private void fixZero(int id) {
-        if (root[id] != id || sourceLower[id].signum() != 0) return;
-        sourceUpper[id] = BigInteger.ZERO;
-        // Every alias uses this same representative; its constant offset is
-        // retained when the shared representative becomes zero.
-        for (int i = 0; i < root.length; i++) if (root[i] == id) {
-            charge();
-            root[i] = -1;
+        /** Exact division is required before the three slacks are zero. */
+        private void tightSum(ExactLinearProgram.Constraint first, ExactLinearProgram.Constraint second,
+                              Map<Integer, BigInteger> sum, BigInteger bound) {
+            BigInteger gcd = BigInteger.ZERO;
+            for (var value : sum.values()) gcd = gcd.gcd(value);
+            // Integer rounding may tighten the sum without making its
+            // individual slacks zero. Only an exact division is usable.
+            if (bound.remainder(gcd).signum() != 0) return;
+            BigInteger divisor = gcd;
+            Map<Integer, BigInteger> opposite = new LinkedHashMap<>();
+            sum.forEach((id, value) -> opposite.put(id, value.divide(divisor).negate()));
+            var index = capacityIds.get(new ExactLinearProgram.RowKey(opposite));
+            if (index == null) return;
+            var third = capacities.get(index);
+            if (!third.upper().equals(bound.divide(gcd).negate())) return;
+            for (var row : List.of(first, second, third)) {
+                retain(row);
+                Map<Integer, BigInteger> reverse = new LinkedHashMap<>();
+                row.terms().forEach((id, value) -> reverse.put(id, value.negate()));
+                var exact = new ExactLinearProgram.Constraint(reverse, row.upper().negate());
+                retain(exact);
+            }
         }
-        int partner = partners[id];
-        partners[id] = -1;
-        if (partner >= 0) partners[partner] = -1;
-        changed = true;
-    }
 
-    /** If three necessary rows sum exactly to 0 <= 0, each has zero slack. */
-    private void saturateSums() {
-        Map<Map<Integer, BigInteger>, ExactLinearProgram.Constraint> unique = new LinkedHashMap<>();
-        for (var original : source) {
-            if (work >= allowance / 2) return;
-            var row = normalize(project(original));
-            if (row.terms().size() < 2 || row.terms().size() > 16) continue;
-            unique.merge(row.terms(), row, (a, b) -> a.upper().compareTo(b.upper()) <= 0 ? a : b);
-            Map<Integer, BigInteger> negative = new LinkedHashMap<>();
-            BigInteger limit = row.upper();
+        private void forcePairs(ExactLinearProgram.Constraint row) {
+            Map<Integer, BigInteger> minimums = new LinkedHashMap<>();
+            BigInteger minimum = BigInteger.ZERO;
             for (var term : row.terms().entrySet()) {
-                charge();
-                if (term.getValue().signum() < 0) negative.put(term.getKey(), term.getValue());
-                else limit = limit.subtract(term.getValue().multiply(sourceLower[term.getKey()]));
-            }
-            if (negative.size() > 1 && negative.size() < row.terms().size()) {
-                var relaxed = normalize(new ExactLinearProgram.Constraint(negative, limit));
-                unique.merge(relaxed.terms(), relaxed, (a, b) -> a.upper().compareTo(b.upper()) <= 0 ? a : b);
-            }
-        }
-        if (unique.size() > 128) return;
-        var needs = unique.values().stream().filter(row -> row.terms().values().stream().allMatch(v -> v.signum() < 0)).toList();
-        Set<ExactLinearProgram.Constraint> distinct = new HashSet<>(source);
-        int added = 0;
-        for (int a = 0; a < needs.size() && work < allowance / 2; a++)
-            for (int b = a + 1; b < needs.size() && work < allowance / 2; b++) {
-                var first = needs.get(a);
-                var second = needs.get(b);
-                Map<Integer, BigInteger> sum = new LinkedHashMap<>(first.terms());
-                for (var term : second.terms().entrySet()) {
-                    charge();
-                    sum.merge(term.getKey(), term.getValue(), BigInteger::add);
-                }
-                BigInteger bound = first.upper().add(second.upper()), gcd = BigInteger.ZERO;
-                for (var value : sum.values()) gcd = gcd.gcd(value);
-                // Integer rounding may tighten the sum without making its
-                // individual slacks zero. Only an exact division is usable.
-                if (bound.remainder(gcd).signum() != 0) continue;
-                BigInteger divisor = gcd;
-                Map<Integer, BigInteger> opposite = new LinkedHashMap<>();
-                sum.forEach((id, value) -> opposite.put(id, value.divide(divisor).negate()));
-                var third = unique.get(opposite);
-                if (third == null || !third.upper().equals(bound.divide(gcd).negate())) continue;
-                for (var row : List.of(first, second, third)) {
-                    if (distinct.add(row)) {
-                        source.add(row);
-                        added++;
-                    }
-                    Map<Integer, BigInteger> reverse = new LinkedHashMap<>();
-                    row.terms().forEach((id, value) -> reverse.put(id, value.negate()));
-                    var exact = new ExactLinearProgram.Constraint(reverse, row.upper().negate());
-                    if (distinct.add(exact)) {
-                        source.add(exact);
-                        added++;
-                    }
+                budget.check();
+                int id = term.getKey(), partner = partners[id];
+                if (partner >= 0) {
+                    int group = Math.min(id, partner);
+                    if (minimums.containsKey(group)) continue;
+                    BigInteger value = term.getValue().min(row.terms().getOrDefault(partner, BigInteger.ZERO));
+                    minimums.put(group, value);
+                    minimum = minimum.add(value);
+                } else {
+                    if (sourceUpper[id] == null) return;
+                    minimum = minimum.add(term.getValue().multiply(sourceUpper[id]));
                 }
             }
-        if (added > 0) budget.note("count_saturation", "exact_sum_rows=" + added);
-    }
+            BigInteger slack = row.upper().subtract(minimum);
+            if (slack.signum() < 0) return; // Ordinary propagation handles contradictions.
+            for (var group : minimums.entrySet()) if (group.getValue().negate().compareTo(slack) > 0) {
+                int id = group.getKey();
+                var equalityHalf = new ExactLinearProgram.Constraint(Map.of(id, BigInteger.ONE.negate(), partners[id], BigInteger.ONE.negate()), BigInteger.ONE.negate());
+                if (retain(equalityHalf)) saturatedPairs++;
+            }
+        }
 
-    /** Keep tight local material pools visible even when another pool has slack. */
-    private void saturateLocalPairs() {
-        if (Arrays.stream(partners).noneMatch(id -> id >= 0)) return;
-        List<ExactLinearProgram.Constraint> needs = new ArrayList<>();
-        for (var original : source) {
-            if (work >= allowance / 2 || needs.size() >= 128) break;
-            var row = project(original);
-            Map<Integer, BigInteger> negative = new LinkedHashMap<>();
-            BigInteger bound = row.upper();
-            for (var term : row.terms().entrySet()) {
-                charge();
-                if (term.getValue().signum() < 0) negative.put(term.getKey(), term.getValue());
-                else bound = bound.subtract(term.getValue().multiply(sourceLower[term.getKey()]));
-            }
-            // Replacing positive terms by proved lower bounds is a relaxation,
-            // not a trial assignment. Every inferred pair must hold originally.
-            if (bound.signum() < 0 && !negative.isEmpty())
-                needs.add(normalize(new ExactLinearProgram.Constraint(negative, bound)));
-        }
-        Set<ExactLinearProgram.Constraint> distinct = new HashSet<>(source);
-        for (int a = 0; a < needs.size() && work < allowance / 2; a++) {
-            forcePairs(needs.get(a), distinct);
-            for (int b = a + 1; b < needs.size() && work < allowance / 2; b++) {
-                Map<Integer, BigInteger> terms = new LinkedHashMap<>(needs.get(a).terms());
-                for (var term : needs.get(b).terms().entrySet()) {
-                    charge();
-                    terms.merge(term.getKey(), term.getValue(), BigInteger::add);
-                }
-                forcePairs(new ExactLinearProgram.Constraint(terms, needs.get(a).upper().add(needs.get(b).upper())), distinct);
-            }
-        }
-    }
-
-    private void forcePairs(ExactLinearProgram.Constraint row, Set<ExactLinearProgram.Constraint> distinct) {
-        Map<Integer, BigInteger> minimums = new LinkedHashMap<>();
-        BigInteger minimum = BigInteger.ZERO;
-        for (var term : row.terms().entrySet()) {
-            charge();
-            int id = term.getKey(), partner = partners[id];
-            if (partner >= 0) {
-                int group = Math.min(id, partner);
-                if (minimums.containsKey(group)) continue;
-                BigInteger value = term.getValue().min(row.terms().getOrDefault(partner, BigInteger.ZERO));
-                minimums.put(group, value);
-                minimum = minimum.add(value);
-            } else {
-                if (sourceUpper[id] == null) return;
-                minimum = minimum.add(term.getValue().multiply(sourceUpper[id]));
-            }
-        }
-        BigInteger slack = row.upper().subtract(minimum);
-        if (slack.signum() < 0) return; // Ordinary propagation handles contradictions.
-        for (var group : minimums.entrySet()) if (group.getValue().negate().compareTo(slack) > 0) {
-            int id = group.getKey();
-            var equalityHalf = new ExactLinearProgram.Constraint(Map.of(id, BigInteger.ONE.negate(), partners[id], BigInteger.ONE.negate()), BigInteger.ONE.negate());
-            if (distinct.add(equalityHalf)) {
-                source.add(equalityHalf);
-                saturatedPairs++;
-            }
-        }
-    }
-
-    /**
-     * When a demanded cardinality exhausts a sum of resource capacities,
-     * every contributing capacity is tight, including overlapping covers.
-     */
-    private void saturateCovers() {
-        if (source.size() > 2048 || root.length > 512) return;
-        List<ExactLinearProgram.Constraint> capacities = new ArrayList<>(), needs = new ArrayList<>();
-        for (var sourceRow : source) {
-            if (work >= allowance / 2) return;
-            var row = normalize(project(sourceRow));
-            if (row.terms().size() < 2) continue;
-            if (row.upper().equals(BigInteger.ONE) && row.terms().values().stream().allMatch(BigInteger.ONE::equals)) capacities.add(row);
-            else if (row.upper().signum() < 0 && row.terms().values().stream().allMatch(BigInteger.ONE.negate()::equals)) needs.add(row);
-        }
-        Set<ExactLinearProgram.Constraint> distinct = new HashSet<>(source);
-        for (var need : needs) {
-            if (work >= allowance / 2) return;
+        /**
+         * When a demanded cardinality exhausts a sum of resource capacities,
+         * every contributing capacity is tight, including overlapping covers.
+         */
+        private void cover(ExactLinearProgram.Constraint need) {
             Map<Integer, BigInteger> total = new HashMap<>();
             List<ExactLinearProgram.Constraint> used = new ArrayList<>();
-            for (var cap : capacities) {
-                charge();
+            for (int i = relevant.nextSetBit(0); i >= 0; i = relevant.nextSetBit(i + 1)) {
+                var cap = capacities.get(i);
+                if (!cap.upper().equals(BigInteger.ONE) || !cap.terms().values().stream().allMatch(BigInteger.ONE::equals)) continue;
+                budget.check();
                 if (cap.terms().size() >= need.terms().size() || !need.terms().keySet().containsAll(cap.terms().keySet())) continue;
                 used.add(cap);
                 for (int id : cap.terms().keySet()) {
-                    charge();
+                    budget.check();
                     total.merge(id, BigInteger.ONE, BigInteger::add);
                 }
             }
-            if (total.isEmpty()) continue;
+            if (total.isEmpty()) return;
             BigInteger factor = total.values().stream().max(BigInteger::compareTo).orElseThrow();
             BigInteger capacity = BigInteger.valueOf(used.size());
             var padding = new LinkedHashMap<Integer, BigInteger>();
@@ -635,7 +621,7 @@ final class CountReduction implements AutoCloseable {
             // bound. Complete the uneven cover with those proved bounds, not
             // an assumed at-most-one row for every uncovered coordinate.
             if (!uniform) for (int id : need.terms().keySet()) {
-                charge();
+                budget.check();
                 BigInteger missing = factor.subtract(total.getOrDefault(id, BigInteger.ZERO));
                 if (missing.signum() == 0) continue;
                 if (sourceUpper[id] == null) {
@@ -645,26 +631,89 @@ final class CountReduction implements AutoCloseable {
                 capacity = capacity.add(missing.multiply(sourceUpper[id]));
                 padding.put(id, sourceUpper[id]);
             }
-            if (!bounded || !factor.multiply(need.upper().negate()).equals(capacity)) continue;
+            if (!bounded || !factor.multiply(need.upper().negate()).equals(capacity)) return;
             for (var cap : used) {
                 Map<Integer, BigInteger> terms = new LinkedHashMap<>();
                 cap.terms().forEach((key, value) -> terms.put(key, value.negate()));
                 var reverse = new ExactLinearProgram.Constraint(terms, BigInteger.ONE.negate());
-                if (distinct.add(reverse)) source.add(reverse);
+                retain(reverse);
             }
             for (var bound : padding.entrySet()) {
                 var reverse = new ExactLinearProgram.Constraint(Map.of(bound.getKey(), BigInteger.ONE.negate()), bound.getValue().negate());
-                if (distinct.add(reverse)) source.add(reverse);
+                retain(reverse);
             }
             budget.note("count_cover", "saturated_capacities=" + used.size() + "; bound_rows=" + padding.size());
         }
+
+        /**
+         * A nonnegative sum of necessary rows can saturate disjoint at-most-one
+         * pairs. Each pair attaining a strictly negative minimum must select one
+         * source. Export that equality to every downstream solver, without fixing
+         * any trial count or assuming the other coupled rows are independent.
+         */
+        private void collect(ExactLinearProgram.Constraint row) {
+            if (row.upper().signum() < 0 && row.terms().values().stream().allMatch(v -> v.signum() < 0)) {
+                conservedUpper = conservedUpper.add(row.upper());
+                for (var term : row.terms().entrySet()) {
+                    budget.check();
+                    int id = term.getKey();
+                    conserved[id] = conserved[id].add(term.getValue());
+                }
+            }
+            if (row.terms().size() != 2 || !row.upper().equals(BigInteger.ONE)) return;
+            var ids = row.terms().keySet().iterator();
+            int a = ids.next(), b = ids.next();
+            if (partners[a] >= 0 || partners[b] >= 0 || !binary(a) || !binary(b) ||
+                    !row.terms().get(a).equals(BigInteger.ONE) || !row.terms().get(b).equals(BigInteger.ONE))
+                return;
+            partners[a] = b;
+            partners[b] = a;
+        }
+
+        private void finishPairs() {
+            BigInteger minimum = BigInteger.ZERO;
+            for (int i = 0; i < root.length; i++) {
+                budget.check();
+                if (root[i] < 0 || partners[i] >= 0 && partners[i] < i) continue;
+                if (partners[i] >= 0) minimum = minimum.add(conserved[i].min(conserved[partners[i]]).min(BigInteger.ZERO));
+                else if (conserved[i].signum() != 0) {
+                    if (sourceUpper[i] == null) return;
+                    minimum = minimum.add(conserved[i].multiply(sourceUpper[i]));
+                }
+            }
+            if (!minimum.equals(conservedUpper)) return;
+            for (int i = 0; i < root.length; i++) if (partners[i] > i && conserved[i].min(conserved[partners[i]]).signum() < 0) {
+                budget.check();
+                if (retain(new ExactLinearProgram.Constraint(Map.of(i, BigInteger.ONE.negate(), partners[i], BigInteger.ONE.negate()),
+                        BigInteger.ONE.negate()))) saturatedPairs++;
+            }
+        }
+    }
+
+    private boolean binary(int id) {
+        return sourceLower[id].signum() == 0 && BigInteger.ONE.equals(sourceUpper[id]);
+    }
+
+    private void fixZero(int id) {
+        if (root[id] != id || sourceLower[id].signum() != 0) return;
+        sourceUpper[id] = BigInteger.ZERO;
+        // Every alias uses this same representative; its constant offset is
+        // retained when the shared representative becomes zero.
+        for (int i = id; i >= 0; i = nextAlias[i]) {
+            budget.check();
+            root[i] = -1;
+        }
+        int partner = partners[id];
+        partners[id] = -1;
+        if (partner >= 0) partners[partner] = -1;
+        changed = true;
     }
 
     private ExactLinearProgram.Constraint project(ExactLinearProgram.Constraint row) {
         Map<Integer, BigInteger> terms = new LinkedHashMap<>();
         BigInteger rhs = row.upper();
         for (var term : row.terms().entrySet()) {
-            charge();
+            budget.check();
             int id = term.getKey();
             rhs = rhs.subtract(term.getValue().multiply(offset[id]));
             if (root[id] >= 0) terms.merge(root[id], term.getValue().multiply(factor[id]), BigInteger::add);
@@ -691,20 +740,19 @@ final class CountReduction implements AutoCloseable {
         representatives = Arrays.stream(root).filter(id -> id >= 0).distinct().sorted().toArray();
         Map<Integer, Integer> ids = new HashMap<>();
         for (int i = 0; i < representatives.length; i++) ids.put(representatives[i], i);
-        var screened = (known.size() > 1024 || strengthening && representatives.length > 96)
-                && known.size() <= 8192 ? new CountEqualityPairs.Compiled() : null;
-        rows = screened != null ? screened : new ArrayList<>();
+        var screened = new CountEqualityPairs.Compiled();
+        rows = screened;
         for (var row : known.values()) {
             Map<Integer, BigInteger> terms = new LinkedHashMap<>();
             row.terms().forEach((key, value) -> {
                 Integer id = ids.get(key);
-                if (screened != null && terms.isEmpty() && row.terms().size() >= 2)
+                if (terms.isEmpty() && row.terms().size() >= 2)
                     screened.lead(id, row.terms().size(), value.signum());
                 terms.put(id, value);
             });
             rows.add(new ExactLinearProgram.Constraint(terms, row.upper()));
         }
-        if (screened != null) screened.seal();
+        screened.seal();
         lower = new BigInteger[representatives.length];
         upper = new BigInteger[representatives.length];
         // Surviving coordinates are original variables. Preserve their exact
@@ -788,7 +836,7 @@ final class CountReduction implements AutoCloseable {
         BigInteger result = BigInteger.ZERO;
         Map<Integer, BigInteger> projected = new HashMap<>();
         for (var term : coefficients.entrySet()) {
-            charge();
+            budget.check();
             int i = term.getKey();
             result = result.add(term.getValue().multiply(offset[i]));
             if (root[i] >= 0) projected.merge(Arrays.binarySearch(representatives, root[i]), term.getValue().multiply(factor[i]), BigInteger::add);
@@ -840,11 +888,6 @@ final class CountReduction implements AutoCloseable {
 
     int[] representatives() {
         return representatives.clone();
-    }
-
-    private void charge() {
-        budget.check();
-        work++;
     }
 
     @Override

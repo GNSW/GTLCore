@@ -25,8 +25,8 @@ final class GraphSupportNeighborhood<K> implements AutoCloseable {
     private GraphPlan<K> result;
     private int searchedSize, proposals;
     private final PlanningBudget.Meter service = new PlanningBudget.Meter();
-    private long memory, until, expansionUntil;
-    private boolean running, expanding, turnDeclined, expandedSupport, retrySearch;
+    private long memory, declinedAt = -1;
+    private boolean running, expanding, expandedSupport, retrySearch;
     private boolean closed;
 
     GraphSupportNeighborhood(GraphCompiler<K> compiler, K target, long amount, Map<K, Long> stock, Set<K> external,
@@ -63,15 +63,13 @@ final class GraphSupportNeighborhood<K> implements AutoCloseable {
 
     void offer(GraphCompiler<K> origin, GraphCompiler.Compiled<K> graph, GraphPlan<K> candidate) {
         if (origin != null && origin != sourceCompiler) throw new IllegalArgumentException("Foreign support compiler");
-        if (closed || proved || candidate.feasible() || candidate.missingExact().isEmpty() || pool.size() >= 512) return;
+        if (closed || proved || candidate.feasible() || candidate.missingExact().isEmpty()) return;
         // Candidate counts identify the actually used support, even when the
         // selected source graph contains thousands of irrelevant recipes.
         var used = candidate.patternTimesExact();
-        if (used.isEmpty() || used.size() > 256) {
-            budget.note("support_neighborhood", "support_admission; used=" + used.size() + "; positive_only");
-            return;
-        }
+        if (used.isEmpty()) return;
         proposals++;
+        declinedAt = -1;
         for (String id : used.keySet()) {
             budget.operation(PlanningBudget.Operation.SCAN, 1);
             offerRecipe(origin, graph.recipes().get(id));
@@ -107,30 +105,33 @@ final class GraphSupportNeighborhood<K> implements AutoCloseable {
     }
 
     private boolean add(GraphRecipe<K> recipe) {
-        if (recipe == null || pool.containsKey(recipe.id()) || pool.size() >= 512) return false;
+        if (recipe == null || pool.containsKey(recipe.id())) return false;
         long bytes = 256L + 96L * (recipe.inputs().size() + (long) recipe.outputs().size());
-        if (bytes > (4L << 20) - memory || !budget.tryReserve(bytes)) return false;
+        if (!budget.tryReserve(bytes)) return false;
         memory += bytes;
         pool.put(recipe.id(), recipe);
         return true;
     }
 
-    boolean beginTurn(long allowance) {
-        if (closed || proved) return false;
-        turnDeclined = allowance < 32768;
-        boolean frontier = pool.size() < 512 && residual.pending();
-        if (allowance < 32768 || proposals < 1 || pool.size() < 1 || running || result != null) return false;
-        if ((pool.size() < 2 || proposals < 2 && !expandedSupport) && !frontier) return false;
-        if (search != null && pool.size() >= searchedSize + Math.max(8, searchedSize / 4)) {
-            releaseSearch();
-        }
-        if (search == null && pool.size() == searchedSize && !frontier && !retrySearch) return false;
-        until = work() + allowance;
-        expanding = search == null && frontier && !retrySearch;
-        if (expanding) {
-            residual.begin(Math.min(32, 512 - pool.size()));
-            expansionUntil = work() + Math.min(65536, allowance / 2);
-        }
+    /** Keep a started count search intact even as views offer more recipes.
+     * New columns belong to the next support, never the leased model. */
+    private boolean canExpand() {
+        // A full residual pass that added nothing can have deferred choices
+        // only because their reservations failed. Revisit on real headroom,
+        // not on every worker switch (a declined page may cost no search).
+        return residual.pending() && budget.availableBytes() > declinedAt;
+    }
+
+    boolean ready() {
+        return !closed && !proved && result == null && proposals != 0 && !pool.isEmpty() &&
+                (running || retrySearch || canExpand() ||
+                        pool.size() > searchedSize && pool.size() > 1 && (proposals > 1 || expandedSupport));
+    }
+
+    boolean beginTurn() {
+        if (running || !ready()) return false;
+        expanding = canExpand() && !retrySearch;
+        if (expanding) residual.begin();
         running = true;
         return true;
     }
@@ -151,16 +152,11 @@ final class GraphSupportNeighborhood<K> implements AutoCloseable {
     private boolean stepMeasured() {
         String previousFailure = budget.failureDetail();
         try (var visit = service.enter(budget)) {
-            if (!running) return true;
-            if (work() >= until) {
-                if (finishProof()) return true;
-                if (verifiedWitness() != null) finishWitness();
-                running = false;
-                return true;
-            }
+            if (!running && !beginTurn()) return true;
             if (expanding) {
-                if (work() < expansionUntil && !residual.step()) return false;
+                if (!residual.step()) return false;
                 expanding = false;
+                declinedAt = residual.added() == 0 && residual.pending() ? budget.availableBytes() : -1;
                 expandedSupport |= residual.added() > 0;
                 budget.note("support_neighborhood", "residual_admission; added=" + residual.added() +
                         "; scanned=" + residual.scanned() + "; recipes=" + pool.size() + "; pending=" + residual.pending());
@@ -193,16 +189,15 @@ final class GraphSupportNeighborhood<K> implements AutoCloseable {
                     search.forward(owner, exact ? PlanChannel.Scope.EXACT : PlanChannel.Scope.DELIVERY_ONLY);
                     exactSearch = exact;
                 }
-                search.scout(Math.max(1, until - work()));
                 budget.note("support_neighborhood", "start; recipes=" + searchedSize + "; proposals=" + proposals);
-            } else if (search.paused()) search.resume();
+            }
             boolean done = search.step();
             if (finishProof()) return true;
             if (!done) return false;
             result = search.result();
-            if (!search.paused() || result != null) releaseSearch();
+            releaseSearch();
             running = false;
-            budget.note("support_neighborhood", "handoff; witness=" + (result != null) + "; retained=" + (search != null));
+            budget.note("support_neighborhood", "handoff; witness=" + (result != null));
             return true;
         } catch (PlanningBudget.Exhausted failure) {
             if (failure.limit() != PlanningBudget.Limit.MEMORY_LIMIT) throw failure;
@@ -296,7 +291,7 @@ final class GraphSupportNeighborhood<K> implements AutoCloseable {
                                          Map<K, Long> seeds, Set<K> external, Set<String> excluded,
                                          boolean preserve, boolean force, PlanningBudget budget, long started,
                                          OrderProofs<K> proofs) {
-        if (closed || proved || running || result != null || search == null ||
+        if (closed || proved || expanding || result != null || search == null ||
                 owner != null && (sourceCompiler != compiler || !this.excluded.equals(excluded)) ||
                 search.joinFullSearch(compiler, target, amount, stock, seeds, external, excluded,
                         preserve, force, budget, started, proofs) != IntegerCountSearch.Handoff.TRANSFERRED) return null;
@@ -305,11 +300,8 @@ final class GraphSupportNeighborhood<K> implements AutoCloseable {
         return result;
     }
 
-    boolean retained() {
-        // A catalog cursor is not runnable work when the caller cannot grant
-        // even the admission slice. Let the original planner use that budget;
-        // repeatedly parking this optional view would otherwise starve it.
-        return !closed && !proved && !turnDeclined && (search != null || retrySearch || pool.size() < 512 && residual.pending());
+    long trimRankings(long need) {
+        return residual.releaseRankings(need);
     }
 
     @Override

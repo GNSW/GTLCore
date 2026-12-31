@@ -13,7 +13,7 @@ import java.util.function.IntFunction;
  * Queries retain the first matching source ordinal, even after spatial refinement.
  */
 final class CountRangeIndex implements AutoCloseable {
-    private static final int LEAF = 16, MAX_PLANES = 4, MAX_BITS = 1024;
+    private static final int LEAF = 16, SAMPLE = 32;
 
     private static final class Node {
         final int from, to;
@@ -50,17 +50,33 @@ final class CountRangeIndex implements AutoCloseable {
     private boolean queryStarted, queryDone, closed, refined;
     private long memory, queryWork;
 
+    // A one-dimensional interval is already ordered by the source table.
+    // Sampling is optional. Keep its pair scan cheaper than one table pass.
+    private static boolean sample(int size, int dimensions) {
+        return Math.min(SAMPLE, size) * (dimensions + 3L) <= 2L * size;
+    }
+
+    static long buildCost(int size, int dimensions) {
+        if (dimensions < 2 || size <= LEAF) return 0;
+        long perCoordinate = 2L * size;
+        if (sample(size, dimensions)) perCoordinate += Math.min(SAMPLE, size) * (dimensions + 3L) / 2;
+        return perCoordinate > (Long.MAX_VALUE - 12L * size) / dimensions
+                ? Long.MAX_VALUE : perCoordinate * dimensions + 12L * size;
+    }
+
     static CountRangeIndex create(int size, int dimensions, IntFunction<BigInteger[]> source,
                                   PlanningBudget budget, Runnable charge) {
         budget.checkpoint();
-        if (size < 128 || size > 65536 || dimensions < 2 || dimensions > 64) return null;
-        // Includes owned references, permutation, a full tree and sampling.
-        // Reserve additional integers only for directions actually selected.
-        long memoryLimit = budget.availableBytes() / 8;
-        long bytes = 65536L + size * (96L + 16L * dimensions);
-        if (bytes > memoryLimit || !budget.tryReserve(bytes)) return null;
+        if (buildCost(size, dimensions) == 0) return null;
+        // Owned rows and order, two query vectors, at most one internal
+        // box per leaf. BigIntegers in the source rows remain shared.
+        long base = 1024L + 64L * dimensions, perPoint = 96L + 16L * dimensions;
+        if (size > (Long.MAX_VALUE - base) / perPoint) return null;
+        long bytes = base + size * perPoint;
+        if (!budget.tryReserveSpare(bytes)) return null;
         try {
             var points = new BigInteger[size][];
+            int bits = 0;
             for (int i = 0; i < size; i++) {
                 charge.run();
                 var row = source.apply(i);
@@ -68,18 +84,29 @@ final class CountRangeIndex implements AutoCloseable {
                 points[i] = row.clone();
                 for (var value : points[i]) {
                     charge.run();
-                    if (value == null || value.bitLength() > MAX_BITS) return null;
+                    if (value == null) return null;
+                    bits = Math.max(bits, value.bitLength());
                 }
             }
-            var planes = planes(points, dimensions, charge);
-            int count = planes.length;
-            // At most 2 * MAX_BITS + 1 bits per derived integer. Dropping an
-            // optional axis changes only query cost, never the covered table.
-            while (count > 0 && 528L * size * count > memoryLimit - bytes) count--;
-            long extra = 528L * size * count;
-            if (extra != 0 && !budget.tryReserve(extra)) count = 0;
-            else bytes += extra;
-            var result = new CountRangeIndex(points, Arrays.copyOf(planes, count), budget, charge, bytes);
+            Plane[] planes = new Plane[0];
+            // A derived axis shifts by at most bits+1 and adds two signed
+            // original coordinates. It never changes the set of matches.
+            if (sample(size, dimensions) && bits < Integer.MAX_VALUE / 2 - 2) {
+                long perValue = 96L + 4L * ((2L * bits + 4 + 31) / 32);
+                long scratch = 1024L + dimensions * (160L + 8L * SAMPLE) + 4L * perValue;
+                if (budget.tryReserveSpare(scratch)) {
+                    try { planes = planes(points, dimensions, charge); }
+                    finally { budget.release(scratch); }
+                    long axis = 128L + size * perValue;
+                    int count = 0;
+                    while (count < planes.length && budget.tryReserveSpare(axis)) {
+                        bytes += axis;
+                        count++;
+                    }
+                    planes = Arrays.copyOf(planes, count);
+                }
+            }
+            var result = new CountRangeIndex(points, planes, budget, charge, bytes);
             bytes = 0;
             return result;
         } finally { budget.release(bytes); }
@@ -97,7 +124,7 @@ final class CountRangeIndex implements AutoCloseable {
         for (int i = 0; i < source.length; i++) {
             charge.run();
             var original = source[i];
-            points[i] = Arrays.copyOf(original, dimensions);
+            if (planes.length != 0) points[i] = Arrays.copyOf(original, dimensions);
             order[i] = i;
             for (int p = 0; p < planes.length; p++) {
                 charge.run();
@@ -111,7 +138,7 @@ final class CountRangeIndex implements AutoCloseable {
     }
 
     private static Plane[] planes(BigInteger[][] source, int d, Runnable charge) {
-        int n = Math.min(32, source.length);
+        int n = Math.min(SAMPLE, source.length);
         var scaled = new double[n][d];
         var min = new BigInteger[d];
         var max = new BigInteger[d];
@@ -119,7 +146,7 @@ final class CountRangeIndex implements AutoCloseable {
             min[r] = max[r] = source[0][r];
             for (int i = 1; i < n; i++) {
                 charge.run();
-                var value = source[i * source.length / n][r];
+                var value = source[(int) ((long) i * source.length / n)][r];
                 min[r] = min[r].min(value);
                 max[r] = max[r].max(value);
             }
@@ -129,13 +156,17 @@ final class CountRangeIndex implements AutoCloseable {
             bits[r] = max[r].subtract(min[r]).bitLength();
             for (int i = 0; i < n; i++) {
                 charge.run();
-                scaled[i][r] = source[i * source.length / n][r].subtract(min[r])
+                scaled[i][r] = source[(int) ((long) i * source.length / n)][r].subtract(min[r])
                         .shiftRight(Math.max(0, bits[r] - 40)).doubleValue() /
                         Math.scalb(1.0, Math.min(40, bits[r]));
             }
         }
         record Pair(int a, int b, double correlation) {}
-        var pairs = new ArrayList<Pair>();
+        // Keep at most as many extra axes as original axes. This also
+        // avoids materialising a quadratic list of sample correlations.
+        var quality = Comparator.comparingDouble(Pair::correlation)
+                .thenComparingInt(Pair::a).thenComparingInt(Pair::b);
+        var best = new PriorityQueue<>(quality.reversed());
         for (int a = 0; a < d; a++) for (int b = a + 1; b < d; b++) {
             double ab = 0, aa = 0, bb = 0, av = 0, bv = 0;
             for (int i = 0; i < n; i++) {
@@ -149,11 +180,14 @@ final class CountRangeIndex implements AutoCloseable {
             }
             double variance = (aa - av * av / n) * (bb - bv * bv / n);
             double correlation = variance <= 0 ? 0 : (ab - av * bv / n) / Math.sqrt(variance);
-            if (correlation < -0.5 && Math.abs(bits[a] - bits[b]) <= MAX_BITS)
-                pairs.add(new Pair(a, b, correlation));
+            if (correlation < -0.5) {
+                best.add(new Pair(a, b, correlation));
+                if (best.size() > d) best.remove();
+            }
         }
-        pairs.sort(Comparator.comparingDouble(Pair::correlation));
-        var result = new Plane[Math.min(MAX_PLANES, pairs.size())];
+        var pairs = new ArrayList<>(best);
+        pairs.sort(quality);
+        var result = new Plane[pairs.size()];
         for (int i = 0; i < result.length; i++) {
             var pair = pairs.get(i);
             result[i] = new Plane(pair.a, pair.b, Math.max(0, bits[pair.b] - bits[pair.a]),
@@ -212,9 +246,9 @@ final class CountRangeIndex implements AutoCloseable {
             charge.run();
             node.min[d] = node.max[d] = points[order[node.from]][d];
         }
-        for (int i = node.from + 1; i < node.to; i += stride) for (int d = 0; d < dimensions; d++) {
+        for (long i = node.from + 1L; i < node.to; i += stride) for (int d = 0; d < dimensions; d++) {
             charge.run();
-            var value = points[order[i]][d];
+            var value = points[order[(int) i]][d];
             node.min[d] = node.min[d].min(value);
             node.max[d] = node.max[d].max(value);
         }

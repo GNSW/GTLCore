@@ -45,6 +45,8 @@ final class CountPackingValues {
         wide = width == Width.LONG ? new long[length] : null;
     }
 
+    int length() { return small != null ? small.length : compact != null ? compact.length : wide.length; }
+
     long get(int index) {
         if (small != null) return small[index];
         return compact != null ? compact[index] : wide[index];

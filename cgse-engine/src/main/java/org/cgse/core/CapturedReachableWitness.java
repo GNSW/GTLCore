@@ -31,7 +31,7 @@ final class CapturedReachableWitness<K> implements AutoCloseable {
     private final Set<K> external;
     private final boolean preserve, force;
     private final PlanningBudget budget;
-    private final long workStarted, allowance;
+    private final PlanningBudget.Meter cost = new PlanningBudget.Meter();
     private final BigInteger targetGoal;
     private final ArrayDeque<K> keys = new ArrayDeque<>();
     private final Map<K, List<Integer>> consumers = new LinkedHashMap<>();
@@ -72,15 +72,13 @@ final class CapturedReachableWitness<K> implements AutoCloseable {
         this.entries = entries; this.producers = producers; this.target = target; this.amount = amount;
         this.stock = stock; this.external = external; this.seeds = seeds; this.preserve = preserve;
         this.force = force; this.budget = budget;
-        workStarted = budget.nodes();
-        allowance = budget.remainingWork() / 8;
         BigInteger reserve = BigInteger.valueOf(seeds.getOrDefault(target, 0L));
         targetGoal = BigInteger.valueOf(amount).add(force ? reserve.max(PlanningInventory.exactAmount(stock, target)) : reserve);
-        if (allowance < 1024 || !reserve(1024)) { done = true; return; }
+        if (!reserve(1024)) { done = true; return; }
         try {
             discover(target);
             for (K key : seeds.keySet()) { budget.compilationCheck(); discover(key); }
-            budget.note("candidate_reachable", "start; allowance=" + allowance + "; exact_returns=true; negative_proofs=false");
+            budget.note("candidate_reachable", "start; exact_returns=true; negative_proofs=false");
         } catch (RuntimeException | Error failure) { close(); throw failure; }
     }
 
@@ -89,13 +87,10 @@ final class CapturedReachableWitness<K> implements AutoCloseable {
         var observed = observation;
         long observedWork = observed == null ? 0 : budget.threadTicks();
         long observedNanos = observed == null ? 0 : System.nanoTime();
-        try (var costs = budget.trace(PlanningCostTrace.Origin.ALLOCATION,
+        try (var active = cost.enter(budget);
+             var costs = budget.trace(PlanningCostTrace.Origin.ALLOCATION,
                 !indexed ? PlanningCostTrace.Stage.PREPARE : assembly == null ? PlanningCostTrace.Stage.SEARCH : PlanningCostTrace.Stage.VERIFY)) {
             budget.checkpoint();
-            // The exploratory share ends at proposal. Physical replay and
-            // force-craft verification still debit the full request budget.
-            if (assembly == null && verification == null && budget.nodes() - workStarted >= allowance)
-                return stop("local_work_limit");
             if (!indexed) index();
             else if (verification != null) {
                 if (verification.step()) acceptWitness();
@@ -294,9 +289,8 @@ final class CapturedReachableWitness<K> implements AutoCloseable {
             if (supplied(input.getKey())) continue;
             BigInteger required = BigInteger.valueOf(input.getValue());
             if (!funded(input.getKey(), required, true)) { next(); return; }
-            BigInteger loss = required.subtract(BigInteger.valueOf(recipe.outputs().getOrDefault(input.getKey(), 0L)));
-            if (loss.signum() > 0 && runs.compareTo(BigInteger.ONE) > 0)
-                runs = runs.min(have(input.getKey()).subtract(required).divide(loss).add(BigInteger.ONE));
+            BigInteger change = BigInteger.valueOf(recipe.outputs().getOrDefault(input.getKey(), 0L)).subtract(required);
+            runs = SequenceSummary.batchLimit(runs, have(input.getKey()), required, change);
         }
         for (var input : recipe.inputs().entrySet()) {
             budget.check();
@@ -959,7 +953,7 @@ final class CapturedReachableWitness<K> implements AutoCloseable {
         if (publisher != null && !preserve && result.feasible()) publisher.witness(result, false);
         finishObservation(PlanningBudget.CandidateOutcome.ACCEPTED);
         budget.note("candidate_reachable", "verified_execution; variants=" + variants.size() + "; batches=" + steps.size() +
-                "; work=" + (budget.nodes() - workStarted));
+                "; work=" + cost.work());
     }
 
     private boolean reserve(long bytes) {
@@ -971,7 +965,7 @@ final class CapturedReachableWitness<K> implements AutoCloseable {
         done = true;
         finishObservation(reason.equals("assembly_declined") ?
                 PlanningBudget.CandidateOutcome.REJECTED : PlanningBudget.CandidateOutcome.INCONCLUSIVE);
-        budget.note("candidate_reachable", reason + "; variants=" + variants.size() + "; work=" + (budget.nodes() - workStarted));
+        budget.note("candidate_reachable", reason + "; variants=" + variants.size() + "; work=" + cost.work());
         return true;
     }
 
@@ -994,26 +988,6 @@ final class CapturedReachableWitness<K> implements AutoCloseable {
                     domain.size(), extra, domain.captureComplete()));
         });
         return new CapturedCatalog.Coverage(revision, scopes, false);
-    }
-
-    /** Bounded scheduling estimate, never evidence of feasibility or reachability. */
-    boolean promising(long remainingWork) {
-        if (remainingWork <= 0) return false;
-        budget.operation(PlanningBudget.Operation.SCAN, 0);
-        if (assembly != null || verification != null) return true;
-        if (!indexed) return false;
-        BigInteger available = have(target);
-        budget.operations(PlanningBudget.Operation.INTEGER, Math.max(available.bitLength(), targetGoal.bitLength()) + 64, 8);
-        BigInteger progress = available.subtract(PlanningInventory.exactAmount(stock, target));
-        if (progress.signum() <= 0) return false;
-        long spent = budget.nodes() - workStarted;
-        BigInteger left = targetGoal.subtract(available).max(BigInteger.ZERO);
-        // Use the observed cost per net target gain and keep one spent prefix
-        // for assembly/verification. Long requests with negligible progress do
-        // not qualify merely because a few legal firings were found.
-        BigInteger predicted = left.multiply(BigInteger.valueOf(spent)).add(progress.subtract(BigInteger.ONE)).divide(progress)
-                .add(BigInteger.valueOf(spent));
-        return predicted.compareTo(BigInteger.valueOf(remainingWork)) <= 0;
     }
 
     private void finishObservation(PlanningBudget.CandidateOutcome outcome) {

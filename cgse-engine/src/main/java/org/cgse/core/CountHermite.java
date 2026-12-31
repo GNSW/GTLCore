@@ -11,12 +11,13 @@ final class CountHermite implements AutoCloseable {
 
     private final PlanningBudget budget;
     private final int variables;
-    private final long allowance;
     private final List<CountProof.Row> axioms = new ArrayList<>();
     private final List<ExactLinearProgram.Constraint> cuts = new ArrayList<>();
     private final Set<ExactLinearProgram.Constraint> known;
     private BigInteger[][] matrix, transform;
-    private int rank, column, columns;
+    private int rank, column, columns, proposedRow;
+    private final List<CountProof.Combination> steps = new ArrayList<>();
+    private final List<ExactLinearProgram.Constraint> proposed = new ArrayList<>();
     private int[] original;
     private long work, memory;
     private boolean complete;
@@ -24,40 +25,28 @@ final class CountHermite implements AutoCloseable {
     CountHermite(List<ExactLinearProgram.Constraint> rows, int variables, PlanningBudget budget) {
         this.budget = budget;
         this.variables = variables;
-        allowance = Math.min(65536, budget.remainingWork() / 64);
-        if (variables > 16384 || allowance < 4096) {
+        var pairs = CountEqualityPairs.select(rows, variables, budget);
+        if (pairs == null) {
             known = Set.of();
             complete = true;
             return;
         }
-        boolean large = variables > 96 || rows.size() > 1024;
-        var pairs = large ? CountEqualityPairs.select(rows, variables, 96, 96, budget, allowance) : null;
-        if (large && pairs == null) {
-            known = Set.of();
-            complete = true;
-            return;
-        }
-        known = large ? pairs.known : new HashSet<>(rows);
+        known = pairs.known;
+        memory = pairs.memory;
         try {
-            List<ExactLinearProgram.Constraint> equations;
-            if (!large) {
-                columns = variables;
-                equations = collect(rows);
-            } else {
-                memory += pairs.memory;
-                work += PlanningBudget.units(pairs.ticks);
-                equations = pairs.equations;
-                axioms.addAll(pairs.axioms);
-                original = pairs.active.stream().mapToInt(Integer::intValue).toArray();
-                columns = original.length;
-            }
-            long bytes = 4096L + 192L * equations.size() * (columns + equations.size() + 1L);
-            if (equations.size() < 2 || equations.size() > 96 || !budget.tryReserve(bytes)) {
+            work = PlanningBudget.units(pairs.ticks);
+            var equations = pairs.equations;
+            axioms.addAll(pairs.axioms);
+            original = pairs.active.stream().mapToInt(Integer::intValue).toArray();
+            columns = original.length;
+            long rowBytes = 192L * (columns + 1L + equations.size());
+            if (equations.size() > (Long.MAX_VALUE - 4096L) / rowBytes ||
+                    !budget.tryReserve(4096L + equations.size() * rowBytes)) {
                 close();
                 complete = true;
                 return;
             }
-            memory += bytes;
+            memory += 4096L + equations.size() * rowBytes;
             matrix = new BigInteger[equations.size()][columns + 1];
             transform = new BigInteger[equations.size()][equations.size()];
             for (int r = 0; r < matrix.length; r++) {
@@ -65,55 +54,21 @@ final class CountHermite implements AutoCloseable {
                 Arrays.fill(transform[r], BigInteger.ZERO);
                 for (var term : equations.get(r).terms().entrySet()) {
                     charge();
-                    int id = original == null ? term.getKey() : Arrays.binarySearch(original, term.getKey());
+                    int id = Arrays.binarySearch(original, term.getKey());
                     matrix[r][id] = term.getValue();
                 }
                 matrix[r][columns] = equations.get(r).upper();
                 transform[r][r] = BigInteger.ONE;
             }
-        } catch (Stop declined) {
-            close();
-            complete = true;
         } catch (RuntimeException | Error failure) {
             close();
             throw failure;
         }
     }
 
-    private List<ExactLinearProgram.Constraint> collect(List<ExactLinearProgram.Constraint> rows) {
-        Set<ExactLinearProgram.Constraint> used = new HashSet<>();
-        var equations = new ArrayList<ExactLinearProgram.Constraint>();
-        for (var row : rows) {
-            budget.check();
-            if (row.terms().size() < 2 || used.contains(row)) continue;
-            var opposite = new TreeMap<Integer, BigInteger>();
-            for (var term : row.terms().entrySet()) {
-                budget.check();
-                opposite.put(term.getKey(), term.getValue().negate());
-            }
-            var reverse = new ExactLinearProgram.Constraint(opposite, row.upper().negate());
-            if (!known.contains(reverse)) continue;
-            used.add(row);
-            used.add(reverse);
-            equations.add(row);
-            axioms.add(CountProof.row(row));
-            axioms.add(CountProof.row(reverse));
-        }
-        return equations;
-    }
-
     boolean step() {
         if (complete) return true;
-        try {
-            return advance();
-        } catch (Stop declined) {
-            return finish(false);
-        }
-    }
-
-    private boolean advance() {
         charge();
-        if (work >= allowance) return finish(false);
         if (column == columns || rank == matrix.length) return finish(true);
         int selected = -1;
         for (int r = rank; r < matrix.length; r++) {
@@ -175,22 +130,20 @@ final class CountHermite implements AutoCloseable {
     }
 
     private boolean finish(boolean reduced) {
-        complete = true;
-        if (reduced) {
-            var steps = new ArrayList<CountProof.Combination>();
-            var proposed = new ArrayList<ExactLinearProgram.Constraint>();
-            source: for (int r = 0; r < matrix.length; r++) for (int sign : new int[] { 1, -1 }) {
-                BigInteger gcd = BigInteger.ZERO;
-                for (int j = 0; j < columns; j++) {
-                    charge();
-                    gcd = gcd.gcd(matrix[r][j]);
-                }
-                if (gcd.signum() == 0) gcd = BigInteger.ONE;
+        if (reduced && proposedRow < matrix.length) {
+            int r = proposedRow++;
+            BigInteger gcd = BigInteger.ZERO;
+            for (int j = 0; j < columns; j++) {
+                charge();
+                gcd = gcd.gcd(matrix[r][j]);
+            }
+            if (gcd.signum() == 0) gcd = BigInteger.ONE;
+            for (int sign : new int[] { 1, -1 }) {
                 var terms = new TreeMap<Integer, BigInteger>();
-                for (int j = 0; j < columns; j++) if (matrix[r][j].signum() != 0) terms.put(original == null ? j : original[j], matrix[r][j].multiply(BigInteger.valueOf(sign)).divide(gcd));
+                for (int j = 0; j < columns; j++) if (matrix[r][j].signum() != 0) terms.put(original[j], matrix[r][j].multiply(BigInteger.valueOf(sign)).divide(gcd));
                 var qr = matrix[r][columns].multiply(BigInteger.valueOf(sign)).divideAndRemainder(gcd);
                 var cut = new ExactLinearProgram.Constraint(terms, qr[1].signum() < 0 ? qr[0].subtract(BigInteger.ONE) : qr[0]);
-                boolean gap = original != null && qr[1].signum() != 0;
+                boolean gap = qr[1].signum() != 0;
                 if (!gap && (known.contains(cut) || terms.isEmpty() && cut.upper().signum() >= 0)) continue;
                 var parents = new TreeMap<Integer, BigInteger>();
                 for (int j = 0; j < transform.length; j++) {
@@ -208,61 +161,49 @@ final class CountHermite implements AutoCloseable {
                     steps.add(new CountProof.Combination(Map.of(end - 2, BigInteger.ONE, end - 1, BigInteger.ONE),
                             BigInteger.ONE, CountProof.row(empty)));
                     proposed.add(empty);
-                    break source;
+                    proposedRow = matrix.length;
+                    break;
                 }
             }
-            if (!steps.isEmpty()) {
-                var proof = new CountProof.Derivation("row_hermite_original_coordinates", variables, axioms, steps);
-                if (verified(proof)) {
-                    cuts.addAll(proposed);
-                    budget.exportProof(sink -> sink.add(proof));
-                }
+            return false;
+        }
+        if (reduced && !steps.isEmpty()) {
+            var proof = new CountProof.Derivation("row_hermite_original_coordinates", variables, axioms, steps);
+            if (verified(proof)) {
+                cuts.addAll(proposed);
+                budget.exportProof(sink -> sink.add(proof));
             }
         }
+        complete = true;
         budget.note("count_hermite", "rank=" + rank + "; cuts=" + cuts.size() + "; complete=" + reduced + "; work=" + work);
         return true;
     }
 
     private boolean verified(CountProof.Derivation proof) {
-        if (original != null) return CountProof.verify(proof, allowance - work, used -> {
-            budget.charge(used);
-            work += used;
-        }) == CountProof.Verdict.VERIFIED;
-        long checks = 1024 + proof.steps().stream().mapToLong(s -> s.parents().keySet().stream()
-                .mapToLong(i -> 4L + axioms.get(i).terms().size()).sum()).sum();
-        if (checks > allowance - work) return false;
-        budget.charge(checks);
-        work += checks;
-        return CountProof.verify(proof, checks) == CountProof.Verdict.VERIFIED;
+        long before = budget.threadTicks();
+        var result = CountProof.replay(proof, budget, CountProof::verify);
+        work += budget.workSince(before);
+        return result == CountProof.Verdict.VERIFIED;
     }
 
     private void charge() {
-        if (original != null && work >= allowance) throw new Stop();
         budget.check();
         work++;
-    }
-
-    private static final class Stop extends RuntimeException {
-        Stop() { super(null, null, false, false); }
     }
 
     List<ExactLinearProgram.Constraint> cuts() {
         return List.copyOf(cuts);
     }
 
-    boolean projected() { return original != null; }
+    boolean projected() { return original != null && columns < variables; }
 
     // Only the verified cuts and their exact premises need a visit here.
     // Keep the original intervals instead of restarting all unrelated rows.
     boolean intersect(BigInteger[] lower, BigInteger[] upper) {
-        try {
-            for (var row : cuts)
-                if (!meet(row.terms(), row.upper(), lower, upper)) return false;
-            for (var row : axioms)
-                if (!meet(row.terms(), row.upper(), lower, upper)) return false;
-        } catch (Stop limit) {
-            // A partial sweep only tightens individual necessary bounds.
-        }
+        for (var row : cuts)
+            if (!meet(row.terms(), row.upper(), lower, upper)) return false;
+        for (var row : axioms)
+            if (!meet(row.terms(), row.upper(), lower, upper)) return false;
         return true;
     }
 

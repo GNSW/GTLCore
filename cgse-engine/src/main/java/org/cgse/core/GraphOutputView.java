@@ -12,8 +12,8 @@ import java.util.*;
  * proof is shared: accepted programs are rebuilt with all original outputs.
  */
 final class GraphOutputView<K> implements AutoCloseable {
-    private final PlanningBudget.Charges charges = new PlanningBudget.Charges();
-    private record Omission<K>(String recipe, K output, String targetSource) {}
+    private record Omission<K>(String recipe, K output) {}
+    private record Source(String id, GraphSourceRanking.Score score, int order) {}
 
     private final GraphCompiler<K> compiler;
     private final Map<K, GraphRecipe<K>> selected;
@@ -27,8 +27,12 @@ final class GraphOutputView<K> implements AutoCloseable {
     private final PlanningBudget budget;
     private final List<Omission<K>> omissions = new ArrayList<>();
     private final Map<String, GraphRecipe<K>> originals = new LinkedHashMap<>();
-    private final long allowance;
-    private long work, memory, graphMemory;
+    private long memory, graphMemory;
+    private GraphSourceRanking<K> ranking;
+    private final PriorityQueue<Source> alternatives;
+    private Iterator<GraphRecipe<K>> sources;
+    private String targetSource;
+    private int sourceOrder, omissionIndex;
     private int next;
     private GraphCompilation<K> compiling;
     private GraphCompiler.Compiled<K> checkedGraph;
@@ -66,9 +70,11 @@ final class GraphOutputView<K> implements AutoCloseable {
         this.policy = policy;
         this.budget = budget;
         this.started = started;
-        allowance = Math.min(262144, budget.remainingWork() / 16);
-        if (allowance < 8192 || compiler.catalog().size() > 8192) { complete = true; return; }
-        long before = budget.threadSearchTicks();
+        alternatives = new PriorityQueue<>((a, b) -> {
+            budget.operation(PlanningBudget.Operation.SCAN, 1);
+            int score = a.score().compareTo(b.score());
+            return score != 0 ? score : Integer.compare(a.order(), b.order());
+        });
         try {
             if (!eligible(graph, budget)) { complete = true; return; }
             long bytes = 4096L + 192L * compiler.catalog().size();
@@ -78,16 +84,16 @@ final class GraphOutputView<K> implements AutoCloseable {
                 // replacement slots/maps, and temporary dependency sets.
                 bytes += 128L * (recipe.slots().size() + recipe.outputs().size());
             }
-            if (budget.searchSince(before) >= allowance || !budget.tryReserve(bytes)) {
+            if (!budget.tryReserve(bytes)) {
                 complete = true;
                 return;
             }
             memory = bytes;
             // Target feedback first. Omitting a coproduct never removes its
             // real producer from the canonical compiler or changes its order.
-            for (int pass = 0; pass < 2 && omissions.size() < 8; pass++) for (var region : graph.regions()) {
+            for (int pass = 0; pass < 2; pass++) for (var region : graph.regions()) {
                 budget.check();
-                if (!region.cyclic() || omissions.size() == 8) continue;
+                if (!region.cyclic()) continue;
                 Set<K> consumed = new HashSet<>();
                 for (var recipe : region.recipes()) {
                     for (K input : recipe.inputs().keySet()) {
@@ -101,36 +107,14 @@ final class GraphOutputView<K> implements AutoCloseable {
                     for (K output : recipe.outputs().keySet()) {
                         budget.check();
                         if (!output.equals(target) && !recipe.reusableInputs().containsKey(output) &&
-                                consumed.contains(output) && omissions.size() < 8)
-                            omissions.add(new Omission<>(recipe.id(), output, null));
+                                consumed.contains(output))
+                            omissions.add(new Omission<>(recipe.id(), output));
                     }
                 }
             }
             complete = omissions.isEmpty();
             if (complete) close();
             else {
-                // A return-only target source can be balanced yet have no
-                // positive gain. Keep the selected choices first, then allow
-                // another target producer in the same bounded proposal queue.
-                var initial = List.copyOf(omissions);
-                var sources = compiler.producers(target);
-                // A bounded positive scout must not spend all its slots on
-                // unavailable distractors merely because they were listed
-                // first. Reachability only orders these trials; the canonical
-                // source frontier and every producer remain unchanged.
-                boolean crowded = sources.size() > 1 + (8 - initial.size()) / initial.size();
-                try (var ranking = crowded ? GraphSourceRanking.create(compiler, stock, external, target, force,
-                        budget, Math.min(32768, allowance / 4)) : null) {
-                    for (var producer : ranking == null ? sources : ranking.sources(target, false)) {
-                        budget.check();
-                        if (excluded.contains(producer.id()) || producer.equals(selected.get(target))) continue;
-                        for (var omission : initial) {
-                            if (omissions.size() == 8) break;
-                            omissions.add(new Omission<>(omission.recipe(), omission.output(), producer.id()));
-                        }
-                        if (omissions.size() == 8) break;
-                    }
-                }
                 for (var recipe : compiler.catalog()) {
                     budget.check();
                     originals.put(recipe.id(), recipe);
@@ -139,21 +123,19 @@ final class GraphOutputView<K> implements AutoCloseable {
         } catch (RuntimeException | Error failure) {
             close();
             throw failure;
-        } finally { work += charges.addSearch(budget, before); }
+        }
     }
 
     boolean step() {
         if (complete) return true;
-        long before = budget.threadSearchTicks();
         String failureBefore = budget.failureDetail();
         try {
             budget.checkpoint();
-            if (work >= allowance) { complete = true; return true; }
             if (restoring != null) {
                 if (!restoring.step()) return false;
                 result = restoring.plan;
                 if (result != null) {
-                    budget.note("output_view", "original_outputs_restored; witness; trials=" + next + "; work=" + work);
+                    budget.note("output_view", "original_outputs_restored; witness; trials=" + next);
                     complete = true;
                     return true;
                 }
@@ -177,8 +159,7 @@ final class GraphOutputView<K> implements AutoCloseable {
             }
             if (checkedGraph != null) {
                 if (checking == null)
-                    checking = GraphViewBounds.create(checkedGraph, target, amount, stock, seeds, external, force,
-                            budget, Math.min(4096, allowance - work));
+                    checking = GraphViewBounds.create(checkedGraph, target, amount, stock, seeds, external, force, budget);
                 if (checking != null && !checking.step()) return false;
                 boolean blocked = checking != null && checking.blocked();
                 if (checking != null) checking.close();
@@ -203,8 +184,32 @@ final class GraphOutputView<K> implements AutoCloseable {
             }
             budget.release(graphMemory);
             graphMemory = 0;
-            if (next == omissions.size()) { complete = true; return true; }
-            var omission = omissions.get(next++);
+            if (omissionIndex == omissions.size()) {
+                // The selected source failed all initial trials. Rank each
+                // alternative once, then reuse the same omission list lazily.
+                if (sources == null) {
+                    var producers = compiler.producers(target);
+                    if (producers.size() < 2) return complete = true;
+                    sources = producers.iterator();
+                    ranking = GraphSourceRanking.create(compiler, stock, external, target, force, budget);
+                }
+                if (ranking != null && !ranking.step()) return false;
+                if (sources.hasNext()) {
+                    budget.check();
+                    var producer = sources.next();
+                    if (excluded.contains(producer.id()) || producer.equals(selected.get(target))) return false;
+                    var score = ranking == null ? new GraphSourceRanking.Score(true, 0, 0)
+                            : ranking.score(target, producer, false, amount, false);
+                    alternatives.add(new Source(producer.id(), score, sourceOrder++));
+                    return false;
+                }
+                if (ranking != null) { ranking.close(); ranking = null; }
+                if (alternatives.isEmpty()) return complete = true;
+                targetSource = alternatives.remove().id();
+                omissionIndex = 0;
+            }
+            var omission = omissions.get(omissionIndex++);
+            next++;
             var source = originals.get(omission.recipe());
             budget.charge(source.outputs().size() + (long) source.slots().size());
             Map<K, Long> outputs = new LinkedHashMap<>(source.outputs());
@@ -230,8 +235,8 @@ final class GraphOutputView<K> implements AutoCloseable {
             Map<K, Integer> choices = new LinkedHashMap<>();
             for (var entry : order.entrySet()) {
                 GraphRecipe<K> preferred = selected.get(entry.getKey());
-                String wanted = entry.getKey().equals(target) && omission.targetSource() != null ?
-                        omission.targetSource() : preferred == null ? null : preferred.id();
+                String wanted = entry.getKey().equals(target) && targetSource != null ?
+                        targetSource : preferred == null ? null : preferred.id();
                 int index = 0;
                 for (var producer : entry.getValue()) {
                     budget.check();
@@ -248,12 +253,16 @@ final class GraphOutputView<K> implements AutoCloseable {
             budget.failureDetail(failureBefore);
             complete = true;
             return true;
-        } finally { work += charges.addSearch(budget, before); }
+        }
     }
 
     GraphPlan<K> result() { return result; }
 
     @Override public void close() {
+        if (ranking != null) ranking.close();
+        ranking = null;
+        alternatives.clear();
+        sources = null;
         if (compiling != null) compiling.close();
         if (checking != null) checking.close();
         if (solving != null) solving.close();

@@ -7,37 +7,23 @@ import java.math.BigInteger;
 import java.util.*;
 import java.util.function.Predicate;
 
-/** Short, guarded nogoods owned by one immutable count model, never by a catalog or JVM session. */
-final class CountViewConflicts implements AutoCloseable {
+/** Guarded nogoods owned by one immutable count model. */
+final class CountViewConflicts extends CountViewFacts {
 
-    private static final int MAX_FACTS = 64, MAX_ATOMS = 16, MAX_BITS = 1024;
+    // These bounds belong only to the persisted CountAffineConflictProof format.
+    private static final int ARCHIVE_ATOMS = 16;
 
     private record Fact(Object origin, CountConflict conflict, CountProof.Certificate source, List<CountProof.Row> mapping) {}
 
-    /** x[original] = scale * y + offset; reversing a unary bound needs no division. */
-    private record Coordinate(int original, BigInteger scale, BigInteger offset) {}
-
-    private final PlanningBudget budget;
-    private final CountModelViews.View original;
     private final List<Fact> facts = new ArrayList<>();
     private final Set<CountConflict> known = new HashSet<>();
-    private final Map<CountModelViews.View, Coordinate[]> lifts = new IdentityHashMap<>();
-    private long memory;
-
-    private CountViewConflicts(PlanningBudget budget, long bytes, CountModelViews.View original) {
-        this.budget = budget;
-        this.original = original;
-        memory = bytes;
-    }
-
-    static CountViewConflicts create(PlanningBudget budget) {
-        return create(budget, null);
+    private CountViewConflicts(PlanningBudget budget, CountModelViews.View original) {
+        super(budget, original);
     }
 
     static CountViewConflicts create(PlanningBudget budget, CountModelViews.View original) {
-        // Includes transient mapping/normalization of one short conjunction.
-        long bytes = 32768;
-        return bytes <= budget.availableBytes() / 8 && budget.tryReserve(bytes) ? new CountViewConflicts(budget, bytes, original) : null;
+        Objects.requireNonNull(original);
+        return budget.tryReserveAfterCache(OWNER_BYTES) ? new CountViewConflicts(budget, original) : null;
     }
 
     int version() {
@@ -54,78 +40,93 @@ final class CountViewConflicts implements AutoCloseable {
                  List<CountConflict> learned, CountFactCursor cursor, Object origin) {
         cursor.bind(this, view, origin, true);
         if (!cursor.ready(learned.size(), budget)) return;
-        if (facts.size() >= MAX_FACTS || lower.length != view.lower().length || upper.length != lower.length) {
-            cursor.next = learned.size();
-            return;
-        }
         var journal = budget.proofJournal();
-        if (journal != null && (original == null || view.lower().length > 1024 || view.rows().size() > 2048 ||
-                Arrays.stream(view.lower()).anyMatch(v -> v.signum() < 0))) {
+        if (!exportable(view) || lower.length != view.lower().length || upper.length != lower.length ||
+                journal != null && !archivable(view)) {
             cursor.next = learned.size();
             return;
-        }
-        List<ExactLinearProgram.Constraint> guards = new ArrayList<>();
-        // A shared declared domain carries no additional guards. Any
-        // different pair of arrays still requires a complete comparison.
-        boolean declared = lower == view.lower() && upper == view.upper();
-        for (int i = 0; !declared && i < lower.length; i++) {
-            budget.check();
-            if (lower[i].compareTo(view.lower()[i]) > 0)
-                guards.add(bound(i, true, lower[i]));
-            if (upper[i] != null && (view.upper()[i] == null || upper[i].compareTo(view.upper()[i]) < 0))
-                guards.add(bound(i, false, upper[i]));
-            if (guards.size() > MAX_ATOMS) { cursor.next = learned.size(); return; }
         }
         Coordinate[] lift = view.substitution() == null ? null : lift(view, cursor);
         if (view.substitution() != null && lift == null) return;
-        int before = facts.size();
-        for (; cursor.next < learned.size() && facts.size() < MAX_FACTS; cursor.advance()) {
-            budget.check();
-            var assumptions = learned.get(cursor.next).assumptions();
-            if (assumptions.size() + guards.size() > MAX_ATOMS) continue;
-            var guarded = new ArrayList<>(guards);
-            guarded.addAll(assumptions);
-            CountConflict value = canonical(guarded, lower.length);
-            if (value == null) continue;
-            CountConflict sourceClause = value;
-            if (lift != null) {
-                List<ExactLinearProgram.Constraint> original = new ArrayList<>();
-                boolean supported = true;
-                for (var row : value.assumptions()) {
+        List<ExactLinearProgram.Constraint> guards = new ArrayList<>();
+        try (var premises = new Visit(cursor)) {
+            // Only bounds stronger than the declared domain are additional premises.
+            if (lower != view.lower() || upper != view.upper()) {
+                long bytes = 0;
+                for (int i = 0; i < lower.length; i++) {
                     budget.check();
-                    var term = row.terms().entrySet().iterator().next();
-                    Coordinate coordinate = lift[term.getKey()];
-                    if (coordinate == null) {
-                        supported = false;
-                        break;
+                    if (lower[i].compareTo(view.lower()[i]) > 0) {
+                        if (!premises.workspace(bytes += 448L + words(lower[i]))) return;
+                        guards.add(bound(i, true, lower[i]));
                     }
-                    BigInteger sign = term.getValue().multiply(BigInteger.valueOf(coordinate.scale.signum()));
-                    BigInteger rhs = coordinate.scale.abs().multiply(row.upper()).add(sign.multiply(coordinate.offset));
-                    original.add(new ExactLinearProgram.Constraint(Map.of(coordinate.original, sign), rhs));
-                }
-                if (!supported) continue;
-                value = canonical(original, view.substitution().coordinates().size());
-            }
-            if (value == null || known.contains(value)) continue;
-            long bytes = 256L + 512L * value.assumptions().size();
-            if (journal != null) {
-                bytes += 1024L + 1024L * (view.shape().terms() + 2L * lower.length) + 512L * view.rows().size();
-                if (view.substitution() != null) for (var expression : view.substitution().coordinates()) {
-                    budget.check();
-                    bytes += 1024L * (1L + expression.terms().size());
+                    if (upper[i] != null && (view.upper()[i] == null || upper[i].compareTo(view.upper()[i]) < 0)) {
+                        if (!premises.workspace(bytes += 448L + words(upper[i]))) return;
+                        guards.add(bound(i, false, upper[i]));
+                    }
                 }
             }
-            // Optional knowledge must leave workspace for the active engine.
-            if (!cursor.reserve(budget, bytes, 8)) break;
-            memory += bytes;
-            var proof = journal == null ? null : CountAffineConflictProof.clause(lower.length,
-                    CountAffineProof.axioms(view), sourceClause.assumptions().stream().map(CountProof::row).toList());
-            facts.add(new Fact(origin, value, proof, proof == null ? List.of() : CountAffineProof.mapping(view)));
-            known.add(value);
+            int before = facts.size(), start = cursor.next;
+            for (; cursor.next < learned.size(); cursor.advance()) {
+                budget.check();
+                if (cursor.next != start && budget.yieldRequested()) break;
+                var assumptions = learned.get(cursor.next).assumptions();
+                long count = (long) assumptions.size() + guards.size();
+                if (count > Integer.MAX_VALUE - 8L) continue;
+                try (var visit = new Visit(cursor)) {
+                    long workspace = 256L + 1024L * count;
+                    if (!visit.workspace(workspace)) break;
+                    List<ExactLinearProgram.Constraint> guarded = new ArrayList<>((int) count);
+                    guarded.addAll(guards);
+                    guarded.addAll(assumptions);
+                    CountConflict source = canonical(guarded, lower.length);
+                    if (source == null || journal != null && source.assumptions().size() > ARCHIVE_ATOMS) continue;
+                    CountConflict value = source;
+                    if (lift != null) {
+                        value = translate(source, lift, view.substitution().coordinates().size(), visit, workspace);
+                        if (cursor.waiting()) break;
+                    }
+                    if (value == null || known.contains(value)) continue;
+                    long bytes = 256L + 512L * value.assumptions().size();
+                    for (var row : value.assumptions()) bytes += words(row.upper());
+                    if (journal != null) bytes += proofBytes(view);
+                    if (!visit.retain(bytes)) break;
+                    var proof = journal == null ? null : CountAffineConflictProof.clause(lower.length,
+                            CountAffineProof.axioms(view), source.assumptions().stream().map(CountProof::row).toList());
+                    facts.add(new Fact(origin, value, proof, proof == null ? List.of() : CountAffineProof.mapping(view)));
+                    known.add(value);
+                }
+            }
+            if (facts.size() > before)
+                budget.note("count_view_conflicts", "origin=" + view.name() + "; published=" + (facts.size() - before) +
+                        "; guards=" + guards.size() + "; version=" + facts.size() + "; scope=owned_count_model");
         }
-        if (facts.size() > before)
-            budget.note("count_view_conflicts", "origin=" + view.name() + "; published=" + (facts.size() - before) +
-                    "; guards=" + guards.size() + "; version=" + facts.size() + "; scope=owned_count_model");
+    }
+
+    private boolean archivable(CountModelViews.View view) {
+        if (view.lower().length > 1024) return false;
+        long axioms = view.rows().size() + (long) view.lower().length;
+        for (int i = 0; i < view.lower().length; i++) {
+            budget.check();
+            if (view.lower()[i].signum() < 0) return false;
+            if (view.upper()[i] != null) axioms++;
+        }
+        return axioms <= 4096;
+    }
+
+    private CountConflict translate(CountConflict source, Coordinate[] lift, int variables, Visit visit, long bytes) {
+        var mapped = new ArrayList<ExactLinearProgram.Constraint>();
+        for (var row : source.assumptions()) {
+            budget.check();
+            var term = row.terms().entrySet().iterator().next();
+            Coordinate coordinate = lift[term.getKey()];
+            if (coordinate == null) return null;
+            bytes += words(coordinate.scale()) + words(coordinate.offset()) + words(row.upper());
+            if (!visit.workspace(bytes)) return null;
+            var sign = term.getValue().multiply(BigInteger.valueOf(coordinate.scale().signum()));
+            var rhs = coordinate.scale().abs().multiply(row.upper()).add(sign.multiply(coordinate.offset()));
+            mapped.add(new ExactLinearProgram.Constraint(Map.of(coordinate.original(), sign), rhs));
+        }
+        return canonical(mapped, variables);
     }
 
     int transfer(CountModelViews.View view, int after, Object consumer, Predicate<CountConflict> accept) {
@@ -137,77 +138,53 @@ final class CountViewConflicts implements AutoCloseable {
         cursor.bind(this, view, consumer, false);
         var journal = budget.proofJournal();
         if (!cursor.ready(facts.size(), budget)) return 0;
+        if (!exportable(view)) { cursor.next = facts.size(); return 0; }
         int after = cursor.next;
         int imported = 0;
-        long started = budget.threadTicks(), allowance = Math.min(32768, budget.remainingWork() / 32);
         for (; cursor.next < facts.size(); cursor.advance()) {
             budget.check();
+            if (cursor.next != after && budget.yieldRequested()) break;
             Fact fact = facts.get(cursor.next);
             if (fact.origin == consumer) continue;
-            CountConflict value = view.substitution() == null ? fact.conflict : view.substitution().conflict(fact.conflict, budget);
-            value = canonical(value.assumptions(), view.lower().length);
-            if (value != null && journal != null && !cursor.recorded(journal)) {
-                long left = allowance - (budget.workSince(started));
-                if (left <= 0) {
-                    if (cursor.next == after) cursor.advance();
-                    break;
+            try (var visit = new Visit(cursor)) {
+                CountConflict value = fact.conflict;
+                if (view.substitution() != null) {
+                    long bytes = 256L + 512L * value.assumptions().size();
+                    for (var atom : value.assumptions()) {
+                        long mapped = mappedBytes(view, atom);
+                        if (mapped < 0) { bytes = -1; break; }
+                        bytes += mapped;
+                    }
+                    if (bytes < 0) continue;
+                    if (!visit.workspace(bytes)) break;
+                    value = canonical(view.substitution().conflict(value, budget).assumptions(), view.lower().length);
+                    if (value == null) continue;
                 }
-                if (original == null || fact.source == null || original.lower().length > 1024 || view.lower().length > 1024 ||
-                        original.rows().size() > 2048 || view.rows().size() > 2048 ||
-                        Arrays.stream(original.lower()).anyMatch(v -> v.signum() < 0) ||
-                        Arrays.stream(view.lower()).anyMatch(v -> v.signum() < 0))
-                    continue;
-                var proof = new CountAffineConflictProof.Certificate(original.lower().length, CountAffineProof.axioms(original),
-                        fact.source, fact.mapping, fact.conflict.assumptions().stream().map(CountProof::row).toList(),
-                        view.lower().length, CountAffineProof.axioms(view), CountAffineProof.mapping(view),
-                        value.assumptions().stream().map(CountProof::row).toList());
-                var verdict = CountAffineConflictProof.verify(proof, left, budget::charge);
-                if (verdict == CountProof.Verdict.INCOMPLETE && cursor.next != after) break;
-                if (verdict != CountProof.Verdict.VERIFIED || !new CountProof.Export(journal, budget).add(proof)) continue;
-                cursor.recordedAt(journal);
+                if (journal != null && !cursor.recorded(journal)) {
+                    if (fact.source == null || !archivable(original) || !archivable(view)
+                            || value.assumptions().size() > ARCHIVE_ATOMS) continue;
+                    if (!visit.workspace(proofBytes(original) + proofBytes(view))) break;
+                    var proof = new CountAffineConflictProof.Certificate(original.lower().length, CountAffineProof.axioms(original),
+                            fact.source, fact.mapping, fact.conflict.assumptions().stream().map(CountProof::row).toList(),
+                            view.lower().length, CountAffineProof.axioms(view), CountAffineProof.mapping(view),
+                            value.assumptions().stream().map(CountProof::row).toList());
+                    var verdict = CountProof.replay(proof, budget, CountAffineConflictProof::verify);
+                    if (verdict != CountProof.Verdict.VERIFIED || !new CountProof.Export(journal, budget).add(proof)) continue;
+                    cursor.recordedAt(journal);
+                }
+                if (accept.test(value)) imported++;
+                if (cursor.waiting()) break;
             }
-            if (value != null && accept.test(value)) imported++;
-            if (cursor.waiting()) break;
         }
         return imported;
     }
 
-    private Coordinate[] lift(CountModelViews.View view, CountFactCursor cursor) {
-        Coordinate[] result = lifts.get(view);
-        if (result != null) return result;
-        long bytes = 256L + 96L * view.lower().length;
-        if (!cursor.reserve(budget, bytes, 1)) return null;
-        try {
-            result = new Coordinate[view.lower().length];
-            var expressions = view.substitution().coordinates();
-            for (int i = 0; i < expressions.size(); i++) {
-                budget.check();
-                var expression = expressions.get(i);
-                if (expression.terms().size() != 1 || expression.constant().bitLength() > MAX_BITS) continue;
-                var term = expression.terms().entrySet().iterator().next();
-                int id = term.getKey();
-                BigInteger scale = term.getValue();
-                if (scale.signum() == 0 || scale.bitLength() > MAX_BITS) continue;
-                if (result[id] == null || scale.abs().compareTo(result[id].scale.abs()) < 0)
-                    result[id] = new Coordinate(i, scale, expression.constant());
-            }
-            lifts.put(view, result);
-            memory += bytes;
-            bytes = 0;
-        } finally {
-            if (bytes != 0) budget.release(bytes);
-        }
-        return result;
-    }
-
     /** null means unsupported or an impossible conjunction, neither of which excludes any solution. */
     private CountConflict canonical(List<ExactLinearProgram.Constraint> assumptions, int variables) {
-        if (assumptions.size() > MAX_ATOMS) return null;
         Map<Integer, ExactLinearProgram.Constraint> rows = new TreeMap<>();
         for (var input : assumptions) {
             budget.check();
-            if (input.terms().size() > 1 || input.upper().bitLength() > MAX_BITS) return null;
-            if (input.terms().values().stream().anyMatch(value -> value.bitLength() > MAX_BITS)) return null;
+            if (input.terms().size() > 1) return null;
             var row = CountReduction.normalize(input);
             if (row.terms().isEmpty()) {
                 if (row.upper().signum() < 0) return null;
@@ -235,8 +212,6 @@ final class CountViewConflicts implements AutoCloseable {
     public void close() {
         facts.clear();
         known.clear();
-        lifts.clear();
-        budget.release(memory);
-        memory = 0;
+        super.close();
     }
 }

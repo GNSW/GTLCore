@@ -12,6 +12,9 @@ import java.util.*;
 public final class CountProof {
 
     static final long MAX_ARCHIVE_MEMORY = 128L << 20;
+    static final int MAX_VARIABLES = 16384;
+    // CGPF records whether each induction step includes synthetic idle moves.
+    private static final int INDUCTION_MODE = 0x43475046;
 
     private CountProof() {}
 
@@ -106,6 +109,19 @@ public final class CountProof {
         }
     }
 
+    @FunctionalInterface
+    interface Replay<P> {
+        Verdict verify(P proof, long maximumWork, java.util.function.LongConsumer charged);
+    }
+
+    // Public replay has its own caller-provided ceiling. An in-request
+    // implication is one atomic certificate: the verifier sees exactly the
+    // request's current room and debits actual service, also on rejection.
+    // An incomplete replay never licenses a cut.
+    static <P> Verdict replay(P proof, PlanningBudget budget, Replay<P> checker) {
+        return checker.verify(proof, budget.requireSearchRoom(), budget::charge);
+    }
+
     public enum Verdict {
         VERIFIED,
         INVALID,
@@ -160,11 +176,19 @@ public final class CountProof {
         }
     }
 
+    static boolean supportsSymmetry(int variables, int axioms, int permutations) {
+        return variables >= 1 && variables <= 192 && axioms <= 1024 && permutations <= 16;
+    }
+
     public static Verdict verify(Symmetry proof, long maximumWork) {
+        return verify(proof, maximumWork, ignored -> {});
+    }
+
+    static Verdict verify(Symmetry proof, long maximumWork, java.util.function.LongConsumer charged) {
         if (maximumWork <= 0) return Verdict.INCOMPLETE;
         if (proof == null) return Verdict.INVALID;
         int n = proof.variables;
-        if (n < 1 || n > 192 || proof.axioms.size() > 1024 || proof.permutations.size() > 16 ||
+        if (!supportsSymmetry(n, proof.axioms.size(), proof.permutations.size()) ||
                 proof.permutations.size() != proof.leaders.size())
             return Verdict.INVALID;
         long[] work = { maximumWork };
@@ -198,6 +222,8 @@ public final class CountProof {
             return Verdict.VERIFIED;
         } catch (CheckLimit limit) {
             return Verdict.INCOMPLETE;
+        } finally {
+            charged.accept(maximumWork - work[0]);
         }
     }
 
@@ -472,12 +498,19 @@ public final class CountProof {
         }
     }
 
+    static boolean supportsClique(int variables, int literals) {
+        return variables >= 0 && variables <= 16384 && literals >= 2 && literals <= 256;
+    }
+
     public static Verdict verify(Clique proof, long maximumWork) {
+        return verify(proof, maximumWork, ignored -> {});
+    }
+
+    static Verdict verify(Clique proof, long maximumWork, java.util.function.LongConsumer charged) {
         if (maximumWork <= 0) return Verdict.INCOMPLETE;
         if (proof == null) return Verdict.INVALID;
-        if (proof.variables < 0 || proof.variables > 16384 ||
+        if (!supportsClique(proof.variables, proof.literals.size()) ||
                 proof.lower.size() != proof.variables || proof.upper.size() != proof.variables ||
-                proof.literals.size() < 2 || proof.literals.size() > 256 ||
                 proof.witnesses.size() != proof.literals.size() * (proof.literals.size() - 1) / 2)
             return Verdict.INVALID;
         long[] work = { maximumWork };
@@ -540,6 +573,8 @@ public final class CountProof {
             return Verdict.VERIFIED;
         } catch (CheckLimit limit) {
             return Verdict.INCOMPLETE;
+        } finally {
+            charged.accept(maximumWork - work[0]);
         }
     }
 
@@ -1068,6 +1103,7 @@ public final class CountProof {
                     version = 0x43475043;
                 if (!affine.isEmpty()) version = 0x43475044;
                 if (!affineConflicts.isEmpty()) version = 0x43475045;
+            if (inductions.stream().anyMatch(proof -> !proof.paddedStep())) version = INDUCTION_MODE;
                 output.writeInt(version);
                 output.writeBoolean(truncated);
                 output.writeInt(length(entries.size(), 8192));
@@ -1186,7 +1222,8 @@ public final class CountProof {
                         vectors(output, List.of(proof.problem().initial(), proof.problem().goal()));
                         vectors(output, proof.problem().inputs());
                         vectors(output, proof.problem().outputs());
-                        output.writeInt(length(proof.depth(), 6));
+                        if (version >= INDUCTION_MODE) output.writeBoolean(proof.paddedStep());
+                        output.writeInt(length(proof.depth(), CountInduction.maximumDepth(proof.problem(), proof.paddedStep())));
                         certificate(output, proof.base(), version);
                         certificate(output, proof.induction(), version);
                     }
@@ -1359,7 +1396,7 @@ public final class CountProof {
         }
 
         long certificate(Certificate value) {
-            require(value.variables >= 0 && value.variables <= 16384 && value.derived.size() <= MAX_PROOFS);
+            require(value.variables >= 0 && value.variables <= MAX_VARIABLES && value.derived.size() <= MAX_PROOFS);
             scan(value.forbidden.size(), MAX_PROOFS);
             scan(value.farkas.size(), 65536);
             long result = sum(128, text(value.scope), rows(value.axioms), list(value.forbidden.size()),
@@ -1432,7 +1469,8 @@ public final class CountProof {
         }
 
         long induction(CountInduction.Proof value) {
-            require(value.depth() >= 0 && value.depth() <= 6 && value.problem().initial().size() <= 16384 &&
+            require(value.depth() >= 0 && value.depth() <= CountInduction.maximumDepth(value.problem(), value.paddedStep()) &&
+                    value.problem().initial().size() <= 16384 &&
                     value.problem().goal().size() <= 16384);
             var problem = value.problem();
             return sum(256, certificate(value.base()), certificate(value.induction()), vector(problem.initial()),
@@ -1560,10 +1598,54 @@ public final class CountProof {
         return verify(proof, maximumWork, unused -> {});
     }
 
+    /** Debit each unbounded propagation loop at the row that consumes it.
+     * Advancing the mark before the callback prevents a second debit when an
+     * enclosing account refuses the operation or reports cancellation. */
+    static final class ReplayMeter implements java.util.function.LongConsumer {
+        private final long[] left;
+        private final java.util.function.LongConsumer charged;
+        private long mark;
+        private final PlanningBudget optional;
+
+        ReplayMeter(long[] left, java.util.function.LongConsumer charged) {
+            this(left, charged, null);
+        }
+
+        private ReplayMeter(long[] left, java.util.function.LongConsumer charged, PlanningBudget optional) {
+            this.left = left;
+            this.charged = charged;
+            this.optional = optional;
+            this.mark = left[0];
+        }
+
+        @Override public void accept(long units) {
+            charge(left, units);
+            settle();
+        }
+
+        void settle() {
+            long debit = mark - left[0];
+            mark = left[0];
+            if (debit != 0) charged.accept(debit);
+        }
+    }
+
     static Verdict verify(Certificate proof, long maximumWork, java.util.function.LongConsumer charged) {
-        if (proof == null || proof.variables < 0 || proof.variables > 16384) return Verdict.INVALID;
+        return verify(proof, maximumWork, charged, null);
+    }
+
+    /** A cross-view suggestion may be declined at a scheduling boundary.
+     * Public replay and a solver's own proof never use this shortcut. */
+    static Verdict verifyImport(Certificate proof, PlanningBudget budget) {
+        return verify(proof, budget.requireSearchRoom(), budget::charge, budget);
+    }
+
+    private static Verdict verify(Certificate proof, long maximumWork, java.util.function.LongConsumer charged,
+                                  PlanningBudget optional) {
+        if (proof == null || proof.variables < 0 || proof.variables > MAX_VARIABLES) return Verdict.INVALID;
         if (maximumWork <= 0) return Verdict.INCOMPLETE;
         long[] work = { maximumWork };
+        var meter = new ReplayMeter(work, charged, optional);
         try {
             // A pure dual contradiction can validate the input as it consumes
             // each coefficient. No preliminary scan, copy or second term charge.
@@ -1581,6 +1663,7 @@ public final class CountProof {
             // use them, including in a closed infeasibility certificate.
             List<Row> available = new ArrayList<>(proof.axioms);
             if (!derive(proof.variables, available, proof.derived, work)) return Verdict.INVALID;
+            int premises = available.size();
             List<List<Row>> established = new ArrayList<>();
             for (var clause : proof.forbidden) {
                 int base = available.size();
@@ -1588,18 +1671,27 @@ public final class CountProof {
                 // Most leaf exclusions follow directly from a material row.
                 // Avoid scanning the entire accumulated clause archive for
                 // each such tuple before even propagating its assumptions.
-                if (!contradiction(proof.variables, available, List.of(), work) &&
-                        (established.isEmpty() || !contradiction(proof.variables, available, established, work)))
+                if (!contradiction(proof.variables, available, List.of(), meter) &&
+                        (established.isEmpty() || !contradiction(proof.variables, available, established, meter)))
                     return Verdict.INVALID;
                 available.subList(base, available.size()).clear();
-                established.add(clause);
+                // A verified single-row exclusion is an integer inequality.
+                // Add its exact complement only after checking it, matching
+                // the live prefix used by failed-bound replay.
+                if (clause.size() == 1 && clause.get(0).terms.size() == 1) {
+                    var denied = clause.get(0);
+                    charge(work, 1L + denied.terms.size());
+                    var opposite = new HashMap<Integer, BigInteger>();
+                    denied.terms.forEach((id, value) -> opposite.put(id, value.negate()));
+                    available.add(new Row(opposite, denied.upper.negate().subtract(BigInteger.ONE)));
+                } else established.add(clause);
             }
-            if (!proof.farkas.isEmpty()) return dual(proof, available, work);
-            return !proof.closed || contradiction(proof.variables, available, established, work) ? Verdict.VERIFIED : Verdict.INVALID;
+            if (!proof.farkas.isEmpty()) return dual(proof, available.subList(0, premises), work);
+            return !proof.closed || contradiction(proof.variables, available, established, meter) ? Verdict.VERIFIED : Verdict.INVALID;
         } catch (CheckLimit limit) {
             return Verdict.INCOMPLETE;
         } finally {
-            charged.accept(maximumWork - work[0]);
+            meter.settle();
         }
     }
 
@@ -1638,13 +1730,12 @@ public final class CountProof {
         if (amount > work[0]) throw new CheckLimit();
         work[0] -= amount;
     }
-    private static boolean contradiction(int variables, List<Row> axioms, List<List<Row>> clauses, long[] work) {
-        charge(work, 1L + variables);
-        var box = new Box(variables, units -> charge(work, units));
-        BigInteger[] low = box.low, high = box.high;
-        boolean changed;
-        do {
-            changed = false;
+    private static boolean contradiction(int variables, List<Row> axioms, List<List<Row>> clauses, ReplayMeter meter) {
+        var work = meter.left;
+        meter.accept(1L + variables);
+        var sweep = new Sweep(variables, meter);
+        BigInteger[] low = sweep.box.low, high = sweep.box.high;
+        for (;;) {
             List<Row> units = new ArrayList<>();
             for (var clause : clauses) {
                 tick(work);
@@ -1675,11 +1766,97 @@ public final class CountProof {
             }
             for (int i = 0; i < axioms.size() + units.size(); i++) {
                 var row = i < axioms.size() ? axioms.get(i) : units.get(i - axioms.size());
-                if (box.rejects(row.terms, row.upper)) return true;
-                changed |= box.changed;
+                if (sweep.rejects(row.terms, row.upper)) return true;
             }
-        } while (changed);
-        return false;
+            if (sweep.inductive()) return true;
+            // Tightening a cyclic box one unit at a time can monopolize
+            // the entire request. Finish the pass that reaches new bounds.
+            // If only known endpoints moved and another task is due,
+            // decline the hint without adding the row or learning a fact.
+            if (meter.optional != null && !sweep.extended && sweep.changed && meter.optional.yieldRequested())
+                throw new CheckLimit();
+            if (!sweep.advance()) return false;
+        }
+    }
+
+    /**
+     * A finite induction on the forced endpoint updates of a replay.
+     * Write the endpoints as low and -high. Use observed positive
+     * displacements d as a proposed translation. From bounds stronger
+     * by k*d, the same row can tighten endpoint i by at least k*d[i] more
+     * whenever the other terms gain at least |a[i]|*d[i] in the minimum.
+     * Check this for every write, including intermediate writes. If every
+     * translated endpoint also advances by d[i], replaying the fixed trace
+     * takes k to k+1. No finite integer solution can meet all those bounds.
+     */
+    static final class Sweep implements Box.Changes {
+        private final Box box;
+        private final java.util.function.LongConsumer meter;
+        private BigInteger[] direction, moved;
+        private int pending, changes;
+        private boolean supported, changed, extended;
+        private Map<Integer, BigInteger> row;
+        private BigInteger slope;
+
+        Sweep(int variables, java.util.function.LongConsumer meter) {
+            this.meter = meter;
+            box = new Box(variables, meter);
+            box.updates = this;
+            direction = new BigInteger[2 * variables];
+            moved = new BigInteger[2 * variables];
+        }
+
+        boolean rejects(Map<Integer, BigInteger> terms, BigInteger upper) {
+            row = terms;
+            slope = null;
+            return box.rejects(terms, upper);
+        }
+
+        @Override public void tighten(int column, boolean lower) {
+            int target = 2 * column + (lower ? 0 : 1);
+            var old = moved[target];
+            changed = true;
+            if (old == null) { changes++; extended = true; }
+            // A newly finite upper bound can suggest a direction for the
+            // next pass. This pass alone cannot prove an induction on it.
+            var delta = lower ? box.low[column].subtract(box.previous)
+                    : box.previous == null ? BigInteger.ONE : box.previous.subtract(box.high[column]);
+            moved[target] = old == null ? delta : delta.min(old);
+            var shift = direction[target];
+            if (supported && shift != null) {
+                if (old == null && delta.compareTo(shift) >= 0) pending--;
+                if (slope == null) {
+                    meter.accept(row.size());
+                    slope = BigInteger.ZERO;
+                    for (var term : row.entrySet()) {
+                        var c = term.getValue();
+                        var gain = direction[2 * term.getKey() + (c.signum() < 0 ? 1 : 0)];
+                        if (gain != null) slope = slope.add(gain.multiply(c.abs()));
+                    }
+                }
+                // Solving for the target cancels its own opposite endpoint.
+                if (direction[target ^ 1] != null) shift = shift.add(direction[target ^ 1]);
+                if (slope.compareTo(shift.multiply(row.get(column).abs())) < 0) supported = false;
+            }
+        }
+
+        boolean inductive() { return supported && pending == 0; }
+
+        boolean advance() {
+            if (!changed) return false;
+            changed = false;
+            // Depending on row order a feedback wave can span several
+            // scans. Collect a new direction until a scan adds no endpoint.
+            if (extended) { extended = false; return true; }
+            meter.accept(1L + direction.length);
+            var prior = direction;
+            direction = moved; moved = prior;
+            Arrays.fill(moved, null);
+            pending = changes;
+            changes = 0;
+            supported = true;
+            return true;
+        }
     }
 
     /** Nonnegative integer interval propagation, with no implicit upper
@@ -1689,6 +1866,7 @@ public final class CountProof {
         private final java.util.function.LongConsumer meter;
         interface Changes { void tighten(int column, boolean lower); }
 
+        private BigInteger previous;
         boolean changed;
         Changes updates;
 
@@ -1724,6 +1902,7 @@ public final class CountProof {
                 if (coefficient.signum() > 0) {
                     BigInteger bound = floor(remainder, coefficient);
                     if (high[id] == null || bound.compareTo(high[id]) < 0) {
+                        previous = high[id];
                         high[id] = bound;
                         changed = true;
                         if (updates != null) updates.tighten(id, false);
@@ -1731,6 +1910,7 @@ public final class CountProof {
                 } else {
                     BigInteger bound = floor(remainder, coefficient.negate()).negate();
                     if (bound.compareTo(low[id]) > 0) {
+                        previous = low[id];
                         low[id] = bound;
                         changed = true;
                         if (updates != null) updates.tighten(id, true);
@@ -1950,7 +2130,7 @@ public final class CountProof {
 
     static void certificate(DataOutputStream output, Certificate proof, int version) throws IOException {
         output.writeUTF(proof.scope);
-        output.writeInt(length(proof.variables, 16384));
+        output.writeInt(length(proof.variables, MAX_VARIABLES));
         rows(output, proof.axioms);
         output.writeInt(length(proof.forbidden.size(), 8192));
         for (var clause : proof.forbidden) rows(output, clause);
@@ -1977,7 +2157,7 @@ public final class CountProof {
     static Certificate certificate(DataInputStream input, int version) throws IOException {
         reserve(input, 320);
         String scope = text(input);
-        int variables = length(input, 16384);
+        int variables = length(input, MAX_VARIABLES);
         List<Row> axioms = rows(input);
         List<List<Row>> forbidden = new ArrayList<>();
         for (int n = items(input, 8192, 112); n > 0; n--) forbidden.add(rows(input));
@@ -2006,7 +2186,7 @@ public final class CountProof {
         Journal journal = new Journal(MAX_ARCHIVE_MEMORY);
         try (var input = Decoder.open(path, ProofArchive.MAX_FILE)) {
             int version = input.readInt();
-            if ((version < 0x43475032 || version > 0x43475039) && (version < 0x43475041 || version > 0x43475045)) throw new IOException("Unsupported certificate format");
+            if ((version < 0x43475032 || version > 0x43475039) && (version < 0x43475041 || version > INDUCTION_MODE)) throw new IOException("Unsupported certificate format");
             boolean truncated = flag(input);
             for (int remaining = items(input, 8192, 160); remaining > 0; remaining--) journal.add(certificate(input, version));
             for (int n = items(input, 8192, 160); n > 0; n--) {
@@ -2123,8 +2303,9 @@ public final class CountProof {
                 var boundaries = vectors(input);
                 if (boundaries.size() != 2) throw new IOException("Invalid induction boundaries");
                 var problem = new CountInduction.Problem(boundaries.get(0), boundaries.get(1), vectors(input), vectors(input));
-                int depth = length(input, 6);
-                journal.add(new CountInduction.Proof(problem, depth, certificate(input, version), certificate(input, version)));
+                boolean padded = version < INDUCTION_MODE || flag(input);
+                int depth = length(input, CountInduction.maximumDepth(problem, padded));
+                journal.add(new CountInduction.Proof(problem, depth, padded, certificate(input, version), certificate(input, version)));
             }
             if (version >= 0x43475044) for (int n = items(input, 8192, 160); n > 0; n--) journal.add(CountAffineProof.read(input));
             if (version >= 0x43475045) for (int n = items(input, 8192, 160); n > 0; n--) journal.add(CountAffineConflictProof.read(input));

@@ -19,13 +19,11 @@ import static org.cgse.core.CheckedAmounts.*;
  * A feasible relaxation, failed pivot check or stop supplies no conclusion.
  */
 final class CountFarkasProof implements AutoCloseable {
-    private final PlanningBudget.Charges charges = new PlanningBudget.Charges();
     private enum Phase { SCALE, INSERT, SOLVE, VERIFY, DONE }
 
     private final PlanningBudget budget;
     private final List<ExactLinearProgram.Constraint> rows;
-    private final long allowance;
-    private long work, memory;
+    private long memory;
     private CountDualTableau tableau;
     private BigInteger[] scales, sums;
     private BigInteger scale, weight, upper = ZERO;
@@ -34,95 +32,94 @@ final class CountFarkasProof implements AutoCloseable {
     private boolean blocked;
     private Phase phase = Phase.SCALE;
 
-    CountFarkasProof(int variables, List<ExactLinearProgram.Constraint> rows, PlanningBudget budget, long allowance) {
+    CountFarkasProof(int variables, List<ExactLinearProgram.Constraint> rows, PlanningBudget budget) {
         this.rows = rows;
         this.budget = budget;
-        this.allowance = Math.min(allowance, budget.remainingWork());
         long bytes = 1024L + 112L * rows.size() + 160L * variables;
-        if (this.allowance <= 0 || !budget.tryReserve(bytes)) { phase = Phase.DONE; return; }
+        if (!budget.tryReserve(bytes)) { phase = Phase.DONE; return; }
         memory = bytes;
-        scales = new BigInteger[rows.size()];
-        sums = new BigInteger[variables];
-        tableau = CountDualTableau.prices(variables, budget);
+        try {
+            scales = new BigInteger[rows.size()];
+            sums = new BigInteger[variables];
+            tableau = CountDualTableau.prices(variables, budget);
+        } catch (RuntimeException | Error failure) {
+            close();
+            throw failure;
+        }
     }
 
     boolean step() {
         if (phase == Phase.DONE) return true;
-        long before = budget.threadTicks();
-        try {
-            budget.checkpoint();
-            if (work >= allowance) return finish();
-            if (phase == Phase.SOLVE) {
-                if (!tableau.step()) return false;
-                if (!tableau.hasSeparator()) return finish();
-                index = 0;
-                phase = Phase.VERIFY;
-                return false;
-            }
-            for (int i = 0; i < 64 && index < rows.size(); i++) {
-                budget.check();
-                var row = rows.get(index);
-                if (phase == Phase.SCALE) {
-                    if (entries == null) {
-                        scale = ZERO;
-                        entries = row.terms().entrySet().iterator();
-                    }
-                    if (!scale.equals(ONE) && entries.hasNext()) {
-                        scale = gcd(scale, entries.next().getValue());
-                        continue;
-                    }
-                    if (scale.signum() == 0) scale = ONE;
-                    scales[index] = scale;
-                    if (!tableau.begin(floor(row.upper()))) return finish();
+        budget.checkpoint();
+        if (phase == Phase.SOLVE) {
+            if (!tableau.step()) return false;
+            if (!tableau.hasSeparator()) return finish();
+            index = 0;
+            phase = Phase.VERIFY;
+            return false;
+        }
+        for (int i = 0; i < 64 && index < rows.size(); i++) {
+            if (i > 0 && budget.yieldRequested()) return false;
+            budget.check();
+            var row = rows.get(index);
+            if (phase == Phase.SCALE) {
+                if (entries == null) {
+                    scale = ZERO;
                     entries = row.terms().entrySet().iterator();
-                    phase = Phase.INSERT;
-                } else if (phase == Phase.INSERT) {
-                    if (entries.hasNext()) {
-                        var e = entries.next();
-                        if (!tableau.term(e.getKey(), quotient(e.getValue(), scale).negate())) return finish();
-                    } else {
-                        tableau.end();
-                        entries = null;
-                        index++;
-                        phase = Phase.SCALE;
-                    }
-                } else if (entries == null) {
-                    weight = tableau.separatorWeight(index);
-                    if (weight.signum() < 0) return finish();
-                    if (weight.signum() == 0) { index++; continue; }
-                    scale = scales[index];
-                    upper = upper.add(weight.multiply(floor(row.upper())));
-                    entries = row.terms().entrySet().iterator();
-                } else if (entries.hasNext()) {
+                }
+                if (!scale.equals(ONE) && entries.hasNext()) {
+                    scale = gcd(scale, entries.next().getValue());
+                    continue;
+                }
+                if (scale.signum() == 0) scale = ONE;
+                scales[index] = scale;
+                if (!tableau.begin(floor(row.upper()))) return finish();
+                entries = row.terms().entrySet().iterator();
+                phase = Phase.INSERT;
+            } else if (phase == Phase.INSERT) {
+                if (entries.hasNext()) {
                     var e = entries.next();
-                    int j = e.getKey();
-                    var old = sums[j] == null ? ZERO : sums[j];
-                    var value = old.add(weight.multiply(quotient(e.getValue(), scale)));
-                    if (value.bitLength() > Math.max(512, old.bitLength())) {
-                        long extra = (value.bitLength() + 7L) / 8;
-                        if (!budget.tryReserve(extra)) return finish();
-                        memory += extra;
-                    }
-                    if (old.signum() < 0) negativeSums--;
-                    if (value.signum() < 0) negativeSums++;
-                    sums[j] = value;
+                    if (!tableau.term(e.getKey(), quotient(e.getValue(), scale).negate())) return finish();
                 } else {
+                    tableau.end();
                     entries = null;
                     index++;
+                    phase = Phase.SCALE;
                 }
+            } else if (entries == null) {
+                weight = tableau.separatorWeight(index);
+                if (weight.signum() < 0) return finish();
+                if (weight.signum() == 0) { index++; continue; }
+                scale = scales[index];
+                upper = upper.add(weight.multiply(floor(row.upper())));
+                entries = row.terms().entrySet().iterator();
+            } else if (entries.hasNext()) {
+                var e = entries.next();
+                int j = e.getKey();
+                var old = sums[j] == null ? ZERO : sums[j];
+                var value = old.add(weight.multiply(quotient(e.getValue(), scale)));
+                if (value.bitLength() > Math.max(512, old.bitLength())) {
+                    long extra = (value.bitLength() + 7L) / 8;
+                    if (!budget.tryReserve(extra)) return finish();
+                    memory += extra;
+                }
+                if (old.signum() < 0) negativeSums--;
+                if (value.signum() < 0) negativeSums++;
+                sums[j] = value;
+            } else {
+                entries = null;
+                index++;
             }
-            if (index < rows.size()) return false;
-            // All original rows are now accounted for. Publish in this
-            // turn, including when the last row closed exactly at the cut.
-            if (phase == Phase.VERIFY) {
-                blocked = upper.signum() < 0 && negativeSums == 0;
-                return finish();
-            }
-            phase = Phase.SOLVE;
-            return false;
-        } finally {
-            work += charges.add(budget, before);
         }
+        if (index < rows.size()) return false;
+        // All original rows are now accounted for. Publish in this
+        // turn, including when the last row closed exactly at the cut.
+        if (phase == Phase.VERIFY) {
+            blocked = upper.signum() < 0 && negativeSums == 0;
+            return finish();
+        }
+        phase = Phase.SOLVE;
+        return false;
     }
 
     private BigInteger floor(BigInteger rhs) {

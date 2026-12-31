@@ -142,7 +142,10 @@ public final class CapturedProof {
 
         Receipt(Subject<K> subject, CapturedCatalog.Result<K> result, CapturedBounds.Facts<K> facts) {
             this.subject = subject;
-            this.result = result;
+            // A receipt attests to this witness alone. It can outlive the
+            // selected archive and must not pin any displaced siblings.
+            this.result = result != null && !result.plan().alternatives().isEmpty() ?
+                    new CapturedCatalog.Result<>(result.plan().withAlternatives(List.of()), result.coverage()) : result;
             this.facts = facts;
         }
 
@@ -411,7 +414,17 @@ public final class CapturedProof {
             return PlanningInventory.exactSnapshot(exact);
         }
         Map<Integer, Long> result = new LinkedHashMap<>();
-        for (var e : values.entrySet()) { guard.work(); guard.keep(96); result.put(key.apply(e.getKey()), e.getValue()); }
+        for (var e : values.entrySet()) {
+            guard.work();
+            // Fixed targets may use the caller's original maps. The planner
+            // drops zero balances before assigning resource IDs. Match it
+            // inside the export guard, including for unused keys and seeds.
+            K resource = Objects.requireNonNull(e.getKey());
+            Long count = e.getValue();
+            if (CheckedAmounts.nonNegative(count) == 0) continue;
+            guard.keep(96);
+            result.put(key.apply(resource), count);
+        }
         return result;
     }
 

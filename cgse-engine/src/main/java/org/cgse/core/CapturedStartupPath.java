@@ -44,7 +44,9 @@ final class CapturedStartupPath<K> implements AutoCloseable {
     private GraphRecipe<K> reading;
     private Iterator<Map.Entry<K, Long>> inputs, outputs = Collections.emptyIterator();
     private Iterator<Link<K>> edges = Collections.emptyIterator();
-    private K missing;
+    private K missing, returned;
+    private boolean ambiguous;
+    private BigInteger advance;
     private BigInteger gap, credit;
     private Link<K> anchor;
     private Map<K, BigInteger> loan = Map.of();
@@ -82,6 +84,7 @@ final class CapturedStartupPath<K> implements AutoCloseable {
         if (inputs == null) {
             inputs = recipe.inputs().entrySet().iterator();
             missing = null;
+            ambiguous = false;
         }
         if (inputs.hasNext()) {
             var input = inputs.next();
@@ -89,13 +92,20 @@ final class CapturedStartupPath<K> implements AutoCloseable {
             if (external.contains(key)) return;
             var need = BigInteger.valueOf(input.getValue()).subtract(PlanningInventory.exactAmount(stock, key));
             if (need.signum() <= 0) return;
+            if (returned == null && !key.equals(target) &&
+                    need.compareTo(BigInteger.valueOf(recipe.outputs().getOrDefault(key, 0L))) <= 0) {
+                returned = key;
+                advance = need;
+            }
             if (missing == null && !key.equals(target)) {
                 missing = key;
                 gap = need;
                 return;
             }
             // One arrival cannot activate two unpaid inputs or borrow the order.
-        } else if (missing != null) {
+            ambiguous = true;
+            return;
+        } else if (missing != null && !ambiguous) {
             var link = new Link<>(recipe, missing, gap);
             consumers.computeIfAbsent(missing, k -> new ArrayList<>()).add(link);
             // Start at the productive conversion, ahead of its washing stages.
@@ -132,7 +142,13 @@ final class CapturedStartupPath<K> implements AutoCloseable {
         }
     }
 
-    Map<K, BigInteger> loan() { return loan; }
+    // A selected firing may have several short inputs. If it returns
+    // the proposed advance itself, the other shortages can still be
+    // supplied by upstream firings. This is only a proposal for replay,
+    // never a claim about the unselected symbolic domain.
+    Map<K, BigInteger> loan(boolean selected) {
+        return loan.isEmpty() && selected && returned != null ? Map.of(returned, advance) : loan;
+    }
 
     @Override public void close() {
         budget.release(memory);

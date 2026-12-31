@@ -213,29 +213,20 @@ public final class PlanningScheduler implements AutoCloseable {
 
         private final Job<?> owner;
         private final PlanningBudget account;
-        private final long deadline;
-        private final long workStarted;
-        private int steps;
+        private final PlanningBudget.Visit visit;
 
-        private Slice(Job<?> owner, PlanningBudget account) {
+        private Slice(Job<?> owner, PlanningBudget account, PlanningBudget.Visit visit) {
             this.owner = owner;
             this.account = account;
-            deadline = System.nanoTime() + nanosPerSlice;
-            workStarted = account.serviceTicks();
-        }
-
-        private Slice(Slice parent, PlanningBudget account) {
-            this.owner = parent.owner;
-            this.account = account;
-            deadline = parent.deadline;
-            workStarted = account.serviceTicks();
+            this.visit = visit;
         }
 
         /** Same queued request and cancellation ownership, independent solve account. */
         Slice withBudget(PlanningBudget account) {
             if (this.account == account) return this;
             owner.claimStage(account);
-            return new Slice(this, account);
+            visit.attach(account);
+            return new Slice(owner, account, visit);
         }
 
         /** At least one bounded operation per slice; no tick gate or artificial sleep. */
@@ -268,14 +259,12 @@ public final class PlanningScheduler implements AutoCloseable {
             // An advance can perform many charged arithmetic operations. Count
             // their deterministic effort as well as continuation calls, so one
             // expensive order yields even before its wall-time slice expires.
-            if (steps != 0 && (steps >= stepsPerSlice || account.serviceSince(workStarted) >= stepsPerSlice ||
-                    System.nanoTime() - deadline >= 0))
-                return false;
+            if (visit.finished()) return false;
             checkOwner();
             if (!charge) account.checkpoint();
             else if (compilation) account.compilationCheck();
             else account.check();
-            steps++;
+            visit.admitted();
             return true;
         }
 
@@ -285,6 +274,18 @@ public final class PlanningScheduler implements AutoCloseable {
 
         public int parallelism() {
             return workers;
+        }
+
+        long workerQuantum() { return stepsPerSlice; }
+
+        /** A stolen continuation shares the worker's original visit. Pay for
+         * the handoff only if at least one service unit remains after it. */
+        boolean tryDispatchWorker(long started, long before) {
+            if (account.yieldRequested() || System.nanoTime() - started >= nanosPerSlice ||
+                    account.serviceSince(before) >= workerQuantum() - 1) return false;
+            checkOwner();
+            account.dispatch();
+            return true;
         }
 
         /** Private result buffers, merged in submission order. Never wait inside the pool. */
@@ -313,6 +314,7 @@ public final class PlanningScheduler implements AutoCloseable {
             if (size > workers) throw new IllegalArgumentException("Too many parallel partitions");
             // Only immutable labels cross workers, never an active timing scope.
             var context = account.traceContext();
+            var route = account.route();
             var children = new ArrayList<CompletableFuture<R>>(size);
             for (int i = 0; i < size; i++) children.add(new CompletableFuture<>());
             // Register before submitting. A cancelled public future is not a
@@ -349,9 +351,11 @@ public final class PlanningScheduler implements AutoCloseable {
                             long start = enter();
                             try {
                                 R value;
-                                try (var timing = account.work(phase); var costs = account.trace(context)) {
+                                try (var timing = account.work(phase); var costs = account.trace(context);
+                                     var visit = new PlanningBudget.Visit(stepsPerSlice, nanosPerSlice).beginPartition(account);
+                                     var service = route == null ? null : route.enter((long) stepsPerSlice * PlanningBudget.WORK_SCALE)) {
                                     checkOwner();
-                                    account.checkpoint();
+                                    account.checkPartition(phase);
                                     value = partition.get();
                                 }
                                 // A completed partition must have published its exclusive costs.
@@ -415,7 +419,7 @@ public final class PlanningScheduler implements AutoCloseable {
                 while ((id = next.getAndIncrement()) < tasks.size()) {
                     try {
                         checkOwner();
-                        account.checkpoint();
+                        account.checkPartition(phase);
                         outputs.set(id, tasks.get(id).get());
                     } catch (Throwable stopped) {
                         failure = stronger(failure, stopped);
@@ -448,6 +452,7 @@ public final class PlanningScheduler implements AutoCloseable {
     private final class Job<T> implements QueuedTask {
 
         private final Work<T> work;
+        private final PlanningBudget.Visit progress = new PlanningBudget.Visit(stepsPerSlice, nanosPerSlice);
         private final PlanningBudget budget;
         // Bound once per independent request. FULL and ACYCLIC share a
         // request identity. Separate accounts remain caller-owned, but no
@@ -550,8 +555,9 @@ public final class PlanningScheduler implements AutoCloseable {
                 } else claimStage(account);
                 if (future.isDone() || budget.explicitlyCancelled())
                     throw new java.util.concurrent.CancellationException();
-                try (var timing = account.work(account.phase())) {
-                    terminal = work.advance(new Slice(this, account));
+                try (var timing = account.work(account.phase());
+                     var visit = progress.begin(account)) {
+                    terminal = work.advance(new Slice(this, account, visit));
                     if (!terminal) {
                         waiting = work.waitingFor();
                         // advance() can switch accounts and park before another slice.

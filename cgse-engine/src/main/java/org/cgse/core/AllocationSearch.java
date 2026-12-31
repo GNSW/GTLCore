@@ -21,7 +21,7 @@ final class AllocationSearch<K> {
     private final Map<K, Long> requiredSeeds;
     private final Set<K> external;
     private final boolean preserve, force;
-    private final BigInteger productionGoal;
+    private final LotLimit<K> lots;
     private final PlanningBudget budget;
     private final Set<String> excluded;
     private final Map<K, BigInteger> goals = new LinkedHashMap<>();
@@ -60,6 +60,7 @@ final class AllocationSearch<K> {
     private boolean lastWasWalk;
     private DemandExpansion<K> expansion;
     private LinearMacroCompilation<K> macros;
+    private boolean linearChain;
     private GraphPlan<K> result;
     private final List<GraphCompiler.QuantityCertificate<K>> certificates;
     private final PlanningBudget.Meter service = new PlanningBudget.Meter();
@@ -80,7 +81,6 @@ final class AllocationSearch<K> {
         this.external = external;
         this.preserve = preserve;
         this.force = force;
-        productionGoal = force ? PlanningInventory.exactAmount(stock, target).add(BigInteger.valueOf(amount)) : null;
         this.excluded = excluded;
         this.budget = budget;
         this.started = started;
@@ -89,11 +89,13 @@ final class AllocationSearch<K> {
         pending.add(target);
         requiredSeeds.forEach((key, count) -> goals.merge(key, BigInteger.valueOf(count), BigInteger::add));
         pending.addAll(requiredSeeds.keySet());
+        lots = new LotLimit<>(held, goals, budget);
     }
 
     boolean step() {
         String previousFailure = budget.failureDetail();
-        try (var visit = service.enter(budget)) {
+        try (var visit = service.enter(budget);
+             var cache = partialOrder == null ? null : budget.retained(partialOrder)) {
             return advance();
         } catch (PlanningBudget.Exhausted failure) {
             if (failure.limit() != PlanningBudget.Limit.MEMORY_LIMIT) throw failure;
@@ -123,7 +125,8 @@ final class AllocationSearch<K> {
     }
 
     private boolean advance() {
-        budget.check();
+        if (lots.scanning()) budget.checkpoint();
+        else budget.check();
         budget.phase(PlanningBudget.Phase.SOLVE);
         if (phase == 0) {
             discover();
@@ -148,17 +151,18 @@ final class AllocationSearch<K> {
                 }
                 // Sleep sets preserve an executable representative of adjacent
                 // independent permutations without assuming a fixed multiset.
-                // Bound the optional pair cache, not the admissible recipe graph.
-                if (recipes.size() <= 256 && recipes.stream().noneMatch(GraphRecipe::batchSensitiveInputs))
+                if (recipes.stream().noneMatch(GraphRecipe::batchSensitiveInputs))
                     partialOrder = new PartialOrder<>(summaries, budget);
-                stack.push(new Frame(0, 0, new BitSet()));
+                push(0, 0, new BitSet());
                 visit(new BitSet());
                 Map<K, BigInteger> required = new LinkedHashMap<>();
                 BigInteger reserve = BigInteger.valueOf(requiredSeeds.getOrDefault(target, 0L));
                 BigInteger targetGoal = BigInteger.valueOf(amount).add(force ? reserve.max(PlanningInventory.exactAmount(stock, target)) : reserve);
                 required.put(target, targetGoal);
+                goals.merge(target, targetGoal, BigInteger::max);
                 requiredSeeds.forEach((key, count) -> required.merge(key, BigInteger.valueOf(count), BigInteger::max));
-                expansion = new DemandExpansion<>(relevant, held, required, external, budget);
+                expansion = new DemandExpansion<>(macros == null ? relevant : macros.recipes(),
+                        held, required, external, budget);
                 phase = 4;
                 if (compiler.mode() == GraphMode.FULL)
                     walk = CapturedStockFrontier.fixed(recipes, items.keySet(), key -> Math.max(1L, items.get(key).unit),
@@ -168,9 +172,13 @@ final class AllocationSearch<K> {
         }
         if (phase == 5) {
             if (!macros.step()) return false;
-            relevant.clear();
-            relevant.putAll(macros.recipes());
-            recipes.addAll(relevant.values());
+            // The physical verifier keeps the original catalog. Synthetic
+            // actions are only visible to the prefix and allocation searches.
+            if (!macros.hasMacros()) {
+                macros.close();
+                macros = null;
+            }
+            recipes.addAll(macros == null ? relevant.values() : macros.recipes().values());
             phase = 1;
             return false;
         }
@@ -191,7 +199,10 @@ final class AllocationSearch<K> {
             finish();
             return true;
         }
-        Frame frame = stack.peek();
+        return explore(stack.peek());
+    }
+
+    private boolean explore(Frame frame) {
         if (!frame.checkedGoal) {
             frame.checkedGoal = true;
             if (backjump()) return false;
@@ -203,36 +214,59 @@ final class AllocationSearch<K> {
                 return false;
             }
         }
-        if (frame.recipe >= recipes.size()) {
-            rollback(frame.mark);
-            while (path.size() > frame.pathSize) path.remove(path.size() - 1);
-            if (stack.size() > 1) {
-                memory -= 96;
-                budget.release(96);
+        // One maximal lot and its nearest smaller neighbor get first turn.
+        // Visit competing recipes before giving any one large interval more
+        // turns. Only a fully tried recipe can enter this node's sleep set.
+        int recipeIndex;
+        long runs;
+        if (frame.recipe < recipes.size()) {
+            recipeIndex = frame.recipe;
+            if (frame.sleeping.get(recipeIndex)) {
+                orderedAway++;
+                frame.recipe++;
+                return false;
             }
-            stack.pop();
+            if (frame.nextRuns != 0) {
+                runs = frame.nextRuns;
+                frame.nextRuns = 0;
+                frame.recipe++;
+                if (runs > 1) defer(frame, recipeIndex, runs + 1);
+                else sleep(frame, recipeIndex);
+            } else {
+                if (!lots.step(summaries.get(recipeIndex))) return false;
+                runs = lots.result();
+                if (runs != 0 && proofs != null && proofs.hasPrefixConflicts())
+                    runs = ExactAmounts.capped(proofs.maximumAdditional(cumulativeCounts(),
+                            actionCounts.get(recipes.get(recipeIndex).id()), BigInteger.valueOf(runs)));
+                if (runs > 1) frame.nextRuns = runs - 1;
+                else {
+                    frame.recipe++;
+                    // A surplus can still enable a later order. Try it after
+                    // actions which directly close a current deficit.
+                    if (runs == 1 && !lots.needed()) {
+                        defer(frame, recipeIndex, 1);
+                        return false;
+                    }
+                    sleep(frame, recipeIndex);
+                    if (runs == 0) return false;
+                }
+            }
+        } else if (frame.tail != null) {
+            var item = frame.tail.next;
+            recipeIndex = item.recipe;
+            runs = item.take();
+            if (item.more()) frame.tail = item;
+            else {
+                if (item == frame.tail) frame.tail = null;
+                else frame.tail.next = item.next;
+                frame.pending--;
+                release(RemainingLots.BYTES);
+                sleep(frame, recipeIndex);
+            }
+        } else {
+            pop();
             return false;
         }
-        int recipeIndex = frame.recipe;
-        if (frame.sleeping.get(recipeIndex)) {
-            orderedAway++;
-            frame.recipe++;
-            frame.nextRuns = 0;
-            return false;
-        }
-        if (frame.nextRuns == 0) {
-            frame.maximum = maximum(recipeIndex);
-            frame.nextRuns = frame.maximum;
-        }
-        long runs = frame.nextRuns;
-        // Enumerate all small allocations, and the useful maximum / half / one
-        // breakpoints for large ones. The latter is deliberately not exhaustive.
-        if (runs <= 1) {
-            frame.sleeping.set(recipeIndex);
-            frame.recipe++;
-            frame.nextRuns = 0;
-        } else frame.nextRuns = frame.maximum <= 32 ? runs - 1 : runs > 2 ? runs / 2 : 1;
-        if (runs == 0) return false;
         int mark = undo.size(), size = path.size();
         var summary = summaries.get(recipeIndex);
         for (var entry : summary.delta().entrySet()) {
@@ -241,21 +275,22 @@ final class AllocationSearch<K> {
                     .add(entry.getValue().multiply(BigInteger.valueOf(runs)));
             set(entry.getKey(), next, true);
         }
+        // A previous visit with every action awake dominates every possible
+        // sleep set here. Avoid computing pairwise independence in that case.
+        if (partialOrder != null && !frame.sleeping.isEmpty()) {
+            var labels = visited.get(new Stamp(hash1, hash2));
+            if (labels != null && labels.get(0).isEmpty()) {
+                rollback(mark);
+                return false;
+            }
+        }
         BitSet sleeping = partialOrder == null ? new BitSet() : partialOrder.after(frame.sleeping, recipeIndex);
         if (!visit(sleeping)) {
             rollback(mark);
             return false;
         }
         path.add(new PlanStep.Batch(recipes.get(recipeIndex).id(), runs));
-        reserve(96);
-        if (stack.size() >= 4096) {
-            // This bounded strategy has not proved failure. Let the owning
-            // planner try other source selections instead of aborting the order
-            // long before its cumulative work/time/memory budget is exhausted.
-            finish();
-            return true;
-        }
-        stack.push(new Frame(mark, size, sleeping));
+        push(mark, size, sleeping);
         return false;
     }
 
@@ -267,7 +302,17 @@ final class AllocationSearch<K> {
             }
             GraphRecipe<K> recipe = discovering.next();
             if (excluded.contains(recipe.id())) return;
-            relevant.putIfAbsent(recipe.id(), recipe);
+            if (relevant.putIfAbsent(recipe.id(), recipe) == null && !linearChain &&
+                    LinearMacroCompilation.linear(recipe)) {
+                // Such a handoff requires a linear producer and consumer.
+                // Exclusions can turn multiple producers into a single source.
+                K input = recipe.inputs().keySet().iterator().next();
+                if (!target.equals(input) && !requiredSeeds.containsKey(input)) {
+                    var upstream = compiler.producers(input);
+                    linearChain = upstream.size() == 1 ? LinearMacroCompilation.linear(upstream.get(0))
+                            : !upstream.isEmpty() && !excluded.isEmpty();
+                }
+            }
             BigInteger count = CheckedAmounts.ceilDiv(goals.get(discoveringKey), BigInteger.valueOf(recipe.outputs().get(discoveringKey)));
             for (var input : recipe.inputs().entrySet()) {
                 budget.check();
@@ -277,7 +322,7 @@ final class AllocationSearch<K> {
             return;
         }
         if (pending.isEmpty()) {
-            if (relevant.size() >= 32) {
+            if (linearChain) {
                 macros = new LinearMacroCompilation<>(relevant, target, requiredSeeds.keySet(), budget);
                 phase = 5;
             } else {
@@ -290,48 +335,61 @@ final class AllocationSearch<K> {
         if (discovered.add(discoveringKey)) discovering = compiler.producers(discoveringKey).iterator();
     }
 
-    private long maximum(int index) {
-        SequenceSummary<K> summary = summaries.get(index);
-        long bound = Long.MAX_VALUE, useful = 0;
-        boolean changed = false;
-        // These are one-recipe summaries (also for compiled macro recipes).
-        // Their delta map retains every input, including zero net changes, in
-        // the same order as keys(). No per-node union or support cache is needed.
-        for (var term : summary.delta().entrySet()) {
-            budget.check();
-            K key = term.getKey();
-            BigInteger current = held.getOrDefault(key, BigInteger.ZERO);
-            BigInteger required = summary.required(key);
-            if (current.compareTo(required) < 0) return 0;
-            BigInteger delta = term.getValue();
-            changed |= delta.signum() != 0;
-            if (delta.signum() < 0) {
-                if (current.bitLength() <= 63 && required.bitLength() <= 63 && delta.bitLength() <= 63 &&
-                        delta.longValue() != Long.MIN_VALUE) {
-                    long subsequent = (current.longValue() - required.longValue()) / -delta.longValue();
-                    // Compare before adding: MAX subsequent runs already reach
-                    // the long batch cap and MAX + 1 would overflow.
-                    if (subsequent < bound) bound = Math.min(bound, subsequent + 1);
-                } else bound = Math.min(bound, ExactAmounts.capped(current.subtract(required).divide(delta.negate()).add(BigInteger.ONE)));
-            }
-            else if (delta.signum() > 0) {
-                BigInteger goal = goals.getOrDefault(key, BigInteger.ZERO);
-                if (force && key.equals(target)) goal = goal.max(productionGoal);
-                if (goal.compareTo(current) > 0) {
-                    long needed = goal.bitLength() <= 63 && current.bitLength() <= 63 && delta.bitLength() <= 63 ?
-                            CheckedAmounts.ceilDiv(goal.longValue() - current.longValue(), delta.longValue()) :
-                            ExactAmounts.capped(CheckedAmounts.ceilDiv(goal.subtract(current), delta));
-                    useful = Math.max(useful, needed);
-                }
-            }
+    /** One resumable port scan per DFS decision. A useful batch is a branching
+     * preference, not a theorem about the required total production count. */
+    static final class LotLimit<K> {
+        private final Map<K, BigInteger> held, goals;
+        private final PlanningBudget budget;
+        private Iterator<Map.Entry<K, BigInteger>> ports;
+        private BigInteger bound;
+        private long useful;
+        private boolean changed;
+
+        LotLimit(Map<K, BigInteger> held, Map<K, BigInteger> goals, PlanningBudget budget) {
+            this.held = held;
+            this.goals = goals;
+            this.budget = budget;
         }
-        // A transformation with an identically zero vector cannot help a material
-        // objective. A catalyst-returning productive recipe has nonzero other keys.
-        if (!changed) return 0;
-        bound = Math.min(bound, Math.max(useful, 1));
-        if (proofs != null && proofs.hasPrefixConflicts())
-            return ExactAmounts.capped(proofs.maximumAdditional(cumulativeCounts(), actionCounts.get(recipes.get(index).id()), BigInteger.valueOf(bound)));
-        return bound;
+
+        boolean step(SequenceSummary<K> summary) {
+            // Single-recipe summaries include returned inputs even with zero delta.
+            if (ports == null) {
+                ports = summary.delta().entrySet().iterator();
+                bound = ExactAmounts.LONG_MAX;
+                useful = 0;
+                changed = false;
+            }
+            while (ports.hasNext()) {
+                budget.check();
+                var term = ports.next();
+                K key = term.getKey();
+                var current = held.getOrDefault(key, BigInteger.ZERO);
+                var required = summary.required(key);
+                if (current.compareTo(required) < 0) {
+                    bound = BigInteger.ZERO;
+                    break;
+                }
+                var delta = term.getValue();
+                changed |= delta.signum() != 0;
+                if (delta.signum() < 0) bound = SequenceSummary.batchLimit(bound, current, required, delta);
+                if (delta.signum() > 0) {
+                    var goal = goals.getOrDefault(key, BigInteger.ZERO);
+                    if (goal.compareTo(current) > 0) {
+                        long needed = goal.bitLength() <= 63 && current.bitLength() <= 63 && delta.bitLength() <= 63 ?
+                                CheckedAmounts.ceilDiv(goal.longValue() - current.longValue(), delta.longValue()) :
+                                ExactAmounts.capped(CheckedAmounts.ceilDiv(goal.subtract(current), delta));
+                        useful = Math.max(useful, needed);
+                    }
+                }
+                if (budget.yieldRequested() && ports.hasNext()) return false;
+            }
+            ports = null;
+            return true;
+        }
+
+        boolean scanning() { return ports != null; }
+        boolean needed() { return useful > 0; }
+        long result() { return changed ? Math.min(bound.longValueExact(), Math.max(1, useful)) : 0; }
     }
 
     private void set(K key, BigInteger value, boolean record) {
@@ -354,8 +412,7 @@ final class AllocationSearch<K> {
             budget.check();
             Change<K> change = undo.remove(undo.size() - 1);
             set(change.key(), change.previous(), false);
-            memory -= 96;
-            budget.release(96);
+            release(96);
         }
     }
 
@@ -373,8 +430,7 @@ final class AllocationSearch<K> {
             // Replaced labels are no longer retained. Charging their cumulative
             // history can exhaust memory while the live cache stays small.
             long released = 96L + old.toLongArray().length * 8L;
-            memory -= released;
-            budget.release(released);
+            release(released);
         }
         labels.add((BitSet) sleeping.clone());
         reserve(96L + sleeping.toLongArray().length * 8L);
@@ -429,6 +485,8 @@ final class AllocationSearch<K> {
         walk = null;
         if (expansion != null) expansion.close();
         expansion = null;
+        if (partialOrder != null) partialOrder.close();
+        partialOrder = null;
         if (macros != null) macros.close();
         macros = null;
         budget.release(memory);
@@ -455,11 +513,83 @@ final class AllocationSearch<K> {
 
     private record Stamp(long first, long second) {}
 
+    // One node per interval, regardless of its magnitude. Halving first
+    // reaches small lots in logarithmic time. The descending pass skips
+    // exactly those same breakpoints, then the interval is exhausted.
+    private static final class RemainingLots {
+        static final long BYTES = 48; // next link, recipe index and three long cursors
+        final int recipe;
+        long half, upper, skip;
+        RemainingLots next;
+
+        RemainingLots(int recipe, long maximum) {
+            this.recipe = recipe;
+            if (maximum == 1) upper = 1;
+            else {
+                half = skip = maximum / 2;
+                upper = maximum - 2;
+            }
+        }
+
+        long take() {
+            long runs;
+            if (half > 0) {
+                runs = half;
+                half /= 2;
+            } else runs = upper--;
+            while (upper > 0 && upper == skip) {
+                upper--;
+                skip /= 2;
+            }
+            return runs;
+        }
+
+        boolean more() { return half > 0 || upper > 0; }
+    }
+
+    private void defer(Frame frame, int recipe, long maximum) {
+        reserve(RemainingLots.BYTES);
+        var item = new RemainingLots(recipe, maximum);
+        if (frame.tail == null) item.next = item;
+        else {
+            item.next = frame.tail.next;
+            frame.tail.next = item;
+        }
+        frame.tail = item;
+        frame.pending++;
+    }
+
+    private void sleep(Frame frame, int recipe) {
+        int before = frame.sleeping.size() >>> 3;
+        frame.sleeping.set(recipe);
+        int growth = (frame.sleeping.size() >>> 3) - before;
+        if (growth > 0) reserve(growth);
+    }
+
+    private void push(int mark, int size, BitSet sleeping) {
+        reserve(Frame.BYTES + (sleeping.size() >>> 3));
+        stack.push(new Frame(mark, size, sleeping));
+    }
+
+    private void release(long bytes) {
+        memory -= bytes;
+        budget.release(bytes);
+    }
+
+    private void pop() {
+        var frame = stack.pop();
+        rollback(frame.mark);
+        while (path.size() > frame.pathSize) path.remove(path.size() - 1);
+        release(Frame.BYTES + (frame.sleeping.size() >>> 3) + frame.pending * RemainingLots.BYTES);
+    }
+
     private static final class Frame {
+        static final long BYTES = 128; // frame, batch and sleep set header
 
         final int mark, pathSize;
-        int recipe;
-        long maximum, nextRuns;
+        int recipe, pending;
+        long nextRuns;
+        RemainingLots tail;
         boolean checkedGoal;
         final BitSet sleeping;
 
@@ -513,15 +643,7 @@ final class AllocationSearch<K> {
         int previousDepth = stack.size();
         // Every suffix of this prefix is impossible under a shared, proved
         // count clause. Skip directly to its last relevant execution decision.
-        while (!stack.isEmpty() && path.size() >= firstForbidden) {
-            Frame frame = stack.pop();
-            rollback(frame.mark);
-            while (path.size() > frame.pathSize) path.remove(path.size() - 1);
-            if (!stack.isEmpty()) {
-                memory -= 96;
-                budget.release(96);
-            }
-        }
+        while (!stack.isEmpty() && path.size() >= firstForbidden) pop();
         budget.note("allocation_backjump", "levels=" + previousDepth + "->" + stack.size());
         return true;
     }

@@ -60,8 +60,10 @@ final class SeedRotation<K> {
         if (!budget.tryReserveSpare(retained + scratch)) return null;
         Trials result = null;
         try {
-            PlanStep reduced = plan.feasible() ? null : reduce(seq, times, capacity, summary, funding, mandatory);
-            PlanStep shifted = rotate(rows, cut, times);
+            boolean onlyTail = plan.feasible() && !funding.hasTargetInput();
+            PlanStep reduced = onlyTail || !plan.feasible() ? reduce(seq, times, capacity, summary, funding, mandatory) : null;
+            PlanStep shifted = onlyTail ? null : rotate(rows, cut, times);
+            if (reduced == null && shifted == null) return null;
             result = new Trials(reduced, shifted, retained);
             return result;
         } finally {

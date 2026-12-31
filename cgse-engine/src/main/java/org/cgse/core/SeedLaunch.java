@@ -17,33 +17,90 @@ import java.util.*;
  * itself certify sufficiency or any particular firing order.
  */
 final class SeedLaunch {
-    private SeedLaunch() {}
+    private final PlanningBudget budget;
+    private long wider;
+
+    private SeedLaunch(PlanningBudget budget) {
+        this.budget = budget;
+    }
+
+    // The ordinary incidence allocation includes two-word values.
+    // Charge the extra limbs for a larger debit and its implied count.
+    private boolean arithmetic(BigInteger sum, BigInteger units, long rate) {
+        long bits = 1L + Math.max(sum.bitLength(), (long) units.bitLength() + Long.SIZE - Long.numberOfLeadingZeros(rate));
+        if (bits <= 2 * Long.SIZE) return true;
+        if (bits >= Integer.MAX_VALUE) return false;
+        budget.operations(PlanningBudget.Operation.INTEGER, (int) bits, 2);
+        long bytes = 8L * ((bits + 31) >>> 5);
+        if (!budget.tryReserveSpare(bytes)) return false;
+        wider += bytes;
+        return true;
+    }
+
+    // Traverse the reachable dependencies once, backwards for forced
+    // quantities and forwards for price proposals. At a cycle use the
+    // debit or price already known. A missed increase can only weaken
+    // a quantity bound. Every price is separately checked below.
+    private final class Order<T> {
+        final Map<T, Long> pending;
+        final List<T> reached = new ArrayList<>();
+        final Deque<T> ready = new ArrayDeque<>();
+        int cursor;
+
+        Order(T first, Map<T, Long> pending) {
+            this.pending = pending;
+            pending.put(first, 0L);
+            reached.add(first);
+            ready.add(first);
+        }
+
+        void await(T next) {
+            if (pending.putIfAbsent(next, 0L) == null) reached.add(next);
+            pending.merge(next, 1L, Long::sum);
+        }
+
+        void advance(T next) {
+            if (pending.containsKey(next) && pending.merge(next, -1L, Long::sum) == 0) ready.addLast(next);
+        }
+
+        T next() {
+            budget.check();
+            while (ready.isEmpty()) {
+                budget.operation(PlanningBudget.Operation.SCAN, 0);
+                var node = reached.get(cursor++);
+                if (pending.containsKey(node)) ready.add(node);
+            }
+            T node = ready.removeFirst();
+            pending.remove(node);
+            return node;
+        }
+    }
 
     static <K> BigInteger floor(
             List<GraphRecipe<K>> actions, K target, Map<K, BigInteger> supply, Set<K> external, PlanningBudget budget) {
         if (external.contains(target)) return BigInteger.ZERO;
-        long bytes = 1792L + 256L * actions.size();
+        long bytes = 1792L + 448L * actions.size();
         for (var r : actions) {
             budget.operation(PlanningBudget.Operation.SCAN, 0);
             if (r.batchSensitiveInputs()) return BigInteger.ZERO;
             bytes += 288L * r.inputs().size() + 224L * r.outputs().size();
         }
+        var launch = new SeedLaunch(budget);
         if (!budget.tryReserveSpare(bytes)) return BigInteger.ZERO;
         try {
-            var bound = propagate(actions, target, supply, external, budget);
+            var bound = launch.propagate(actions, target, supply, external);
             var have = supply.getOrDefault(target, BigInteger.ZERO);
             if (bound.signum() > 0 && bound.compareTo(have) >= 0) return bound;
-            return bound.max(price(actions, target, supply, external, budget));
+            return bound.max(launch.price(actions, target, supply, external));
         } finally {
-            budget.release(bytes);
+            budget.release(bytes + launch.wider);
         }
     }
 
-    private static <K> BigInteger propagate(
-            List<GraphRecipe<K>> actions, K target, Map<K, BigInteger> supply, Set<K> external, PlanningBudget budget) {
+    private <K> BigInteger propagate(
+            List<GraphRecipe<K>> actions, K target, Map<K, BigInteger> supply, Set<K> external) {
         var unique = new HashMap<K, GraphRecipe<K>>();
         GraphRecipe<K> first = null;
-        long fuel = 0;
         for (var r : actions) {
             budget.check();
             long before = r.inputs().getOrDefault(target, 0L);
@@ -58,47 +115,52 @@ final class SeedLaunch {
                     unique.put(key, unique.containsKey(key) ? null : r);
                 }
             }
-            fuel += 1L + r.inputs().size() + r.outputs().size();
         }
         if (first == null) return BigInteger.ZERO;
-        var due = new HashMap<K, BigInteger>();
-        var queue = new LinkedHashSet<K>();
-        for (var item : first.inputs().entrySet()) {
-            budget.check();
-            K key = item.getKey();
-            due.put(key, BigInteger.valueOf(item.getValue() - first.reusableInputs().getOrDefault(key, 0L)));
-            if (unique.get(key) != null) queue.add(key);
+        // Count the consumers of each forced prelude firing. Once all
+        // their debits are known, one maximum over its co-products is
+        // enough. Replaying a shared chain per slot can miss late debits
+        // in a bounded sweep and can fail to terminate around a cycle.
+        var order = new Order<>(first, new IdentityHashMap<>());
+        for (int i = 0; i < order.reached.size(); i++) {
+            var r = order.reached.get(i);
+            var refund = r == first ? r.reusableInputs() : r.outputs();
+            for (var entry : r.inputs().entrySet()) {
+                budget.operation(PlanningBudget.Operation.SCAN, 0);
+                K key = entry.getKey();
+                var producer = unique.get(key);
+                if (producer == null || entry.getValue() <= refund.getOrDefault(key, 0L)) continue;
+                order.await(producer);
+            }
         }
+        var due = new HashMap<K, BigInteger>();
         var counts = new IdentityHashMap<GraphRecipe<K>, BigInteger>();
+        counts.put(first, BigInteger.ONE);
         long last = Long.MAX_VALUE;
-        // Each partial propagation is valid. Stop after a linear amount of
-        // incidence work even when a feedback loop keeps increasing counts.
-        while (fuel > 0 && !queue.isEmpty()) {
-            budget.check();
-            var it = queue.iterator();
-            K key = it.next();
-            it.remove();
-            var r = unique.get(key);
-            fuel -= 1L + r.inputs().size();
-            var gap = due.get(key).subtract(supply.getOrDefault(key, BigInteger.ZERO));
-            if (gap.signum() <= 0) continue;
-            long gain = r.outputs().get(key) - r.inputs().getOrDefault(key, 0L);
-            var next = CheckedAmounts.ceilDiv(gap, BigInteger.valueOf(gain)).min(ExactAmounts.LONG_MAX);
-            var old = counts.getOrDefault(r, BigInteger.ZERO);
-            if (next.compareTo(old) <= 0) continue;
-            counts.put(r, next);
-            var increment = next.subtract(old);
+        while (!order.pending.isEmpty()) {
+            var r = order.next();
+            var times = counts.getOrDefault(r, BigInteger.ZERO);
+            var refund = r == first ? r.reusableInputs() : r.outputs();
             for (var debit : r.inputs().entrySet()) {
                 budget.check();
                 K input = debit.getKey();
-                long refund = r.outputs().getOrDefault(input, 0L);
-                long loss = debit.getValue() - refund;
+                long loss = debit.getValue() - refund.getOrDefault(input, 0L);
                 if (loss <= 0) continue;
-                due.merge(input, increment.multiply(BigInteger.valueOf(loss)), BigInteger::add);
-                if (target.equals(input))
+                var paid = due.getOrDefault(input, BigInteger.ZERO);
+                if (!arithmetic(paid, times, loss)) return BigInteger.ZERO;
+                var need = paid.add(times.multiply(BigInteger.valueOf(loss)));
+                due.put(input, need);
+                if (input.equals(target) && r != first && times.signum() > 0)
                     last = Math.min(last, r.executionOutputs().getOrDefault(input, 0L));
-                else if (unique.get(input) != null)
-                    queue.add(input);
+                var source = unique.get(input);
+                if (source == null || !order.pending.containsKey(source)) continue;
+                var gap = need.subtract(supply.getOrDefault(input, BigInteger.ZERO));
+                if (gap.signum() > 0) {
+                    long gain = source.outputs().get(input) - source.inputs().getOrDefault(input, 0L);
+                    var runs = CheckedAmounts.ceilDiv(gap, BigInteger.valueOf(gain));
+                    counts.merge(source, runs, BigInteger::max);
+                }
+                order.advance(source);
             }
         }
         // Immediately after the last of the mandatory target-debit
@@ -112,43 +174,62 @@ final class SeedLaunch {
     // When a material has several routes, counting a single producer is
     // not valid. Instead price the resource before any target gain. A
     // price proposal that fails even one inequality is discarded.
-    private static <K> BigInteger price(
-            List<GraphRecipe<K>> actions, K target, Map<K, BigInteger> supply, Set<K> external, PlanningBudget budget) {
+    private <K> BigInteger price(
+            List<GraphRecipe<K>> actions, K target, Map<K, BigInteger> supply, Set<K> external) {
         var units = BigInteger.ONE.shiftLeft(Long.SIZE);
         var prices = new HashMap<K, BigInteger>();
         prices.put(target, units);
-        // Extra sweeps only improve a proposal. Two passes let an
-        // intermediate price flow against the insertion order as well.
-        for (int pass = 0; pass < 2; pass++) {
-            for (int i = actions.size() - 1; i >= 0; --i) {
-                var r = actions.get(i);
-                budget.check();
-                K head = null;
-                long rate = 0;
-                for (var entry : r.outputs().entrySet()) {
-                    budget.check();
-                    K key = entry.getKey();
-                    long gain = entry.getValue() - r.inputs().getOrDefault(key, 0L);
-                    if (gain <= 0 || external.contains(key)) continue;
-                    if (head != null || key.equals(target)) {
-                        head = null;
-                        break;
-                    }
-                    head = key;
-                    rate = gain;
+        var consumers = new HashMap<K, List<K>>();
+        var routes = new HashMap<K, List<GraphRecipe<K>>>();
+        for (var r : actions) {
+            budget.check();
+            K head = null;
+            for (var entry : r.outputs().entrySet()) {
+                budget.operation(PlanningBudget.Operation.SCAN, 0);
+                K key = entry.getKey();
+                if (entry.getValue() <= r.inputs().getOrDefault(key, 0L) || external.contains(key)) continue;
+                if (head != null || key.equals(target)) {
+                    head = null;
+                    break;
                 }
-                if (head == null) continue;
+                head = key;
+            }
+            if (head == null) continue;
+            routes.computeIfAbsent(head, k -> new ArrayList<>()).add(r);
+            for (var entry : r.inputs().entrySet()) {
+                budget.operation(PlanningBudget.Operation.SCAN, 0);
+                if (entry.getValue() > r.outputs().getOrDefault(entry.getKey(), 0L))
+                    consumers.computeIfAbsent(entry.getKey(), k -> new ArrayList<>()).add(head);
+            }
+        }
+        var order = new Order<>(target, new HashMap<>());
+        for (int i = 0; i < order.reached.size(); i++) {
+            for (K next : consumers.getOrDefault(order.reached.get(i), List.of())) {
+                budget.operation(PlanningBudget.Operation.SCAN, 0);
+                order.await(next);
+            }
+        }
+        while (!order.pending.isEmpty()) {
+            K head = order.next();
+            for (var r : routes.getOrDefault(head, List.of())) {
+                budget.operation(PlanningBudget.Operation.SCAN, 0);
                 var value = BigInteger.ZERO;
                 for (var entry : r.inputs().entrySet()) {
-                    budget.check();
+                    budget.operation(PlanningBudget.Operation.SCAN, 0);
                     K key = entry.getKey();
                     long cost = entry.getValue() - r.outputs().getOrDefault(key, 0L);
-                    if (cost > 0 && prices.containsKey(key))
-                        value = value.add(prices.get(key).multiply(BigInteger.valueOf(cost)));
+                    var unitsPaid = prices.get(key);
+                    if (cost <= 0 || unitsPaid == null) continue;
+                    if (!arithmetic(value, unitsPaid, cost)) return BigInteger.ZERO;
+                    value = value.add(unitsPaid.multiply(BigInteger.valueOf(cost)));
                 }
                 if (value.signum() == 0) continue;
-                var proposed = value.divide(BigInteger.valueOf(rate));
-                if (proposed.bitLength() <= 2 * Long.SIZE) prices.merge(head, proposed, BigInteger::min);
+                long gain = r.outputs().get(head) - r.inputs().getOrDefault(head, 0L);
+                prices.merge(head, value.divide(BigInteger.valueOf(gain)), BigInteger::min);
+            }
+            for (K next : consumers.getOrDefault(head, List.of())) {
+                budget.operation(PlanningBudget.Operation.SCAN, 0);
+                order.advance(next);
             }
         }
         // Verify the separator from scratch, including all side credits.

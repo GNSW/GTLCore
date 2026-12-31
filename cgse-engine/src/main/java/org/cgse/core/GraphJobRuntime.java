@@ -691,7 +691,8 @@ public final class GraphJobRuntime<K> {
             long requestedCapacity = batch;
             try {
                 batch = Math.min(batch, Math.max(0, adapter.capacity(recipe, batch)));
-            } catch (RuntimeException e) {
+            } catch (RuntimeException | Error e) {
+                preflightSignal(ownerAtPoll, tick, e);
                 if (staleGrant(ownerAtPoll, grantVersion, tick)) break;
                 attention();
                 reason = "PREFLIGHT_FAILED: " + e.getClass().getSimpleName();
@@ -710,7 +711,8 @@ public final class GraphJobRuntime<K> {
                     inline = selection.takeInline(recipe.id(), providerPool);
                     if (batch == 0 && (providerPool != null || inline)) probe = adapter.retryOnOutput();
                     if (batch == 0 && providerPool == null) unpowered = adapter.retryPower();
-                } catch (RuntimeException unavailable) {
+                } catch (RuntimeException | Error unavailable) {
+                    preflightSignal(ownerAtPoll, tick, unavailable);
                     providerPool = null;
                     probe = false;
                 }
@@ -728,7 +730,7 @@ public final class GraphJobRuntime<K> {
                     selection.retryPool(due, providerPool, requestedCapacity, inline, pendingWork.quantum);
                 else {
                     // A recorded peer may still produce an earlier release.
-                    long ticket = retryTicket(recipe, adapter, inline);
+                    long ticket = retryTicket(recipe, adapter, inline, ownerAtPoll, tick);
                     if (staleGrant(ownerAtPoll, grantVersion, tick)) break;
                     selection.providerBlocked(due, ticket, inline && ticket == 0);
                 }
@@ -758,7 +760,8 @@ public final class GraphJobRuntime<K> {
                     retry(tick + 5);
                     continue;
                 }
-            } catch (RuntimeException e) {
+            } catch (RuntimeException | Error e) {
+                preflightSignal(ownerAtPoll, tick, e);
                 if (staleGrant(ownerAtPoll, grantVersion, tick)) break;
                 attention();
                 reason = "RETURN_CONTRACT_FAILED: " + e.getClass().getSimpleName();
@@ -974,12 +977,13 @@ public final class GraphJobRuntime<K> {
         return sibling == null ? 0 : obligations.outputProbeTicket(sibling, null, Long.MAX_VALUE, true);
     }
 
-    private long retryTicket(GraphRecipe<K> recipe, Adapter<K> adapter, boolean probeApproved) {
+    private long retryTicket(GraphRecipe<K> recipe, Adapter<K> adapter, boolean probeApproved, Object owner, long tick) {
         long ticket = outputTicket(recipe);
         if (ticket == 0 || probeApproved) return ticket;
         try {
             return adapter.retryOnOutput() ? ticket : 0;
-        } catch (RuntimeException unavailable) {
+        } catch (RuntimeException | Error unavailable) {
+            preflightSignal(owner, tick, unavailable);
             // A missing optional hint leaves the normal timer in force.
             return 0;
         }
@@ -996,6 +1000,17 @@ public final class GraphJobRuntime<K> {
 
     private Object scheduler() {
         return jit != null ? jit : dag != null ? dag : pipeline;
+    }
+
+    // A failed probe has not taken custody of inputs. Release only the
+    // selection that made the call, even if the host changed the job in it.
+    private void preflightSignal(Object owner, long tick, Throwable failure) {
+        try {
+            PlanRetention.checkSignal(failure);
+        } catch (RuntimeException | Error signal) {
+            deferGrant(owner, tick);
+            throw signal;
+        }
     }
 
     private boolean staleGrant(Object owner, long epoch, long tick) {

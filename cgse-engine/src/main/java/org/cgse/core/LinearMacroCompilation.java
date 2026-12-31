@@ -6,157 +6,282 @@ package org.cgse.core;
 import java.math.BigInteger;
 import java.util.*;
 
-/** Optional exact contraction of ratio chains; every witness expands to real recipes. */
+/** Optional exact contraction of linear paths. All proposals expand to original recipes. */
 final class LinearMacroCompilation<K> implements AutoCloseable {
+    private enum Phase { INDEX, END, PREFIX, BODY, ORIGINALS, DONE }
 
-    private record Firing<K>(GraphRecipe<K> recipe, BigInteger runs) {}
+    private static final class Junction<K> {
+        GraphRecipe<K> source, sink;
+        boolean boundary;
+    }
 
+    // Both inputs are borrowed from the owner and stable throughout compilation.
     private final Map<String, GraphRecipe<K>> original;
     private final PlanningBudget budget;
-    private final Set<K> goals;
-    private final Map<K, List<GraphRecipe<K>>> producers = new HashMap<>(), consumers = new HashMap<>();
-    private final Map<String, List<Firing<K>>> bodies = new LinkedHashMap<>();
+    private final K target;
+    private final Set<K> seeds;
+    private Map<K, Junction<K>> index = new HashMap<>();
+    private final Map<String, Map<String, BigInteger>> bodies = new LinkedHashMap<>();
     private final Map<String, GraphRecipe<K>> combined = new LinkedHashMap<>();
     private Iterator<GraphRecipe<K>> iterator;
-    private final List<GraphRecipe<K>> chain = new ArrayList<>();
-    private final Set<K> visited = new HashSet<>();
+    private Phase phase = Phase.INDEX;
+    private GraphRecipe<K> end, next;
     private K input, output;
-    private int phase, visits;
-    private long memory, expandedBytes;
+    private BigInteger incoming, outgoing, amount;
+    private Map<String, BigInteger> body;
+    private long indexBytes, scratch, pending, memory, expandedBytes;
 
     LinearMacroCompilation(Map<String, GraphRecipe<K>> recipes, K target, Set<K> seeds, PlanningBudget budget) {
-        original = new LinkedHashMap<>(recipes);
+        original = recipes;
         this.budget = budget;
-        goals = new HashSet<>(seeds);
-        goals.add(target);
-        iterator = original.values().iterator();
-        reserve(128L + 64L * recipes.size());
+        this.target = target;
+        this.seeds = seeds;
+        iterator = recipes.values().iterator();
     }
 
     boolean step() {
-        budget.check();
-        if (phase == 0) {
-            if (iterator.hasNext()) {
-                GraphRecipe<K> recipe = iterator.next();
-                for (K key : recipe.inputs().keySet()) consumers.computeIfAbsent(key, k -> new ArrayList<>()).add(recipe);
-                for (K key : recipe.outputs().keySet()) producers.computeIfAbsent(key, k -> new ArrayList<>()).add(recipe);
-                reserve(80L * (recipe.inputs().size() + recipe.outputs().size()));
-                return false;
+        if (phase == Phase.DONE) return true;
+        // Prefix and inverse steps perform word arithmetic. The other
+        // phases only visit the iterator or index one recipe's ports.
+        if (phase == Phase.PREFIX || phase == Phase.BODY) budget.check();
+        else budget.operation(PlanningBudget.Operation.SCAN, 1);
+        switch (phase) {
+            case INDEX -> {
+                if (!iterator.hasNext()) {
+                    iterator = original.values().iterator();
+                    phase = Phase.END;
+                } else if (!index(iterator.next())) finishIndex();
             }
-            iterator = original.values().iterator();
-            phase = 1;
+            case END -> {
+                if (!iterator.hasNext()) finishIndex();
+                else start(iterator.next());
+            }
+            case PREFIX -> prepend();
+            case BODY -> append();
+            case ORIGINALS -> {
+                if (iterator.hasNext()) {
+                    var recipe = iterator.next();
+                    combined.put(recipe.id(), recipe);
+                } else phase = Phase.DONE;
+            }
+            default -> throw new IllegalStateException();
         }
-        if (phase == 1) {
-            if (++visits >= 32_768 || !iterator.hasNext() && chain.isEmpty()) {
-                combined.putAll(original);
-                phase = 2;
-                return true;
-            }
-            if (chain.isEmpty()) {
-                GraphRecipe<K> end = iterator.next();
-                if (!linear(end)) return false;
-                output = end.outputs().keySet().iterator().next();
-                var next = consumers.getOrDefault(output, List.of());
-                if (!goals.contains(output) && producers.get(output).size() == 1 && next.size() == 1 && linear(next.get(0))) return false;
-                input = end.inputs().keySet().iterator().next();
-                visited.clear();
-                visited.add(output);
-                chain.add(end);
-            }
-            if (!visited.add(input)) {
-                chain.clear();
-                return false;
-            }
-            var prior = producers.getOrDefault(input, List.of());
-            if (chain.size() < 2048 && prior.size() == 1 && linear(prior.get(0))) {
-                GraphRecipe<K> recipe = prior.get(0);
-                chain.add(recipe);
-                input = recipe.inputs().keySet().iterator().next();
-                return false;
-            }
-            if (chain.size() > 1) {
-                Collections.reverse(chain);
-                compileChain();
-            }
-            chain.clear();
-            return false;
+        return phase == Phase.DONE;
+    }
+
+    static boolean linear(GraphRecipe<?> recipe) {
+        return recipe.configurationInputs().isEmpty() && recipe.inputs().size() == 1 && recipe.outputs().size() == 1;
+    }
+
+    private boolean index(GraphRecipe<K> recipe) {
+        boolean linear = linear(recipe);
+        for (K key : recipe.inputs().keySet()) {
+            var node = junction(key);
+            if (node == null) return false;
+            if (!linear || node.sink != null) node.boundary = true;
+            else node.sink = recipe;
+        }
+        for (K key : recipe.outputs().keySet()) {
+            var node = junction(key);
+            if (node == null) return false;
+            if (!linear || node.source != null) node.boundary = true;
+            else node.source = recipe;
         }
         return true;
     }
 
-    private static boolean linear(GraphRecipe<?> recipe) {
-        return recipe.configurationInputs().isEmpty() && recipe.inputs().size() == 1 && recipe.outputs().size() == 1;
+    private Junction<K> junction(K key) {
+        budget.operation(PlanningBudget.Operation.SCAN, 1);
+        var node = index.get(key);
+        if (node == null) {
+            if (!budget.tryReserveSpare(96)) return null;
+            indexBytes += 96;
+            node = new Junction<>();
+            node.boundary = target.equals(key) || seeds.contains(key);
+            index.put(key, node);
+        }
+        return node;
     }
 
-    private void compileChain() {
-        // Match adjacent rates by their least integer common throughput. Keep
-        // the inverse multiplicities: rounding intermediate batches would
-        // silently introduce an extra-stock dependency or lose coproducts.
-        BigInteger[] counts = new BigInteger[chain.size()];
-        counts[0] = BigInteger.ONE;
-        BigInteger incoming = BigInteger.valueOf(chain.get(0).inputs().values().iterator().next());
-        BigInteger outgoing = BigInteger.valueOf(chain.get(0).outputs().values().iterator().next());
-        for (int i = 1; i < chain.size(); i++) {
-            budget.check();
-            var recipe = chain.get(i);
-            BigInteger need = BigInteger.valueOf(recipe.inputs().values().iterator().next());
-            BigInteger common = outgoing.gcd(need);
-            BigInteger scale = need.divide(common);
-            counts[i] = outgoing.divide(common);
-            incoming = incoming.multiply(scale);
-            outgoing = BigInteger.valueOf(recipe.outputs().values().iterator().next()).multiply(counts[i]);
-            if (incoming.compareTo(ExactAmounts.LONG_MAX) > 0 || outgoing.compareTo(ExactAmounts.LONG_MAX) > 0) return;
-            for (int j = 0; !scale.equals(BigInteger.ONE) && j < i; j++) {
-                budget.check();
-                counts[j] = counts[j].multiply(scale);
-                if (counts[j].compareTo(ExactAmounts.LONG_MAX) > 0) return;
+    // Splitting at branches and goals prevents rescanning a common prefix
+    // for each of its descendants. Disjoint paths visit each edge at most
+    // once in each direction. A closed path cannot have a contracting end.
+    private Junction<K> interior(K key) {
+        var node = index.get(key);
+        return node.boundary || node.source == null || node.sink == null ? null : node;
+    }
+
+    private void start(GraphRecipe<K> recipe) {
+        if (!linear(recipe)) return;
+        output = recipe.outputs().keySet().iterator().next();
+        if (interior(output) != null) return;
+        input = recipe.inputs().keySet().iterator().next();
+        if (interior(input) == null) return;
+        end = next = recipe;
+        incoming = BigInteger.valueOf(recipe.inputs().get(input));
+        outgoing = BigInteger.valueOf(recipe.outputs().get(output));
+        phase = Phase.PREFIX;
+    }
+
+    /** If a suffix needs d and the preceding recipe makes p, the smallest
+     * positive integer match uses d/gcd(d,p) firings and p/gcd(d,p) copies
+     * of the suffix. Propagate only its two endpoints in the backward pass.
+     * An intermediate quantity can exceed long and shrink again upstream. */
+    private void prepend() {
+        if (input.equals(output)) {
+            clearPath();
+            return;
+        }
+        var node = interior(input);
+        if (node == null) {
+            // Only the two public GraphRecipe rates have to fit in a long.
+            if (incoming.bitLength() > Long.SIZE - 1 || !reserveBody(640)) {
+                clearPath();
+                return;
             }
+            body = new LinkedHashMap<>();
+            amount = incoming;
+            phase = Phase.BODY;
+            return;
+        }
+        // Keep temporary exact arithmetic proportional to the widest amount.
+        if (!workspace(incoming)) {
+            clearPath();
+            return;
+        }
+        next = node.source;
+        var made = BigInteger.valueOf(next.outputs().get(input));
+        input = next.inputs().keySet().iterator().next();
+        var consumed = BigInteger.valueOf(next.inputs().get(input));
+        if (incoming.equals(made)) {
+            incoming = consumed;
+            return;
+        }
+        var common = incoming.gcd(made);
+        outgoing = outgoing.multiply(made.divide(common));
+        if (outgoing.bitLength() > Long.SIZE - 1) {
+            // Every earlier edge can only multiply the final output.
+            clearPath();
+            return;
+        }
+        incoming = incoming.divide(common).multiply(consumed);
+    }
+
+    private boolean workspace(BigInteger value) {
+        long words = (value.bitLength() + 63L) / 64;
+        // The ordinary word is charged in step(), only wider arithmetic is extra.
+        if (words > 1) budget.charge(words - 1);
+        long need = 384 + (words + 1) * 64;
+        if (need <= scratch) return true;
+        if (!budget.tryReserveSpare(need - scratch)) return false;
+        scratch = need;
+        return true;
+    }
+
+    private boolean reserveBody(long bytes) {
+        if (!budget.tryReserveSpare(bytes)) return false;
+        pending += bytes;
+        return true;
+    }
+
+    /** Reconstruct each multiplicity once, in physical order. */
+    private void append() {
+        if (!workspace(amount) || !reserveBody(128L + (amount.bitLength() + 7L) / 8)) {
+            clearPath();
+            return;
+        }
+        var used = BigInteger.valueOf(next.inputs().values().iterator().next());
+        if (!BigInteger.ONE.equals(used)) {
+            var division = amount.divideAndRemainder(used);
+            if (division[1].signum() != 0) throw new IllegalStateException("Nonintegral macro count");
+            amount = division[0];
+        }
+        body.put(next.id(), amount);
+        var port = next.outputs().entrySet().iterator().next();
+        if (port.getValue() != 1) amount = amount.multiply(BigInteger.valueOf(port.getValue()));
+        if (next != end) {
+            next = interior(port.getKey()).sink;
+            return;
+        }
+        if (!amount.equals(outgoing)) throw new IllegalStateException("Macro balance mismatch");
+        if (bodies.isEmpty() && !reserveBody(64L * original.size())) {
+            clearPath();
+            return;
         }
         String id = "@linear/" + bodies.size();
-        while (original.containsKey(id)) id += "/";
-        long bytes = 192L + 96L * chain.size();
-        if (!budget.tryReserve(bytes)) return;
-        memory += bytes;
-        var body = new ArrayList<Firing<K>>();
-        for (int i = 0; i < chain.size(); i++) body.add(new Firing<>(chain.get(i), counts[i]));
-        bodies.put(id, List.copyOf(body));
-        combined.put(id, new GraphRecipe<>(id, id, List.of(new GraphRecipe.Slot<>(input, incoming.longValueExact())), Map.of(output, outgoing.longValueExact())));
-        budget.note("linear_macro", "length=" + chain.size() + "; input=" + incoming + "; output=" + outgoing + "; inverse_counts_retained");
+        while (original.containsKey(id)) {
+            budget.check();
+            id += "/";
+        }
+        var recipe = new GraphRecipe<>(id, id, List.of(new GraphRecipe.Slot<>(input, incoming.longValueExact())),
+                Map.of(output, outgoing.longValueExact()));
+        combined.put(id, recipe);
+        bodies.put(id, Collections.unmodifiableMap(body));
+        memory += pending;
+        pending = 0;
+        budget.note("linear_macro", "length=" + body.size() + "; input=" + incoming + "; output=" + outgoing);
+        clearPath();
     }
 
+    private void clearPath() {
+        body = null;
+        incoming = outgoing = amount = null;
+        end = next = null;
+        budget.release(scratch + pending);
+        scratch = pending = 0;
+        phase = Phase.END;
+    }
+
+    private void finishIndex() {
+        index = null;
+        budget.release(indexBytes);
+        indexBytes = 0;
+        if (bodies.isEmpty()) phase = Phase.DONE;
+        else {
+            phase = Phase.ORIGINALS;
+            iterator = original.values().iterator();
+        }
+    }
+
+    boolean hasMacros() { return !bodies.isEmpty(); }
+
     Map<String, GraphRecipe<K>> recipes() {
-        return combined;
+        return bodies.isEmpty() ? original : combined;
     }
 
     Map<String, BigInteger> counts(String id) {
-        var body = bodies.get(id);
-        if (body == null) return Map.of(id, BigInteger.ONE);
-        Map<String, BigInteger> result = new LinkedHashMap<>();
-        for (var firing : body) {
-            budget.check();
-            result.merge(firing.recipe().id(), firing.runs(), BigInteger::add);
-        }
-        return Map.copyOf(result);
+        var counts = bodies.get(id);
+        return counts != null ? counts : Map.of(id, BigInteger.ONE);
     }
 
     PlanStep expand(PlanStep step) {
-        // The allocation search has discarded its previous candidate before
-        // expanding another one. Do not charge abandoned programs forever.
+        if (bodies.isEmpty()) return step;
+        // The allocation owner has discarded the preceding candidate.
         budget.release(expandedBytes);
         expandedBytes = 0;
         long[] retained = { 0 };
         boolean complete = false;
         try {
             PlanStep result = PlanRewrite.batches(step, batch -> {
-                if (!bodies.containsKey(batch.recipe())) return batch;
-                var children = new ArrayList<PlanStep>();
-                for (var firing : bodies.get(batch.recipe())) {
-                    budget.check();
-                    children.add(PlanStep.batch(firing.recipe().id(), firing.runs().multiply(BigInteger.valueOf(batch.runs()))));
-                }
-                long bytes = 64L + 64L * children.size();
+                var firings = bodies.get(batch.recipe());
+                if (firings == null) return batch;
+                long bytes = 64L + 64L * firings.size();
                 budget.reserve(bytes);
                 retained[0] += bytes;
+                var children = new ArrayList<PlanStep>(firings.size());
+                for (var entry : firings.entrySet()) {
+                    budget.check();
+                    var count = entry.getValue().multiply(BigInteger.valueOf(batch.runs()));
+                    if (count.bitLength() > Long.SIZE - 1) {
+                        // WideRepeat emits radix digits as ordinary long opcodes.
+                        long words = (count.bitLength() + 62L) / 63;
+                        budget.charge(words);
+                        long extra = 256L * words;
+                        budget.reserve(extra);
+                        retained[0] += extra;
+                    }
+                    children.add(PlanStep.batch(entry.getKey(), count));
+                }
                 return new PlanStep.Sequence(children);
             }, budget, bytes -> retained[0] += bytes, true);
             expandedBytes = retained[0];
@@ -167,21 +292,15 @@ final class LinearMacroCompilation<K> implements AutoCloseable {
         }
     }
 
-    private void reserve(long bytes) {
-        budget.reserve(bytes);
-        memory += bytes;
-    }
-
     @Override
     public void close() {
-        budget.release(memory + expandedBytes);
-        memory = expandedBytes = 0;
-        original.clear();
-        producers.clear();
-        consumers.clear();
+        clearPath();
+        budget.release(indexBytes + memory + expandedBytes);
+        indexBytes = memory = expandedBytes = 0;
+        index = null;
+        iterator = null;
         bodies.clear();
         combined.clear();
-        chain.clear();
-        visited.clear();
+        phase = Phase.DONE;
     }
 }

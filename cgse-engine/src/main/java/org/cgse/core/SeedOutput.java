@@ -61,7 +61,7 @@ final class SeedOutput<K> implements AutoCloseable {
     boolean ready() { return !declined && rows.size() == actions.size(); }
 
     BackwardCoverability<Object> search(List<GraphRecipe<K>> order, Map<K, BigInteger> initial,
-            Map<K, BigInteger> goals, Set<K> external, long room) {
+            Map<K, BigInteger> goals, Set<K> external) {
         var rules = new ArrayList<GraphRecipe<Object>>(order.size());
         for (var r : order) {
             budget.operation(PlanningBudget.Operation.SCAN, 0);
@@ -71,7 +71,7 @@ final class SeedOutput<K> implements AutoCloseable {
         augmented.put(gross, BigInteger.valueOf(amount));
         if (gain != null) augmented.put(gain, BigInteger.ONE);
         return new BackwardCoverability<>(rules, new LinkedHashMap<>(initial), augmented, new HashSet<>(external),
-                List.of(), budget, room);
+                List.of(), budget);
     }
 
     @Override public void close() {

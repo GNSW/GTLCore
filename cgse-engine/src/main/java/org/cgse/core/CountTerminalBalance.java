@@ -9,8 +9,6 @@ import java.util.*;
 import org.cgse.core.ExactLinearProgram.Constraint;
 
 import static java.math.BigInteger.*;
-import static org.cgse.core.CountPortfolioPolicy.MAX_QUANTUM;
-import static org.cgse.core.CountPortfolioPolicy.MIN_QUANTUM;
 
 /**
  * Reuse the discovered incidences of a consumer-first DAG. Try to meet a
@@ -34,13 +32,14 @@ final class CountTerminalBalance<K> implements AutoCloseable {
     private BigInteger debt, bill;
     private CountTerminalLots<K> lots;
     private CountBounds bounds;
-    private CountDiophantine search;
+    private CountDiophantine restricted, unrestricted;
+    private AnytimeQueue queue;
+    private AnytimeQueue.Ticket model;
     private CountJump jump;
     private BigInteger[] low, high, result;
     private int[] priority;
     private int left = -1, right = -1;
-    private boolean middle, general;
-    private long resumed = -1, progress, completed;
+    private boolean middle;
 
     CountTerminalBalance(List<BalancedFlow.Material<K>> materials, Map<K, Long> stock, BigInteger amount,
                          int columns, boolean preview, PlanningBudget budget) {
@@ -94,8 +93,12 @@ final class CountTerminalBalance<K> implements AutoCloseable {
         debt = rates.value();
         bill = rates.bill();
         lotBytes = 768L + 320L * columns + 192L * materials.size() + 448L * entries;
-        if (!reserve(lotBytes)) return true;
-        lots = new CountTerminalLots<>(materials, amount, columns, physical, rates, budget);
+        queue = new AnytimeQueue(budget);
+        if (reserve(lotBytes)) {
+            lots = new CountTerminalLots<>(materials, amount, columns, physical, rates, budget);
+            queue.add(lots);
+        }
+        if (rates.tightDomain()) model = queue.add(rows);
         prepared = true;
         return false;
     }
@@ -117,27 +120,67 @@ final class CountTerminalBalance<K> implements AutoCloseable {
         rows.add(new Constraint(inverse, due.negate().add(space)));
     }
 
+    boolean branching() { return lots != null && lots.branching(); }
+
     boolean step() {
         if (!prepared) return prepare();
-        if (lots != null) {
-            if (!lots.step()) return false;
-            if (!lots.skipped()) {
-                if (lots.counts() != null && (preview || lots.cost().signum() == 0)) {
+        var choice = queue.select();
+        if (choice == null) return true;
+        try (var turn = choice.begin()) {
+            if (choice.key() == lots) {
+                if (!lots.step()) return false;
+                if (!lots.skipped() && lots.counts() != null && (preview || lots.cost().signum() == 0)) {
                     result = lots.counts();
                     bill = lots.cost();
+                    return true;
                 }
-                return true;
+                lots = null;
+                budget.release(lotBytes);
+                memory -= lotBytes;
+                if (model != null) model.ready(true);
+                choice.finish();
+            } else if (choice.key() == rows) {
+                if (preparePayments()) choice.finish();
+            } else if (choice.key() == jump) {
+                if (!jump.step()) return false;
+                result = jump.counts();
+                jump.close();
+                jump = null;
+                choice.finish();
+            } else if (choice.key() == unrestricted) {
+                if (!unrestricted.step()) return false;
+                result = unrestricted.counts();
+                unrestricted.close();
+                unrestricted = null;
+                choice.finish();
+            } else if (restricted == null) {
+                if (advance()) restricted = candidate(false);
+                else choice.finish();
+            } else if (restricted.step()) {
+                result = restricted.counts();
+                restricted.close();
+                restricted = null;
             }
-            lots = null;
-            budget.release(lotBytes);
-            memory -= lotBytes;
-            if (!rates.tightDomain()) return true;
-            if (!reserve(1280L * materials.size() + 416L * entries + 256L * columns)) return true;
+        }
+        return result != null;
+    }
+
+    // The lot cursor and the exact payment model use the same owner.
+    // Only a completed candidate can escape either search.
+    private boolean preparePayments() {
+        if (row == 0) {
+            long bytes = 1280L * materials.size() + 416L * entries + 256L * columns;
+            if (lots != null) {
+                if (!budget.tryReserveSpare(bytes)) {
+                    model.ready(false);
+                    return false;
+                }
+                memory += bytes;
+            } else if (!reserve(bytes)) return true;
             budget.charge(columns);
             for (int i = 0; i < columns; ++i) {
                 if (rates.loss[i].signum() > 0) rows.add(new Constraint(Map.of(i, ONE), ZERO));
             }
-            if (!CountDiophantine.supportsSize(columns, rows.size() + 2L * materials.size())) return true;
         }
         if (row < materials.size()) {
             var m = materials.get(row++);
@@ -157,60 +200,19 @@ final class CountTerminalBalance<K> implements AutoCloseable {
             if (Arrays.equals(low, high)) { result = low; return true; }
             for (var hi : high) if (hi == null) return true;
             priority = rank();
-            if (!payments.isEmpty() && debt.compareTo(rates.price[0]) >= 0 && columns >= materials.size())
-                jump = new CountJump(rows, low, high, budget, MAX_QUANTUM, null).retained();
-        }
-        if (jump != null) {
-            if (!jump.step()) return false;
-            result = jump.counts();
-            jump.close();
-            jump = null;
-            return result != null;
-        }
-        if (search == null) {
-            begin();
-            return false;
-        }
-        if (!search.step()) return false;
-        if (search.paused()) {
-            long quantum = general ? MAX_QUANTUM : Math.min(MIN_QUANTUM, trialCost() - search.work());
-            if (quantum > 0) {
-                search.resume(quantum);
-                return false;
+            if (!payments.isEmpty()) {
+                jump = new CountJump(rows, low, high, budget, null);
+                queue.add(jump);
+                queue.add(payments);
+            }
+            // A single possible payment is already fixed by total debt.
+            if (payments.size() != 1) {
+                unrestricted = candidate(true);
+                queue.add(unrestricted);
             }
         }
-        result = search.counts();
-        completed += search.progress() + 1;
-        search.close();
-        search = null;
-        return result != null || general;
-    }
-
-    // Once the initial flow slice expires, keep a live integer search
-    // only while it advances. Never borrow from verification or continue
-    // an unrestricted purchase search at the expense of other planners.
-    boolean advancing(long current) {
-        if (search == null) return resumed >= 0 && !general;
-        if (general && !payments.isEmpty()) return false;
-        if (resumed < 0) resumed = current;
-        if (current - resumed < MAX_QUANTUM) return true;
-        long next = completed + search.progress();
-        if (next <= progress) return false;
-        progress = next;
-        resumed = current;
         return true;
     }
-
-    // A wide first trial spends most of its time establishing the
-    // coupled equations. Share subsequent trials in smaller quanta.
-    private long trialCost() {
-        int free = Math.max(1, columns - materials.size() + 1);
-        long estimate = 4L * free * free * columns * columns;
-        if (left < 0 && right == 0 && free >= materials.size() / 2)
-            return Math.min(32 * MAX_QUANTUM, Math.max(2 * MAX_QUANTUM, estimate));
-        return Math.min(2 * MAX_QUANTUM, Math.max(4 * MIN_QUANTUM, estimate));
-    }
-
     // Estimated consumption pressure determines only the trial order.
     private int[] rank() {
         int[] rank = new int[payments.size()];
@@ -248,15 +250,13 @@ final class CountTerminalBalance<K> implements AutoCloseable {
         return rank;
     }
 
-    // First try one stock deficit, then two. For a small even shortfall
-    // fixing half at each end gives pure equalities. Finally leave all
-    // deficits free. No purchase variables are needed: all priced loss
-    // is excluded and the other balances imply the exact total debt.
-    private void begin() {
+    // The restricted cursor first tries single deficits and then pairs.
+    // It never holds up the independent all-terminal model.
+    private boolean advance() {
         int size = priority.length;
         if (++right == size && size > 1 && debt.compareTo(ONE) > 0) {
             if (left + 2 < size) {
-                if (left < 0) middle = !debt.testBit(0) && debt.compareTo(TWO) > 0 && debt.compareTo(valueOf(size)) <= 0;
+                if (left < 0) middle = !debt.testBit(0) && debt.compareTo(TWO) > 0;
                 right = ++left + 1;
             } else if (middle) {
                 middle = false;
@@ -264,7 +264,12 @@ final class CountTerminalBalance<K> implements AutoCloseable {
                 right = 1;
             }
         }
-        general = right >= size;
+        return right < size;
+    }
+
+    // Priced losses are excluded and the other balances imply exact total debt.
+    private CountDiophantine candidate(boolean general) {
+        int size = priority.length;
         var probe = rows;
         if (size > 0) {
             budget.charge(rows.size());
@@ -277,7 +282,7 @@ final class CountTerminalBalance<K> implements AutoCloseable {
                 BigInteger min = !selected || general ? ZERO : middle ? debt.shiftRight(1) : left < 0 ? debt : ONE;
                 BigInteger max = !selected ? ZERO : general || left < 0 ? debt : middle ? min : debt.subtract(ONE);
                 var room = r.upper().add(mirror.upper());
-                if (min.compareTo(room) > 0) return;
+                if (min.compareTo(room) > 0) return null;
                 if (min.signum() > 0) probe.set(j, new Constraint(r.terms(), r.upper().subtract(min)));
                 // If the opposite constraint follows from total debt,
                 // omit the duplicate inequality in this probe.
@@ -287,7 +292,7 @@ final class CountTerminalBalance<K> implements AutoCloseable {
             }
             probe.removeIf(Objects::isNull);
         }
-        search = new CountDiophantine(probe, low, high, budget, general ? MAX_QUANTUM : MIN_QUANTUM).retained();
+        return new CountDiophantine(probe, low, high, budget);
     }
 
     BigInteger[] counts() { return result; }
@@ -296,7 +301,8 @@ final class CountTerminalBalance<K> implements AutoCloseable {
     @Override public void close() {
         if (jump != null) jump.close();
         if (bounds != null) bounds.close();
-        if (search != null) search.close();
+        if (restricted != null) restricted.close();
+        if (unrestricted != null) unrestricted.close();
         budget.release(memory);
         memory = 0;
     }

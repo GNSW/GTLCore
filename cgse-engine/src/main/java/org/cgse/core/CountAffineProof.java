@@ -33,35 +33,73 @@ public final class CountAffineProof {
 
     static CountProof.Verdict verify(Certificate p, long maximumWork, LongConsumer charged) {
         if (maximumWork <= 0) return CountProof.Verdict.INCOMPLETE;
-        if (p == null || p.originalVariables < 0 || p.originalVariables > 1024 || p.targetVariables < 0 ||
+        if (p == null || p.source == null || p.originalVariables < 0 || p.originalVariables > 1024 || p.targetVariables < 0 ||
                 p.targetVariables > 1024 || p.source.variables() < 0 || p.source.variables() > 1024 ||
                 p.source.steps().isEmpty() || p.source.steps().size() > 64 || p.originalAxioms.size() > 4096 ||
                 p.targetAxioms.size() > 4096 || !valid(p.originalCut, p.originalVariables) || !valid(p.targetCut, p.targetVariables))
             return CountProof.Verdict.INVALID;
         long[] left = { maximumWork };
+        var meter = new CountProof.ReplayMeter(left, charged);
         try {
-            CountProof.Verdict source = CountProof.verify(p.source, left[0], spent -> left[0] -= spent);
+            CountProof.Verdict source = CountProof.verify(p.source, left[0], meter);
             if (source != CountProof.Verdict.VERIFIED) return source;
             if (left[0] <= 0) return CountProof.Verdict.INCOMPLETE;
             var originalInSource = substitute(p.originalCut, p.sourceMapping, p.originalVariables, p.source.variables(), left);
             var originalInTarget = substitute(p.originalCut, p.targetMapping, p.originalVariables, p.targetVariables, left);
+            var consequence = normalize(p.source.steps().get(p.source.steps().size() - 1).consequence());
+            var target = normalize(p.targetCut);
             if (originalInSource == null || originalInTarget == null ||
-                    !normalize(originalInSource).equals(normalize(p.source.steps().get(p.source.steps().size() - 1).consequence())) ||
-                    !normalize(originalInTarget).equals(normalize(p.targetCut)))
+                    !normalize(originalInSource).equals(consequence) || !normalize(originalInTarget).equals(target))
                 return CountProof.Verdict.INVALID;
-            // A right inverse alone does not establish coverage. Reprove each
-            // claimed consequence from the explicit original/target axioms.
-            // Unsupported transfers remain optional and are simply declined.
-            var original = implication(p.originalVariables, p.originalAxioms, p.originalCut);
-            CountProof.Verdict first = CountProof.verify(original, left[0], spent -> left[0] -= spent);
-            if (first != CountProof.Verdict.VERIFIED) return first;
-            if (left[0] <= 0) return CountProof.Verdict.INCOMPLETE;
-            return CountProof.verify(implication(p.targetVariables, p.targetAxioms, p.targetCut), left[0], spent -> left[0] -= spent);
+            // A mapping alone never proves coverage. A verified integer
+            // combination can be replayed verbatim in any domain containing
+            // its premises and the same column-wise conclusion. Check the
+            // original and target independently before using this shortcut.
+            boolean originalMatch = p.originalVariables == p.source.variables() && consequence.equals(normalize(p.originalCut));
+            boolean targetMatch = p.targetVariables == p.source.variables() && consequence.equals(target);
+            var premises = originalMatch || targetMatch ? premises(p.source, left) : null;
+            if (!originalMatch || !contains(p.originalAxioms, p.originalVariables, premises, left)) {
+                var original = implication(p.originalVariables, p.originalAxioms, p.originalCut);
+                CountProof.Verdict first = CountProof.verify(original, left[0], meter);
+                if (first != CountProof.Verdict.VERIFIED) return first;
+            }
+            if (targetMatch &&
+                    contains(p.targetAxioms, p.targetVariables, premises, left))
+                return CountProof.Verdict.VERIFIED;
+            return CountProof.verify(implication(p.targetVariables, p.targetAxioms, p.targetCut), left[0], meter);
         } catch (Limit ignored) {
             return CountProof.Verdict.INCOMPLETE;
         } finally {
-            charged.accept(maximumWork - left[0]);
+            meter.settle();
         }
+    }
+
+    // Derived rows are already justified by earlier steps. A nonzero
+    // original premise may occur at any step, not only the final cut.
+    private static Set<CountProof.Row> premises(CountProof.Derivation source, long[] left) {
+        var used = new HashSet<CountProof.Row>();
+        for (var step : source.steps()) for (var parent : step.parents().entrySet()) {
+            tick(left);
+            if (parent.getValue().signum() == 0 || parent.getKey() >= source.axioms().size()) continue;
+            used.add(normalize(source.axioms().get(parent.getKey()), left));
+        }
+        return used;
+    }
+
+    private static boolean contains(List<CountProof.Row> rows, int variables, Set<CountProof.Row> used, long[] left) {
+        var missing = new HashSet<>(used);
+        for (var row : rows) {
+            tick(left);
+            if (!valid(row, variables)) return false;
+            if (!missing.isEmpty() && !missing.remove(row)) missing.remove(normalize(row, left));
+        }
+        return missing.isEmpty();
+    }
+
+    private static CountProof.Row normalize(CountProof.Row row, long[] left) {
+        if (row.terms().size() > left[0]) throw new Limit();
+        left[0] -= row.terms().size();
+        return normalize(row);
     }
 
     static CountProof.Certificate implication(int variables, List<CountProof.Row> axioms, CountProof.Row cut) {
@@ -113,7 +151,8 @@ public final class CountAffineProof {
     static CountProof.Row normalize(CountProof.Row row) {
         BigInteger gcd = BigInteger.ZERO;
         for (BigInteger coefficient : row.terms().values()) gcd = gcd.gcd(coefficient);
-        if (gcd.signum() == 0) return row;
+        if (gcd.signum() == 0 || gcd.equals(BigInteger.ONE) && !row.terms().containsValue(BigInteger.ZERO))
+            return row;
         Map<Integer, BigInteger> terms = new TreeMap<>();
         for (var term : row.terms().entrySet()) if (term.getValue().signum() != 0) terms.put(term.getKey(), term.getValue().divide(gcd));
         var divided = row.upper().divideAndRemainder(gcd);

@@ -62,13 +62,14 @@ final class CountLinkedLots<K> implements AutoCloseable {
     }
 
     private boolean reserve(long n) {
-        if (!budget.tryReserve(n)) { stage = Stage.DONE; return false; }
+        if (!budget.tryReserveSpare(n)) { stage = Stage.DONE; return false; }
         bytes += n;
         return true;
     }
 
     boolean step() {
-        for (int i = 0; i < 32 && stage != Stage.DONE; i++) {
+        if (stage == Stage.DONE) return true;
+        do {
             budget.operation(SCAN, 0);
             switch (stage) {
                 case JOIN -> {
@@ -110,7 +111,7 @@ final class CountLinkedLots<K> implements AutoCloseable {
                 }
                 default -> throw new IllegalStateException();
             }
-        }
+        } while (stage != Stage.DONE && budget.continueTurn());
         return stage == Stage.DONE;
     }
 
@@ -119,7 +120,7 @@ final class CountLinkedLots<K> implements AutoCloseable {
         long bits = (long) value.bitLength() + factor.bitLength() + 1;
         long words = (bits + 63) >>> 6;
         if (bits > 128) {
-            if (bits >= Integer.MAX_VALUE || words * words > budget.remainingWork() || !reserve(8 * words)) {
+            if (bits >= Integer.MAX_VALUE || !reserve(8 * words)) {
                 stage = Stage.DONE;
                 return ZERO;
             }

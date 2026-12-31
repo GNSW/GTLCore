@@ -12,7 +12,7 @@ final class CountCyclicStockSearch<K> implements AutoCloseable {
     private final PlanningBudget.Charges charges = new PlanningBudget.Charges();
     private final GraphCompiler<K> compiler;
     private final K target;
-    private final long amount, started, allowance;
+    private final long amount, started;
     private final Map<K, Long> stock, seeds;
     private final Set<K> external;
     private Set<K> physicalSupply;
@@ -26,9 +26,9 @@ final class CountCyclicStockSearch<K> implements AutoCloseable {
     private final BitSet recipeComponents = new BitSet();
     private RecipeCountModel<K> model;
     private MissingStockAnalysis<K> startup;
-    private Set<String> unreachable = Set.of();
-    private long reachabilityMemory;
-    private int startupCursor, unreachableCounts;
+    private int startupCursor, unreachableCounts, openingRow;
+    private Iterator<Map.Entry<Integer, BigInteger>> openingTerms;
+    private boolean openingBlocked;
     private CountRefinedProjection<K> projection, originalProjection;
     private List<GraphRecipe<K>> sourceOrder;
     private CountSupplyBounds floors;
@@ -40,6 +40,7 @@ final class CountCyclicStockSearch<K> implements AutoCloseable {
     private CountScheduleTopology<K> topology;
     private CountSchedule<K> schedule;
     private CountReverseSchedule<K> reverse;
+    private AnytimeQueue directions;
     private AllocationSearch.Candidate<K> candidate;
     private BigInteger[] counts, originalCounts;
     private int[] originalComponents;
@@ -48,6 +49,7 @@ final class CountCyclicStockSearch<K> implements AutoCloseable {
     private Map<K, Long> startupLoans = Map.of();
     private Map<K, Long> startupSeeds;
     private long startupMemory;
+    private int retainedRows;
     private int row, phase, retainedGoals;
     private boolean deferredReachability, floorProbe, mixedSurplus;
     private boolean tightened, originalTried, reverseTried, reverseCandidate, startupTried, done;
@@ -59,15 +61,6 @@ final class CountCyclicStockSearch<K> implements AutoCloseable {
         this.compiler = compiler; this.target = target; this.amount = amount; this.stock = stock;
         this.external = external; this.seeds = seeds; this.excluded = excluded;
         this.preserve = preserve; this.force = force; this.budget = budget; this.started = started;
-        // Leave at least half of the remaining account for the ordinary
-        // portfolio. This candidate has no independent or replenished budget.
-        allowance = Math.min(8_388_608, budget.remainingWork() / 2);
-    }
-
-    // An unsuccessful payment probe can yield its unused service to
-    // the next payment strategy. Never transfer a funded stock turn.
-    long unspentPaymentWork() {
-        return done && physicalSupply != null && result == null ? Math.max(0L, allowance - work) : 0L;
     }
 
     void borrow(RecipeCountModel<K> owner) {
@@ -92,6 +85,9 @@ final class CountCyclicStockSearch<K> implements AutoCloseable {
         this.pricedInput = pricedInput;
     }
 
+    // Never withdraw a paid attempt or skip an assembly already being checked.
+    boolean pendingStockOnly() { return physicalSupply == null && candidate == null && result == null; }
+
     boolean exactDebitRow() { return pricedInput != null; }
 
     private AllocationSearch.Candidate<K> assemble(PlanStep word) {
@@ -108,32 +104,19 @@ final class CountCyclicStockSearch<K> implements AutoCloseable {
 
     AllocationSearch.Candidate<K> assembly() { return candidate; }
 
-    boolean step() { return step(true); }
-
-    // A slice can revoke permission to search while the scheduled
-    // word still needs its stock, production and seed checks. Only
-    // that word may finish. Its work stays on the request account.
-    boolean step(boolean searchAllowed) {
+    boolean step() {
         if (done) return true;
         long before = budget.threadTicks();
         String detail = budget.failureDetail();
         try {
             budget.checkpoint();
-            if (!searchAllowed || work >= allowance) {
-                if (candidate == null) return finish();
-                return checkWord(false);
-            }
             if (phase == 0) {
-                // A floor probe already borrows the complete row model.
-                // It cannot restart a fresh projection. Keep its paid
-                // turn even when a full cold build would not qualify.
-                if (allowance < 65536 && !floorProbe) return finish();
                 model = parent != null ? parent.terminalView(external) :
                         RecipeCountModel.create(compiler, target, amount, stock, seeds, external, excluded, force, budget);
                 if (model == null) return finish();
-                // A borrowed floor probe never enters full-stock retention.
-                // Its only potential row edits belong to startup loans.
-                long bytes = 4096L + 768L * (model.recipes.size() + (floorProbe ? 0L : model.rowKeys.size()));
+                // Only physical startup loans and actually tightened rows need
+                // copies. A terminal stock check can borrow all other rows.
+                long bytes = 4096L + 768L * model.recipes.size();
                 if (!budget.tryReserve(bytes)) return finish();
                 memory = bytes;
                 for (var recipe : model.recipes) {
@@ -151,24 +134,20 @@ final class CountCyclicStockSearch<K> implements AutoCloseable {
                     phase = 1;
                     return beginProjection();
                 }
-                startup = new MissingStockAnalysis<>(compiler, target, stock, external,
-                        seeds.keySet(), excluded, force, budget);
+                startup = new MissingStockAnalysis<>(model);
                 phase = 3;
                 return false;
             }
-            if (startup != null) {
-                if (!startup.stepReachability()) return false;
-                long bytes = 128L + 128L * compiler.catalog().size();
-                if (!budget.tryReserve(bytes)) return finish();
-                reachabilityMemory = bytes;
-                unreachable = startup.unreachableRecipes();
-                startup.close(); startup = null;
-                return false;
-            }
             if (phase == 3) {
+                if (!startup.stepReachability()) return false;
                 if (startupCursor < model.recipes.size()) {
+                    boolean inaccessible = startup.inaccessible(startupCursor);
+                    if (inaccessible && unreachableCounts == 0) {
+                        if (!checkOpenings()) return false;
+                        if (openingBlocked) return finish();
+                    }
                     budget.check(); int index = startupCursor++;
-                    if (unreachable.contains(model.recipes.get(index).id())) {
+                    if (inaccessible) {
                         if (!budget.tryReserve(256)) return finish();
                         memory += 256;
                         // The model owns this row list; cached coefficient
@@ -180,8 +159,7 @@ final class CountCyclicStockSearch<K> implements AutoCloseable {
                     }
                     return false;
                 }
-                unreachable = Set.of();
-                budget.release(reachabilityMemory); reachabilityMemory = 0;
+                startup.close(); startup = null;
                 if (unreachableCounts > 0)
                     budget.note("count_cyclic_startup", "unreachable_recipes=" + unreachableCounts);
                 phase = 1;
@@ -192,7 +170,7 @@ final class CountCyclicStockSearch<K> implements AutoCloseable {
                 var attempt = completion;
                 completion = null;
                 if (attempt.result() != null) return order(attempt.result());
-                return adjust(attempt.seed(), attempt.remaining());
+                return adjust(attempt.seed());
             }
             if (adjustment != null) {
                 if (!adjustment.step()) return false;
@@ -223,7 +201,7 @@ final class CountCyclicStockSearch<K> implements AutoCloseable {
                     topology.seal();
                     // Physical seed verification below decides what must be
                     // replenished. Restoring all intermediate stock is optional.
-                    schedule = CountSchedule.componentBalanced(model, counts, topology, budget, 512);
+                    schedule = CountSchedule.componentBalanced(model, counts, topology, budget);
                     topology.close(); topology = null;
                 } else if (originalComponents == null) {
                     originalComponents = topology.result();
@@ -234,7 +212,7 @@ final class CountCyclicStockSearch<K> implements AutoCloseable {
                     phase = 2;
                 } else {
                     projectionScheduled = true;
-                    schedule = CountSchedule.componentBalanced(model, counts, topology, budget, 512);
+                    schedule = CountSchedule.componentBalanced(model, counts, topology, budget);
                     topology.close(); topology = null;
                 }
                 return false;
@@ -253,49 +231,65 @@ final class CountCyclicStockSearch<K> implements AutoCloseable {
                 // the original projection and unmodified counts available.
                 if (physicalSupply == null) {
                     budget.note("count_cyclic_stock", "restore_existing_balances");
-                    return adjust(originalCounts, Math.max(0, allowance - work) / 8);
+                return adjust(originalCounts);
                 }
                 return project();
             }
-            if (reverse != null) return stepReverse();
-            if (candidate != null) return checkWord(true);
-            if (schedule != null) {
-                // A long balanced scan can make tiny progress on a large
-                // shared-input cycle. Try the other endpoint before spending
-                // the whole account, keeping this exact forward continuation.
-                if (!reverseTried && schedule.completedPasses() >= 64) return tryReverse();
-                if (!schedule.step()) return false;
-                PlanStep word = schedule.witness(); schedule.close(); schedule = null;
-                if (word == null) return tryReverse();
-                // The optional terminal stock was a proposal aid, not an
-                // extra caller seed contract or a synthetic inventory credit.
-                reverseCandidate = false;
-                candidate = assemble(word);
-                return false;
-            }
+            if (candidate != null) return checkWord();
+            if (schedule != null || reverse != null) return advanceOrder();
             return finish();
         } catch (PlanningBudget.Exhausted limit) {
             if (limit.limit() != PlanningBudget.Limit.MEMORY_LIMIT) throw limit;
-            if (searchAllowed && work < allowance && reverseCandidate && schedule != null) {
-                // Assembly and seed/production checking belong to the optional
-                // reverse attempt too. Its workspace must not discard the
-                // suspended forward scan after the reverse scheduler exits.
-                if (candidate != null) candidate.close(); candidate = null;
+            if (reverseCandidate && schedule != null || !reverseCandidate && reverse != null) {
+                // A failed cursor or an unpaid assembly does not invalidate
+                // a surviving proposal for the same physical counts.
+                if (candidate != null) candidate.close();
+                candidate = null;
+                if (!reverseCandidate && schedule != null) {
+                    schedule.close();
+                    schedule = null;
+                }
+                reverseCandidate = false;
+                directions = null;
                 budget.failureDetail(detail);
-                return afterReverse();
+                return false;
             }
             close(); budget.failureDetail(detail);
             return finish();
         } finally { work += charges.add(budget, before); }
     }
 
-    private boolean checkWord(boolean retry) {
+    /** In a row with negative RHS at least one negative coefficient must
+     * have a positive run count. Check the original rows before installing
+     * any local cuts. Inaccessible columns cannot fire even with optimistic
+     * returns, so this also applies to a sibling using the same rows. */
+    private boolean checkOpenings() {
+        do {
+            budget.check();
+            if (openingTerms == null) {
+                if (openingRow == model.constraints.size()) return true;
+                var row = model.constraints.get(openingRow++);
+                if (row.upper().signum() < 0) openingTerms = row.terms().entrySet().iterator();
+            } else if (openingTerms.hasNext()) {
+                var term = openingTerms.next();
+                if (term.getValue().signum() < 0 && !startup.inaccessible(term.getKey())) openingTerms = null;
+            } else {
+                openingTerms = null;
+                openingBlocked = true;
+                return true;
+            }
+        } while (budget.continueTurn());
+        return false;
+    }
+
+    boolean openingBlocked() { return openingBlocked; }
+
+    private boolean checkWord() {
         if (!candidate.step()) return false;
         if (candidate.plan != null && (candidate.plan.feasible() || physicalSupply != null)) {
             result = candidate.plan;
             return finish();
         }
-        if (!retry) return finish();
         rememberStartup();
         candidate.close(); candidate = null;
         if (reverseCandidate) return afterReverse();
@@ -313,14 +307,13 @@ final class CountCyclicStockSearch<K> implements AutoCloseable {
         // A relaxed purchase domain changes the rows. Recompute every debt
         // on that model before attempting either physical order.
         fromFloors = true;
-        long share = Math.max(0, allowance - work) / 8;
-        if (deferredReachability) completion = floors.complete(parent, seed, external, share);
+        if (deferredReachability) completion = floors.complete(parent, seed, external);
         if (completion != null) return false;
-        return adjust(seed, share);
+        return adjust(seed);
     }
 
-    private boolean adjust(BigInteger[] seed, long share) {
-        adjustment = new CountDemandProjection(seed.length, model.constraints, budget, share).repairFrom(seed);
+    private boolean adjust(BigInteger[] seed) {
+        adjustment = new CountDemandProjection(seed.length, model.constraints, budget).repairFrom(seed);
         return false;
     }
 
@@ -345,8 +338,7 @@ final class CountCyclicStockSearch<K> implements AutoCloseable {
         if (deferredReachability) {
             deferredReachability = false;
             floors = null;
-            startup = new MissingStockAnalysis<>(compiler, target, stock, external,
-                    seeds.keySet(), excluded, force, budget);
+            startup = new MissingStockAnalysis<>(model);
             phase = 3;
             return false;
         }
@@ -354,13 +346,12 @@ final class CountCyclicStockSearch<K> implements AutoCloseable {
     }
 
     private boolean project() {
-        if (floorProbe || allowance - work < 32768) return finish();
+        if (floorProbe) return finish();
         // Abundant stock leaves optional producers free during propagation.
         // Use a bounded wider projection here so a smaller order does not lose
         // this candidate solely because its exact lower bounds fix fewer runs.
         if (projection != null) projection.close();
-        projection = new CountRefinedProjection<>(model, budget,
-                Math.max(0, allowance - work) * 3 / 4, 512, true);
+        projection = new CountRefinedProjection<>(model, budget, true);
         if (physicalSupply == null) projection.reuseStockChoices();
         projectionPending = true; projectionScheduled = false;
         return false;
@@ -382,6 +373,11 @@ final class CountCyclicStockSearch<K> implements AutoCloseable {
         BigInteger goal = target.equals(key) ? available.add(BigInteger.valueOf(amount)) : available;
         BigInteger previous = model.goal(key);
         if (goal.compareTo(previous) <= 0 || goal.bitLength() > 1024) return;
+        if (originalRows.size() == retainedRows) {
+            if (!budget.tryReserve(768)) return;
+            memory += 768;
+            retainedRows++;
+        }
         originalRows.put(index, constraint);
         originalGoals.put(key, model.goals.get(key));
         model.goals.put(key, goal);
@@ -422,14 +418,14 @@ final class CountCyclicStockSearch<K> implements AutoCloseable {
         counts = originalCounts;
         phase = 1;
         projectionPending = false; projectionScheduled = true;
-        schedule = CountSchedule.componentBalanced(model, counts, originalComponents, budget, 512);
+        schedule = CountSchedule.componentBalanced(model, counts, originalComponents, budget);
         return false;
     }
 
     private void rememberStartup() {
         if (startupTried || candidate.startupLoans.isEmpty()) return;
         long bytes = 256L + 384L * candidate.startupLoans.size() + 192L * seeds.size();
-        if (floorProbe) bytes += 768L * candidate.startupLoans.size();
+        bytes += 768L * Math.max(0, candidate.startupLoans.size() - retainedRows);
         if (!budget.tryReserve(bytes)) return;
         budget.release(startupMemory); startupMemory = bytes;
         startupLoans = new LinkedHashMap<>(candidate.startupLoans);
@@ -440,7 +436,7 @@ final class CountCyclicStockSearch<K> implements AutoCloseable {
         // can still reveal a much smaller startup obligation. Try completing
         // that obligation only after both original orderings have had their
         // turn; do not replace a suspended physical scan with this proposal.
-        if (startupTried || startupLoans.isEmpty() || allowance - work < 32768) return finish();
+        if (startupTried || startupLoans.isEmpty()) return finish();
         startupTried = true;
         restore();
         startupSeeds = new LinkedHashMap<>(seeds);
@@ -470,22 +466,50 @@ final class CountCyclicStockSearch<K> implements AutoCloseable {
         // obligations from the previous counts before redoing elimination.
         // A repaired point still has to be ordered and physically checked.
         if (projection != null) { projection.close(); projection = null; }
-        adjustment = new CountDemandProjection(counts.length, model.constraints, budget,
-                (allowance - work) / 8).repairFrom(counts);
+        adjustment = new CountDemandProjection(counts.length, model.constraints, budget).repairFrom(counts);
         return false;
     }
 
     private Map<K, Long> activeSeeds() { return startupSeeds == null ? seeds : startupSeeds; }
 
+    private boolean advanceOrder() {
+        if (schedule == null || reverse != null && reverse.checkingOrder()) return stepReverse();
+        // A stalled component is a scheduling signal, not a failed schedule.
+        // Keep both cursors and charge their actual visits. A physical word
+        // reaching assembly is checked before either direction can run again.
+        if (!reverseTried && schedule.reconsiderOrder()) return tryReverse();
+        if (reverse == null) return stepForward();
+        var ticket = directions.select();
+        try (var turn = ticket.begin()) {
+            return ticket.key() == schedule ? stepForward() : stepReverse();
+        }
+    }
+
+    private boolean stepForward() {
+        if (!schedule.step()) return false;
+        var word = schedule.witness();
+        schedule.close();
+        schedule = null;
+        directions = null;
+        if (word == null) return tryReverse();
+        // The optional terminal stock was a proposal aid, not an extra
+        // caller seed contract or a synthetic inventory credit.
+        reverseCandidate = false;
+        candidate = assemble(word);
+        return false;
+    }
+
     private boolean tryReverse() {
+        if (reverse != null) return false;
         if (reverseTried) return afterReverse();
         reverseTried = true;
-        long remaining = Math.max(0, allowance - work);
-        // Keep room for the suspended forward scan as well as the ordinary
-        // portfolio outside this optional proposal. No budget is replenished.
-        reverse = new CountReverseSchedule<>(model, counts, budget, Math.min(1_048_576, remaining / 2));
-        budget.note("count_cyclic_stock_reverse", "forward_passes=" +
-                (schedule == null ? "finished" : schedule.completedPasses()));
+        reverse = new CountReverseSchedule<>(model, counts, budget);
+        if (schedule != null) {
+            directions = new AnytimeQueue(budget);
+            directions.add(reverse);
+            directions.add(schedule);
+        }
+        budget.note("count_cyclic_stock_reverse", schedule == null ? "forward_finished" : "shared_endpoints");
         return false;
     }
 
@@ -500,11 +524,13 @@ final class CountCyclicStockSearch<K> implements AutoCloseable {
             // This extra candidate cannot dispose a funded forward scan just
             // because its own workspace did not fit alongside that scan.
             reverse.close(); reverse = null;
+            directions = null;
             budget.failureDetail(detail);
             return afterReverse();
         }
         var fold = reverse.fold();
         reverse.close(); reverse = null;
+        directions = null;
         if (word == null) return afterReverse();
         reverseCandidate = true;
         candidate = assemble(word).fromSchedule(fold);
@@ -538,11 +564,11 @@ final class CountCyclicStockSearch<K> implements AutoCloseable {
     @Override public void close() {
         if (adjustment != null) { adjustment.close(); adjustment = null; }
         if (startup != null) startup.close(); startup = null;
-        unreachable = Set.of();
-        budget.release(reachabilityMemory); reachabilityMemory = 0;
+        openingTerms = null;
         if (candidate != null) candidate.close(); candidate = null;
         if (schedule != null) schedule.close(); schedule = null;
         if (reverse != null) reverse.close(); reverse = null;
+        directions = null;
         if (projection != null) projection.close(); projection = null;
         if (originalProjection != null) originalProjection.close(); originalProjection = null;
         if (topology != null) topology.close(); topology = null;

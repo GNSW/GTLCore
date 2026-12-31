@@ -3,62 +3,63 @@
 
 package org.cgse.core;
 
-import java.util.ArrayDeque;
-import java.util.ArrayList;
-import java.util.HashSet;
-import java.util.LinkedHashMap;
-import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
-/** Stock-guided source assignments; only the ordinary planner can validate them. */
-final class GraphSourceScout {
+/** Builds depth and price proposals. Only the ordinary planner can validate them. */
+final class GraphSourceScout<K> implements AutoCloseable {
+    private final GraphCompiler<K> compiler;
+    private final K target;
+    private final Map<K, Long> stock;
+    private final Set<K> external, seeds;
+    private final boolean force;
+    private final PlanningBudget budget;
+    private GraphSourceRanking<K> ranking;
+    private GraphSourceAssignment<K> route;
+    private boolean byCost, done, pending;
 
-    private GraphSourceScout() {}
+    GraphSourceScout(GraphCompiler<K> compiler, K target, Map<K, Long> stock, Set<K> external,
+                     Set<K> seeds, boolean force, PlanningBudget budget) {
+        this.compiler = compiler;
+        this.target = target;
+        this.stock = stock;
+        this.external = external;
+        this.seeds = seeds;
+        this.force = force;
+        this.budget = budget;
+        ranking = GraphSourceRanking.create(compiler, stock, external, target, force, budget);
+        done = ranking == null;
+    }
 
-    static <K> List<Map<K, Integer>> choices(GraphCompiler<K> compiler, K target,
-                                             Map<K, Long> stock, Set<K> external, Set<K> seeds,
-                                             boolean force, PlanningBudget budget) {
-        long started = budget.threadTicks(), allowance = Math.min(131_072, budget.remainingWork() / 16);
-        if (allowance < 1024) return List.of();
-        long memory = 0;
-        try (var ranking = GraphSourceRanking.create(compiler, stock, external, target, force, budget, allowance)) {
-            if (ranking == null) return List.of();
-            List<Map<K, Integer>> proposals = new ArrayList<>();
-            for (boolean byCost : new boolean[] { false, true }) {
-                var pending = new ArrayDeque<K>();
-                Set<K> visited = new HashSet<>();
-                Map<K, Integer> choices = new LinkedHashMap<>();
-                pending.add(target);
-                pending.addAll(seeds);
-                while (!pending.isEmpty()) {
-                    if (budget.workSince(started) >= allowance) return proposals;
-                    budget.check();
-                    K key = pending.removeFirst();
-                    if (!visited.add(key) || external.contains(key)) continue;
-                    if (!budget.tryReserve(192)) return proposals;
-                    memory += 192;
-                    var ranked = ranking.sources(key, byCost);
-                    if (ranked.isEmpty()) continue;
-                    var preferred = ranked.get(0);
-                    var original = compiler.producers(key);
-                    int index = 0;
-                    while (index < original.size() && original.get(index) != preferred) {
-                        budget.check();
-                        index++;
-                    }
-                    if (index == original.size()) throw new IllegalStateException("Foreign source proposal");
-                    if (index != 0) choices.put(key, index);
-                    for (K input : preferred.inputs().keySet()) {
-                        budget.check();
-                        if (!visited.contains(input)) pending.addLast(input);
-                    }
-                }
-                if (!choices.isEmpty() && !proposals.contains(choices)) proposals.add(Map.copyOf(choices));
-            }
-            return proposals;
-        } finally {
-            budget.release(memory);
-        }
+    /** Poll on every visit, including the final one. An unconsumed proposal
+     * remains attached to this owner until the next poll or explicit close. */
+    boolean step() {
+        if (done || pending) return done;
+        if (!ranking.step()) return false;
+        if (route == null)
+            route = new GraphSourceAssignment<>(compiler, target, 1L, stock, seeds, Map.of(), external::contains,
+                    Set.of(), Map.of(), Map.of(), force, byCost, false, budget);
+        if (!route.step(ranking)) return false;
+        pending = true;
+        return done = byCost || route.result() == null;
+    }
+
+    Map<K, Integer> poll() {
+        if (!pending) return null;
+        pending = false;
+        byCost = true;
+        var result = route.result();
+        route.close();
+        route = null;
+        return result == null || result.isEmpty() ? null : result;
+    }
+
+    @Override public void close() {
+        if (ranking != null) ranking.close();
+        if (route != null) route.close();
+        ranking = null;
+        route = null;
+        pending = false;
+        done = true;
     }
 }

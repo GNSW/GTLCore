@@ -6,26 +6,27 @@ package org.cgse.core;
 import java.math.BigInteger;
 import java.util.*;
 
-/** Coordinator-owned, inventory-scoped conflict cache; eviction only loses pruning. */
-final class CountConflictPool implements AutoCloseable {
-
-    private static final int CAPACITY = 128;
-    private static final long MAX_BYTES = 512L << 10, MAX_ENTRY_BYTES = 64L << 10;
+/** Inventory-scoped certificates. The owner alone publishes and takes
+ * immutable snapshots. Cache pressure may discard redundant aliases first. */
+final class CountConflictPool implements AutoCloseable, PlanningBudget.Reclaimable {
+    // A settled fact does not depend on the lifetime of the optional index.
+    private static final List<CountConflict> ROOT = List.of(new CountConflict(List.of()));
 
     private static final class Entry {
-
-        final Map<Map<Integer, BigInteger>, BigInteger> rows = new HashMap<>();
+        final CountConflict conflict;
+        final Map<ExactLinearProgram.RowKey, BigInteger> rows = new LinkedHashMap<>();
         final long bytes, signature;
         long revision;
-        double activity = 1;
-        long used;
+        long activity;
 
         Entry(CountConflict conflict, long bytes) {
+            this.conflict = conflict;
             this.bytes = bytes;
             long bits = 0;
             for (var row : conflict.assumptions()) {
-                rows.put(row.terms(), row.upper());
-                bits |= 1L << row.terms().hashCode();
+                var key = row.key();
+                rows.put(key, row.upper());
+                bits |= 1L << key.hashCode();
             }
             signature = bits;
         }
@@ -38,8 +39,7 @@ final class CountConflictPool implements AutoCloseable {
                 budget.operation(PlanningBudget.Operation.INTEGER, row.getValue().bitLength());
                 BigInteger bound = other.rows.get(row.getKey());
                 // Hashes only reject impossible matches. Every retained
-                // implication uses equal normalized coefficients and an exact
-                // bound comparison: other assumptions imply these assumptions.
+                // implication uses equal coefficients and an exact bound.
                 if (bound == null || bound.compareTo(row.getValue()) > 0) return false;
             }
             return true;
@@ -47,16 +47,11 @@ final class CountConflictPool implements AutoCloseable {
     }
 
     private final Map<CountConflict, Entry> entries = new LinkedHashMap<>();
-
-    // Independent publishers can offer the same explanation. Remember a
-    // bounded set of already-subsumed publications while their stronger clause
-    // remains resident, avoiding repeated containment checks.
-    private record Alias(Entry covering, long bytes) {}
-
-    private final Map<CountConflict, Alias> aliases = new LinkedHashMap<>();
+    private final Map<ExactLinearProgram.RowKey, Set<Entry>> index = new HashMap<>();
+    private final Map<CountConflict, Long> aliases = new LinkedHashMap<>();
     private final PlanningBudget budget;
     private List<CountConflict> cached = List.of();
-    private long memory, learned, reused, evicted, subsumed, clock, revision;
+    private long memory, learned, reused, evicted, subsumed, revision;
 
     CountConflictPool(PlanningBudget budget) {
         this.budget = budget;
@@ -66,59 +61,59 @@ final class CountConflictPool implements AutoCloseable {
 
     /** Zero if settled, otherwise retry when this much room is available. */
     long admit(Collection<CountConflict> proofs) {
+        if (proofs.isEmpty() || cached == ROOT) return 0;
+        budget.checkpoint();
+        // No allocation or comparison pass may hide a finished proof.
+        for (var conflict : proofs) if (conflict.assumptions().isEmpty()) {
+            clear();
+            cached = ROOT;
+            learned++;
+            revision++;
+            return 0;
+        }
         long retry = 0;
         for (var conflict : proofs) {
             budget.checkpoint();
             if (entries.containsKey(conflict) || aliases.containsKey(conflict)) continue;
             long bytes = retainedBytes(conflict);
-            if (bytes < 0) continue;
-            // Admission is optional. Reserve before creating the lookup table;
-            // a denied addition leaves every existing explanation untouched.
-            if (!budget.tryReserve(bytes)) {
+            if (!budget.tryReserveSpare(bytes)) {
                 if (retry == 0 || bytes < retry) retry = bytes;
                 continue;
             }
             boolean retained = false;
             try {
                 Entry next = new Entry(conflict, bytes);
-                List<CountConflict> redundant = new ArrayList<>();
-                Entry covering = null;
-                for (var existing : entries.entrySet()) {
-                    if (existing.getValue().subsumes(next, budget)) {
-                        covering = existing.getValue();
-                        subsumed++;
-                        break;
-                    }
-                    if (next.subsumes(existing.getValue(), budget)) redundant.add(existing.getKey());
+                // A nonempty covering conjunction must share at least one row.
+                // Conversely a covered conjunction must contain even the rarest
+                // new row. Choose postings or a full scan by actual incidence.
+                Set<Entry> rarest = null;
+                long visits = 0;
+                for (var key : next.rows.keySet()) {
+                    Set<Entry> hits = index.getOrDefault(key, Set.of());
+                    if (rarest == null || hits.size() < rarest.size()) rarest = hits;
+                    visits += hits.size();
                 }
-                if (covering != null) {
-                    if (aliases.size() < CAPACITY && memory + bytes <= MAX_BYTES) {
-                        aliases.put(conflict, new Alias(covering, bytes));
-                        memory += bytes;
-                        retained = true;
-                    }
+                if (covered(next, visits)) {
+                    long indexBytes = 256L * conflict.assumptions().size();
+                    aliases.put(conflict, bytes - indexBytes);
+                    budget.release(indexBytes);
+                    memory += bytes - indexBytes;
+                    retained = true;
+                    subsumed++;
                     continue;
                 }
-                // Finish all charged comparisons before changing the pool, so
-                // cancellation cannot leave a half-installed replacement.
-                for (var old : redundant) {
-                    remove(old);
+                var redundant = new ArrayList<Entry>();
+                for (Entry old : rarest) if (next.subsumes(old, budget)) redundant.add(old);
+
+                // Finish all charged comparisons before publishing replacements.
+                // Existing aliases remain covered by transitivity.
+                for (Entry old : redundant) {
+                    entries.remove(old.conflict);
+                    unlink(old);
                     subsumed++;
                 }
-                while (entries.size() >= CAPACITY || memory + bytes > MAX_BYTES) {
-                    if (memory + bytes > MAX_BYTES && !aliases.isEmpty()) {
-                        var iterator = aliases.values().iterator();
-                        Alias alias = iterator.next();
-                        memory -= alias.bytes;
-                        budget.release(alias.bytes);
-                        iterator.remove();
-                        continue;
-                    }
-                    var victim = entries.entrySet().stream().min(Comparator.<Map.Entry<CountConflict, Entry>>comparingDouble(e -> e.getValue().activity)
-                            .thenComparingLong(e -> e.getValue().used)).orElseThrow();
-                    remove(victim.getKey());
-                    evicted++;
-                }
+                for (var key : next.rows.keySet())
+                    index.computeIfAbsent(key, ignored -> new LinkedHashSet<>()).add(next);
                 entries.put(conflict, next);
                 memory += bytes;
                 retained = true;
@@ -132,11 +127,22 @@ final class CountConflictPool implements AutoCloseable {
         return retry;
     }
 
+    private boolean covered(Entry next, long visits) {
+        if (visits >= entries.size()) {
+            for (Entry old : entries.values()) if (old.subsumes(next, budget)) return true;
+        } else {
+            for (var key : next.rows.keySet())
+                for (Entry old : index.getOrDefault(key, Set.of()))
+                    if (old.subsumes(next, budget)) return true;
+        }
+        return false;
+    }
+
     long evictions() { return evicted; }
 
     List<CountConflict> since(long version) {
         if (version == revision) return List.of();
-        if (version <= 0) return snapshot();
+        if (version <= 0 || cached == ROOT) return snapshot();
         var result = new ArrayList<CountConflict>();
         for (var value : snapshot()) {
             budget.operation(PlanningBudget.Operation.SCAN, 0);
@@ -146,19 +152,17 @@ final class CountConflictPool implements AutoCloseable {
     }
 
     private long retainedBytes(CountConflict conflict) {
-        if (conflict.assumptions().size() > 64) return -1;
         long bytes = 384;
-        int terms = 0;
-        for (var row : conflict.assumptions()) {
+        for (var row : conflict.assumptions()) bytes += 448 + rowBytes(row, budget);
+        return bytes;
+    }
+
+    static long rowBytes(ExactLinearProgram.Constraint row, PlanningBudget budget) {
+        budget.operation(PlanningBudget.Operation.SCAN, 0);
+        long bytes = integerBytes(row.upper());
+        for (BigInteger value : row.terms().values()) {
             budget.operation(PlanningBudget.Operation.SCAN, 0);
-            if (row.terms().size() > 64 - terms) return -1;
-            terms += row.terms().size();
-            bytes += 192 + integerBytes(row.upper());
-            for (BigInteger value : row.terms().values()) {
-                budget.operation(PlanningBudget.Operation.SCAN, 0);
-                bytes += 128 + integerBytes(value);
-            }
-            if (bytes > MAX_ENTRY_BYTES) return -1;
+            bytes += 128 + integerBytes(value);
         }
         return bytes;
     }
@@ -167,37 +171,23 @@ final class CountConflictPool implements AutoCloseable {
         return 64L + 4L * ((value.bitLength() + 31L) / 32);
     }
 
-    private void remove(CountConflict conflict) {
-        Entry removed = entries.remove(conflict);
-        for (var iterator = aliases.values().iterator(); iterator.hasNext();) {
-            Alias alias = iterator.next();
-            if (alias.covering == removed) {
-                memory -= alias.bytes;
-                budget.release(alias.bytes);
-                iterator.remove();
-            }
+    private void unlink(Entry entry) {
+        for (var key : entry.rows.keySet()) {
+            var hits = index.get(key);
+            hits.remove(entry);
+            if (hits.isEmpty()) index.remove(key);
         }
-        memory -= removed.bytes;
-        budget.release(removed.bytes);
+        memory -= entry.bytes;
+        budget.release(entry.bytes);
         cached = null;
     }
 
     void used(Collection<CountConflict> conflicts) {
         budget.checkpoint();
-        if (clock == Long.MAX_VALUE) {
-            clock >>>= 1;
-            entries.values().forEach(entry -> entry.used >>>= 1);
-        }
-        clock++;
-        if (clock % 32 == 0) {
-            entries.values().forEach(entry -> entry.activity *= 0.5);
-            cached = null;
-        }
         for (var conflict : conflicts) {
             var entry = entries.get(conflict);
             if (entry != null) {
-                entry.activity += 4;
-                entry.used = clock;
+                if (entry.activity != Long.MAX_VALUE) entry.activity++;
                 reused++;
                 cached = null;
             }
@@ -206,17 +196,38 @@ final class CountConflictPool implements AutoCloseable {
 
     List<CountConflict> snapshot() {
         budget.checkpoint();
-        if (cached == null) cached = entries.entrySet().stream().sorted(Comparator.<Map.Entry<CountConflict, Entry>>comparingDouble(e -> e.getValue().activity).reversed())
-                .map(Map.Entry::getKey).toList();
+        if (cached == null) {
+            var ordered = new ArrayList<>(entries.values());
+            ordered.sort(Comparator.<Entry>comparingLong(e -> e.activity).reversed());
+            var result = new ArrayList<CountConflict>(ordered.size());
+            for (Entry value : ordered) result.add(value.conflict);
+            cached = List.copyOf(result);
+        }
         return cached;
     }
 
-    boolean isEmpty() {
-        return entries.isEmpty();
-    }
+    boolean isEmpty() { return cached != ROOT && entries.isEmpty(); }
+    long revision() { return revision; }
 
-    long revision() {
-        return revision;
+    @Override
+    public void trim(long request, PlanningBudget.Pressure level) {
+        if (level != PlanningBudget.Pressure.CACHE || memory == 0) return;
+        for (var it = aliases.values().iterator(); it.hasNext() && budget.shortage(request) > 0;) {
+            long bytes = it.next();
+            it.remove();
+            budget.release(bytes);
+            memory -= bytes;
+        }
+        if (!aliases.isEmpty()) return;
+        // All aliases are gone before withdrawing any covering proof.
+        // Deletion invalidates both incremental consumers and prefix indices.
+        for (var it = entries.values().iterator(); it.hasNext() && budget.shortage(request) > 0;) {
+            Entry old = it.next();
+            it.remove();
+            unlink(old);
+            evicted++;
+            revision++;
+        }
     }
 
     void report() {
@@ -225,13 +236,18 @@ final class CountConflictPool implements AutoCloseable {
                 "; aliases=" + aliases.size() + "; bytes=" + memory);
     }
 
-    @Override
-    public void close() {
-        if (!entries.isEmpty()) revision++;
+    private void clear() {
         entries.clear();
+        index.clear();
         aliases.clear();
         cached = List.of();
         budget.release(memory);
         memory = 0;
+    }
+
+    @Override
+    public void close() {
+        if (!isEmpty()) revision++;
+        clear();
     }
 }

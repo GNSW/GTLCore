@@ -79,9 +79,9 @@ public final class PlanningInventory {
     }
 
     static <K> Map<K, Long> withAmount(Map<K, Long> source, K key, BigInteger amount) {
-        var values = new LinkedHashMap<>(exactAmounts(source));
-        values.put(key, amount);
-        return exactSnapshot(values);
+        var changes = new Changes<>(source);
+        changes.set(key, amount);
+        return changes.finish();
     }
 
     public static <K> Map<K, Long> availability(Map<K, Long> network, Map<K, Long> forecast) {
@@ -92,6 +92,15 @@ public final class PlanningInventory {
     static <K> Map<K, Long> snapshot(Map<K, Long> source) {
         if (source instanceof FrozenAmounts<?>) return source;
         return new FrozenAmounts<>(GraphRecipe.amounts(source), Map.of());
+    }
+
+    // A purely emitted target may first acquire its proof ID in this set.
+    // Keep the caller's order so two such targets remain distinguishable.
+    static <K> Set<K> externalSnapshot(Set<K> source, K target) {
+        if (source.size() < 2 || !source.contains(target)) return Set.copyOf(source);
+        var ordered = new LinkedHashSet<K>();
+        for (K key : source) ordered.add(Objects.requireNonNull(key));
+        return Collections.unmodifiableSet(ordered);
     }
 
     // Retained seeds must coexist in one physical ledger. Unlike stock,
@@ -135,36 +144,75 @@ public final class PlanningInventory {
         return new FrozenAmounts<>(Collections.unmodifiableMap(result), wide.isEmpty() ? Map.of() : Collections.unmodifiableMap(wide));
     }
 
-    /** Build an immutable finite top-up one entry at a time. Existing wide
-     * balances are borrowed by reference and cannot be edited through the
-     * bounded view. The caller accounts for each key and the new small map. */
-    static final class TopUp<K> {
-        private final java.util.Iterator<Map.Entry<K, Long>> cursor;
-        private final Map<K, BigInteger> wide;
-        private Map<K, Long> values = new LinkedHashMap<>();
+    /**
+     * Sparse changes to one stable planning snapshot. Readers never observe
+     * intermediate balances. Unchanged keys (including wide counts) retain
+     * their original order and storage. The source lives at least as long
+     * as the projection and must not be mutated while it is borrowed.
+     */
+    static final class Changes<K> {
+        private final Overlay<K, Long> values;
+        private final Overlay<K, BigInteger> wide;
+        private boolean closed;
 
-        TopUp(Map<K, Long> stock) {
-            cursor = stock.entrySet().iterator();
-            wide = stock instanceof FrozenAmounts<K> original ? original.wide : Map.of();
+        Changes(Map<K, Long> stock) {
+            values = new Overlay<>(stock);
+            wide = new Overlay<>(stock instanceof FrozenAmounts<K> snapshot ? snapshot.wide : Map.of());
         }
 
-        boolean copyNext() {
-            if (!cursor.hasNext()) return false;
-            var entry = cursor.next();
-            values.put(entry.getKey(), entry.getValue());
-            return true;
+        void add(K key, BigInteger amount) {
+            if (amount.signum() <= 0) throw new IllegalArgumentException("Invalid credit");
+            var initial = wide.get(key);
+            if (initial == null) initial = BigInteger.valueOf(values.getOrDefault(key, 0L));
+            set(key, initial.add(amount));
         }
 
-        void add(K key, long amount) {
-            if (values == null || cursor.hasNext() || amount <= 0) throw new IllegalStateException();
-            values.put(key, Math.addExact(values.getOrDefault(key, 0L), amount));
+        void set(K key, BigInteger amount) {
+            if (closed) throw new IllegalStateException("Closed inventory projection");
+            Objects.requireNonNull(key);
+            if (amount.signum() < 0) throw new IllegalArgumentException("Negative quantity");
+            values.write(key, amount.signum() == 0 ? null : ExactAmounts.capped(amount));
+            if (amount.bitLength() > 63) wide.write(key, amount);
+            else if (wide.containsKey(key)) wide.write(key, null);
         }
 
         Map<K, Long> finish() {
-            if (values == null || cursor.hasNext()) throw new IllegalStateException();
-            var result = new FrozenAmounts<>(Collections.unmodifiableMap(values), wide);
-            values = null;
-            return result;
+            if (closed) throw new IllegalStateException("Closed inventory projection");
+            closed = true;
+            return new FrozenAmounts<>(values, wide);
+        }
+    }
+
+    private static final class Overlay<K, V> extends AbstractMap<K, V> {
+        private final Map<K, V> base;
+        // A null replacement shadows a previously positive entry.
+        private final Map<K, V> changes = new LinkedHashMap<>();
+        private int added;
+
+        Overlay(Map<K, V> base) { this.base = base; }
+
+        void write(K key, V value) {
+            added += (value != null ? 1 : 0) - (containsKey(key) ? 1 : 0);
+            changes.put(key, value);
+        }
+
+        @Override public V get(Object key) {
+            return changes.containsKey(key) ? changes.get(key) : base.get(key);
+        }
+
+        @Override public boolean containsKey(Object key) { return get(key) != null; }
+        @Override public int size() { return base.size() + added; }
+
+        @Override public Set<Entry<K, V>> entrySet() {
+            return new AbstractSet<>() {
+                @Override public int size() { return Overlay.this.size(); }
+                @Override public Iterator<Entry<K, V>> iterator() {
+                    var original = base.keySet().stream().filter(Overlay.this::containsKey);
+                    var extra = changes.keySet().stream().filter(k -> !base.containsKey(k) && changes.get(k) != null);
+                    return java.util.stream.Stream.concat(original, extra)
+                            .map(k -> Map.entry(k, get(k))).iterator();
+                }
+            };
         }
     }
 

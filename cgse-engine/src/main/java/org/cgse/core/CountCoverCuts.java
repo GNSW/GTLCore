@@ -6,40 +6,41 @@ package org.cgse.core;
 import java.math.BigInteger;
 import java.util.*;
 
+import static org.cgse.core.PlanningBudget.Operation.SCAN;
+
 /**
- * Minimal knapsack-cover separation, as used in SCIP/OR-Tools cutting planes.
- * A set of Boolean choices whose combined minimum consumption exceeds a row's
- * capacity cannot all be taken. Only cuts violated by the exact LP point are
- * retained; the original weighted rows and all integer choices stay present.
+ * Exact knapsack separation on unit-width integer domains. Shift each term
+ * to its cheapest endpoint, leaving a nonnegative literal. Terms outside
+ * the cover retain their original constraints and domains.
  */
 final class CountCoverCuts implements AutoCloseable {
+    private record Literal(int id, int sign, BigInteger weight, BigInteger offset,
+                           ExactRational value, ExactRational ratio) {}
 
-    private static final class Stop extends RuntimeException {
-
-        private static final Stop INSTANCE = new Stop();
-
-        private Stop() {
-            super(null, null, false, false);
-        }
-    }
-
-    private record Literal(int id, int sign, BigInteger weight, BigInteger offset, ExactRational value) {}
+    private static final Comparator<Literal> BY_WEIGHT = Comparator.comparing(Literal::weight);
+    private static final List<Comparator<Literal>> ORDERS = List.of(
+            Comparator.comparing(Literal::ratio).thenComparingInt(Literal::id),
+            Comparator.comparing(Literal::value).reversed().thenComparingInt(Literal::id),
+            BY_WEIGHT.reversed().thenComparingInt(Literal::id));
 
     private final List<ExactLinearProgram.Constraint> rows;
     private final BigInteger[] lower, upper;
     private final ExactRational[] point;
     private final PlanningBudget budget;
-    private final List<ExactLinearProgram.Constraint> cuts = new ArrayList<>();
-    private final Set<ExactLinearProgram.Constraint> known = new HashSet<>();
+    private final Set<ExactLinearProgram.Constraint> cuts = new LinkedHashSet<>();
     private final Set<ExactLinearProgram.Constraint> lifted = new HashSet<>();
-    private final long allowance;
-    private final boolean fair;
-    private final List<Integer> eligible = new ArrayList<>();
-    private final Map<ExactLinearProgram.Constraint, ExactRational> scores = new HashMap<>();
-    private long work, memory;
-    private long rowUntil;
-    private int cursor;
-    private boolean complete, liftingPass;
+    private long memory, scratch;
+    private int cursor, order;
+    private boolean complete, uniform;
+    private ExactLinearProgram.Constraint source;
+    private List<Literal> literals;
+    private BigInteger capacity;
+    private Map<Integer, BigInteger> terms;
+    private BigInteger[] minimum;
+    private BigInteger bound;
+    private ExactRational violation;
+    private int extra;
+    private boolean changed;
 
     CountCoverCuts(List<ExactLinearProgram.Constraint> rows, BigInteger[] lower, BigInteger[] upper,
                    ExactRational[] point, PlanningBudget budget) {
@@ -48,235 +49,186 @@ final class CountCoverCuts implements AutoCloseable {
         this.upper = upper;
         this.point = point;
         this.budget = budget;
-        allowance = Math.min(32768, budget.remainingWork() / 32);
-        if (lower.length > 512 || rows.size() > 1024 || allowance < 1024) {
-            fair = false;
-            complete = true;
-            return;
-        }
-        long bytes = 2048 + 256L * lower.length + 192L * rows.size() +
-                (lower.length > 64 ? 2048L + 32L * rows.size() : 0);
-        if (!budget.tryReserve(bytes)) {
-            fair = false;
-            complete = true;
-            return;
-        }
-        memory = bytes;
-        try {
-            known.addAll(rows);
-            long estimated = 0;
-            if (lower.length > 64) for (int i = 0; i < rows.size(); i++) {
-                budget.check();
-                work++;
-                int size = rows.get(i).terms().size();
-                if (size < 2 || size > 256) continue;
-                eligible.add(i);
-                estimated += (long) size * size;
-            }
-            // Preserve the established small-model order. Wide rows can spend
-            // the entire slice lifting one early cover, before later resources.
-            fair = lower.length > 64 && estimated > allowance / 4;
-            if (work >= allowance) complete = true;
-        } catch (RuntimeException | Error failure) {
-            close();
-            throw failure;
-        }
+        budget.checkpoint();
     }
 
     boolean step() {
-        try {
-            return advance();
-        } catch (Stop ignored) {
-            return finish();
-        }
-    }
-
-    private boolean advance() {
         if (complete) return true;
-        charge();
-        if (work >= allowance || !fair && (cursor == rows.size() || cuts.size() >= 8)) return finish();
-        if (fair && cursor == eligible.size()) {
-            if (liftingPass) return finish();
-            // Basic separation gets the first sweep. Lifting then shares the
-            // remaining work across rows, rather than renewing a row's quota.
-            liftingPass = true;
-            cursor = 0;
-        }
-        if (fair && eligible.isEmpty()) return finish();
-        if (fair && liftingPass) rowUntil = Math.min(allowance,
-                work + Math.max(0, (allowance - work) / (eligible.size() - cursor)));
-        var row = rows.get(fair ? eligible.get(cursor++) : cursor++);
-        if (row.terms().size() < 2 || row.terms().size() > 256) return false;
-        BigInteger minimum = BigInteger.ZERO;
-        List<Literal> literals = new ArrayList<>();
-        for (var term : row.terms().entrySet()) {
-            charge();
-            int id = term.getKey(), sign = term.getValue().signum();
-            if (sign == 0) continue;
-            BigInteger endpoint = sign > 0 ? lower[id] : upper[id];
-            if (endpoint == null) return false;
-            minimum = minimum.add(term.getValue().multiply(endpoint));
-            if (upper[id] == null || !upper[id].subtract(lower[id]).equals(BigInteger.ONE)) continue;
-            BigInteger offset = sign > 0 ? lower[id].negate() : upper[id];
-            ExactRational value = point[id].multiply(ExactRational.of(BigInteger.valueOf(sign))).add(ExactRational.of(offset));
-            if (value.compareTo(ExactRational.ZERO) < 0 || value.compareTo(ExactRational.ONE) > 0) return false;
-            literals.add(new Literal(id, sign, term.getValue().abs(), offset, value));
-        }
-        BigInteger capacity = row.upper().subtract(minimum);
-        if (capacity.signum() < 0 || literals.size() < 2) return false;
-        for (int pass = 0; pass < 3 && work < allowance && (fair || cuts.size() < 8); pass++) {
-            if (pass == 0) literals.sort((a, b) -> {
-                int c = ExactRational.ONE.subtract(a.value()).multiply(ExactRational.of(b.weight()))
-                        .compareTo(ExactRational.ONE.subtract(b.value()).multiply(ExactRational.of(a.weight())));
-                return c != 0 ? c : Integer.compare(a.id(), b.id());
-            });
-            else if (pass == 1) literals.sort(Comparator.comparing(Literal::value).reversed().thenComparingInt(Literal::id));
-            else literals.sort(Comparator.comparing(Literal::weight).reversed().thenComparingInt(Literal::id));
-            List<Literal> cover = new ArrayList<>();
-            BigInteger weight = BigInteger.ZERO;
-            for (Literal literal : literals) {
-                charge();
-                cover.add(literal);
-                weight = weight.add(literal.weight());
-                if (weight.compareTo(capacity) > 0) break;
+        budget.checkpoint();
+        try {
+            if (source == null) {
+                if (cursor == rows.size()) return finish();
+                if (!open(rows.get(cursor++))) releaseRow();
+            } else if (terms == null) {
+                separate();
+            } else if (extra < literals.size()) {
+                lift(literals.get(extra++));
+            } else {
+                if (violation.signum() > 0) offer();
+                terms = null;
+                minimum = null;
+                if (uniform || ++order == ORDERS.size()) releaseRow();
             }
-            if (weight.compareTo(capacity) <= 0) continue;
-            cover.sort(Comparator.comparing(Literal::value).thenComparing(Literal::weight));
-            for (var it = cover.iterator(); it.hasNext();) {
-                charge();
-                var literal = it.next();
-                if (weight.subtract(literal.weight()).compareTo(capacity) > 0) {
-                    weight = weight.subtract(literal.weight());
-                    it.remove();
-                }
-            }
-            // The exact sum, not a floating-point tolerance, separates the cut.
-            ExactRational activity = ExactRational.ZERO;
-            BigInteger bound = BigInteger.valueOf(cover.size() - 1L);
-            Map<Integer, BigInteger> terms = new LinkedHashMap<>();
-            for (Literal literal : cover) {
-                charge();
-                activity = activity.add(literal.value());
-                bound = bound.subtract(literal.offset());
-                terms.put(literal.id(), BigInteger.valueOf(literal.sign()));
-            }
-            var cut = new ExactLinearProgram.Constraint(terms, bound);
-            ExactRational violation = activity.subtract(ExactRational.of(BigInteger.valueOf(cover.size() - 1L)));
-            if ((!fair || !liftingPass) && violation.signum() > 0) offer(cut, violation);
-            if ((!fair && cuts.size() < 8 || fair && liftingPass) && work < allowance) lift(row, literals, cover, capacity);
+        } catch (ExactRational.PrecisionLimit declined) {
+            // A wide activity can defeat this optional separation, never
+            // the original row or its integer assignments.
+            releaseRow();
         }
         return false;
     }
 
-    /** Sequential lifting uses profit-indexed DP, so long capacities are never enumerated. */
-    private void lift(ExactLinearProgram.Constraint source, List<Literal> all, List<Literal> cover, BigInteger capacity) {
-        int rhs = cover.size() - 1;
-        if (rhs <= 0 || cover.size() > 64 || all.size() > 96) return;
-        Map<Literal, Integer> coefficients = new LinkedHashMap<>();
-        cover.forEach(literal -> coefficients.put(literal, 1));
-        int total = cover.size();
-        boolean changed = false;
-        for (Literal extra : all) {
-            charge();
-            if (coefficients.containsKey(extra)) continue;
-            long effort = (long) (total + 1) * (coefficients.size() + 1);
-            if (total > 8192 || effort > (fair ? Math.min(rowUntil, allowance) : allowance) - work) break;
-            long bytes = 96L * (total + 1);
-            if (!budget.tryReserve(bytes)) break;
-            int maximum = -1;
-            try {
-                BigInteger[] minimum = new BigInteger[total + 1];
-                minimum[0] = BigInteger.ZERO;
-                int used = 0;
-                for (var term : coefficients.entrySet()) {
-                    int profit = term.getValue();
-                    for (int p = used; p >= 0; p--) {
-                        charge();
-                        if (minimum[p] == null) continue;
-                        BigInteger weight = minimum[p].add(term.getKey().weight());
-                        if (minimum[p + profit] == null || weight.compareTo(minimum[p + profit]) < 0) minimum[p + profit] = weight;
-                    }
-                    used += profit;
-                }
-                BigInteger available = capacity.subtract(extra.weight());
-                for (int p = total; p >= 0; p--) {
-                    charge();
-                    if (minimum[p] != null && minimum[p].compareTo(available) <= 0) {
-                        maximum = p;
-                        break;
-                    }
-                }
-            } finally {
-                budget.release(bytes);
-            }
-            // An individually impossible choice may receive any coefficient;
-            // rhs+1 suffices and remains easy for the independent checker.
-            int coefficient = rhs - maximum;
-            if (coefficient > 0) {
-                coefficients.put(extra, coefficient);
-                total += coefficient;
-                changed = true;
-            }
-        }
-        if (!changed) return;
-        BigInteger limit = BigInteger.valueOf(rhs);
-        ExactRational activity = ExactRational.ZERO;
-        Map<Integer, BigInteger> terms = new LinkedHashMap<>();
-        for (var term : coefficients.entrySet()) {
-            charge();
-            Literal literal = term.getKey();
-            BigInteger weight = BigInteger.valueOf(term.getValue());
-            activity = activity.add(literal.value().multiply(ExactRational.of(weight)));
-            limit = limit.subtract(literal.offset().multiply(weight));
-            terms.put(literal.id(), weight.multiply(BigInteger.valueOf(literal.sign())));
-        }
-        var cut = new ExactLinearProgram.Constraint(terms, limit);
-        ExactRational violation = activity.subtract(ExactRational.of(BigInteger.valueOf(rhs)));
-        if (violation.signum() <= 0 || !offer(cut, violation)) return;
-        lifted.add(cut);
-        budget.exportProof(sink -> sink.add(new CountProof.Knapsack("sequential_cover_lifting", lower.length,
-                CountProof.row(source), Arrays.asList(lower), Arrays.asList(upper), CountProof.row(cut))));
-    }
-
-    private void charge() {
-        if (fair && work >= allowance) throw Stop.INSTANCE;
+    private boolean open(ExactLinearProgram.Constraint row) {
         budget.check();
-        work++;
+        int size = row.terms().size();
+        if (size < 2) return false;
+        long bytes = 1024L + 640L * size;
+        if (!budget.tryReserveSpare(bytes)) return false;
+        scratch = bytes;
+        source = row;
+        literals = new ArrayList<>(size);
+        capacity = row.upper();
+        BigInteger sum = BigInteger.ZERO;
+        uniform = true;
+        order = 0;
+        for (var term : row.terms().entrySet()) {
+            budget.check();
+            int id = term.getKey(), sign = term.getValue().signum();
+            if (sign == 0) continue;
+            BigInteger endpoint = sign > 0 ? lower[id] : upper[id];
+            if (endpoint == null) return false;
+            capacity = capacity.subtract(term.getValue().multiply(endpoint));
+            if (upper[id] == null || !upper[id].subtract(lower[id]).equals(BigInteger.ONE)) continue;
+            BigInteger offset = sign > 0 ? lower[id].negate() : upper[id];
+            ExactRational value = (sign > 0 ? point[id] : point[id].negate()).add(ExactRational.of(offset));
+            if (value.signum() < 0 || value.compareTo(ExactRational.ONE) > 0) return false;
+            var weight = term.getValue().abs();
+            if (!literals.isEmpty()) uniform &= weight.equals(literals.get(0).weight());
+            var ratio = ExactRational.ONE.subtract(value).divide(ExactRational.of(weight));
+            literals.add(new Literal(id, sign, weight, offset, value, ratio));
+            // Zero-valued literals cannot cause today's violation, but
+            // lifting them can exclude additional integer assignments.
+            if (value.signum() > 0) sum = sum.add(weight);
+        }
+        return capacity.signum() >= 0 && sum.compareTo(capacity) > 0;
     }
 
-    private boolean offer(ExactLinearProgram.Constraint cut, ExactRational violation) {
-        if (known.contains(cut)) return false;
-        if (fair) {
-            BigInteger squared = BigInteger.ZERO;
-            for (var coefficient : cut.terms().values()) {
-                charge();
-                squared = squared.add(coefficient.multiply(coefficient));
-            }
-            if (squared.signum() == 0) return false;
-            // Efficacy only selects among already proved, exactly violated
-            // cuts. Retain at most eight; scoring never proves infeasibility.
-            ExactRational score = violation.multiply(violation).divide(ExactRational.of(squared));
-            if (cuts.size() == 8) {
-                var weakest = cuts.get(0);
-                for (var old : cuts) if (scores.get(old).compareTo(scores.get(weakest)) < 0) weakest = old;
-                if (score.compareTo(scores.get(weakest)) <= 0) return false;
-                cuts.remove(weakest);
-                known.remove(weakest);
-                scores.remove(weakest);
-                lifted.remove(weakest);
-            }
-            scores.put(cut, score);
+    private void sort(List<Literal> list, Comparator<Literal> by) {
+        list.sort((a, b) -> {
+            budget.operation(SCAN, 0);
+            return by.compare(a, b);
+        });
+    }
+
+    private void separate() {
+        if (!uniform) sort(literals, ORDERS.get(order));
+        List<Literal> cover = new ArrayList<>();
+        BigInteger weight = BigInteger.ZERO;
+        for (Literal literal : literals) {
+            budget.check();
+            cover.add(literal);
+            weight = weight.add(literal.weight());
+            if (weight.compareTo(capacity) > 0) break;
         }
-        known.add(cut);
+        // Discard the least active removable literals. Compact in place
+        // so deleting a long prefix is linear in the cover size.
+        if (!uniform) {
+            sort(cover, Comparator.comparing(Literal::value).thenComparing(BY_WEIGHT));
+            int kept = 0;
+            for (Literal literal : cover) {
+                budget.check();
+                BigInteger rest = weight.subtract(literal.weight());
+                if (rest.compareTo(capacity) > 0) weight = rest;
+                else cover.set(kept++, literal);
+            }
+            cover.subList(kept, cover.size()).clear();
+            sort(cover, BY_WEIGHT);
+        }
+        int rhs = cover.size() - 1;
+        terms = new LinkedHashMap<>();
+        bound = BigInteger.valueOf(rhs);
+        violation = ExactRational.of(bound).negate();
+        changed = false;
+        // minimum[p] is the cheapest weight attaining at least p units
+        // of cut activity. Initially this is a prefix of sorted unit items.
+        minimum = new BigInteger[cover.size()];
+        minimum[0] = BigInteger.ZERO;
+        int used = 0;
+        for (Literal literal : cover) {
+            budget.check();
+            include(literal, BigInteger.ONE);
+            if (used < rhs) {
+                minimum[used + 1] = minimum[used].add(literal.weight());
+                used++;
+            }
+        }
+        extra = cover.size() == literals.size() ? literals.size() : 0;
+    }
+
+    private void include(Literal literal, BigInteger profit) {
+        terms.put(literal.id(), literal.sign() > 0 ? profit : profit.negate());
+        bound = bound.subtract(literal.offset().multiply(profit));
+        violation = violation.add(literal.value().multiply(ExactRational.of(profit)));
+    }
+
+    /** The table is monotone. Keep only activities through rhs, since the
+     * previous cut already proves that no feasible subset can exceed it. */
+    private void lift(Literal literal) {
+        budget.check();
+        if (terms.containsKey(literal.id())) return;
+        if (uniform) {
+            // Every additional item consumes one slot in the same cover.
+            include(literal, BigInteger.ONE);
+            changed = true;
+            return;
+        }
+        int rhs = minimum.length - 1;
+        int maximum = -1, high = rhs + 1;
+        BigInteger remaining = capacity.subtract(literal.weight());
+        while (maximum + 1 < high) {
+            budget.operation(SCAN, 0);
+            int middle = (maximum + high) >>> 1;
+            if (minimum[middle].compareTo(remaining) <= 0) maximum = middle;
+            else high = middle;
+        }
+        int profit = rhs - maximum;
+        if (profit == 0) return;
+        include(literal, BigInteger.valueOf(profit));
+        changed = true;
+        // An individually impossible item has profit rhs+1 and can
+        // never improve the table.
+        if (maximum < 0 || extra == literals.size()) return;
+        for (int p = rhs; p > 0; p--) {
+            budget.check();
+            var candidate = minimum[Math.max(0, p - profit)].add(literal.weight());
+            if (candidate.compareTo(minimum[p]) < 0) minimum[p] = candidate;
+        }
+    }
+
+    private void offer() {
+        budget.operations(SCAN, 0, terms.size());
+        var cut = new ExactLinearProgram.Constraint(terms, bound);
+        if (source.equals(cut) || cuts.contains(cut)) return;
+        long bytes = 320L + 128L * terms.size();
+        if (!budget.tryReserveSpare(bytes)) return;
+        memory += bytes;
         cuts.add(cut);
-        return true;
+        if (changed) {
+            lifted.add(cut);
+            budget.exportProof(sink -> {
+                long scans = 2L * lower.length + source.terms().size() + cut.terms().size();
+                if (!sink.prepare(scans, 128L + 16L * scans)) return;
+                sink.add(new CountProof.Knapsack("sequential_cover_lifting", lower.length,
+                        CountProof.row(source), Arrays.asList(lower), Arrays.asList(upper), CountProof.row(cut)));
+            });
+        }
     }
 
     private boolean finish() {
         complete = true;
         if (!cuts.isEmpty()) {
-            CountProof.exportCuts(budget, "knapsack_cover", rows, lower, upper, cuts, lifted);
-            budget.note("count_cover_cuts", "violated_covers=" + cuts.size() + "; lifted=" + lifted.size() + "; work=" + work);
+            if (lifted.size() != cuts.size() && budget.proofJournal() != null)
+                CountProof.exportCuts(budget, "knapsack_cover", rows, lower, upper, cuts(), lifted);
+            budget.note("count_cover_cuts", "violated_covers=" + cuts.size() + "; lifted=" + lifted.size());
         }
         return true;
     }
@@ -285,8 +237,19 @@ final class CountCoverCuts implements AutoCloseable {
         return List.copyOf(cuts);
     }
 
+    private void releaseRow() {
+        source = null;
+        terms = null;
+        minimum = null;
+        literals = null;
+        budget.release(scratch);
+        scratch = 0;
+    }
+
     @Override
     public void close() {
+        complete = true;
+        releaseRow();
         budget.release(memory);
         memory = 0;
     }

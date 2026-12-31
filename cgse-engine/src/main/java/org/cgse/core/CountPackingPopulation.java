@@ -11,18 +11,20 @@ import java.util.SplittableRandom;
 /** A steady-state population on the capacitated columns of a count view.
  * Prices guide repair only. No bound, conflict or exhaustion is exported. */
 final class CountPackingPopulation implements CountContinuation {
+    // Use the number of parent pairs as a restart horizon, independent
+    // of model work. Launch peers sooner if each active parent has had
+    // a mutation opportunity for each column without improving.
     private static final int BREADTH = 100;
-    static final long EPOCH = (long) BREADTH * BREADTH;
+    private static final long EPOCH = (long) BREADTH * BREADTH;
 
     private final CountPackingStructure structure;
     private final PlanningBudget.Charges charges = new PlanningBudget.Charges();
-    private long until, work, improvements;
-    private boolean paused;
+    private long work, improvements;
     private BigInteger[] counts;
     private final PlanningBudget budget;
     private long memory;
     private final SplittableRandom random;
-    private final int n, m, words;
+    private final int n, m, words, coverage;
     private final int[] order, shuffle;
     private final long[][] load;
     private final long[] value, capacity, span;
@@ -31,38 +33,37 @@ final class CountPackingPopulation implements CountContinuation {
     private final long[] pitch;
     private final long[][] feasible;
     private final Member[] pool;
+    // A verified exchange may arrive halfway through a live chromosome.
+    private final Member endpoint;
     private Member child;
     private long restart;
     private int size, arithmetic, scans;
     private long best, iterations, improvedAt;
     private final double[] relaxed;
     private CountPackingVolume.Prior prior;
-    private CountPackingVolume volume;
-    private long nextEpoch = EPOCH, epochStart, volumeUntil, trials;
+    private CountPackingVolume ordered, volume;
+    private long nextEpoch = EPOCH, shuffles;
+    private enum Service { CROSS, ORDERED, SAMPLE, WALK, RANKED, PAIRS, DIAGRAM, CONSENSUS, SECTION }
+    private final AnytimeQueue services;
     private final int[] byLoss;
 
     // Keep a detached set of promising parents. It may be visited while
     // the ordinary crossover, or its conditional sampler, is suspended.
     private Member[] parked;
-    private long parkedBytes, generationWork, walkCredit;
+    private long parkedBytes;
     private CountPackingSection section;
-    private long firstCredit, sectionEnd;
-    private int cardinality;
-    private double[] priceHint;
-    private CountPackingWalk walk;
+    private CountPackingWalk walk, rankedWalk;
     private CountPackingPairs pairs;
-    private boolean attempted, joined;
-    private long tail, exchangeLead;
-    private boolean diagramVisited;
-    private long verification;
-    private CountPackingDiagram diagram, relay;
+    private AnytimeQueue.Ticket pairTicket;
+    private boolean published, joined, launched, exchanged, rotate;
+    private CountPackingDiagram diagram;
     private CountPackingConsensus consensus;
 
     // Preserve the correlations which a population restart discards.
     private void saveParents() {
         long bytes = 64L + size * (112L + 8L * (m + words));
         int scans = size * (m + words + 2);
-        if (budget.remainingWork() <= scans || !budget.tryReserveSpare(bytes)) return;
+        if (!budget.tryReserveSpare(bytes)) return;
         parkedBytes = bytes;
         memory += bytes;
         budget.wordOperations(0, scans);
@@ -75,117 +76,109 @@ final class CountPackingPopulation implements CountContinuation {
         }
     }
 
-    private void finishWalk() {
+    private void releaseParents() {
+        if (rankedWalk != null) { rankedWalk.close(); rankedWalk = null; }
         if (walk != null) {
             walk.close();
             walk = null;
         }
-        walkCredit = 0;
         parked = null;
         budget.release(parkedBytes);
         memory -= parkedBytes;
         parkedBytes = 0;
     }
 
-    // Fix both ceilings at admission. The follow-up may reuse the unspent
-    // prefix, never the work it has already consumed. Neither a yield nor
-    // resuming an earlier sampling trial can refill the total.
-    boolean offerWalk(long firstPass, long grant) {
-        if (!attempted && firstPass > 0 && grant > 0 && iterations >= EPOCH && size > 1 && prior != null) {
-            long available = Math.min(generationWork, Math.min(grant, budget.remainingWork()));
-            int parents = parked == null ? size : parked.length;
-            if (Math.min(available, firstPass) < CountPackingWalk.setupWork(n, parents, m)) return false;
-            attempted = true;
-            walkCredit = available;
-            firstCredit = Math.min(firstPass, available);
-            tail = available - firstCredit;
-        }
-        if (walkCredit > 0) return true;
-        // A rejected price model can propose one new frontier. Its single
-        // window cannot exceed either the original or the current first pass.
-        // The walk itself cannot restart, even if the relay is still active.
-        if (sectionEnd == 0 && priceHint != null && firstPass > 0 && grant > 0) {
-            long trial = Math.min(firstCredit, Math.min(firstPass, grant));
-            if (Math.min(trial, budget.remainingWork()) <= verification + CountPackingSection.setup(n, m)) return false;
-            sectionEnd = CountContinuation.deadline(work, trial, budget);
-            exchangeLead = 0;
-        }
-        return work < sectionEnd;
+    private void launch() {
+        launched = true;
+        // The LP order has its own conditional tables and random stream.
+        // A shuffle must not discard that cursor at a generation boundary.
+        ordered = CountPackingVolume.create(structure, prior, budget, 0);
+        if (ordered != null) services.add(Service.ORDERED);
+        startSample();
+        if (size < 2) return;
+        saveParents();
+        if (parked == null) return;
+        walk = CountPackingWalk.create(parked, parked.length, load, value, target, order, byLoss, prior, budget);
+        if (walk == null) releaseParents();
+        else services.add(Service.WALK);
     }
 
-    // The relay owns the fitted prices while it is live. Move their
-    // existing charge only if the next pass still needs them at retirement.
-    private void retireRelay() {
-        if (priceHint != null) memory += relay.closeKeepingPrices();
-        else relay.close();
-        relay = null;
+    private void startSample() {
+        rotate = false;
+        // The low bit selects shuffled order. The remaining bits name its stream.
+        volume = CountPackingVolume.create(structure, prior, budget, (shuffles++ << 1) | 1);
+        if (volume != null) services.add(Service.SAMPLE);
     }
 
-    // Spend from a fixed window, including competing relay service.
-    // Consume the proposal once, even when workspace is no longer available.
-    private boolean exploreSection() {
-        long room = Math.min(sectionEnd - work, budget.remainingWork()) - verification;
-        if (section == null) {
-            section = CountPackingSection.create(structure.matrix, capacity, structure.profit, target,
-                    cardinality, priceHint, budget, room);
-            if (relay == null) {
-                long bytes = CountPackingDiagram.priceBytes(priceHint);
-                budget.release(bytes);
-                memory -= bytes;
+    private boolean sample() {
+        if (!volume.advance() && !(rotate && volume.canRotate())) return false;
+        counts = volume.result();
+        volume.close();
+        volume = null;
+        if (counts == null && rotate) startSample();
+        return true;
+    }
+
+    // All descendants use detached data. The metric may finish before the
+    // diagram. Retain the snapshot until the latter has consumed dissent.
+    private boolean exchange() {
+        boolean done = walk.advance(pairs);
+        if (!published && walk.incidenceReady()) {
+            published = true;
+            pairs = walk.takePairs();
+            diagram = CountPackingDiagram.create(structure.matrix, structure.rhs, structure.profit, target,
+                    prior.point, prior.price, prior.cost, prior.rank, budget);
+            if (diagram != null) {
+                diagram.observe(parked[0].bits);
+                services.add(Service.DIAGRAM);
             }
-            priceHint = null;
         }
-        if (section != null && !section.advance(room)) return false;
-        sectionEnd = 0;
-        if (section == null) return false;
-        try { return acceptDiagram(section.result()); }
-        finally { section.close(); section = null; }
+        // Wake on a new record, not on completion of a whole sweep.
+        if (rankedWalk == null && !done && (rankedWalk = walk.branch()) != null)
+            services.add(Service.RANKED);
+        if (pairs != null && pairs.ready()) {
+            if (pairTicket == null) pairTicket = services.add(Service.PAIRS);
+            else pairTicket.ready(true);
+        }
+        if (!done) return false;
+        if (walk.supply(endpoint)) deliver(endpoint);
+        if (counts == null && !joined && walk.prepareMetric()) {
+            joined = true;
+            return false;
+        }
+        exchanged = true;
+        if (pairs != null && !pairs.ready()) {
+            if (pairTicket != null) pairTicket.finish();
+            pairs.close();
+            pairs = null;
+        }
+        if (diagram == null && rankedWalk == null) releaseParents();
+        return true;
     }
 
     private boolean exploreDiagram() {
-        if (diagram == null) {
-            diagramVisited = true;
-            // Reserve the mandatory lift and check before the first decision.
-            // An original term has at most 45 coefficient bits, with at most
-            // 31 additional carry bits in a sum, including fixed coordinates.
-            int dim = structure.lower.length;
-            if (walkCredit < dim || budget.remainingWork() < dim) return false;
-            int bits = 1;
-            for (var high : structure.upper) bits = Math.max(bits, high.bitLength());
-            budget.wordOperations(0, dim);
-            long limbs = (bits + 45L + 31 + 63) / 64;
-            if (structure.entries > walkCredit / limbs) return false;
-            verification = (structure.entries * limbs + 1) / 2 + 2L * dim;
-            diagram = CountPackingDiagram.create(structure.matrix, structure.rhs, structure.profit, target,
-                    prior.point, prior.price, prior.cost, prior.rank, budget, walkCredit - dim - verification);
-            if (diagram != null && (parked != null || size > 0))
-                diagram.observe((parked == null ? pool[0] : parked[0]).bits);
-            return false;
-        }
-        if (!diagram.advance(walkCredit - verification)) return false;
+        if (!diagram.advance()) return false;
         if (diagram.rejected()) {
-            relay = diagram;
-            diagram = null;
-            cardinality = relay.suggestedCount();
-            if (cardinality > 0 && cardinality < n) priceHint = relay.completionPrices();
-            // The rejected diagram still owns its prices. Use only the frozen
-            // walk grant, while the live or parked parents cannot change.
-            consensus = CountPackingConsensus.create(structure.matrix, capacity, structure.profit, target,
-                    relay.completionPrices(), relay.completionWidth(), walk.population(), walk.incidence(),
-                    budget, walkCredit - verification);
-            return false;
+            int cardinality = diagram.suggestedCount();
+            if (section == null && cardinality > 0 && cardinality < n) {
+                section = CountPackingSection.create(structure.matrix, capacity, structure.profit, target,
+                        cardinality, diagram.completionPrices(), budget);
+                if (section != null) services.add(Service.SECTION);
+            }
+            if (consensus == null) {
+                consensus = CountPackingConsensus.create(structure.matrix, capacity, structure.profit, target,
+                        diagram.completionPrices(), diagram.completionWidth(), walk.population(), walk.incidence(), budget);
+                if (consensus != null) services.add(Service.CONSENSUS);
+            }
+            if (differences()) return false;
         }
-        boolean delivered = acceptDiagram(diagram);
+        acceptDiagram(diagram.result());
         diagram.close();
         diagram = null;
-        return delivered;
+        if (exchanged && rankedWalk == null) releaseParents();
+        return true;
     }
-
-    private boolean acceptDiagram(CountPackingDiagram diagram) {
-        return acceptDiagram(diagram.result());
-    }
-
-    private boolean acceptDiagram(boolean[] assignment) {
+    private void acceptDiagram(boolean[] assignment) {
         if (assignment != null) {
             var candidate = structure.lower.clone();
             for (int i = 0; i < n; i++)
@@ -193,68 +186,21 @@ final class CountPackingPopulation implements CountContinuation {
             budget.wordOperations(0, candidate.length + 2 * n);
             if (structure.accepts(candidate)) counts = candidate;
         }
-        return counts != null;
     }
 
-    private boolean differences(long room) {
-        var parents = parked == null ? pool : parked;
-        int length = parked == null ? size : parked.length;
-        int terms = words * (length - 1);
+    private boolean differences() {
+        int terms = words * (parked.length - 1);
         long bytes = 24L + 8L * words;
-        if (terms <= 0 || room < 2L * terms || !budget.tryReserveSpare(bytes)) return false;
+        if (terms <= 0 || !budget.tryReserveSpare(bytes)) return false;
         try {
             var changed = new long[words];
-            for (int i = 1; i < length; i++)
-                for (int w = 0; w < words; w++) changed[w] |= parents[0].bits[w] ^ parents[i].bits[w];
+            for (int i = 1; i < parked.length; i++)
+                for (int w = 0; w < words; w++) changed[w] |= parked[0].bits[w] ^ parked[i].bits[w];
             budget.wordOperations(2 * terms, 4 * terms);
-            return relay.reopen(changed, order, room - 2L * terms);
+            return diagram.reopen(changed, order);
         } finally {
             budget.release(bytes);
         }
-    }
-
-    private boolean transfer() {
-        long room = budget.remainingWork();
-        boolean borrowed = !relay.preparing() && volume != null && volumeUntil - generationWork < room;
-        if (relay.preparing()) room = Math.min(room, walkCredit);
-        else if (borrowed) room = volumeUntil - generationWork;
-        room -= verification;
-        if (consensus != null) {
-            if (!consensus.advance(room)) return false;
-            boolean accepted = acceptDiagram(consensus.result());
-            consensus.close();
-            consensus = null;
-            if (accepted) retireRelay();
-            return accepted;
-        }
-        if (relay.rejected() ? differences(room) : !relay.advance(room, borrowed)) return false;
-        boolean result = acceptDiagram(relay);
-        retireRelay();
-        return result;
-    }
-
-    private boolean exchange() {
-        if (walk == null) {
-            var source = parked == null ? pool : parked;
-            walk = CountPackingWalk.create(source, parked == null ? size : parked.length,
-                    load, value, target, order, byLoss, prior, budget, walkCredit - tail);
-            if (walk == null) finishWalk();
-            return false;
-        }
-        if (!walk.advance(walkCredit - tail)) return false;
-        boolean valid = walk.supply(child);
-        if (!valid && !joined) {
-            if (walk.prepareMetric()) {
-                pairs = walk.takePairs();
-                tail = 0;
-                joined = true;
-                return false;
-            }
-        }
-        finishWalk();
-        if (!valid) return false;
-        score();
-        return deliver();
     }
 
     final class Member {
@@ -319,14 +265,14 @@ final class CountPackingPopulation implements CountContinuation {
                                          int[] ranked, PlanningBudget b) {
         int n = s.profit.length, m = s.matrix.length;
         int bins = (int) Math.sqrt(n), words = (n + 63) >>> 6;
+        if ((long) bins * words + 2L * n > Integer.MAX_VALUE) return null;
         // The view owns the exact rows. This arm copies per-unit coefficients,
         // its fractional seed and mutation ordering, never the simplex tableau.
         long bytes = 2048L + (144L + 8L * m) * n + (BREADTH + 1L) * (112L + 8L * (m + words));
         bytes += m * (64L + 8L * bins * words);
+        if (s.span == null) bytes += 112L + 8L * (m + words);
         if (s.span != null) bytes += 32L * (BREADTH + 1) + 8L * n * (BREADTH + 2);
-        // Leave room for setup and at least one chromosome. All actual
-        // work is still charged to the shared account.
-        if (b.remainingWork() < (long) (4 * m + 12) * n || !b.tryReserve(bytes)) return null;
+        if (!b.tryReserveSpare(bytes)) return null;
         try {
             var result = new CountPackingPopulation(s, lp, ranked, b, bytes);
             bytes = 0;
@@ -340,6 +286,8 @@ final class CountPackingPopulation implements CountContinuation {
                                    int[] ranked, PlanningBudget b, long bytes) {
         n = s.profit.length; m = s.matrix.length; words = (n + 63) >>> 6;
         memory = bytes; budget = b; structure = s;
+        services = new AnytimeQueue(b);
+        services.add(Service.CROSS);
         capacity = s.rhs; target = s.target;
         random = new SplittableRandom(0x632be59bd9b4e019L + ((long) m << 32) + n);
         Integer[] byPrice = new Integer[n];
@@ -366,14 +314,17 @@ final class CountPackingPopulation implements CountContinuation {
         shuffle = new int[n];
         byLoss = new int[n];
         int[] position = new int[n];
+        int fractional = 0;
         for (int i = 0; i < n; i++) {
             int id = order[i] = byPrice[i];
             position[id] = shuffle[i] = i;
             long width = span == null ? 1 : (span[i] = s.span[id]);
             value[i] = s.profit[id] / width;
             relaxed[i] = lp.point[id];
+            if (lp.fractional(id)) fractional++;
             for (int r = 0; r < m; r++) load[i][r] = s.matrix[r][id] / width;
         }
+        coverage = CountPackingSchedule.coverage(n, fractional);
         for (int i = 0; i < n; i++) byLoss[i] = position[ranked[i]];
         b.wordOperations(n * (1 + m), n * (4 + m));
 
@@ -397,9 +348,10 @@ final class CountPackingPopulation implements CountContinuation {
         pool = new Member[BREADTH];
         for (int i = 0; i < pool.length; i++) pool[i] = new Member();
         child = new Member();
+        endpoint = span == null ? new Member() : null;
         // Retain a detached hint. This does not keep the closed simplex tableau alive.
         long extra = CountPackingVolume.Prior.bytes(n, m);
-        if (span == null && b.remainingWork() > 2L * n + m && b.tryReserveSpare(extra)) {
+        if (span == null && b.tryReserveSpare(extra)) {
             try {
                 b.wordOperations(2 * n + 2 * m, 2 * n);
                 prior = new CountPackingVolume.Prior(lp, ranked);
@@ -430,10 +382,7 @@ final class CountPackingPopulation implements CountContinuation {
         if (iterations - Math.max(improvedAt, restart) > EPOCH) {
             size = 0;
             restart = iterations;
-            // A restarted population has no parents. Let it earn its
-            // own uninterrupted epoch before funding another proposal.
             nextEpoch = restart + EPOCH;
-            epochStart = generationWork;
         }
         index = 0;
         mask = 0;
@@ -655,116 +604,136 @@ final class CountPackingPopulation implements CountContinuation {
         }
     }
 
-    @Override public boolean step() {
-        if (counts != null || paused) return true;
-        budget.checkpoint();
-        if (work >= until) return paused = true;
-        long start = budget.threadTicks();
-        // A previous sampling trial may have been interrupted mid-draw.
-        // After joining the saved parents, interleave its remaining work
-        // with the metric using paid service, independent of worker slices.
-        // Join the first walk and the paired search before trying a new
-        // restriction. All three and the final metric share one frozen grant.
-        // Capture dissent while the saved parents still belong to this
-        // diagram. Its integer ledger stays part of the same bounded visit.
-        boolean deciding = joined && walk != null && pairs == null && walkCredit > 0 &&
-                (!diagramVisited || diagram != null || relay != null && relay.preparing());
-        boolean competing = !deciding && joined && walk != null && pairs == null && walkCredit > 0;
-        // Interleave a live transfer even when sampling has drained. Its
-        // generation turn did not own any of the metric's remaining grant.
-        boolean shared = competing && volume != null;
-        boolean alternate = shared || competing && relay != null;
-        // A ready transfer must not wait for a speculative refit. Reuse the
-        // same paid-service alternation during setup. Once a layer is ready,
-        // finish this finite pass or return the remainder to the portfolio.
-        boolean preparing = sectionEnd > work && section != null && section.preparing()
-                && relay != null && !relay.parked();
-        boolean serving = sectionEnd > 0 && (!preparing || exchangeLead <= 0);
-        boolean proposed = deciding || serving;
-        try {
-            if (serving) return exploreSection();
-            if (deciding) return relay != null ? transfer() : exploreDiagram();
-            if (pairs != null) {
-                proposed = true;
-                if (!pairs.step(walkCredit)) return false;
-                long gain = pairs.supply(child.bits, child.free);
-                pairs.close();
-                pairs = null;
-                if (gain < 0) return false;
-                child.gain = gain;
-                score();
-                return deliver();
-            }
-            // Only read the live pool between completed offspring.
-            boolean ready = walk != null || walkCredit > 0 && (parked != null || phase == Phase.START);
-            if (ready && (!alternate || exchangeLead <= 0)) {
-                proposed = true;
-                return exchange();
-            }
-            // The metric keeps its existing turns. The optional transfer
-            // consumes a population turn, sharing any active sampling grant.
-            if (relay != null && (volume == null || !relay.parked())) return transfer();
-            if (volume != null) {
-                if (!volume.advance(volumeUntil - generationWork)) return false;
-                counts = volume.result();
-                volume.close(); volume = null;
-                epochStart = generationWork;
-                return counts != null;
-            }
-            if (prior != null && phase == Phase.START && iterations == nextEpoch) {
-                if (trials == 0 && size == pool.length && !attempted) saveParents();
-                long credit = Math.min(generationWork - epochStart, budget.remainingWork());
-                nextEpoch += EPOCH;
-                epochStart = generationWork;
-                volume = CountPackingVolume.create(structure, prior, budget, credit, trials++);
-                if (volume != null) {
-                    volumeUntil = CountContinuation.deadline(generationWork, credit, budget);
-                    return false;
+    private boolean evolve() {
+        arithmetic = scans = 0;
+        // A chromosome may span visits. Pay for completed operations only.
+        int left = Long.SIZE;
+        do {
+            advance();
+        } while (best < target && phase != Phase.START && --left > 0);
+        budget.wordOperations(arithmetic, scans);
+        if (best >= target) {
+            deliver(child);
+            return true;
+        }
+        if (phase == Phase.START) {
+            iterations++;
+            if (prior != null) {
+                boolean rotateNow = iterations == nextEpoch;
+                if (rotateNow) nextEpoch += EPOCH;
+                if (!launched) {
+                    long stalled = iterations - Math.max(improvedAt, restart);
+                    if (rotateNow || size > 1 && stalled >= (long) size * n) launch();
+                } else if (rotateNow) {
+                    if (volume == null) startSample();
+                    else rotate = true;
                 }
             }
-            // Keep room for the final indivisible move (copy, repair of one
-            // column, or insertion), measured in quarter units. A short
-            // request tail stays available to the other owners.
-            long available = Math.min(CountPortfolioPolicy.MIN_QUANTUM, budget.remainingWork()) * 4;
-            int burst = Math.max(pool.length + 16, Math.max(n + m + words + 16, 12 * m + words + 32));
-            if (available < burst) return true;
-            long batch = Math.min(available - burst, 4 * Math.min(until - work, CountPortfolioPolicy.MIN_QUANTUM));
-            scans = arithmetic = 0;
-            do {
-                advance();
-            } while (best < target && phase != Phase.START && 2 * arithmetic + scans < batch);
-            budget.wordOperations(arithmetic, scans);
-            // A trial includes duplicate detection and replacement. Count
-            // it only once those operations have finished across yields.
-            if (phase == Phase.START || best >= target) iterations++;
-            if (best < target) return false;
-            return deliver();
-        } finally {
-            long paid = charges.add(budget, start);
-            work += paid;
-            // The request and the outer portfolio see every operation once.
-            // An interrupted subproblem spends none of the other's credit.
-            if (alternate || preparing) exchangeLead += proposed ? paid : -paid;
-            if (proposed || shared) walkCredit = Math.max(0, walkCredit - paid);
-            if (walkCredit == 0 && diagram != null) { diagram.close(); diagram = null; }
-            if (!proposed) generationWork += paid;
+        }
+        return false;
+    }
+
+    private boolean advance(Service service) {
+        switch (service) {
+            case CROSS: return evolve();
+            case ORDERED:
+                if (!ordered.advance()) return false;
+                counts = ordered.result();
+                ordered.close();
+                ordered = null;
+                return true;
+            case SAMPLE: return sample();
+            case WALK: return exchange();
+            case RANKED:
+                if (!rankedWalk.advance()) return false;
+                if (rankedWalk.supply(endpoint)) deliver(endpoint);
+                rankedWalk.close();
+                rankedWalk = null;
+                if (exchanged && diagram == null) releaseParents();
+                return true;
+            case DIAGRAM: return exploreDiagram();
+            case PAIRS:
+                if (!pairs.step()) {
+                    if (!pairs.ready()) {
+                        if (exchanged) {
+                            pairs.close();
+                            pairs = null;
+                            return true;
+                        }
+                        pairTicket.ready(false);
+                    }
+                    return false;
+                }
+                long gain = pairs.supply(endpoint.bits, endpoint.free);
+                pairs.close();
+                pairs = null;
+                if (gain >= 0) deliver(endpoint);
+                return true;
+            case SECTION:
+                if (!section.advance()) return false;
+                acceptDiagram(section.result());
+                section.close();
+                section = null;
+                return true;
+            case CONSENSUS:
+                if (!consensus.advance()) return false;
+                acceptDiagram(consensus.result());
+                consensus.close();
+                consensus = null;
+                return true;
+            default: throw new IllegalStateException();
         }
     }
 
-    private boolean deliver() {
-        var x = point(child);
+    // In a single word the exact lane can already cover the full box.
+    // Keep normal priority for repairs while that proof is within reach.
+    void prioritize(AnytimeQueue.Turn turn) {
+        if (!launched && n > Long.SIZE) turn.focus(coverage);
+    }
+
+    @Override public boolean step() {
+        if (counts != null) return true;
+        budget.checkpoint();
+        long start = budget.threadTicks();
+        try {
+            if (!launched) return evolve();
+            var ticket = services.select();
+            if (ticket == null) return true;
+            try (var turn = ticket.begin()) {
+                var service = (Service) ticket.key();
+                if (n > Long.SIZE) turn.focus(switch (service) {
+                    // The stochastic searches alternate between population
+                    // and column orderings. Use their mean width, capped by
+                    // the LP face. Ranked starts cover parents and local edits.
+                    case SAMPLE, CROSS -> Math.min(coverage, (n + (long) size) / 2);
+                    case RANKED -> rankedWalk.rankedChoices();
+                    default -> coverage;
+                });
+                long before = improvements;
+                do {
+                    if (advance(service)) {
+                        ticket.finish();
+                        break;
+                    }
+                } while (!turn.yielded());
+                if (improvements != before) turn.progress();
+            }
+            return counts != null;
+        } finally {
+            work += charges.add(budget, start);
+        }
+    }
+
+    private void deliver(Member proposal) {
+        var x = point(proposal);
         // This row space and the caller's restored model are checked
         // independently of all approximate rankings and cached deltas.
         if (structure.accepts(x)) counts = x;
-        return true;
     }
 
-    @Override public void resume(long quantum) { until = CountContinuation.deadline(work, quantum, budget); paused = false; }
     @Override public long work() { return work; }
-    boolean seeded() { return best > 0; }
     @Override public long progress() { return improvements; }
     @Override public BigInteger[] counts() { return counts; }
-    @Override public boolean paused() { return paused; }
     @Override public boolean matches(List<ExactLinearProgram.Constraint> rows, BigInteger[] low, BigInteger[] high) {
         return structure.rows.equals(rows) && Arrays.equals(low, structure.lower) && Arrays.equals(high, structure.upper);
     }
@@ -773,18 +742,16 @@ final class CountPackingPopulation implements CountContinuation {
         if (section != null) { section.close(); section = null; }
         if (diagram != null) { diagram.close(); diagram = null; }
         if (consensus != null) { consensus.close(); consensus = null; }
-        if (relay != null) { relay.close(); relay = null; }
+        if (ordered != null) { ordered.close(); ordered = null; }
         if (volume != null) { volume.close(); volume = null; }
         if (pairs != null) { pairs.close(); pairs = null; }
-        finishWalk();
-        priceHint = null;
-        sectionEnd = 0;
+        releaseParents();
         prior = null;
         budget.release(memory); memory = 0;
     }
 
     boolean canOfferParent() {
-        return memory != 0 && span == null && iterations >= EPOCH && size != 0 &&
+        return memory != 0 && launched && size != 0 &&
                 pool[0].gain == best && best < target;
     }
 

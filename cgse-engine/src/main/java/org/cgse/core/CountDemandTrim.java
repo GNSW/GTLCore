@@ -13,14 +13,12 @@ import java.util.*;
  * Each accepted move preserves every row. Physical ordering is checked later.
  */
 final class CountDemandTrim implements AutoCloseable {
-    private final PlanningBudget.Charges charges = new PlanningBudget.Charges();
     private record Edge(int row, BigInteger value, Edge next) {}
     private record Supplier(int variable, BigInteger unit, Supplier next) {}
 
     private final List<ExactLinearProgram.Constraint> rows;
     private final PlanningBudget budget;
     private final BigInteger[] original;
-    private final long allowance;
     private final ArrayDeque<Integer> ready = new ArrayDeque<>();
     private final BitSet queued = new BitSet();
     private Edge[] columns;
@@ -40,17 +38,16 @@ final class CountDemandTrim implements AutoCloseable {
         if (source == null) return CountTailOrder.TERMINAL;
         return source.next() == null ? source.variable() : CountTailOrder.SHARED;
     }
-    private long memory, work;
+    private long memory;
 
-    CountDemandTrim(List<ExactLinearProgram.Constraint> rows, BigInteger[] original, PlanningBudget budget, long allowance) {
+    CountDemandTrim(List<ExactLinearProgram.Constraint> rows, BigInteger[] original, PlanningBudget budget) {
         this.rows = rows;
         this.original = original;
         this.budget = budget;
-        this.allowance = allowance;
         // The owner bounds the incoming counts at 1024 bits and accounts for
         // the returned vector while it schedules and verifies either choice.
         long bytes = 1024L + 448L * rows.size() + 320L * original.length;
-        if (allowance <= 0 || !budget.tryReserve(bytes)) { done = true; return; }
+        if (!budget.tryReserve(bytes)) { done = true; return; }
         memory = bytes;
         counts = original.clone();
         columns = new Edge[counts.length];
@@ -60,19 +57,7 @@ final class CountDemandTrim implements AutoCloseable {
 
     boolean step() {
         if (done) return true;
-        long before = budget.threadTicks();
-        try {
-            return advance(before);
-        } finally {
-            work += charges.add(budget, before);
-        }
-    }
-
-    private boolean advance(long before) {
         for (int scan = 0; scan < 64; scan++) {
-            // The current decrease was checked on the entire column before
-            // updating counts. Its remaining notifications are optional.
-            if (work + charges.pending(budget, before) >= allowance) return done = true;
             budget.check();
             if (row < rows.size()) {
                 if (!loadRow()) return done = true;

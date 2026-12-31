@@ -10,18 +10,15 @@ import java.util.*;
  * Candidate-only Boolean proximity search, inspired by local branching in SCIP.
  * Keep every fractional choice and permit up to three changes to rounded integral
  * coordinates. A dominance tree joins one change with a pair, checking every row.
- * A subsequent priced neighborhood reuses the same join machinery for up to five
- * changes, guided by the LP aggregate rather than enumerating a larger radius.
+ * A priced neighborhood reuses the same join over increasing subsets allowed
+ * by the LP aggregate. Storage is paid for the chosen index and retained queue.
  * Exhausting this neighborhood never proves the original problem infeasible.
  */
 final class CountLpProximity implements AutoCloseable {
     private final PlanningBudget.Charges charges = new PlanningBudget.Charges();
 
-    private static final int MAX_STATES = 32768, LEAF_SIZE = 8;
+    private static final int LEAF_SIZE = 8;
 
-    private static final class Stop extends RuntimeException {
-        Stop() { super(null, null, false, false); }
-    }
 
     private static final class Node {
         final int from, to;
@@ -38,14 +35,14 @@ final class CountLpProximity implements AutoCloseable {
     private final List<ExactLinearProgram.Constraint> rows;
     private final BigInteger[] lower, upper, seed;
     private final PlanningBudget budget;
-    private final long allowance;
     private final int[] fractional, integral;
     private final int dimensions, states, stride;
     private final long[][] coefficients;
     private final long[] capacity, goal;
     private long[] points;
-    private final int[] order;
-    private int[] equalityRows, buckets;
+    private int[] order, equalityRows, buckets;
+    private int equalityCount;
+    private Map<Long, Integer> unmatched = new HashMap<>();
     private CountLpPriceQueue priced;
     private final Deque<Node> building = new ArrayDeque<>();
     private Node root;
@@ -77,13 +74,11 @@ final class CountLpProximity implements AutoCloseable {
                                            PlanningBudget budget, boolean priceOrdered) {
         budget.checkpoint();
         int n = lower.length;
-        if (point == null || n < 2 || n > 128 || upper.length != n || point.length != n ||
-                rows.isEmpty() || rows.size() > 16 || priceOrdered && preference == null) return null;
+        if (point == null || n < 2 || upper.length != n || point.length != n ||
+                rows.isEmpty() || rows.size() > Integer.MAX_VALUE - 8 || priceOrdered && preference == null) return null;
         long started = budget.threadTicks();
-        long allowance = Math.min(priceOrdered ? 524288 : 131072, budget.remainingWork() / (priceOrdered ? 32 : 16));
-        if (allowance < 4096) return null;
-        long bytes = 2048L + 192L * n + 128L * rows.size();
-        if (!budget.tryReserve(bytes)) return null;
+        long bytes = 2048L + 192L * n + 256L * rows.size();
+        if (!budget.tryReserveSpare(bytes)) return null;
         try {
             if (priceOrdered) for (int i = 0; i < n; i++) {
                 budget.operation(PlanningBudget.Operation.SCAN, 0);
@@ -98,10 +93,9 @@ final class CountLpProximity implements AutoCloseable {
                 // proofs, even if a caller supplies a merely heuristic row.
                 lower = lower.clone(); upper = upper.clone();
                 BigInteger minimum = BigInteger.ZERO;
-                if (preference.upper().bitLength() > 1024) return null;
                 for (var term : preference.terms().entrySet()) {
                     int id = term.getKey(); var a = term.getValue();
-                    if (id < 0 || id >= n || a.bitLength() > 1024) return null;
+                    if (id < 0 || id >= n) return null;
                     budget.operation(PlanningBudget.Operation.INTEGER, Math.max(a.bitLength(), minimum.bitLength()));
                     if ((a.signum() > 0 ? lower[id] : upper[id]).signum() != 0) minimum = minimum.add(a);
                 }
@@ -131,7 +125,10 @@ final class CountLpProximity implements AutoCloseable {
                     seed[i] = BigInteger.ZERO;
                 } else integral.add(i);
             }
-            if (fractional.size() > 8) return null;
+            // A positive signed array index must represent mask * stride + extra.
+            if (fractional.size() >= Integer.SIZE - 1) return null;
+            long states = (1L << fractional.size()) * (integral.size() + 1L);
+            if (states > Integer.MAX_VALUE - 8L) return null;
             if (preference != null) {
                 // The existing LP aggregate approximates reduced costs. Cheap
                 // changes are queried first, but no coordinate is excluded and
@@ -146,34 +143,30 @@ final class CountLpProximity implements AutoCloseable {
             long[] prices = null;
             long priceCapacity = 0;
             if (priceOrdered) {
-                int shift = Math.max(0, slack.bitLength() - 48);
+                int shift = Math.max(0, slack.bitLength() - (Long.SIZE - 1));
                 priceCapacity = slack.shiftRight(shift).longValueExact();
                 prices = new long[integral.size()];
                 for (int i = 0; i < integral.size(); i++) {
                     int id = integral.get(i);
                     var a = preference.terms().getOrDefault(id, BigInteger.ZERO);
                     budget.operation(PlanningBudget.Operation.INTEGER, Math.max(slack.bitLength(), a.bitLength()));
-                    if (a.signum() != 0 && (seed[id].signum() == 0) != (a.signum() > 0)) return null;
-                    // Flooring nonnegative prices and ignoring fractional-choice
-                    // costs only relaxes the necessary price bound. At most five
-                    // 48-bit prices are added, so queue arithmetic cannot overflow.
+                    // Start at the cheaper endpoint, including when an LP point
+                    // was rounded in the opposite direction. All deltas are now
+                    // nonnegative. Flooring the scaled price only widens the cone.
+                    if (a.signum() != 0) seed[id] = a.signum() > 0 ? BigInteger.ZERO : BigInteger.ONE;
                     prices[i] = a.abs().shiftRight(shift).longValueExact();
                 }
             }
-            if (budget.workSince(started) >= allowance) return null;
-            int states = (1 << fractional.size()) * (integral.size() + 1);
-            if (states > MAX_STATES) return null;
-            int leaves = 1;
-            while (leaves * LEAF_SIZE < states) leaves *= 2;
-            // Flat point table and primitive indices, optional equality buckets,
-            // bounded tree nodes/minima, stack and exact row conversion scratch.
-            long workspace = 4096L + 8L * n * rows.size() + 32L * rows.size() +
-                    states * (24L + 8L * rows.size()) + (2L * leaves - 1) * (160L + 8L * rows.size());
-            if (workspace > budget.availableBytes() / 4 || !budget.tryReserve(workspace)) return null;
+            // Charge the conversion matrix first. Only exact opposite rows
+            // determine whether the index needs a Cartesian point table.
+            long cells = (long) n * rows.size();
+            if (cells > (Long.MAX_VALUE - bytes) / Long.BYTES) return null;
+            long workspace = Long.BYTES * cells;
+            if (!budget.tryReserveSpare(workspace)) return null;
             bytes += workspace;
             var result = new CountLpProximity(rows, lower, upper, seed, fractional, integral,
-                    states, budget, started, allowance, bytes);
-            if (priceOrdered) result.priced = new CountLpPriceQueue(prices, priceCapacity, budget, result::check);
+                    (int) states, budget, started, bytes);
+            if (priceOrdered) result.priced = new CountLpPriceQueue(prices, priceCapacity, budget);
             bytes = 0;
             return result;
         } finally {
@@ -183,7 +176,7 @@ final class CountLpProximity implements AutoCloseable {
 
     private CountLpProximity(List<ExactLinearProgram.Constraint> rows, BigInteger[] lower, BigInteger[] upper,
                              BigInteger[] seed, List<Integer> fractional, List<Integer> integral, int states,
-                             PlanningBudget budget, long started, long allowance, long bytes) {
+                             PlanningBudget budget, long started, long bytes) {
         this.rows = List.copyOf(rows);
         this.lower = lower.clone();
         this.upper = upper.clone();
@@ -194,13 +187,12 @@ final class CountLpProximity implements AutoCloseable {
         stride = integral.size() + 1;
         this.budget = budget;
         work = charges.add(budget, started);
-        this.allowance = allowance;
         memory = bytes;
         dimensions = rows.size();
         coefficients = new long[lower.length][dimensions];
         capacity = new long[dimensions];
         goal = new long[dimensions];
-        order = new int[states];
+        equalityRows = new int[dimensions];
     }
 
     /** Completed steps retain conversion, enumeration, tree and query cursors. */
@@ -209,22 +201,19 @@ final class CountLpProximity implements AutoCloseable {
         budget.checkpoint();
         visitStarted = budget.threadTicks();
         try {
-            scan();
+            if (phase != 1) scan();
             if (phase == 0) {
                 if (rowCursor < rows.size()) {
                     if (!convert(rowCursor++)) return finish("magnitude_declined");
                     return false;
                 }
-                prepareEqualities();
-                // Equality joins retain each fractional sum once. Integral
-                // changes are added on lookup, without copying a Cartesian table.
-                points = new long[(buckets == null ? states : states / stride) * dimensions];
+                if (!prepareIndex()) return finish("workspace_declined");
                 phase++;
             }
             if (phase == 1) {
-                // Bound a cooperative visit even when the point table is large.
-                int until = Math.min(states, entryCursor + 128);
-                while (entryCursor < until) enumerate(entryCursor++);
+                do {
+                    enumerate(entryCursor++);
+                } while (entryCursor < states && !budget.yieldRequested());
                 if (entryCursor < states) return false;
                 if (buckets != null) {
                     phase = 3;
@@ -281,8 +270,6 @@ final class CountLpProximity implements AutoCloseable {
                 if (second >= integral.length) first = integral.length;
             }
             return false;
-        } catch (Stop stopped) {
-            return finish("local_work_limit");
         } finally {
             work += charges.add(budget, visitStarted);
         }
@@ -290,11 +277,10 @@ final class CountLpProximity implements AutoCloseable {
 
     private boolean convert(int index) {
         var row = rows.get(index);
-        if (row.upper().bitLength() > 1024) return false;
         BigInteger gcd = BigInteger.ZERO;
         for (var term : row.terms().entrySet()) {
             scan();
-            if (term.getKey() < 0 || term.getKey() >= seed.length || term.getValue().bitLength() > 1024) return false;
+            if (term.getKey() < 0 || term.getKey() >= seed.length) return false;
             integer(gcd, term.getValue());
             gcd = gcd.gcd(term.getValue());
         }
@@ -303,17 +289,23 @@ final class CountLpProximity implements AutoCloseable {
         BigInteger[] qr = row.upper().divideAndRemainder(gcd);
         BigInteger bound = qr[1].signum() < 0 ? qr[0].subtract(BigInteger.ONE) : qr[0];
         BigInteger magnitude = BigInteger.ZERO;
+        long signature = 0;
+        boolean active = false;
         for (var term : row.terms().entrySet()) {
             scan();
             integer(term.getValue(), gcd);
             var coefficient = term.getValue().divide(gcd);
             integer(magnitude, coefficient);
             magnitude = magnitude.add(coefficient.abs());
-            // This bounds every subset sum, spread and up-to-five-flip query. It
+            // This bounds every subset sum, spread and distinct-flip query. It
             // also excludes Long.MIN_VALUE before negation or subtraction.
             if (magnitude.bitLength() > 60) return false;
             int id = term.getKey();
             coefficients[id][index] = coefficient.longValueExact();
+            active |= coefficient.signum() != 0 && !lower[id].equals(upper[id]);
+            // The hash is linear modulo 2^64 so opposite rows use opposite keys.
+            long mix = (id + 1L) * 0x9e3779b97f4a7c15L;
+            signature += coefficients[id][index] * (mix ^ (mix >>> 32));
             if (seed[id].signum() != 0) {
                 integer(bound, coefficient);
                 bound = bound.subtract(coefficient);
@@ -321,6 +313,7 @@ final class CountLpProximity implements AutoCloseable {
         }
         if (bound.bitLength() > 60) return false;
         capacity[index] = bound.longValueExact();
+        if (active) pair(index, signature + capacity[index]);
         return true;
     }
 
@@ -328,46 +321,58 @@ final class CountLpProximity implements AutoCloseable {
         return id < 0 ? 0 : seed[id].signum() == 0 ? coefficients[id][row] : -coefficients[id][row];
     }
 
-    /** Opposite exact rows fix a residual, so a hash join can replace the tree. */
-    private void prepareEqualities() {
-        var selected = new int[dimensions];
-        var paired = new boolean[dimensions];
-        int size = 0;
-        for (int a = 0; a < dimensions; a++) {
-            if (paired[a]) continue;
-            boolean active = false;
-            for (int i = 0; i < seed.length; i++) {
-                scan();
-                if (coefficients[i][a] != 0 && !lower[i].equals(upper[i])) active = true;
+    /** A collision can only miss an indexing opportunity. Confirm all coefficients
+     * and both right-hand sides before treating the two inequalities as equality. */
+    private void pair(int row, long key) {
+        Integer other = unmatched.get(-key);
+        if (other != null && capacity[row] == -capacity[other]) {
+            boolean exact = true;
+            for (var column : coefficients) {
+                scalar();
+                if (column[row] != -column[other]) { exact = false; break; }
             }
-            if (!active) continue;
-            pairs: for (int b = a + 1; b < dimensions; b++) {
-                scan();
-                if (paired[b] || capacity[a] != -capacity[b]) continue;
-                for (int i = 0; i < seed.length; i++) {
-                    scalar();
-                    if (coefficients[i][a] != -coefficients[i][b]) continue pairs;
-                }
-                selected[size++] = a;
-                paired[a] = paired[b] = true;
-                break;
+            if (exact) {
+                equalityRows[equalityCount++] = other;
+                unmatched.remove(-key);
+                return;
             }
         }
-        if (size == 0) return;
-        equalityRows = Arrays.copyOf(selected, size);
-        int slots = 1;
-        while (slots < states * 2) slots <<= 1;
-        buckets = new int[slots];
-        int leaves = 1;
-        while (leaves * LEAF_SIZE < states) leaves *= 2;
-        long unused = 8L * (states - states / stride) * dimensions +
-                (2L * leaves - 1) * (160L + 8L * dimensions);
-        budget.release(unused);
-        memory -= unused;
+        unmatched.putIfAbsent(key, row);
+    }
+
+    private boolean prepareIndex() {
+        unmatched = null;
+        boolean equality = equalityCount > 0;
+        // Equality joins store one sum per fractional mask. All remaining
+        // integral deltas are looked up directly in the conversion matrix.
+        long cells = (long) (equality ? states / stride : states) * dimensions;
+        if (cells > Integer.MAX_VALUE - 8L) return false;
+        long base = 4096L + 4L * states + 8L * cells;
+        if (equality) {
+            int slots = 1;
+            while (slots < 2L * states && slots < 1 << 30) slots <<= 1;
+            // Fewer buckets cause more exact comparisons, not lost entries.
+            while (!budget.tryReserveSpare(base + 4L * slots)) {
+                if (slots == 1) return false;
+                slots >>>= 1;
+            }
+            memory += base + 4L * slots;
+            buckets = new int[slots];
+            equalityRows = Arrays.copyOf(equalityRows, equalityCount);
+        } else {
+            int leaves = 1;
+            while ((long) leaves * LEAF_SIZE < states) leaves <<= 1;
+            long bytes = base + (2L * leaves - 1) * (160L + 8L * dimensions);
+            if (!budget.tryReserveSpare(bytes)) return false;
+            memory += bytes;
+        }
+        order = new int[states];
+        points = new long[(int) cells];
+        return true;
     }
 
     private void enumerate(int entry) {
-        int mask = entry / stride, extra = entry % stride - 1, base = entry * dimensions;
+        int mask = entry / stride, extra = entry % stride - 1;
         if (buckets != null) {
             if (extra < 0) {
                 int previous = (mask & (mask - 1)) * dimensions;
@@ -384,6 +389,7 @@ final class CountLpProximity implements AutoCloseable {
         }
         // Each mask's fractional sum is compiled once. Every integral option
         // reuses it, instead of resumming all fractional coordinates per point.
+        int base = entry * dimensions;
         int previous = extra >= 0 ? (entry - extra - 1) * dimensions :
                 (mask & (mask - 1)) * stride * dimensions;
         int added = mask == 0 ? -1 : fractional[Integer.numberOfTrailingZeros(mask)];
@@ -500,7 +506,7 @@ final class CountLpProximity implements AutoCloseable {
         int extra = entry % stride - 1;
         // Two occurrences of one flip would be an invalid additive join.
         if (extra >= 0 && (integral[extra] == first || integral[extra] == second)) return false;
-        if (extra >= 0 && priced != null && !priced.permits(extra)) return false;
+        if (priced != null && !priced.permits(extra)) return false;
         for (int r = 0; r < dimensions; r++) {
             scan();
             if (buckets != null) scalar();
@@ -527,28 +533,21 @@ final class CountLpProximity implements AutoCloseable {
     }
 
     private void scan() {
-        check();
         budget.operation(PlanningBudget.Operation.SCAN, 0);
     }
 
     private void scalar() {
-        check();
         budget.operation(PlanningBudget.Operation.INTEGER, 63);
     }
 
     private void integer(BigInteger a, BigInteger b) {
-        check();
         budget.operation(PlanningBudget.Operation.INTEGER, Math.max(a.bitLength(), b.bitLength()));
-    }
-
-    private void check() {
-        if (work + charges.pending(budget, visitStarted) >= allowance) throw new Stop();
     }
 
     private boolean finish(String detail) {
         complete = true;
         budget.note("count_lp_proximity", detail + "; states=" + states + "; fractional=" + fractional.length +
-                "; neighborhood=" + (priced == null ? "three_changes" : "priced_five_changes") +
+                "; neighborhood=" + (priced == null ? "three_changes" : "price_ordered") +
                 "; pending_peak=" + (priced == null ? 0 : priced.peak()) +
                 "; index=" + (buckets == null ? "dominance" : "equality") +
                 "; phase=" + phase + "; queries=" + queries + "; work=" + (work + charges.pending(budget, visitStarted)));

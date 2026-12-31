@@ -21,6 +21,10 @@ import java.util.function.Supplier;
 /** Resumable selected-graph construction and iterative SCC analysis. */
 public final class GraphCompilation<K> implements PlanningScheduler.Work<GraphCompiler.Compiled<K>>, AutoCloseable {
 
+    private static final int EDGE_BLOCK = 64;
+    private static final long EDGE_BYTES = 24L;
+    private static final int[][] NO_EXTRA_LANES = new int[0][];
+
     private final GraphCompiler<K> compiler;
     private final Map<K, Integer> choices;
     private final Set<String> excluded;
@@ -37,7 +41,7 @@ public final class GraphCompilation<K> implements PlanningScheduler.Work<GraphCo
         view.active = active;
         return view;
     }
-    private final Set<K> stockLeaves;
+    private final java.util.function.Predicate<K> stockLeaf;
     private final PlanningBudget budget;
     private final Map<K, GraphRecipe<K>> selected = new LinkedHashMap<>();
     private final Map<String, GraphRecipe<K>> recipes = new LinkedHashMap<>();
@@ -63,10 +67,11 @@ public final class GraphCompilation<K> implements PlanningScheduler.Work<GraphCo
     private int[][] forward, reverse;
     private List<GraphRecipe<K>> members;
     private int componentSize;
-    private CompletableFuture<List<EdgeBatch>> parallelEdges;
+    private CompletableFuture<?> parallelEdges;
     private PlanningScheduler.Slice edgeOwner;
-    private List<EdgeBatch> merging;
-    private int mergeBatch, mergeNode, mergeEdge;
+    private int mergeEnd, mergeEdge;
+    private int[][] extraLanes;
+    private long edgeBound, laneBytes;
     private GraphCompiler.Compiled<K> result;
     private GraphTopology<K> topology;
     private List<GraphCompiler.Region<K>> sharedRegions;
@@ -75,9 +80,8 @@ public final class GraphCompilation<K> implements PlanningScheduler.Work<GraphCo
     private long rebindingMemory;
     private GraphCatalogIndex<K> catalogIndex;
     private GraphCatalogIndex.Builder<K> indexing;
-    private int catalogCursor, packedInput, packedEdge;
+    private int packedInput, packedEdge;
     private long selectedIncidences, selectedOutputs;
-    private boolean indexedSelection;
     private long indexedMemory;
     private long memory;
     private volatile boolean closed;
@@ -91,18 +95,23 @@ public final class GraphCompilation<K> implements PlanningScheduler.Work<GraphCo
 
     GraphCompilation(GraphCompiler<K> compiler, K target, Set<K> additional, Map<K, Integer> choices,
                      Set<String> excluded, PlanningBudget budget) {
-        this(compiler, target, additional, choices, excluded, Set.of(), budget);
+        this(compiler, target, additional, choices, excluded, key -> false, budget);
     }
 
     GraphCompilation(GraphCompiler<K> compiler, K target, Set<K> additional, Map<K, Integer> choices,
                      Set<String> excluded, Set<K> stockLeaves, PlanningBudget budget) {
+        this(compiler, target, additional, choices, excluded, Set.copyOf(stockLeaves)::contains, budget);
+    }
+
+    /** The owner must freeze the leaf predicate until discovery finishes. */
+    GraphCompilation(GraphCompiler<K> compiler, K target, Set<K> additional, Map<K, Integer> choices,
+                     Set<String> excluded, java.util.function.Predicate<K> stockLeaf, PlanningBudget budget) {
         this.compiler = compiler;
         this.choices = Map.copyOf(choices);
         this.excluded = Set.copyOf(excluded);
-        this.stockLeaves = Set.copyOf(stockLeaves);
+        this.stockLeaf = stockLeaf;
         this.budget = budget;
         catalogIndex = compiler.catalogIndex();
-        indexedSelection = catalogIndex != null;
         enqueue(target);
         for (K key : additional) enqueue(key);
     }
@@ -127,21 +136,31 @@ public final class GraphCompilation<K> implements PlanningScheduler.Work<GraphCo
 
     private boolean stepMeasured(PlanningScheduler.Slice slice) {
         if (!closed && parallelEdges == null && slice != null && phase == 2 && nodes.size() >= 512 &&
-                slice.parallelism() > 1 && cursor < nodes.size() && edgeInputs == null &&
-                edgeProducers == null && packedEdges == null && packedInput == 0 && merging == null) {
-            List<Supplier<EdgeBatch>> partitions = new ArrayList<>();
-            int next = cursor;
-            for (int i = 0; i < slice.parallelism() && next < nodes.size(); i++) {
-                int start = next, end = Math.min(nodes.size(), start + 64);
-                partitions.add(() -> collectEdges(start, end));
-                next = end;
-            }
-            edgeOwner = slice;
-            parallelEdges = slice.fork(partitions);
-            cursor = next;
+                slice.parallelism() > 1 && cursor < nodes.size() && cursor >= mergeEnd && edgeInputs == null &&
+                edgeProducers == null && packedEdges == null && packedInput == 0) {
+            forkEdges(slice);
             return false;
         }
         return step();
+    }
+
+    // close() must see the whole wave, including its scratch allowance and
+    // drain barrier, before it can retire any worker-owned storage.
+    private synchronized void forkEdges(PlanningScheduler.Slice slice) {
+        if (closed) throw new IllegalStateException("Graph compilation retired");
+        if (extraLanes == null) prepareLanes(slice.parallelism());
+        List<Supplier<Boolean>> partitions = new ArrayList<>();
+        int next = cursor;
+        int width = Math.min(slice.parallelism(), extraLanes.length + 2);
+        for (int i = 0; i < width && next < nodes.size(); i++) {
+            int start = next, end = start + Math.min(nodes.size() - start, EDGE_BLOCK);
+            int[] links = i == 0 ? stack : i == 1 ? nextEdge : extraLanes[i - 2];
+            partitions.add(() -> collectEdges(start, end, links));
+            next = end;
+        }
+        edgeOwner = slice;
+        parallelEdges = slice.fork(partitions);
+        mergeEnd = next;
     }
 
     @Override
@@ -174,17 +193,24 @@ public final class GraphCompilation<K> implements PlanningScheduler.Work<GraphCo
     }
 
     private boolean traverse() {
-        // The cursor includes the outstanding partition. A different worker,
-        // a narrower slice and a synchronous caller all owe this same join.
+        // Workers own disjoint forward rows until this join. A different worker,
+        // a narrower slice and a synchronous caller all owe the same barrier.
         if (parallelEdges != null) {
             if (!parallelEdges.isDone()) {
                 budget.checkpoint();
                 return false;
             }
-            merging = parallelEdges.join();
-            parallelEdges = null;
-            edgeOwner = null;
-            mergeBatch = mergeNode = mergeEdge = 0;
+            synchronized (this) {
+                parallelEdges.join();
+                parallelEdges = null;
+                edgeOwner = null;
+            }
+        }
+        // A reusable index is optional and may be declined. Finish
+        // all mandatory graph work before allocating its scratch.
+        if (indexing != null) {
+            if (!indexing.prepare(compiler)) return false;
+            indexing = null;
         }
         budget.compilationCheck();
         switch (phase) {
@@ -203,7 +229,6 @@ public final class GraphCompilation<K> implements PlanningScheduler.Work<GraphCo
                 close();
             }
             case 8 -> registerHubs();
-            case 9 -> indexCatalog();
             case 10 -> rebindTopology();
             default -> {
                 return true;
@@ -228,7 +253,7 @@ public final class GraphCompilation<K> implements PlanningScheduler.Work<GraphCo
                 for (K key : recipe.inputs().keySet()) enqueue(key);
                 if (catalogIndex != null) {
                     var packed = catalogIndex.ports(recipe);
-                    if (packed == null) indexedSelection = false;
+                    if (packed == null) catalogIndex = null;
                     else {
                         selectedIncidences += packed.inputs().length + packed.physicalOutputs().length;
                         selectedOutputs += packed.physicalOutputs().length;
@@ -257,12 +282,12 @@ public final class GraphCompilation<K> implements PlanningScheduler.Work<GraphCo
                     if (beginRebinding()) return;
                 }
             }
-            prepareStructure();
+            prepareRegistration();
             return;
         }
         currentKey = pending.removeFirst();
         reserve(64);
-        if (stockLeaves.contains(currentKey)) return;
+            if (stockLeaf.test(currentKey)) return;
         var sources = compiler.producers(currentKey);
         candidateIndex = choices.getOrDefault(currentKey, 0);
         if (excluded.isEmpty()) {
@@ -304,50 +329,15 @@ public final class GraphCompilation<K> implements PlanningScheduler.Work<GraphCo
         } else {
             budget.release(rebindingMemory);
             memory -= rebindingMemory;
-            prepareStructure();
+            prepareRegistration();
         }
         rebindingMemory = 0;
     }
 
-    private void prepareStructure() {
-        if (catalogIndex == null && compiler.reuseCatalogIndex() && 4L * recipes.size() >= compiler.catalog().size()) {
-            indexing = new GraphCatalogIndex.Builder<>(compiler.catalog(), budget);
-            phase = 9;
-        } else prepareRegistration();
-    }
-
-    private void indexCatalog() {
-        if (!indexing.declined() && catalogCursor < compiler.catalog().size()) {
-            indexing.add(compiler.catalog().get(catalogCursor), catalogCursor);
-            catalogCursor++;
-            return;
-        }
-        if (!indexing.step()) return;
-        catalogIndex = indexing.result();
-        if (catalogIndex != null) compiler.rememberCatalogIndex(catalogIndex);
-        indexing.close();
-        indexing = null;
-        prepareRegistration();
-    }
-
     private void prepareRegistration() {
         if (catalogIndex != null) {
-            if (!indexedSelection) {
-                selectedIncidences = 0;
-                selectedOutputs = 0;
-                for (var recipe : recipes.values()) {
-                    budget.compilationCheck();
-                    var packed = catalogIndex.ports(recipe);
-                    if (packed == null) {
-                        catalogIndex = null;
-                        break;
-                    }
-                    selectedIncidences += packed.inputs().length + packed.physicalOutputs().length;
-                    selectedOutputs += packed.physicalOutputs().length;
-                }
-            }
             // A tiny closure should not scan a whole network's resource mask.
-            if (catalogIndex != null && catalogIndex.resourceCount() <= Math.max(256, 4 * selectedIncidences)) {
+            if (catalogIndex.resourceCount() <= Math.max(256, 4 * selectedIncidences)) {
                 // Most materials have one selected producer. Store it inline;
                 // allocate a growable list only when a second producer appears.
                 long bytes = 1024L + 72L * catalogIndex.resourceCount() + 16L * selectedOutputs;
@@ -367,6 +357,7 @@ public final class GraphCompilation<K> implements PlanningScheduler.Work<GraphCo
     private void register() {
         if (registering.hasNext()) {
             GraphRecipe<K> recipe = registering.next();
+            edgeBound += recipe.inputs().size();
             ids.put(recipe.id(), nodes.size());
             nodes.add(recipe);
             out.add(new Ints());
@@ -415,6 +406,7 @@ public final class GraphCompilation<K> implements PlanningScheduler.Work<GraphCo
             packedOutputs[resource] = null;
             if (targets.length > 1) {
                 reserve(160);
+                edgeBound += targets.length;
                 int id = nodes.size();
                 packedHubs.put(id, targets);
                 nodes.add(null);
@@ -432,6 +424,7 @@ public final class GraphCompilation<K> implements PlanningScheduler.Work<GraphCo
                 // Factor consumer -> producer cross products through one
                 // material node instead of allocating a quadratic set of edges.
                 reserve(160);
+                edgeBound += output.getValue().size();
                 int id = nodes.size();
                 resourceHubs.put(id, output.getValue());
                 output.setValue(List.of(id));
@@ -450,27 +443,18 @@ public final class GraphCompilation<K> implements PlanningScheduler.Work<GraphCo
     }
 
     private void edges() {
-        if (merging != null) {
-            if (mergeBatch >= merging.size()) {
-                merging = null;
-                return;
-            }
-            EdgeBatch batch = merging.get(mergeBatch);
-            if (mergeNode >= batch.edges.length) {
-                mergeBatch++;
-                mergeNode = mergeEdge = 0;
-                return;
-            }
-            int[] edges = batch.edges[mergeNode];
-            if (mergeEdge >= edges.length) {
-                mergeNode++;
+        if (cursor < mergeEnd) {
+            // Reverse adjacency follows original consumer order even when
+            // suppliers complete out of order. Forward rows are already frozen.
+            int[] edges = forward[cursor];
+            if (mergeEdge < edges.length) in.get(edges[mergeEdge++]).add(cursor);
+            else {
+                cursor++;
                 mergeEdge = 0;
-                return;
             }
-            int from = batch.start + mergeNode, to = edges[mergeEdge++];
-            addEdge(from, to, true);
             return;
         }
+        if (extraLanes != null) releaseLanes();
         if (cursor >= nodes.size()) {
             cursor = 0;
             phase = 3;
@@ -485,7 +469,7 @@ public final class GraphCompilation<K> implements PlanningScheduler.Work<GraphCo
         if (edgeProducers != null) {
             if (edgeProducers.hasNext()) {
                 int to = edgeProducers.next();
-                addEdge(cursor, to, false);
+                addEdge(cursor, to);
                 return;
             }
             edgeProducers = null;
@@ -510,7 +494,7 @@ public final class GraphCompilation<K> implements PlanningScheduler.Work<GraphCo
         if (packedEdges != null) {
             if (packedEdge < packedEdges.length) {
                 int to = packedEdges[packedEdge++];
-                addEdge(cursor, to, false);
+                addEdge(cursor, to);
                 return;
             }
             packedEdges = null;
@@ -532,48 +516,99 @@ public final class GraphCompilation<K> implements PlanningScheduler.Work<GraphCo
         packedEdge = 0;
     }
 
-    private EdgeBatch collectEdges(int start, int end) {
-        if (closed) return EdgeBatch.RETIRED;
-        int[][] edges = new int[end - start][];
-        for (int index = start; index < end; index++) {
-            if (closed) return EdgeBatch.RETIRED;
-            Ints targets = new Ints();
-            if (packedTargets != null) {
-                if (nodes.get(index) == null) {
-                    for (int producer : packedHubs.get(index)) {
-                        if (!reserveEdge()) return EdgeBatch.RETIRED;
-                        targets.add(producer);
-                    }
-                } else for (int input : ports.get(index).inputs()) {
-                    if (closed) return EdgeBatch.RETIRED;
-                    budget.compilationCheck();
-                    for (int producer : packedTargets(input)) {
-                        if (!reserveEdge()) return EdgeBatch.RETIRED;
-                        targets.add(producer);
-                    }
-                }
-                edges[index - start] = targets.array();
-                continue;
-            }
-            if (nodes.get(index) == null) {
-                for (int producer : resourceHubs.get(index)) {
-                    if (!reserveEdge()) return EdgeBatch.RETIRED;
-                    targets.add(producer);
-                }
-                edges[index - start] = targets.array();
-                continue;
-            }
-            for (K input : nodes.get(index).inputs().keySet()) {
-                if (closed) return EdgeBatch.RETIRED;
-                budget.compilationCheck();
-                for (int producer : outputIds.getOrDefault(input, List.of())) {
-                    if (!reserveEdge()) return EdgeBatch.RETIRED;
-                    targets.add(producer);
-                }
-            }
-            edges[index - start] = targets.array();
+    private void prepareLanes(int width) {
+        // Before DFS the stack and cursor arrays are available as two
+        // scratch lanes. Extra lanes are optional: leave room for every edge
+        // even if no two inputs share a producer.
+        extraLanes = NO_EXTRA_LANES;
+        int extra = Math.min(width, 1 + (nodes.size() - cursor - 1) / EDGE_BLOCK) - 2;
+        if (extra <= 0) return;
+        long bytes = 24L + (24L + 4L * nodes.size()) * extra;
+        if (edgeBound <= (budget.availableBytes() - bytes) / EDGE_BYTES && budget.tryReserveSpare(bytes)) {
+            laneBytes = bytes;
+            extraLanes = new int[extra][nodes.size()];
         }
-        return new EdgeBatch(start, edges);
+    }
+
+    private boolean collectEdges(int start, int end, int[] links) {
+        var row = new EdgeRow(links);
+        for (int index = start; index < end; index++) {
+            if (closed) return false;
+            if (nodes.get(index) == null) {
+                if (packedTargets != null) {
+                    for (int producer : packedHubs.get(index)) {
+                        if (closed) return false;
+                        row.add(producer);
+                    }
+                } else {
+                    for (int producer : resourceHubs.get(index)) {
+                        if (closed) return false;
+                        row.add(producer);
+                    }
+                }
+            } else if (packedTargets != null) {
+                int[] inputs = ports.get(index).inputs();
+                for (int i = 0; i < inputs.length; i++) {
+                    if (!scanInput(i, inputs.length)) return false;
+                    int[] targets = packedTargets[inputs[i]];
+                    if (targets != null) row.add(targets[0]);
+                }
+            } else {
+                var inputs = nodes.get(index).inputs().keySet();
+                int i = 0;
+                for (K input : inputs) {
+                    if (!scanInput(i++, inputs.size())) return false;
+                    var targets = outputIds.get(input);
+                    // registerHubs redirects every shared output to one node.
+                    if (targets != null) row.add(targets.get(0));
+                }
+            }
+            if (row.size != 0 && !reserveEdges(row.size)) return false;
+            forward[index] = row.finish();
+        }
+        return true;
+    }
+
+    private boolean scanInput(int offset, int length) {
+        if (closed) return false;
+        if (offset % EDGE_BLOCK == 0) budget.compilationCharge(Math.min(length - offset, EDGE_BLOCK));
+        return true;
+    }
+
+    // Negative links distinguish this row from old positive serial stamps in
+    // nextEdge when a synchronous continuation returns to the pool. Unwinding
+    // the list in reverse preserves first occurrences and clears just the
+    // touched entries, without a second traversal of the recipe or a growable
+    // array of duplicate edges.
+    private final class EdgeRow {
+        final int[] links;
+        int size, head;
+
+        EdgeRow(int[] links) { this.links = links; }
+
+        void add(int to) {
+            budget.compilationCheck();
+            if (links[to] < 0) return;
+            links[to] = ~head;
+            head = to;
+            size++;
+        }
+
+        int[] finish() {
+            if (size == 0) return EMPTY;
+            int[] row = new int[size];
+            while (size > 0) {
+                if (size % EDGE_BLOCK == 0) {
+                    if (closed) return EMPTY;
+                    budget.checkpoint();
+                }
+                row[--size] = head;
+                int previous = ~links[head];
+                links[head] = 0;
+                head = previous;
+            }
+            return row;
+        }
     }
 
     private int[] packedTargets(int input) {
@@ -581,14 +616,11 @@ public final class GraphCompilation<K> implements PlanningScheduler.Work<GraphCo
         return producers == null ? EMPTY : producers;
     }
 
-    private void addEdge(int from, int to, boolean reserved) {
-        // Before DFS, nextEdge is a per-destination stamp. Rows are assembled
-        // consecutively, including ordered worker batches. Repeated resources
-        // supplied by the same recipe add no new reachability: keep the first
-        // occurrence in both directions, preserving the original DFS order.
-        // Worker reservations cover their temporary (possibly repeated) edges.
+    private void addEdge(int from, int to) {
+        // Serial assembly uses nextEdge as a per-destination stamp. Keep
+        // the first occurrence in each direction, preserving DFS order.
         if (nextEdge[to] == from + 1) return;
-        if (!reserved) reserve(24);
+        reserve(EDGE_BYTES);
         nextEdge[to] = from + 1;
         out.get(from).add(to);
         in.get(to).add(from);
@@ -601,7 +633,7 @@ public final class GraphCompilation<K> implements PlanningScheduler.Work<GraphCo
             budget.phase(PlanningBudget.Phase.ANALYSE);
             return;
         }
-        forward[cursor] = out.get(cursor).array();
+        if (forward[cursor] == null) forward[cursor] = out.get(cursor).array();
         reverse[cursor] = in.get(cursor).array();
         nextEdge[cursor] = 0;
         out.set(cursor, null);
@@ -653,6 +685,8 @@ public final class GraphCompilation<K> implements PlanningScheduler.Work<GraphCo
                 return;
             }
             if (finishRoot < 0) {
+                if (catalogIndex == null && compiler.reuseCatalogIndex())
+                    indexing = new GraphCatalogIndex.Builder<>(compiler.catalog(), budget);
                 phase = 6;
                 return;
             }
@@ -680,12 +714,6 @@ public final class GraphCompilation<K> implements PlanningScheduler.Work<GraphCo
         if (nodes.get(id) != null) members.add(nodes.get(id));
     }
 
-    private record EdgeBatch(int start, int[][] edges) {
-        // Only a terminal compiler can return this. A local retirement is
-        // not cancellation of the shared request or a sibling compiler.
-        static final EdgeBatch RETIRED = new EdgeBatch(0, new int[0][]);
-    }
-
     @Override
     public synchronized void close() {
         if (closed) return;
@@ -699,19 +727,22 @@ public final class GraphCompilation<K> implements PlanningScheduler.Work<GraphCo
         if (indexing != null) indexing.close();
         indexing = null;
         rebinding = null;
+        releaseLanes();
         budget.release(indexedMemory + memory);
         indexedMemory = 0;
         memory = 0;
     }
 
-    private boolean reserveEdge() {
+    private synchronized void releaseLanes() {
+        extraLanes = null;
+        if (laneBytes != 0) budget.release(laneBytes);
+        laneBytes = 0;
+    }
+
+    private synchronized boolean reserveEdges(int count) {
         if (closed) return false;
-        budget.compilationCheck();
-        synchronized (this) {
-            if (closed) return false;
-            reserve(24);
-            return true;
-        }
+        reserve(EDGE_BYTES * count);
+        return true;
     }
 
     private synchronized void reserve(long bytes) {

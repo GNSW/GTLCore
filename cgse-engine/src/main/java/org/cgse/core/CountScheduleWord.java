@@ -8,36 +8,33 @@ import java.util.*;
 
 /** Joins already executed scan passes; every extra copy has exact prefix and count bounds. */
 final class CountScheduleWord<K> implements AutoCloseable {
-    record Jump<K>(PlanStep body, SequenceSummary<K> summary, BigInteger[] counts, BigInteger copies, int passes) {}
+    record Jump<K>(SequenceSummary<K> summary, BigInteger[] counts, BigInteger copies, int passes) {
+        // Only consecutive, unrepeated passes enter this window. Freeze their
+        // suffix after reserving the copy, before appending anything to program.
+        PlanStep body(List<PlanStep> program) {
+            return new PlanStep.Sequence(program.subList(program.size() - passes, program.size()));
+        }
+    }
 
     private final PlanningBudget budget;
-    private final long allowance;
-    private final int maxPasses;
+    private int passes, window = 2;
     private final BitSet fired, active;
-    private final List<PlanStep> bodies = new ArrayList<>();
     private BigInteger[] counts;
     private SequenceSummary<K> summary = SequenceSummary.empty();
-    private long work, memory;
-
-    CountScheduleWord(List<SequenceSummary<K>> actions, BigInteger[] original, PlanningBudget budget) {
-        this(actions, original, budget, null);
-    }
+    private long memory;
 
     CountScheduleWord(List<SequenceSummary<K>> actions, BigInteger[] original, PlanningBudget budget, BitSet fired) {
         this.budget = budget;
         this.fired = fired;
         active = fired == null ? null : new BitSet();
-        allowance = fired == null ? Math.min(16_384, budget.remainingWork() / 16) : budget.remainingWork() / 16;
-        maxPasses = fired == null ? Math.min(64, original.length) : original.length;
         // Optional working set, not a domain restriction. The ordinary passes,
         // ordering repairs and exact continuations remain available on refusal.
-        if ((fired == null && original.length > 128) || maxPasses < 2 || allowance < 512) return;
+        if (original.length < 2) return;
         // Count every actual port, including coproducts outside the count rows.
         long ports = actions.stream().mapToLong(a -> a.required().size() + a.delta().size()).sum();
-        if (fired == null && ports > 2048) return;
         long bits = 80;
         for (BigInteger count : original) bits = Math.max(bits, count.bitLength() + 80L);
-        long bytes = 2048 + 256L * original.length + 64L * maxPasses +
+        long bytes = 2048 + 256L * original.length +
                 (1024L + 12L * ((bits + 7L) / 8)) * ports;
         if (!budget.tryReserve(bytes)) return;
         memory = bytes;
@@ -47,15 +44,33 @@ final class CountScheduleWord<K> implements AutoCloseable {
         } catch (RuntimeException | Error failure) { close(); throw failure; }
     }
 
-    Jump<K> observe(PlanStep body, SequenceSummary<K> next, BigInteger[] used, BigInteger[] remaining,
+    Jump<K> observe(SequenceSummary<K> next, BigInteger[] used, BigInteger[] remaining,
                     Map<K, BigInteger> held, Set<K> external) {
         if (memory == 0) return null;
-        if (bodies.size() >= maxPasses) reset();
+        // A deterministic scan may revisit the same resource balance only
+        // after more passes than there are actions. Grow an online checkpoint
+        // geometrically, discarding the one-off startup prefix without keeping
+        // a second history. Every prospective repeat still pays the full proof.
+        if (passes == window) {
+            int larger = window > Integer.MAX_VALUE / 2 ? Integer.MAX_VALUE : 2 * window;
+            // If this pass activates another column, the word is
+            // still growing. Keep its prefix so a first complete turn
+            // can be shared with the saved repeat. Once exploration
+            // stops expanding, shift the checkpoint as usual.
+            boolean expanding = false;
+            for (int i = fired == null ? 0 : fired.nextSetBit(0);
+                 i >= 0 && i < counts.length; i = fired == null ? i + 1 : fired.nextSetBit(i + 1)) {
+                budget.check();
+                if (counts[i].signum() == 0 && used[i].signum() > 0) { expanding = true; break; }
+            }
+            if (!expanding) reset();
+            window = larger;
+        }
         // A startup action or exhausted branch cannot occur in another copy.
         // Keep only the current pass if an older part has become unrepeatable.
         if (active != null) active.or(fired);
         for (int i = nextActive(0); i < counts.length; i = nextActive(i + 1)) {
-            if (!tick()) return null;
+            budget.check();
             if (counts[i].add(used[i]).compareTo(remaining[i]) > 0) {
                 reset();
                 if (active != null) active.or(fired);
@@ -64,7 +79,7 @@ final class CountScheduleWord<K> implements AutoCloseable {
         }
         BigInteger copies = null;
         for (int i = nextActive(0); i < counts.length; i = nextActive(i + 1)) {
-            if (!tick()) return null;
+            budget.check();
             counts[i] = counts[i].add(used[i]);
             if (counts[i].signum() > 0) {
                 BigInteger bound = remaining[i].divide(counts[i]);
@@ -75,16 +90,15 @@ final class CountScheduleWord<K> implements AutoCloseable {
         Map<K, BigInteger> need = new LinkedHashMap<>(), delta = new LinkedHashMap<>(), peak = new LinkedHashMap<>();
         Set<K> keys = summary.keys(); keys.addAll(next.keys());
         for (K key : keys) {
-            if (!tick()) return null;
+            budget.check();
             need.put(key, summary.required(key).max(next.required(key).subtract(summary.delta(key))));
             delta.put(key, summary.delta(key).add(next.delta(key)));
             peak.put(key, summary.peak(key).max(summary.delta(key).add(next.peak(key))));
         }
         summary = SequenceSummary.owned(need, delta, peak);
-        bodies.add(body);
-        if (bodies.size() < 2) return null;
+        if (++passes < 2) return null;
         for (K key : keys) {
-            if (!tick()) return null;
+            budget.check();
             if (external.contains(key)) continue;
             BigInteger available = held.getOrDefault(key, BigInteger.ZERO);
             if (available.compareTo(summary.required(key)) < 0) return null;
@@ -92,24 +106,18 @@ final class CountScheduleWord<K> implements AutoCloseable {
             if (change.signum() < 0)
                 copies = copies.min(available.subtract(summary.required(key)).divide(change.negate()).add(BigInteger.ONE));
         }
-        return new Jump<>(new PlanStep.Sequence(bodies), summary, counts.clone(), copies, bodies.size());
+        return new Jump<>(summary, counts.clone(), copies, passes);
     }
 
-    // NEXT supplies the executed support of this pass. The accumulated
-    // union must retain earlier-only actions when checking another copy.
+    // Sparse passes must retain earlier-only actions when checking another copy.
     int nextActive(int from) {
         if (active == null) return from;
         int id = active.nextSetBit(from);
         return id < 0 ? counts.length : id;
     }
 
-    private boolean tick() {
-        if (work >= allowance) { close(); return false; }
-        budget.check(); work++; return true;
-    }
-
     void reset() {
-        bodies.clear(); summary = SequenceSummary.empty();
+        passes = 0; window = 2; summary = SequenceSummary.empty();
         if (counts != null) {
             if (active == null) Arrays.fill(counts, BigInteger.ZERO);
             else {

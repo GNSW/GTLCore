@@ -14,7 +14,6 @@ import java.util.*;
 final class CountRowSparsifier implements AutoCloseable {
     private final List<ExactLinearProgram.Constraint> source;
     private final PlanningBudget budget;
-    private final long limit;
     private final List<ExactLinearProgram.Constraint> result = new ArrayList<>();
     private record Equation(ExactLinearProgram.Constraint row, int forward, int reverse) {}
     private record Reduced(ExactLinearProgram.Constraint row, int forward, int reverse) {}
@@ -31,7 +30,6 @@ final class CountRowSparsifier implements AutoCloseable {
         this.source = source;
         this.budget = budget;
         recording = budget.proofJournal() != null;
-        limit = Math.min(65536, budget.remainingWork() / 64);
     }
 
     /** All-or-nothing optional compilation; a local refusal keeps the input. */
@@ -40,9 +38,9 @@ final class CountRowSparsifier implements AutoCloseable {
         complete = true;
         long terms = 0;
         for (var row : source) terms += row.terms().size();
-        if (source.size() < 3 || terms < 12 || 4 * terms + source.size() > limit) return source;
+        if (source.size() < 3) return source;
         long bytes = 4096L + 320L * source.size() + (recording ? 896L : 384L) * terms;
-        if (bytes > budget.availableBytes() / 8 || !budget.tryReserve(bytes)) return source;
+        if (!budget.tryReserveSpare(bytes)) return source;
         memory = bytes;
         try {
             var indices = new HashMap<ExactLinearProgram.Constraint, Integer>();
@@ -60,7 +58,7 @@ final class CountRowSparsifier implements AutoCloseable {
             for (int i = 0; i < source.size(); i++) {
                 charge(1);
                 var row = source.get(i);
-                if (paired.get(i) || row.terms().size() < 2 || row.terms().size() > 64) continue;
+                if (paired.get(i) || row.terms().size() < 2) continue;
                 Integer other = indices.get(negate(row));
                 if (other == null || other == i || paired.get(other)) continue;
                 paired.set(i); paired.set(other);
@@ -88,9 +86,7 @@ final class CountRowSparsifier implements AutoCloseable {
             for (int i = 0; i < source.size(); i++) if (!paired.get(i)) result.add(reduce(i, -1).row);
             long remaining = 0;
             for (var row : result) { charge(1); remaining += row.terms().size(); }
-            // A new portfolio representation must buy a substantial reduction,
-            // not merely change traversal order at the cost of another engine.
-            changed = remaining * 8 <= terms * 7;
+            changed = remaining < terms;
             if (changed && recording) {
                 int variables = 0;
                 var axioms = new ArrayList<CountProof.Row>();
@@ -100,11 +96,10 @@ final class CountRowSparsifier implements AutoCloseable {
                     for (int variable : row.terms().keySet()) variables = Math.max(variables, variable + 1);
                 }
                 var proof = new CountProof.Derivation("sparse_equalities_original_coordinates", variables, axioms, derivation);
-                // The independent checker charges the last refused tick too.
-                // Leave that tick inside this compiler's local work envelope.
-                long proofWork = limit - work - 1;
-                if (proofWork <= 0) throw new Limit();
-                if (CountProof.verify(proof, proofWork, this::charge) != CountProof.Verdict.VERIFIED) {
+                long before = budget.threadTicks();
+                var verdict = CountProof.replay(proof, budget, CountProof::verify);
+                work += budget.workSince(before);
+                if (verdict != CountProof.Verdict.VERIFIED) {
                     changed = false;
                     return source;
                 }
@@ -113,7 +108,7 @@ final class CountRowSparsifier implements AutoCloseable {
             if (changed) budget.note("count_row_sparsify", "terms=" + terms + "->" + remaining +
                     "; equations=" + equalityIds.size() + "; work=" + work + "; equivalent_original_coordinates");
             return changed ? List.copyOf(result) : source;
-        } catch (Limit refusal) {
+        } catch (NoMemory refusal) {
             changed = false;
             return source;
         }
@@ -122,7 +117,7 @@ final class CountRowSparsifier implements AutoCloseable {
     private Reduced reduce(int id, int reverse) {
         var row = source.get(id);
         boolean equality = reverse >= 0;
-        if (row.terms().size() < 2 || row.terms().size() > 128) return new Reduced(row, id, reverse);
+        if (row.terms().size() < 2) return new Reduced(row, id, reverse);
         while (true) {
             var overlap = new TreeMap<Integer, Integer>();
             for (int variable : row.terms().keySet()) {
@@ -173,6 +168,11 @@ final class CountRowSparsifier implements AutoCloseable {
 
     private int record(int row, int pivot, Candidate candidate, ExactLinearProgram.Constraint consequence) {
         charge(2L + consequence.terms().size());
+        // A long chain retains intermediate rows until its derivation
+        // is checked. Bill the actual support before copying each one.
+        long bytes = 384L + 192L * consequence.terms().size();
+        if (!budget.tryReserveSpare(bytes)) throw new NoMemory();
+        memory += bytes;
         int id = source.size() + derivation.size();
         derivation.add(new CountProof.Combination(Map.of(row, candidate.ratio.row, pivot, candidate.ratio.equality.abs()),
                 candidate.divisor, CountProof.row(consequence)));
@@ -229,7 +229,6 @@ final class CountRowSparsifier implements AutoCloseable {
     }
 
     private void charge(long amount) {
-        if (amount > limit - work) throw new Limit();
         budget.charge(amount);
         work += amount;
     }
@@ -239,7 +238,7 @@ final class CountRowSparsifier implements AutoCloseable {
         result.clear(); equations.clear(); incidence.clear(); paired.clear(); derivation.clear();
     }
 
-    private static final class Limit extends RuntimeException {
-        Limit() { super(null, null, false, false); }
+    private static final class NoMemory extends RuntimeException {
+        NoMemory() { super(null, null, false, false); }
     }
 }

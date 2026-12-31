@@ -13,134 +13,130 @@ import java.util.*;
  */
 final class CountShellCompilation<K> implements AutoCloseable {
 
-    static final int MAX_BITS = 1024;
-
     interface Proposal extends AutoCloseable {
-        boolean step(long remainingWork);
+        boolean step();
         BigInteger[] counts();
         PlanStep witness();
         @Override void close();
     }
 
-    private static final class Stop extends RuntimeException {
-
-        Stop() {
-            super(null, null, false, false);
-        }
-    }
-
+    private final RecipeCountModel<K> model;
+    private final K target;
     private final PlanningBudget budget;
-    private final long started, allowance, entries;
     private final BigInteger[] fixed;
     private final List<Integer> suffix = new ArrayList<>();
+    private Map<K, Integer> producer = new HashMap<>(), consumers = new HashMap<>();
+    private Deque<Integer> pending = new ArrayDeque<>();
+    private Map<K, BigInteger> demand;
     private Map<K, BigInteger> remainingGoals;
     private boolean targetPeeled, hasFork, hasJoin, hasExchange, expanding;
     private long memory;
-    private int peeled;
+    private int scan;
 
-    private CountShellCompilation(RecipeCountModel<K> model, long bytes, long entries) {
-        budget = model.budget;
-        this.entries = entries;
-        started = budget.threadTicks();
-        allowance = Math.min(131072, budget.remainingWork() / 32);
+    private CountShellCompilation(RecipeCountModel<K> model, K target, long bytes) {
+        this.model = model;
+        this.target = target;
+        this.budget = model.budget;
+        demand = new LinkedHashMap<>(model.goals);
         fixed = new BigInteger[model.recipes.size()];
         memory = bytes;
     }
 
     static <K> CountShellCompilation<K> create(RecipeCountModel<K> model, K target) {
-        var budget = model.budget;
-        if (budget.remainingWork() < 65536) return null;
-        long entries = 0;
-        for (var recipe : model.recipes) entries += recipe.inputs().size() + recipe.outputs().size();
-        // Include incidence maps, pending demands and 1024-bit fixed counts.
-        long bytes = 2048L + 1024L * model.recipes.size() + 256L * entries;
-        if (!budget.tryReserve(bytes)) return null;
-        CountShellCompilation<K> result = null;
+        long bytes = 2048L + 1024L * model.recipes.size() + 256L * model.incidences;
+        if (!model.budget.tryReserve(bytes)) return null;
         try {
-            result = new CountShellCompilation<>(model, bytes, entries);
-            result.compile(model, target);
-            return result;
-        } catch (Stop stopped) {
-            if (result != null) result.close();
-            else budget.release(bytes);
-            return null;
+            return new CountShellCompilation<>(model, target, bytes);
         } catch (RuntimeException | Error failure) {
-            if (result != null) result.close();
-            else budget.release(bytes);
+            model.budget.release(bytes);
             throw failure;
         }
     }
 
-    private void compile(RecipeCountModel<K> model, K target) {
-        Map<K, Integer> producer = new HashMap<>(), consumers = new HashMap<>();
-        Map<K, BigInteger> demand = new HashMap<>(model.goals);
+    // A visit inspects one sparse recipe. No time or work mark survives a handoff.
+    boolean step() {
+        if (remainingGoals != null) return true;
+        budget.check();
+        if (scan < fixed.length) {
+            index(scan++);
+            return false;
+        }
+        if (!pending.isEmpty()) {
+            if (peel(pending.removeFirst())) return false;
+            // An oversized exact quantity could not be retained. An incomplete
+            // suffix is unusable even if it already contains the target.
+            targetPeeled = false;
+        }
+        // The residual solver numbers its first rows in boundary order.
+        // Transfer the privately built map without losing discovery order
+        // to the JVM's randomized iteration of immutable maps.
+        remainingGoals = Collections.unmodifiableMap(demand);
+        demand = null;
+        producer = consumers = null;
+        pending = null;
+        budget.note("count_shell_compile", "recipes=" + fixed.length + "; peeled=" + peeled() +
+                "; kernel_recipes=" + (fixed.length - peeled()) + "; scope=optional_original_coordinates");
+        return true;
+    }
+
+    private void index(int i) {
         boolean cycles = model.graphMode == GraphMode.FULL;
-        for (int i = 0; i < model.recipes.size(); i++) {
-            var recipe = model.recipes.get(i);
-            if (cycles) {
-                expanding |= recipe.outputs().size() > recipe.inputs().size();
-                hasExchange |= recipe.outputs().size() >= 2 && recipe.hasInputReturns();
-            }
-            boolean inspect = cycles && recipe.outputs().size() >= 2 && !(hasFork && hasJoin);
-            boolean returnsStock = false;
-            for (K key : recipe.outputs().keySet()) {
-                check();
-                producer.merge(key, i, (first, second) -> -1);
-                if (inspect && model.stock.getOrDefault(key, 0L) > 0) returnsStock = true;
-            }
-            int unfunded = 0;
-            for (K key : recipe.inputs().keySet()) {
-                check();
-                consumers.merge(key, 1, Integer::sum);
-                if (inspect && model.stock.getOrDefault(key, 0L) < recipe.inputs().get(key)) unfunded++;
-            }
-            hasFork |= inspect && !returnsStock && unfunded == 0 && recipe.outputs().size() == 2;
-            hasJoin |= returnsStock && unfunded >= 2;
+        var recipe = model.recipes.get(i);
+        if (cycles) {
+            expanding |= recipe.outputs().size() > recipe.inputs().size();
+            hasExchange |= recipe.outputs().size() >= 2 && recipe.hasInputReturns();
         }
-        Deque<Integer> pending = new ArrayDeque<>();
-        for (int i = 0; i < model.recipes.size(); i++) {
-            check();
-            var recipe = model.recipes.get(i);
-            if (eligible(recipe) && consumers.getOrDefault(recipe.outputs().keySet().iterator().next(), 0) == 0)
-                pending.add(i);
+        boolean inspect = cycles && recipe.outputs().size() >= 2 && !(hasFork && hasJoin);
+        boolean returnsStock = false;
+        for (K key : recipe.outputs().keySet()) {
+            budget.check();
+            producer.merge(key, i, (first, second) -> -1);
+            if (inspect && model.stock.getOrDefault(key, 0L) > 0) returnsStock = true;
         }
-        while (!pending.isEmpty()) {
-            check();
-            int id = pending.removeFirst();
-            if (fixed[id] != null) continue;
-            var recipe = model.recipes.get(id);
-            if (!eligible(recipe)) continue;
-            K output = recipe.outputs().keySet().iterator().next();
-            if (producer.getOrDefault(output, -1) != id || consumers.getOrDefault(output, 0) != 0 ||
-                    model.external.contains(output) || !output.equals(target) &&
-                            (model.goal(output).signum() > 0 || model.stock.getOrDefault(output, 0L) > 0))
-                continue;
-            BigInteger produced = BigInteger.valueOf(recipe.outputs().get(output));
-            BigInteger needed = demand.getOrDefault(output, BigInteger.ZERO)
-                    .subtract(PlanningInventory.exactAmount(model.stock, output)).max(BigInteger.ZERO);
-            BigInteger runs = CheckedAmounts.ceilDiv(needed, produced).max(CheckedAmounts.ceilDiv(
-                    model.productionGoals.getOrDefault(output, BigInteger.ZERO), produced));
-            bounded(runs);
-            fixed[id] = runs;
-            peeled++;
-            targetPeeled |= output.equals(target);
-            suffix.add(id);
-            demand.remove(output);
-            for (var input : recipe.inputs().entrySet()) {
-                check();
-                K key = input.getKey();
-                BigInteger next = demand.getOrDefault(key, BigInteger.ZERO)
-                        .add(BigInteger.valueOf(input.getValue()).multiply(runs));
-                bounded(next);
-                demand.put(key, next);
-                int remaining = consumers.merge(key, -1, Integer::sum);
-                Integer upstream = producer.get(key);
-                if (remaining == 0 && upstream != null && upstream >= 0) pending.addLast(upstream);
-            }
+        int unfunded = 0;
+        for (K key : recipe.inputs().keySet()) {
+            budget.check();
+            consumers.merge(key, 1, Integer::sum);
+            if (inspect && model.stock.getOrDefault(key, 0L) < recipe.inputs().get(key)) unfunded++;
         }
-        remainingGoals = Map.copyOf(demand);
-        budget.note("count_shell_compile", "recipes=" + fixed.length + "; peeled=" + peeled +
-                "; kernel_recipes=" + (fixed.length - peeled) + "; scope=optional_original_coordinates");
+        hasFork |= inspect && !returnsStock && unfunded == 0 && recipe.outputs().size() == 2;
+        hasJoin |= returnsStock && unfunded >= 2;
+        // The remaining consumers are known only after the scan. Upstream
+        // candidates initially skipped here are requeued by the last consumer.
+        if (eligible(recipe)) pending.add(i);
+    }
+
+    private boolean peel(int id) {
+        if (fixed[id] != null) return true;
+        var recipe = model.recipes.get(id);
+        if (!eligible(recipe)) return true;
+        K output = recipe.outputs().keySet().iterator().next();
+        if (producer.getOrDefault(output, -1) != id || consumers.getOrDefault(output, 0) != 0 ||
+                model.external.contains(output) || !output.equals(target) &&
+                        (model.goal(output).signum() > 0 || model.stock.getOrDefault(output, 0L) > 0))
+            return true;
+        BigInteger produced = BigInteger.valueOf(recipe.outputs().get(output));
+        BigInteger needed = demand.getOrDefault(output, BigInteger.ZERO)
+                .subtract(PlanningInventory.exactAmount(model.stock, output)).max(BigInteger.ZERO);
+        BigInteger runs = CheckedAmounts.ceilDiv(needed, produced).max(CheckedAmounts.ceilDiv(
+                model.productionGoals.getOrDefault(output, BigInteger.ZERO), produced));
+        if (!charge(runs)) return false;
+        fixed[id] = runs;
+        targetPeeled |= output.equals(target);
+        suffix.add(id);
+        demand.remove(output);
+        for (var input : recipe.inputs().entrySet()) {
+            budget.check();
+            K key = input.getKey();
+            BigInteger next = demand.getOrDefault(key, BigInteger.ZERO)
+                    .add(BigInteger.valueOf(input.getValue()).multiply(runs));
+            if (!charge(next)) return false;
+            demand.put(key, next);
+            int remaining = consumers.merge(key, -1, Integer::sum);
+            Integer upstream = producer.get(key);
+            if (remaining == 0 && upstream != null && upstream >= 0) pending.addLast(upstream);
+        }
+        return true;
     }
 
     private static boolean eligible(GraphRecipe<?> recipe) {
@@ -148,18 +144,32 @@ final class CountShellCompilation<K> implements AutoCloseable {
                 recipe.reusableInputs().isEmpty() && Collections.disjoint(recipe.inputs().keySet(), recipe.outputs().keySet());
     }
 
-    private void check() {
-        budget.check();
-        if (budget.workSince(started) >= allowance) throw new Stop();
-    }
-
-    private void bounded(BigInteger value) {
-        if (value.bitLength() > MAX_BITS) throw new Stop();
-        budget.operation(PlanningBudget.Operation.INTEGER, value.bitLength());
+    private boolean charge(BigInteger value) {
+        int bits = value.bitLength();
+        budget.operation(PlanningBudget.Operation.INTEGER, bits);
+        // The base reservation includes 128 bytes of magnitude storage per
+        // incidence. A product outside that estimate buys only the excess.
+        long extra = (bits + 7L) / 8 - 128;
+        if (extra <= 0) return true;
+        if (!budget.tryReserve(extra)) return false;
+        memory += extra;
+        return true;
     }
 
     int peeled() {
-        return peeled;
+        return suffix.size();
+    }
+
+    /** A fixed suffix offers no new count projection when every one of
+     * its columns is already fixed to the same value by the root. A fully
+     * deterministic word remains useful for direct physical assembly. */
+    boolean alreadyFixed(BigInteger[] lower, BigInteger[] upper) {
+        if (suffix.size() == fixed.length || lower == null || upper == null) return false;
+        for (int id : suffix) {
+            budget.check();
+            if (!fixed[id].equals(lower[id]) || !fixed[id].equals(upper[id])) return false;
+        }
+        return true;
     }
 
     boolean targetPeeled() {
@@ -175,7 +185,7 @@ final class CountShellCompilation<K> implements AutoCloseable {
     }
 
     long entries() {
-        return entries;
+        return model.incidences;
     }
 
     Map<K, BigInteger> remainingGoals() {
@@ -199,7 +209,7 @@ final class CountShellCompilation<K> implements AutoCloseable {
 
     /** Prefix proposals count original recipe IDs, with null for unused columns. */
     BigInteger[] restorePrefixAndCheck(RecipeCountModel<K> source, BigInteger[] prefix) {
-        BigInteger[] residual = new BigInteger[fixed.length - peeled];
+        BigInteger[] residual = new BigInteger[fixed.length - peeled()];
         int next = 0;
         for (int i = 0; i < fixed.length; i++) {
             budget.check();
@@ -209,7 +219,7 @@ final class CountShellCompilation<K> implements AutoCloseable {
     }
 
     BigInteger[] restoreAndCheck(RecipeCountModel<K> source, BigInteger[] candidate) {
-        if (candidate == null || candidate.length != fixed.length - peeled) return null;
+        if (candidate == null || candidate.length != fixed.length - peeled()) return null;
         BigInteger[] result = fixed.clone();
         int next = 0;
         for (int i = 0; i < result.length; i++) {
@@ -246,6 +256,9 @@ final class CountShellCompilation<K> implements AutoCloseable {
     @Override
     public void close() {
         suffix.clear();
+        demand = null;
+        producer = consumers = null;
+        pending = null;
         remainingGoals = Map.of();
         budget.release(memory);
         memory = 0;

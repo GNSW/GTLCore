@@ -19,7 +19,7 @@ import static java.lang.Math.*;
  * Assign batches of a common raw input to alternative co-producers. All
  * withdrawals (including other feeds shared across groups) are priced in
  * the same balance. Each group spends its chosen feed once, moves reassign
- * one firing within the group. Shared debits are recomputed along with the
+ * firings within the group. Shared debits are recomputed along with the
  * useful outputs. A candidate may add one extra batch to close every gap.
  *
  * Only varying ports participate in the local score. The cheapest route,
@@ -372,6 +372,38 @@ final class ShipmentRouting<K> implements AutoCloseable {
         }
     }
 
+    // Along the winning transfer let d be a port's shortage and g its
+    // per-firing gain. max(0, d - t*g)^2 <= (max(0, d) - t*g)^2 for t >= 0.
+    // Minimize the sum of these weighted quadratics to propose a batch.
+    // Keep the unit move on ties, overflow or an unhelpful step. Neither
+    // scores nor floating-point rounding authorize a withdrawal.
+    private long transferSize() {
+        if (current[from] <= 1) return 1;
+        budget.wordOperations(variable.size(), 0);
+        double numerator = 0, denominator = 0;
+        for (var p : variable) {
+            double gain = -(double) subtractExact(p.rate[from], p.rate[to]);
+            numerator += gain * max(p.shortage, 0) * p.weight;
+            denominator += gain * gain * p.weight;
+        }
+        if (denominator == 0) return 1;
+        long step = min(current[from], max(1L, round(numerator / denominator)));
+        if (step == 1) return 1;
+        budget.wordOperations(variable.size(), 0);
+        try {
+            double value = 0;
+            for (var p : variable) {
+                long gap = addExact(p.shortage, multiplyExact(step, subtractExact(p.rate[from], p.rate[to])));
+                if (gap > 0) value += gap * (double) gap * p.weight;
+                if (value >= score) return 1;
+            }
+            score = value;
+            return step;
+        } catch (ArithmeticException outsideWordRange) {
+            return 1;
+        }
+    }
+
     private boolean scan() {
         if (deficit != null && covered < deficit.terms.size()) {
             var term = deficit.terms.get(covered++);
@@ -401,14 +433,16 @@ final class ShipmentRouting<K> implements AutoCloseable {
             group = 0;
             return false;
         }
+        long step = transferSize();
         if (score < record) {
             record = score;
             stalled = 0;
         } else stalled++;
         budget.wordOperations(variable.size(), 0);
-        current[from]--;
-        current[to]++;
-        for (var p : variable) p.shortage = addExact(p.shortage, subtractExact(p.rate[from], p.rate[to]));
+        current[from] -= step;
+        current[to] += step;
+        for (var p : variable)
+            p.shortage = addExact(p.shortage, multiplyExact(step, subtractExact(p.rate[from], p.rate[to])));
         tabu[from] = ++iteration + dice.nextInt(tenure + 1);
         stage = Stage.RANK;
         return false;
@@ -416,8 +450,7 @@ final class ShipmentRouting<K> implements AutoCloseable {
 
     boolean paid() { return bestPrice != 0; }
 
-    boolean step(long left) {
-        if (left <= 0) return true;
+    boolean step() {
         budget.check();
         try {
             return switch (stage) {

@@ -21,6 +21,7 @@ final class PlanRewrite {
         final PlanStep step;
         int next, copied;
         ArrayList<PlanStep> children;
+        PlanStep mapped;
 
         Frame(PlanStep step) {
             this.step = step;
@@ -76,42 +77,72 @@ final class PlanRewrite {
 
     /** At most one DAG edge, node replacement or child copy per visit. */
     static final class Cursor implements AutoCloseable {
+        /** Receives a node after its children. Null retains this node and
+         * resumes the same rule on the next charged visit. */
+        interface Rule { PlanStep rewrite(PlanStep step); }
         private final PlanStep root;
         private final Function<PlanStep.Batch, PlanStep> replace;
+        private final Rule rule;
         private final PlanningBudget budget;
         private final Memo memo;
         private final ArrayDeque<Frame> stack = new ArrayDeque<>();
         private long workspace, retained;
 
         Cursor(PlanStep root, Function<PlanStep.Batch, PlanStep> replace, PlanningBudget budget, boolean share) {
+            this(root, replace, budget, share, null);
+        }
+
+        Cursor(PlanStep root, PlanningBudget budget, Rule rule) {
+            this(root, batch -> batch, budget, false, rule);
+        }
+
+        private Cursor(PlanStep root, Function<PlanStep.Batch, PlanStep> replace,
+                       PlanningBudget budget, boolean share, Rule rule) {
             this.root = root;
             this.replace = replace;
+            this.rule = rule;
             this.budget = budget;
             memo = new Memo(share);
             push(root);
         }
 
         private void push(PlanStep node) {
-            budget.reserve(128);
+            reserve(128);
             workspace += 128;
             stack.push(new Frame(node));
+        }
+
+        private void reserve(long bytes) {
+            if (rule == null) budget.reserve(bytes);
+            else if (!budget.tryReserveSpare(bytes))
+                throw new PlanningBudget.Exhausted(PlanningBudget.Limit.MEMORY_LIMIT);
         }
 
         boolean step() {
             if (stack.isEmpty()) return true;
             budget.check();
             Frame frame = stack.peek();
+            if (frame.mapped == null) frame.mapped = map(frame);
+            if (frame.mapped == null) return false;
+            var result = rule == null ? frame.mapped : rule.rewrite(frame.mapped);
+            if (result == null) return false;
+            memo.put(frame.step, result);
+            stack.pop();
+            return stack.isEmpty();
+        }
+
+        private PlanStep map(Frame frame) {
             PlanStep child = frame.child();
             if (child != null) {
                 if (memo.get(child) == null) push(child);
-                return false;
+                return null;
             }
             PlanStep result = frame.step;
             if (frame.step instanceof PlanStep.Batch batch) result = Objects.requireNonNull(replace.apply(batch));
             else if (frame.step instanceof PlanStep.Repeat repeat) {
                 PlanStep body = memo.get(repeat.body());
                 if (body != repeat.body()) {
-                    budget.reserve(64);
+                    reserve(64);
                     retained += 64;
                     result = new PlanStep.Repeat(body, repeat.times());
                 }
@@ -121,19 +152,20 @@ final class PlanRewrite {
                     PlanStep original = sequence.children().get(i), replacement = memo.get(original);
                     if (frame.children == null && original != replacement) {
                         long bytes = 64L + 8L * sequence.children().size();
-                        budget.reserve(bytes);
+                        reserve(bytes);
                         retained += bytes;
                         frame.children = new ArrayList<>(sequence.children().size());
-                        frame.children.addAll(sequence.children().subList(0, i));
+                        // Revisit the immutable prefix incrementally, including
+                        // when only the last member of a wide sequence changed.
+                        frame.copied = 0;
+                        return null;
                     }
                     if (frame.children != null) frame.children.add(replacement);
-                    return false;
+                    return null;
                 }
                 if (frame.children != null) result = FrozenPlanSteps.owned(frame.children);
             }
-            memo.put(frame.step, result);
-            stack.pop();
-            return stack.isEmpty();
+            return result;
         }
 
         PlanStep take(LongConsumer retain) {

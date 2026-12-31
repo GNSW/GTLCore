@@ -25,7 +25,7 @@ import static org.cgse.core.PlanningBudget.Operation.SCAN;
  * transition or to close the antichain transfers no negative conclusion.
  * Every word is restored from the original domains and replayed by the owner.
  */
-final class CapturedDemandClosure<K> implements AutoCloseable {
+final class CapturedDemandClosure<K> implements AutoCloseable, PlanningBudget.Parked, PlanningBudget.Reclaimable {
     static final class Action {
         int entry;
         long output, useful, fixed, inputs;
@@ -53,10 +53,15 @@ final class CapturedDemandClosure<K> implements AutoCloseable {
     private final Map<K, Long> stock;
     private final Set<K> external;
     private final K target;
-    private final long amount, compileAllowance;
-    private long allowance;
-    private boolean paused;
-    private long cheap;
+    private final long amount;
+    private AnytimeQueue.Turn turn;
+    private boolean attained, pressure;
+
+    // The exchange and priced-route constructors return only after all
+    // componentwise lower bounds are met. A positive bill there needs no
+    // further local stock search. This is not a replayable capture proof.
+    boolean attained() { return attained && inactive == null; }
+    boolean pressured() { return pressure; }
     // A threshold scan can stop while retiring dominated suffixes. Resume
     // at the exact node and free position rather than dropping this offer.
     private Block scan, room;
@@ -66,7 +71,10 @@ final class CapturedDemandClosure<K> implements AutoCloseable {
     private final Map<K, Integer> lanes = new HashMap<>();
     private final List<K> keys = new ArrayList<>();
     private final List<Action> actions = new ArrayList<>();
-    private final long[] unit = new long[32], follows = new long[32];
+    // A lane needs a payload bit and a carry guard. External inputs
+    // have zero cost in this projection and never own a lane.
+    static final int MAX_LANES = Long.SIZE / 2;
+    private final long[] unit = new long[MAX_LANES], follows = new long[MAX_LANES];
     private final ArrayDeque<Node> pending = new ArrayDeque<>();
     private final ArrayDeque<Node> fundedNext = new ArrayDeque<>();
     private final List<CapturedFlowAllocation.Variant> path = new ArrayList<>();
@@ -91,6 +99,7 @@ final class CapturedDemandClosure<K> implements AutoCloseable {
     private long stockUnits, ceiling = Long.MAX_VALUE;
     private boolean conserves = true;
     private Block head;
+    private static final long SEEN_BYTES = 32L + 1024 * Long.BYTES;
     private long[] seen;
 
     CapturedDemandClosure(List<CapturedCatalog.Entry<K>> entries, Set<Integer> domain,
@@ -104,71 +113,62 @@ final class CapturedDemandClosure<K> implements AutoCloseable {
         this.target = target;
         this.amount = amount;
         this.budget = budget;
-        compileAllowance = budget.remainingCompilationWork() / 8;
-        allowance = budget.remainingWork() / 8;
         cursor = domain.iterator();
         if (!reserve(4096)) done = true;
     }
 
     private boolean reserve(long bytes) {
-        if (!budget.tryReserve(bytes)) return false;
+        if (!budget.tryReserve(bytes)) { pressure = true; return false; }
         totalMemory += bytes;
         return true;
     }
 
-    boolean parkable() { return paused; }
-
-    // A normalized stock unit is worth one. An absent material is
-    // worth two if every producer needs at least two input units per
-    // output unit, even after counting all co-products. If the remaining
-    // transitions conserve unit mass this is a feasible price vector.
-    // It only controls whether to reuse an idle turn, never a proof.
-    private boolean worthResuming() {
-        if (!conserves) return true;
-        long premium = guard & ~(cheap | nonzero(held));
-        long priced = premium - (premium >>> (laneBits - 1));
-        long affordable = stockUnits / (1 + (amount - 1) / unit[lanes.get(target)]);
-        for (Action a : actions) {
-            if (cost.search() >= allowance) return false;
-            budget.operation(SCAN, 0);
-            if ((a.useful & targetBit) == 0) continue;
-            budget.operations(SCAN, 0, 2 * Long.bitCount(nonzero(a.fixed)));
-            long need = units(a.fixed) + units(a.fixed & priced);
-            for (var slot : a.slots) {
-                long best = Long.MAX_VALUE;
-                for (long v : slot) {
-                    if (cost.search() >= allowance) return false;
-                    budget.operation(SCAN, 0);
-                    best = Math.min(best, units(v) + units(v & priced));
-                    if (best == 0) break;
-                }
-                need += Math.min(Long.MAX_VALUE - need, best);
-            }
-            if (need / units(a.output) <= affordable) return true;
-        }
-        return false;
+    private void release(long bytes) {
+        budget.release(bytes);
+        totalMemory -= bytes;
     }
 
-    boolean resume(long spare) {
-        if (!parkable() || spare <= 0) return false;
-        budget.checkpoint();
-        allowance = cost.search() + spare;
-        try (var charged = cost.enter(budget)) {
-            if (!worthResuming()) return false;
+    boolean parkable() { return !done && turn == null && path.isEmpty(); }
+
+    // The bit-sliced antichain still resolves exact duplicates. The
+    // direct-mapped hit cache has no bearing on reachable suffixes.
+    private void dropCache() {
+        seen = null;
+        release(SEEN_BYTES);
+    }
+
+    @Override public void trim(long request, PlanningBudget.Pressure level) {
+        if (level == PlanningBudget.Pressure.CACHE && seen != null) dropCache();
+    }
+
+    @Override public boolean releaseFor(long shortage) {
+        if (!parkable() || shortage <= 0 || shortage > totalMemory) return false;
+        if (seen != null && shortage <= SEEN_BYTES) {
+            dropCache();
+            return true;
         }
-        done = paused = false;
-        budget.note("demand_closure", "resume; unspent=" + spare);
+        long released = totalMemory;
+        pressure = true;
+        close();
+        budget.note("demand_closure", "demand_evicted; shortage=" + shortage + "; released=" + released);
         return true;
     }
 
-    boolean step() {
-        try (var active = cost.enter(budget)) { return advance(); }
+    boolean step() { return step(null); }
+
+    boolean step(AnytimeQueue.Turn visit) {
+        try (var active = cost.enter(budget); var live = budget.retained(this)) {
+            turn = visit;
+            return advance();
+        } finally {
+            turn = null;
+        }
     }
 
     private boolean advance() {
         for (int i = 0; i < 32 && !done; i++) {
+            if (i != 0 && turn != null && turn.yielded()) return false;
             if (phase < 2) {
-                if (cost.compilation() >= compileAllowance) return end("compile");
                 if (cursor.hasNext()) {
                     int entry = cursor.next();
                     if (phase != 0 && inactive != null && inactive.contains(entry)) {
@@ -176,17 +176,14 @@ final class CapturedDemandClosure<K> implements AutoCloseable {
                         continue;
                     }
                     var r = entries.get(entry).recipe();
-                    if (r.structuralSize() > compileAllowance - cost.compilation() ||
-                            !(phase == 0 ? index(entry, r) : compile(entry, r))) return end("domain");
+                    if (!(phase == 0 ? index(entry, r) : compile(entry, r))) return end("domain");
                 } else if (phase++ == 0) {
                     if (!pack()) return end("capacity");
                     cursor = domain.iterator();
                 } else if (!start()) return done || end("ineligible");
             } else if (phase == 2) {
-                if (cost.compilation() >= compileAllowance) return end("compile");
                 support();
             } else if (exchange != null) {
-                if (cost.search() >= allowance) return end("yield");
                 if (exchange.step()) {
                     if (!exchange.path().isEmpty()) {
                         path.addAll(exchange.path());
@@ -194,11 +191,14 @@ final class CapturedDemandClosure<K> implements AutoCloseable {
                     }
                     exchange.close();
                     exchange = null;
-                    if (!path.isEmpty()) return end("exchange");
+                    if (!path.isEmpty()) { attained = true; return end("exchange"); }
+                    release(exchangeBytes());
                 }
             } else if (routes != null) {
-                if (cost.search() >= allowance) return end("yield");
-                if (routes.step()) routes = null;
+                if (routes.step()) {
+                    routes = null;
+                    if (path.isEmpty()) release(routeBytes());
+                }
             } else if (suffix != null) insert(suffix.demand, suffix.entry, suffix.ordinal, scan, room);
             else if (batchedOnly) return end("batch_declined");
             else if (writing != null) {
@@ -206,8 +206,7 @@ final class CapturedDemandClosure<K> implements AutoCloseable {
                 if (writing.next == null) return end(loans.isEmpty() ? "funded" : "refill");
                 path.add(new CapturedFlowAllocation.Variant(writing.entry, BigInteger.valueOf(writing.ordinal), BigInteger.ONE));
                 writing = writing.next;
-            } else if (cost.search() >= allowance) return park();
-            else {
+            } else {
                 budget.operation(SCAN, 0);
                 expand();
             }
@@ -365,7 +364,7 @@ final class CapturedDemandClosure<K> implements AutoCloseable {
                 if (a.slots.isEmpty() && Long.bitCount(a.inputs) == 1 && nonzero(a.output) == a.inputs)
                     return false;
                 conserves = false;
-            } else if (minimum / 2 < produced) cheap |= nonzero(a.output);
+            }
         }
         for (long bits = nonzero(a.output); bits != 0; bits &= bits - 1)
             follows[lane(bits)] |= a.inputs;
@@ -410,8 +409,11 @@ final class CapturedDemandClosure<K> implements AutoCloseable {
         for (int i = 0; i < keys.size(); i++) cyclic |= follows[i] & ((mask + 1) << (i * laneBits));
         int t = lanes.get(target);
         long goal = (1 + (amount - 1) / unit[t]) << (t * laneBits);
-        if (!scratch(8) || !reserve(8192 + 32)) return false;
-        seen = new long[1024];
+        if (!scratch(8)) return false;
+        if (budget.tryReserveSpare(SEEN_BYTES)) {
+            totalMemory += SEEN_BYTES;
+            seen = new long[1024];
+        }
         var root = new Node(goal, -1, 0, null);
         if (!block()) return false;
         if (!head.put(root)) return false;
@@ -419,6 +421,9 @@ final class CapturedDemandClosure<K> implements AutoCloseable {
         count = 1;
         return true;
     }
+
+    private long routeBytes() { return 1024L + 512L * keys.size(); }
+    private long exchangeBytes() { return 1024L + keys.size() * (384L + keys.size() * 64L); }
 
     // Optimistic production with all terminal supplies. Mark a lane only
     // if some action can increase it. Mandatory inputs share the opening
@@ -444,8 +449,8 @@ final class CapturedDemandClosure<K> implements AutoCloseable {
         } else if (reached == previous && funded == before || funded == guard) {
             budget.note("flow_support", "terminal_relaxation; sources=" + actions.size() +
                     "; funded=" + Long.bitCount(funded) + "; reached=" + Long.bitCount(reached) + "; negative_proofs=false");
-            if (raw != 0 && amount > unit[lanes.get(target)] && reserve(1024L + 512L * keys.size())) routes = new PricedRoutes();
-            if (routes != null && reserve(1024L + keys.size() * (384L + keys.size() * 64L))) {
+            if (raw != 0 && amount > unit[lanes.get(target)] && reserve(routeBytes())) routes = new PricedRoutes();
+            if (routes != null && reserve(exchangeBytes())) {
                 exchange = new CapturedExchangeCover<>(actions, laneBits, mask, ones, guard,
                         raw, unit, keys, lane(targetBit), amount, stock, budget);
             }
@@ -473,7 +478,6 @@ final class CapturedDemandClosure<K> implements AutoCloseable {
             // Retired positions still have their old threshold bits.
             // Update only changed lanes, including transitions to zero.
             long touched = nonzero(old ^ node.demand);
-            if (!fits(Long.bitCount(touched) * (LEVELS + 1))) return false;
             nodes[i] = node;
             active |= bit;
             int cost = 0;
@@ -489,15 +493,6 @@ final class CapturedDemandClosure<K> implements AutoCloseable {
             }
             budget.operations(SCAN, 0, cost);
             return true;
-        }
-
-        // Admit a whole lane pass or threshold update before starting it.
-        // This is an upper bound for admission only, not an extra charge.
-        private boolean fits(int scans) {
-            long upper = ((long) scans * SCAN.ticks + PlanningBudget.WORK_SCALE - 1) / PlanningBudget.WORK_SCALE;
-            if (upper <= allowance - cost.search()) return true;
-            park();
-            return false;
         }
 
         boolean subsumed(long demand) {
@@ -532,15 +527,19 @@ final class CapturedDemandClosure<K> implements AutoCloseable {
     }
 
     private boolean scratch(int n) {
-        if (!reserve(128L + 32L * n)) return false;
+        if (n <= 0 || !reserve(128L + 32L * n)) return false;
         if (costs == null) {
             costs = new long[n]; ordinals = new long[n];
             nextCosts = new long[n]; nextOrdinals = new long[n];
         } else {
+            // While copying, both generations are charged. The old arrays
+            // have no subscribers once the four references are replaced.
+            long old = 128L + 32L * costs.length;
             costs = java.util.Arrays.copyOf(costs, n);
             ordinals = java.util.Arrays.copyOf(ordinals, n);
             nextCosts = java.util.Arrays.copyOf(nextCosts, n);
             nextOrdinals = java.util.Arrays.copyOf(nextOrdinals, n);
+            release(old);
         }
         return true;
     }
@@ -626,9 +625,11 @@ final class CapturedDemandClosure<K> implements AutoCloseable {
         }
         // Equality hits remain safe even if that state was later subsumed.
         // Collisions only evict entries. Never compare by hash alone.
-        int bucket = (int) ((demand * 0x9e3779b97f4a7c15L) >>> 54);
-        if (seen[bucket] == demand) return;
-        seen[bucket] = demand;
+        if (seen != null) {
+            int bucket = (int) ((demand * 0x9e3779b97f4a7c15L) >>> 54);
+            if (seen[bucket] == demand) return;
+            seen[bucket] = demand;
+        }
         if (aboveBound(demand)) return;
         long missing = nonzero(gap);
         // Only raw debt is left. No prefix can reduce any of those
@@ -652,7 +653,7 @@ final class CapturedDemandClosure<K> implements AutoCloseable {
         suffix = null;
         room = scan = null;
         while (b != null) {
-            if (!b.fits(keys.size())) {
+            if (turn != null && turn.yielded()) {
                 if (add == null && !reserve(96)) { end("memory"); return; }
                 suffix = add == null ? new Node(demand, entry, ordinal, current) : add;
                 scan = b;
@@ -895,6 +896,7 @@ final class CapturedDemandClosure<K> implements AutoCloseable {
             if (checking == 0) {
                 loans.putAll(bill);
                 path.addAll(sequence);
+                attained = true;
                 end("certified");
                 return true;
             }
@@ -908,18 +910,23 @@ final class CapturedDemandClosure<K> implements AutoCloseable {
         }
     }
 
-    private boolean park() {
-        end("yield");
-        paused = phase >= 3;
-        return true;
-    }
-
     private boolean end(String reason) {
-        paused = false;
         done = true;
         budget.note("demand_closure", reason + "; states=" + used + "; active=" + count + "; work=" +
                 cost.search());
         return true;
+    }
+
+    // Hand the sequence and exact bill to binding verification. The
+    // finished antichain has no resumable work. Keep its current charge
+    // unchanged if it cannot cover the conservative transfer estimate.
+    long detachCandidate() {
+        if (!done || path().isEmpty()) throw new IllegalStateException("No complete demand path");
+        long bytes = 256L + 128L * path.size() + 192L * loans.size();
+        if (bytes > totalMemory) return 0;
+        totalMemory -= bytes;
+        close();
+        return bytes;
     }
 
     // A cold source may become available under credit. Only a fully
@@ -929,6 +936,8 @@ final class CapturedDemandClosure<K> implements AutoCloseable {
 
     @Override public void close() {
         if (exchange != null) exchange.close();
+        exchange = null;
+        done = true;
         budget.release(totalMemory);
         totalMemory = 0;
     }

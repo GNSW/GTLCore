@@ -11,31 +11,25 @@ final class CountDemandResidual implements AutoCloseable {
     private final PlanningBudget.Charges charges = new PlanningBudget.Charges();
     private final PlanningBudget budget;
     private final List<ExactLinearProgram.Constraint> original;
-    private final long allowance;
     private CountDemandAllocation allocation;
     private BigInteger[] candidate, result;
-    private long work, memory, atomicBound;
+    private long work, memory;
     private int validation;
     private boolean done;
 
     CountDemandResidual(List<ExactLinearProgram.Constraint> rows, BigInteger[] center,
-                        PlanningBudget budget, long remaining) {
+                        PlanningBudget budget) {
         this.budget = budget; original = rows;
-        allowance = Math.min(131072, Math.max(0, remaining / 4));
-        if (center == null || center.length == 0 || center.length > 128 || rows.size() > 1024 || allowance < 8192) {
+        if (center == null || center.length == 0 || (long) rows.size() + 2L * center.length > Integer.MAX_VALUE - 8) {
             done = true; return;
         }
         long start = budget.threadTicks();
         try {
             long terms = 0;
             for (var row : rows) { budget.check(); terms += row.terms().size(); }
-            if (terms > 8192) { done = true; return; }
-            // Allocation pauses between complete propagation/backtrack steps.
-            // Keep room for the largest admitted sparse step and validation,
-            // without borrowing the projection's remaining account.
-            atomicBound = 64L * (terms + rows.size() + 5L * center.length) + 4096;
-            if (atomicBound * 2 > allowance) { done = true; return; }
-            long bytes = 4096L + 768L * center.length + 64L * (terms + rows.size());
+            long base = 4096L + 768L * center.length + 64L * rows.size();
+            if (terms > (Long.MAX_VALUE - base) / 64L) { done = true; return; }
+            long bytes = base + 64L * terms;
             if (!budget.tryReserve(bytes)) { done = true; return; }
             memory = bytes;
             var box = new ArrayList<>(rows);
@@ -63,7 +57,6 @@ final class CountDemandResidual implements AutoCloseable {
         long start = budget.threadTicks();
         try {
             budget.checkpoint();
-            if (work + atomicBound >= allowance) return done = true;
             if (candidate == null) {
                 if (!allocation.step()) return false;
                 candidate = allocation.result();

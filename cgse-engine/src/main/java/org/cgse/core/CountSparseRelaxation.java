@@ -18,8 +18,8 @@ import org.cgse.core.CountNumericRelaxation.Result;
  *
  * Floating points, prices and separating directions are hints only.
  * A caller must recheck in the original model before publishing.
- * The per-call quantum yields between pivots. The hard grant, including
- * all matrix/factor work, can interrupt a pivot and discards that state.
+ * Lend the worker only at committed cursors. A terminal budget stop
+ * can interrupt a pivot and then discards the whole active state.
  */
 final class CountSparseRelaxation implements AutoCloseable {
     private static final double EPS = 1e-9;
@@ -28,7 +28,7 @@ final class CountSparseRelaxation implements AutoCloseable {
     }
 
     // Same scalar kernel units as CountNumericRelaxation.
-    private static final int OPS = 16;
+    private static final int OPS = CountNumericRelaxation.OPERATIONS_PER_UNIT;
     private final boolean borrowed;
 
     CountSparseRelaxation() { this(false); }
@@ -82,8 +82,7 @@ final class CountSparseRelaxation implements AutoCloseable {
         // A live lease already funds the frozen matrix. An extension rebuilds
         // the entire border, including rows added before the last snapshot.
         // Compatibility and all actual reservations still belong to solve().
-        boolean fitsProjection(int n, int m, long entries, long grant, long available, PlanningBudget account,
-                               boolean zeroFeasible) {
+        boolean fitsProjection(int n, int m, long entries, long available, PlanningBudget account) {
             var saved = data;
             if (saved == null || saved.owner != account || saved.costs.length != n || saved.rows.size() > m ||
                     entries < saved.nnz || entries >= Integer.MAX_VALUE) return false;
@@ -91,14 +90,7 @@ final class CountSparseRelaxation implements AutoCloseable {
             boolean grows = m > old;
             if (!grows && entries != saved.nnz) return false;
             long border = grows ? entries - saved.base.index.length : 0;
-            // Check objective, copy basis, scan old RHS. Only the rebuilt
-            // border pays a matrix setup. A ray may skip the optimality scans.
-            long ticks = 3L * n + 7L * old + saved.factors.length;
-            if (grows) ticks += n + 2L * border + (m - saved.base.start.length + 1L)
-                    + (m - old) + (entries - saved.nnz);
-            if (zeroFeasible) ticks += n + 3L * m + entries;
-            return (ticks + OPS - 1) / OPS <= grant &&
-                    HANDLE_BYTES + 32L * saved.factors.length + workspace(n, m, border) <= available;
+            return HANDLE_BYTES + 32L * saved.factors.length + workspace(n, m, border) <= available;
         }
 
         // tryReserve can invoke arbitrary cancellation hooks. Never hold a
@@ -188,7 +180,6 @@ final class CountSparseRelaxation implements AutoCloseable {
             layout = 4096L + 192L * total + (borrowed ? 0 : 256L * m);
             reserve(layout);
         }
-        if (2L * n + 6L * old + saved.factors.length > maximumTicks - ticks) throw new Stop();
         if (grows) {
             if (borrowed) rows = model;
         } else {
@@ -213,7 +204,7 @@ final class CountSparseRelaxation implements AutoCloseable {
     private Rebase rebasing;
 
     private PlanningBudget budget;
-    private long held, ticks, charged, maximumTicks;
+    private long held, ticks;
     private int prepaid;
     private int pivots, leavingId = -1;
     int[] basic() { return basic; }
@@ -243,20 +234,17 @@ final class CountSparseRelaxation implements AutoCloseable {
     boolean warm() { return warm; }
     boolean pending() { return pending; }
 
-    Result solve(int variables, List<Constraint> model, BigInteger[] c, PlanningBudget account,
-                 long limit, long quantum) {
+    Result solve(int variables, List<Constraint> model, BigInteger[] c, PlanningBudget account) {
         if (budget != account) {
             close();
             budget = account;
         }
         if (leavingId >= 0) close();
-        ticks = charged = pivots = 0;
-        long allowance = Math.min(limit, account.remainingWork());
-        maximumTicks = Math.max(0, Math.min((Long.MAX_VALUE - OPS) / OPS, allowance)) * OPS;
+        ticks = pivots = 0;
         try {
             try {
                 budget.checkpoint();
-                if (variables < 1 || variables != c.length || quantum <= 0 || allowance <= 0 ||
+                if (variables < 1 || variables != c.length ||
                         (long) variables + model.size() >= Integer.MAX_VALUE)
                     throw new Stop();
                 if (comparing != null && (model != comparing || c != comparingCost)) close();
@@ -270,7 +258,7 @@ final class CountSparseRelaxation implements AutoCloseable {
                 Boolean same;
                 if (installing != null) same = variables == n && model == installing.model && c == installing.c;
                 else if (rows == null) same = false;
-                else same = compatible(variables, model, c, borrowed ? quantum : Long.MAX_VALUE);
+                else same = compatible(variables, model, c);
                 if (same == null) {
                     comparing = model;
                     comparingCost = c;
@@ -296,24 +284,20 @@ final class CountSparseRelaxation implements AutoCloseable {
                     pending = true;
                 }
                 if (installing != null) {
-                    if (!installing.advance(borrowed ? quantum : Long.MAX_VALUE)) return null;
+                    if (!installing.advance()) return null;
                     installing = null;
                     continuation = false;
                 }
                 if (rebasing != null) {
-                    if (!rebasing.advance(borrowed ? quantum : Long.MAX_VALUE)) return null;
+                    if (!rebasing.advance()) return null;
                     rebasing = null;
                     continuation = false;
                 }
-                if (checking != null) return checking.advance(quantum);
+                if (checking != null) return checking.advance();
                 while (true) {
-                    // A partly used final work unit is already paid. Finish
-                    // its remaining scalar operations before retiring the visit.
-                    if (ticks >= maximumTicks) throw new Stop();
-                    // Rechecking an unowned model can cost a whole visit.
-                    // On resume make one step before yielding again. The
-                    // cumulative cap remains active inside every operation.
-                    if (units() >= quantum && units() < allowance && !continuation) return null;
+                    // A mutable input may have required a complete comparison.
+                    // Make progress before requesting the next turn.
+                    if (!continuation && ticks > 0 && budget.yieldRequested()) return null;
                     continuation = false;
                     int leaving = choose();
                     if (leaving >= 0) {
@@ -322,7 +306,7 @@ final class CountSparseRelaxation implements AutoCloseable {
                         int entering = select();
                         if (entering < 0) {
                             checking = new Completion(leaving);
-                            return checking.advance(borrowed ? quantum : Long.MAX_VALUE);
+                            return checking.advance();
                         }
                         column(entering);
                         pivot(r, entering, -1);
@@ -332,13 +316,13 @@ final class CountSparseRelaxation implements AutoCloseable {
                         artificial = false;
                         recomputePrices();
                     }
-                    if (!improving(borrowed ? quantum : Long.MAX_VALUE)) return null;
+                    if (!improving()) return null;
                     int entering = bestPrice;
                     priceCursor = 0;
                     bestPrice = -1;
                     if (entering < 0) {
                         checking = new Completion(-1);
-                        return checking.advance(borrowed ? quantum : Long.MAX_VALUE);
+                        return checking.advance();
                     }
                     column(entering);
                     int r = ratioTest();
@@ -347,8 +331,7 @@ final class CountSparseRelaxation implements AutoCloseable {
                     pivot(r, entering, 1);
                 }
             } finally {
-                flush();
-                prepaid = pending && borrowed ? (int) (charged * OPS - ticks) : 0;
+                prepaid = pending && borrowed ? (int) (units() * OPS - ticks) : 0;
             }
         } catch (Stop stopped) {
             close();
@@ -373,12 +356,12 @@ final class CountSparseRelaxation implements AutoCloseable {
 
     /** A borrowed projection can suspend its first comparison against the
      * immutable ancestor. Pending comparisons have not adopted an RHS yet. */
-    private Boolean compatible(int variables, List<Constraint> model, BigInteger[] c, long quantum) {
+    private Boolean compatible(int variables, List<Constraint> model, BigInteger[] c) {
         if (borrowed && basic != null) return variables == n && rows == model && c == costs;
         boolean resume = pending && comparing == null;
         if (variables != n || model.size() < m || resume && model.size() != m) return false;
         while (costIndex < n) {
-            if (yieldAt(quantum)) return null;
+            if (yieldAt()) return null;
             op();
             if (!costs[costIndex].equals(c[costIndex])) return false;
             costIndex++;
@@ -388,7 +371,7 @@ final class CountSparseRelaxation implements AutoCloseable {
             var a = rows.get(rowIndex);
             var b = model.get(rowIndex);
             if (termCursor == null) {
-                if (yieldAt(quantum)) return null;
+                if (yieldAt()) return null;
                 op();
                 if (resume && !a.upper().equals(b.upper())) return false;
                 if (a.terms() == b.terms()) { rowIndex++; continue; }
@@ -396,7 +379,7 @@ final class CountSparseRelaxation implements AutoCloseable {
                 termCursor = a.terms().entrySet().iterator();
             }
             while (termCursor.hasNext()) {
-                if (yieldAt(quantum)) return null;
+                if (yieldAt()) return null;
                 op();
                 var e = termCursor.next();
                 if (!e.getValue().equals(b.terms().get(e.getKey()))) return false;
@@ -412,14 +395,14 @@ final class CountSparseRelaxation implements AutoCloseable {
     private Completion checking;
 
     // Never lose fractional operation ticks when pausing a long scan.
-    private boolean yieldAt(long quantum) {
-        return ticks < maximumTicks && ticks % OPS == 0 && ticks / OPS >= quantum;
+    private boolean yieldAt() {
+        return borrowed && ticks > 0 && ticks % OPS == 0 && budget.yieldRequested();
     }
 
     // A composite operation can cross a work boundary without landing on it.
-    // Immutable state retains the prepaid tail. Never pause in the final unit.
-    private boolean afterBlock(long quantum) {
-        return ticks <= maximumTicks - OPS && units() >= quantum;
+    // The immutable input retains the already billed tail across visits.
+    private boolean afterBlock() {
+        return borrowed && ticks > 0 && budget.yieldRequested();
     }
 
     private int nnz;
@@ -436,24 +419,9 @@ final class CountSparseRelaxation implements AutoCloseable {
         return (setupTicks(n, m, entries) + OPS - 1) / OPS;
     }
 
-    /** Mandatory cold work only. Count rows before installation. A feasible
-     * zero starts with prices, and an optimum requires one improving scan,
-     * basic extraction and residual replay. A ray can skip these passes. */
-    static long coldProposalWork(int n, int m, long entries, boolean zeroFeasible) {
-        long ticks = m + setupTicks(n, m, entries);
-        if (zeroFeasible) ticks += n + ((long) n + m) + 2L * m + entries;
-        return (ticks + OPS - 1) / OPS;
-    }
-
-    static boolean canStart(int n, int m, long entries, long grant, long available) {
-        return grant > 0 && fits(n, m, entries, Math.min(Long.MAX_VALUE / OPS, grant) * OPS, available);
-    }
-
-    private static boolean fits(int n, int m, long entries, long remainingTicks, long available) {
-        // The row count scan may have spent a fraction of an operation bundle.
+    static boolean canStart(int n, int m, long entries, long available) {
         return n > 0 && m >= 0 && entries >= 0 && entries < Integer.MAX_VALUE &&
-                (long) n + m < Integer.MAX_VALUE && setupTicks(n, m, entries) <= remainingTicks &&
-                workspace(n, m, entries) <= available;
+                (long) n + m < Integer.MAX_VALUE && workspace(n, m, entries) <= available;
     }
 
     static boolean economical(int n, int m, long entries) {
@@ -482,7 +450,7 @@ final class CountSparseRelaxation implements AutoCloseable {
     private long reserveMatrix(int size, int first, long count) {
         long entries = count + (first == 0 ? 0 : base.index.length);
         if (entries >= Integer.MAX_VALUE ||
-                !fits(n, size, count, maximumTicks - ticks, budget.availableBytes())) throw new Stop();
+                !canStart(n, size, count, budget.availableBytes())) throw new Stop();
         nnz = (int) entries;
         long bytes = workspace(n, size, count);
         if (!borrowed) bytes += 256L * ((first == 0 ? n : 0L) + size + count);
@@ -513,7 +481,7 @@ final class CountSparseRelaxation implements AutoCloseable {
 
     private void installMatrix(List<Constraint> model) {
         // An RHS/border change still owns its whole update transaction.
-        new Installation(model, null).advance(Long.MAX_VALUE);
+        if (!new Installation(model, null).advance()) throw new Stop();
     }
 
     /** Build each orientation once. Only an immutable borrowed cold request
@@ -554,12 +522,12 @@ final class CountSparseRelaxation implements AutoCloseable {
             vectors();
         }
 
-        boolean advance(long quantum) {
+        boolean advance() {
             if (matrix == null) {
                 if (c != null) {
                     if (costs == null) {
                         while (at < model.size()) {
-                            if (yieldAt(quantum)) return false;
+                            if (yieldAt()) return false;
                             op();
                             count += model.get(at++).terms().size();
                         }
@@ -569,7 +537,7 @@ final class CountSparseRelaxation implements AutoCloseable {
                         at = 0;
                     }
                     while (at < n) {
-                        if (yieldAt(quantum)) return false;
+                        if (yieldAt()) return false;
                         op();
                         BigInteger v = costs[at++];
                         needsPhase |= v.signum() > 0;
@@ -583,7 +551,7 @@ final class CountSparseRelaxation implements AutoCloseable {
                     var r = rows.get(row);
                     if (input == null) input = r.terms().entrySet().iterator();
                     while (input.hasNext()) {
-                        if (yieldAt(quantum)) return false;
+                        if (yieldAt()) return false;
                         op();
                         var term = input.next();
                         int j = term.getKey();
@@ -604,7 +572,7 @@ final class CountSparseRelaxation implements AutoCloseable {
                     input = null;
                 }
                 while (column <= n) {
-                    if (yieldAt(quantum)) return false;
+                    if (yieldAt()) return false;
                     op();
                     matrix.colStart[column] += matrix.colStart[column - 1];
                     column++;
@@ -614,7 +582,7 @@ final class CountSparseRelaxation implements AutoCloseable {
             }
             while (row < m) {
                 while (q < matrix.start[row + 1]) {
-                    if (yieldAt(quantum)) return false;
+                    if (yieldAt()) return false;
                     op();
                     int offset = write[matrix.index[q]]++;
                     matrix.rowIndex[offset] = row;
@@ -636,7 +604,7 @@ final class CountSparseRelaxation implements AutoCloseable {
                 heapIndex = new int[m];
             }
             while (seed < m) {
-                if (yieldAt(quantum)) return false;
+                if (yieldAt()) return false;
                 op();
                 basic[seed] = n + seed;
                 position[n + seed] = seed;
@@ -644,7 +612,7 @@ final class CountSparseRelaxation implements AutoCloseable {
             }
             artificial = violationCount > 0 && needsPhase;
             if (!artificial) while (priceId < n) {
-                if (yieldAt(quantum)) return false;
+                if (yieldAt()) return false;
                 op();
                 price[priceId] = -finite(c[priceId].doubleValue() / costScale);
                 priceId++;
@@ -690,21 +658,19 @@ final class CountSparseRelaxation implements AutoCloseable {
         }
 
         // Charge the scalar copies made here, not a reservation for future visits.
-        private int block(int left, int width, long quantum) {
-            long end = quantum < maximumTicks / OPS ? quantum * OPS : maximumTicks;
-            long count = Math.min(left, (end - ticks) / width);
-            if (count <= 0) {
-                if (end == maximumTicks) throw new Stop();
-                return 0;
-            }
-            ticks += count * width;
-            flush();
-            return (int) count;
+        private int block(int left, int width) {
+            if (afterBlock()) return 0;
+            // Keep copies at the same cancellation cadence as scalar work.
+            int count = Math.min(left, 256 / width);
+            long next = ticks + (long) count * width;
+            budget.charge(CountNumericRelaxation.scalarUnits(next) - units());
+            ticks = next;
+            return count;
         }
 
-        private boolean copy(long quantum) {
+        private boolean copy() {
             while (row < old) {
-                int k = block(old - row, 6, quantum);
+                int k = block(old - row, 6);
                 if (k == 0) return false;
                 System.arraycopy(saved.latest, row, latest, row, k);
                 System.arraycopy(saved.firstRead, row, firstRead, row, k);
@@ -715,36 +681,36 @@ final class CountSparseRelaxation implements AutoCloseable {
                 row += k;
             }
             while (column < n) {
-                int k = block(n - column, 2, quantum);
+                int k = block(n - column, 2);
                 if (k == 0) return false;
                 System.arraycopy(saved.position, column, position, column, k);
                 System.arraycopy(saved.price, column, price, column, k);
                 column += k;
             }
             while (factor < saved.factors.length) {
-                if (yieldAt(quantum)) return false;
+                if (yieldAt()) return false;
                 op();
                 factors.add(saved.factors[factor++]);
             }
             return true;
         }
 
-        boolean advance(long quantum) {
+        boolean advance() {
             if (!seeded) {
                 if (extension != null) {
-                    if (!extension.advance(quantum)) return false;
+                    if (!extension.advance()) return false;
                     extension = null;
                 }
-                if (saved != null && !copy(quantum)) return false;
+                if (saved != null && !copy()) return false;
                 while (slack < m) {
-                    if (afterBlock(quantum)) return false;
+                    if (afterBlock()) return false;
                     addSlack(slack++);
                 }
                 d.clear();
                 seeded = true;
             }
             while (rhsIndex < old) {
-                if (yieldAt(quantum)) return false;
+                if (yieldAt()) return false;
                 op();
                 int i = rhsIndex++;
                 double b = finite(rows.get(i).upper().doubleValue() / scale[i]);
@@ -752,12 +718,12 @@ final class CountSparseRelaxation implements AutoCloseable {
                 rhs[i] = b;
             }
             if (!propagated) {
-                if (yieldAt(quantum)) return false;
-                if (d.count != 0 && !forward(d, this, quantum)) return false;
+                if (yieldAt()) return false;
+                if (d.count != 0 && !forward(d, this)) return false;
                 propagated = true;
             }
             while (delta < d.count) {
-                if (afterBlock(quantum)) return false;
+                if (afterBlock()) return false;
                 op();
                 int r = d.idx[delta++];
                 x[r] = finite(x[r] + d.val[r]);
@@ -879,10 +845,10 @@ final class CountSparseRelaxation implements AutoCloseable {
 
     // The inverse basis is a product of elementary column updates
     // and row updates (appended slacks). All are in original row IDs.
-    private boolean forward(Vector v, Rebase state, long quantum) {
+    private boolean forward(Vector v, Rebase state) {
         int begin = state == null ? factors.size() : Math.min(factors.size(), state.nextFactor);
         for (int j = state == null ? 0 : state.visited; j < v.count && begin > 0; j++) {
-            if (state != null && afterBlock(quantum)) {
+            if (state != null && afterBlock()) {
                 state.visited = j;
                 state.nextFactor = begin;
                 return false;
@@ -891,7 +857,7 @@ final class CountSparseRelaxation implements AutoCloseable {
             begin = Math.min(begin, firstRead[v.idx[j]]);
         }
         for (int k = begin; k < factors.size(); k++) {
-            if (state != null && afterBlock(quantum)) {
+            if (state != null && afterBlock()) {
                 // Elementary updates can grow v. Never repeat the first-read scan.
                 state.visited = Integer.MAX_VALUE;
                 state.nextFactor = k;
@@ -993,7 +959,7 @@ final class CountSparseRelaxation implements AutoCloseable {
             addColumn(base, id);
             if (border != null) addColumn(border, id);
         }
-        forward(d, null, Long.MAX_VALUE);
+        forward(d, null);
     }
 
     private void productRow(int r) {
@@ -1053,9 +1019,9 @@ final class CountSparseRelaxation implements AutoCloseable {
 
     private int bestPrice = -1, priceCursor;
 
-    private boolean improving(long quantum) {
+    private boolean improving() {
         while (priceCursor < total) {
-            if (yieldAt(quantum)) return false;
+            if (yieldAt()) return false;
             op();
             int j = priceCursor++;
             if (price[j] < -EPS && (bestPrice < 0 || price[j] < price[bestPrice])) bestPrice = j;
@@ -1164,10 +1130,10 @@ final class CountSparseRelaxation implements AutoCloseable {
             point = leaving < 0 ? new double[n] : null;
         }
 
-        Result advance(long quantum) {
+        Result advance() {
             if (leaving >= 0) {
                 while (basicRow < w.count) {
-                    if (yieldAt(quantum)) return null;
+                    if (yieldAt()) return null;
                     op();
                     int r = w.idx[basicRow++];
                     dual[r] = finite(Math.max(0, w.val[r]) / scale[r]);
@@ -1178,7 +1144,7 @@ final class CountSparseRelaxation implements AutoCloseable {
                 return new Result(null, dual, true, units(), pivots);
             }
             while (basicRow < m) {
-                if (yieldAt(quantum)) return null;
+                if (yieldAt()) return null;
                 op();
                 int r = basicRow++;
                 if (basic[r] < n) point[basic[r]] = Math.max(0, x[r]);
@@ -1187,14 +1153,14 @@ final class CountSparseRelaxation implements AutoCloseable {
             while (row < m) {
                 var a = matrix(row);
                 if (offset < 0) {
-                    if (yieldAt(quantum)) return null;
+                    if (yieldAt()) return null;
                     op();
                     residual = rhs[row];
                     norm = 1 + Math.abs(residual);
                     offset = a.start[row];
                 }
                 while (offset < a.start[row + 1]) {
-                    if (yieldAt(quantum)) return null;
+                    if (yieldAt()) return null;
                     op();
                     double t = a.value[offset] * point[a.index[offset]];
                     residual -= t;
@@ -1218,18 +1184,10 @@ final class CountSparseRelaxation implements AutoCloseable {
         return v;
     }
 
-    private long units() { return (ticks + OPS - 1) / OPS; }
+    private long units() { return CountNumericRelaxation.scalarUnits(ticks); }
 
-    private void op() {
-        if (ticks >= maximumTicks) throw new Stop();
-        if ((++ticks & 255) == 0) flush();
-    }
-    private void flush() {
-        long more = units() - charged;
-        charged += more;
-        if (more > 0) budget.charge(more);
-        else budget.checkpoint();
-    }
+    private void op() { ticks = CountNumericRelaxation.scalar(ticks, budget); }
+
     private void reserve(long bytes) {
         if (!budget.tryReserve(bytes)) throw new Stop();
         held += bytes;

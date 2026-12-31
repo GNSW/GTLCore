@@ -19,19 +19,19 @@ final class CountPackingCenter implements AutoCloseable {
     private final double[] u, trial, direction, score, probability, weighted;
     private final double[][] lower;
     private long memory;
-    private int row, iterations;
+    private int row;
     private final int[] positions = new int[N];
     private int freedom;
     private long preferred;
     private double value, decrease, step;
-    private boolean complete, ready;
+    private boolean initialized, complete, ready;
     private static final int N = Long.SIZE;
 
     static CountPackingCenter create(long[][] a, long[] b, int fractional, double[] prices, PlanningBudget budget, int weight) {
         if (weight <= 0) throw new IllegalArgumentException("Nonpositive slack weight");
         int m = b.length;
         long bytes = 2048L + 8L * (m * (m + 8L) + 6 * N);
-        if (!budget.tryReserve(bytes)) return null;
+        if (!budget.tryReserveSpare(bytes)) return null;
         try {
             var result = new CountPackingCenter(a, b, fractional, prices, budget, bytes, weight);
             bytes = 0;
@@ -90,9 +90,10 @@ final class CountPackingCenter implements AutoCloseable {
     boolean step() {
         if (complete) return true;
         budget.checkpoint();
-        if (row == 0) {
+        if (!initialized) {
             value = objective(u);
             if (!Double.isFinite(value)) return complete = true;
+            initialized = true;
         }
         if (row < b.length) {
             int i = row++;
@@ -131,19 +132,34 @@ final class CountPackingCenter implements AutoCloseable {
             }
             if (!Double.isFinite(decrease)) return complete = true;
             if (decrease <= 1e-10) return finish();
+            // The Newton scratch holds the last accepted scores while
+            // backtracking. Rejecting a trial must not move the baseline.
+            budget.operations(PlanningBudget.Operation.SCAN, 0, N);
+            System.arraycopy(score, 0, weighted, 0, N);
         }
+        budget.operations(PlanningBudget.Operation.INTEGER, 64, b.length);
         for (int i = 0; i < b.length; i++) trial[i] = u[i] * (1 - step * direction[i]);
         double next = objective(trial);
-        if (Double.isFinite(next) && next <= value - 0.1 * step * decrease) {
+        double improvement = 0.1 * step * decrease;
+        if (Double.isFinite(next) && next < value && next <= value - improvement) {
             System.arraycopy(trial, 0, u, 0, u.length);
+            value = next;
             row = 0;
-            // Near a forced face the ideal multiplier may diverge.
-            // A bounded number of refinements suffices for an ordering.
-            if (++iterations >= 14) return finish();
-        } else if ((step *= 0.5) < 1e-8) {
+            // Forced bits can have diverging prices even after their
+            // marginals have saturated. A saturated score moving back
+            // toward zero may still change its preferred value.
+            budget.operations(PlanningBudget.Operation.INTEGER, 64, N);
+            for (int j = 0; j < N; j++) {
+                double t = score[j], p = probability[j];
+                if (Math.abs(t - weighted[j]) <= Math.sqrt(Math.ulp(1.0)) * Math.max(1, Math.abs(t))) continue;
+                if (Math.min(p, 1 - p) > Math.ulp(1.0) || t * weighted[j] < 0 ||
+                        Math.abs(t) < Math.abs(weighted[j])) return false;
+            }
+            return finish();
+        } else if (value - improvement == value) {
             objective(u);
             return finish();
-        }
+        } else step *= 0.5;
         return false;
     }
 

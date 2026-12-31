@@ -9,7 +9,6 @@ import java.util.Arrays;
  * its bounded workspace; a closed core says nothing about the outside fixings. */
 final class CountPackingSearch implements AutoCloseable {
     private final PlanningBudget.Charges charges = new PlanningBudget.Charges();
-    private static final int TAIL_BITS = 12;
     private final long[][] coefficients, thresholds, thresholdMasks, slacks, suffixMaximum;
     private final long[] undecided, selected, positive, negative;
     private final int[] choices;
@@ -24,8 +23,10 @@ final class CountPackingSearch implements AutoCloseable {
     private int depth;
     private boolean complete, feasible;
     private CountPackingTail tail;
-    private long tailWork;
-    private boolean tailAttempted, tailActive, tailQuery;
+    private long tailWork, refusedAt = -1;
+    private final int indexable;
+    private int tailWidth, desired, refusedWidth, scalar;
+    private boolean tailActive, tailQuery;
     private CountPackingConflicts conflicts;
     private long[] conflictForces;
 
@@ -37,11 +38,14 @@ final class CountPackingSearch implements AutoCloseable {
 
     /** Takes ownership of coefficients. All row activities must fit below 2^60. */
     CountPackingSearch(long[][] coefficients, long[] bounds, long seed, PlanningBudget budget) {
-        if (coefficients.length == 0 || coefficients.length > 35 || coefficients.length != bounds.length)
+        if (coefficients.length != bounds.length)
             throw new IllegalArgumentException("Packing row count");
+        pendingRows = CountPackingQuery.rowMask(bounds.length);
         size = coefficients[0].length;
         if (size < 1 || size > 64) throw new IllegalArgumentException("Packing core width");
         this.coefficients = coefficients;
+        indexable = Math.min(size - 1, CountPackingTail.MAX_WIDTH);
+        desired = CountPackingTail.firstWidth() - 1;
         this.seed = seed;
         this.budget = budget;
         slacks = new long[size + 1][bounds.length];
@@ -55,7 +59,6 @@ final class CountPackingSearch implements AutoCloseable {
         thresholdMasks = new long[bounds.length][size + 1];
         positive = new long[bounds.length];
         negative = new long[bounds.length];
-        pendingRows = (1L << bounds.length) - 1;
         for (int r = 0; r < bounds.length; r++) {
             if (coefficients[r].length != size || bounds[r] <= -(1L << 60) || bounds[r] >= 1L << 60)
                 throw new IllegalArgumentException("Packing row range");
@@ -97,7 +100,7 @@ final class CountPackingSearch implements AutoCloseable {
      * table owns its reservation; declining it preserves the original search. */
     private void buildIndex() {
         long bytes = 64L + 576L * positive.length;
-        if (!budget.tryReserve(bytes)) return;
+        if (!budget.tryReserveSpare(bytes)) return;
         try {
             shifts = new int[positive.length];
             buckets = new int[positive.length][];
@@ -126,11 +129,13 @@ final class CountPackingSearch implements AutoCloseable {
     boolean step() {
         if (complete) return true;
         budget.checkpoint();
-        boolean suffix = tail == null && !tailAttempted && depth >= 0 && size >= 2 * TAIL_BITS &&
-                Long.numberOfTrailingZeros(undecided[depth]) >= size - TAIL_BITS;
-        long before = suffix ? budget.threadTicks() : 0;
+        // General box queries already measure useful visits separately.
+        // Exclude index construction from both growth signals.
+        boolean sample = depth > 0 && tailWidth < indexable && (!tailActive || tailQuery && tailWidth <= scalar) &&
+                Long.numberOfTrailingZeros(undecided[depth]) >= size - indexable;
+        long before = sample ? budget.threadTicks() : 0;
         try { return advance(); }
-        finally { if (tail == null && suffix) tailWork += charges.add(budget, before); }
+        finally { if (sample) tailWork += charges.add(budget, before); }
     }
 
     private boolean advance() {
@@ -144,7 +149,7 @@ final class CountPackingSearch implements AutoCloseable {
             if (!tail.step()) return false;
             tailActive = tailQuery = false;
             if (tail.feasible()) {
-                long prefix = (1L << (size - TAIL_BITS)) - 1;
+                long prefix = (1L << (size - tailWidth)) - 1;
                 selected[depth] = (selected[depth] & prefix) | tail.assignment();
                 feasible = complete = true;
                 return true;
@@ -159,20 +164,9 @@ final class CountPackingSearch implements AutoCloseable {
                 feasible = complete = true;
                 return true;
             }
-            // Require repeated, measured suffix work before buying an index.
-            // Point generation, exact leaf bounds and joins scan the rows;
-            // partitioning also scales with the suffix width. They are added,
-            // not multiplied: charging a full row scan at every tree depth
-            // delays reuse even though internal nodes use sampled axes and joins.
-            // This is admission advice only; all actual work remains charged.
-            if (size >= 2 * TAIL_BITS && Long.numberOfTrailingZeros(undecided[depth]) >= size - TAIL_BITS) {
-                long warmup = (1L << TAIL_BITS) * (4 * positive.length + 3 * TAIL_BITS);
-                if (!tailAttempted && tailWork >= warmup && budget.remainingWork() >= warmup) {
-                    tailAttempted = true;
-                    tail = CountPackingTail.create(coefficients, size - TAIL_BITS, budget);
-                }
-                if (tail != null) { tailActive = true; return false; }
-            }
+            int width = size - Long.numberOfTrailingZeros(undecided[depth]);
+            if (width <= indexable && width > tailWidth) consider(width);
+            if (width <= tailWidth) { tailActive = true; return false; }
         }
         if (choices[depth] == 2) { depth--; return false; }
         int variable = Long.numberOfTrailingZeros(undecided[depth]);
@@ -193,6 +187,32 @@ final class CountPackingSearch implements AutoCloseable {
         choices[depth] = 0;
         prepared[depth] = false;
         return false;
+    }
+
+    // Pay for a table only after comparable work in already visited
+    // suffixes. Point generation and joins scan all rows. Median splits
+    // instead scan the point order once per depth. Extending one bit
+    // doubles the cells, so past rebuilds form a geometric series.
+    private void consider(int width) {
+        long measured = tailWork + (tail == null ? 0 : tail.queryWork());
+        while (desired < indexable && measured >=
+                CountPackingTail.estimatedBuild(positive.length, desired + 1, desired < scalar)) desired++;
+        int widthMin = Math.max(width, Math.max(CountPackingTail.firstWidth(), tailWidth + 1));
+        if (desired < widthMin) return;
+        int largest = budget.availableBytes() > refusedAt ? desired : Math.min(desired, refusedWidth - 1);
+        if (largest < widthMin) return;
+        for (int w = largest; w >= widthMin; w--) {
+            var next = CountPackingTail.create(coefficients, size - w, budget);
+            if (next == null) continue;
+            if (tail != null) tail.close();
+            tailWork = measured;
+            tail = next;
+            if (scalar == 0) scalar = next.scalarWidth();
+            tailWidth = w;
+            return;
+        }
+        refusedAt = budget.availableBytes();
+        refusedWidth = widthMin;
     }
 
     private boolean propagate() {

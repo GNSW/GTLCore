@@ -19,7 +19,7 @@ final class CapturedFlowSupport<K> implements AutoCloseable {
         Rule(CapturedRecipe<K> recipe, int index) { this.recipe = recipe; this.index = index; }
         boolean ready() { return enabled.cardinality() == recipe.inputs().size(); }
     }
-    private record Edge<K>(Rule<K> rule, int slot, K returned, long capacity) {}
+    private record Edge<K>(Rule<K> rule, int slot, K returned) {}
 
     private final List<CapturedCatalog.Entry<K>> entries;
     private final Map<K, List<Integer>> producers;
@@ -39,31 +39,6 @@ final class CapturedFlowSupport<K> implements AutoCloseable {
     private int slot, candidate;
     private boolean complete, declined;
     private long memory;
-    private K directTarget;
-    private boolean residue;
-    private long separateDue;
-    private long directDue, directRuns, slotCapacity, requiredUnits, availableUnits;
-
-    // During the ordinary support scan also check a necessary condition
-    // for the direct target producers. Check every finite slot alone,
-    // then all finite slots together. Different recipes may spend the
-    // same opening stock. Never infer a shortage in the whole graph.
-    void watchDirect(K target, long amount) {
-        directTarget = target;
-        directDue = separateDue = amount;
-    }
-    boolean directPossible() { return complete && directDue == 0; }
-
-    // Compare both bounds over all target producers, regardless of the
-    // order in which they were indexed. This only selects a positive probe.
-    boolean contested() {
-        return complete && directDue > 0 && separateDue == 0 && supports(directTarget);
-    }
-
-    private static long remaining(long due, long runs, long output) {
-        return due == 0 || runs > (due - 1) / output ? 0 : due - runs * output;
-    }
-
     CapturedFlowSupport(List<CapturedCatalog.Entry<K>> entries, Map<K, List<Integer>> producers,
                         Map<K, Long> stock, Set<K> external, PlanningBudget budget) {
         this(entries, producers, stock, external, budget, false);
@@ -120,12 +95,6 @@ final class CapturedFlowSupport<K> implements AutoCloseable {
                     break;
                 }
                 reading = new Rule<>(recipe, id);
-                var outputs = recipe.outputs();
-                if (outputs.size() != 1) directDue = 0; // Co-products can replenish other slots.
-                requiredUnits = availableUnits = 0;
-                residue = false;
-                directRuns = directDue > 0 && directTarget.equals(outputs.get(0).what()) ?
-                        Long.MAX_VALUE : 0;
                 rules.put(id, reading);
                 slot = candidate = 0;
                 if (reading.ready()) publishing.addLast(reading);
@@ -154,26 +123,11 @@ final class CapturedFlowSupport<K> implements AutoCloseable {
 
     private void index() {
         if (slot == reading.recipe.inputs().size()) {
-            if (directRuns > 0) {
-                long output = reading.recipe.outputs().get(0).amount();
-                if (output > 0) {
-                    long joint = directRuns;
-                    if (requiredUnits > 0 && availableUnits < Long.MAX_VALUE)
-                        joint = Math.min(joint, availableUnits / requiredUnits);
-                    directDue = remaining(directDue, joint, output);
-                    separateDue = remaining(separateDue, residue ? directRuns : joint, output);
-                }
-            }
             reading = null;
             return;
         }
         var input = reading.recipe.inputs().get(slot);
         if (candidate == input.candidates().size()) {
-            if (directRuns > 0 && slotCapacity < Long.MAX_VALUE && input.multiplier() > 0) {
-                directRuns = Math.min(directRuns, slotCapacity / input.multiplier());
-                requiredUnits += Math.min(Long.MAX_VALUE - requiredUnits, input.multiplier());
-            }
-            slotCapacity = 0;
             slot++;
             candidate = 0;
             return;
@@ -183,30 +137,8 @@ final class CapturedFlowSupport<K> implements AutoCloseable {
         root(key);
         if (!reserve(128)) return;
         var list = consumers.get(key);
-        long capacity = 0;
-        if (directRuns > 0) {
-            // Input edges of this recipe are consecutive within each key.
-            // Its cheapest option bounds how many units the key can fund.
-            var previous = list.peekLast();
-            if (previous != null && previous.rule == reading) capacity = previous.capacity;
-            long have = stock.getOrDefault(key, 0L), each = value.stack().amount();
-            if (each <= 0 || have == Long.MAX_VALUE || external.contains(key) ||
-                    directTarget.equals(key) || have > 0 && key.equals(value.remaining())) slotCapacity = Long.MAX_VALUE;
-            else if (have > 0) {
-                long count = have / each;
-                // Spare raw units may fund an upstream exchange without
-                // displacing a full payment on this candidate.
-                if (!residue && count > 0 && have != count * each && !producers.containsKey(key))
-                    residue = true;
-                slotCapacity += Math.min(Long.MAX_VALUE - slotCapacity, count);
-                if (count > capacity) {
-                    availableUnits += Math.min(Long.MAX_VALUE - availableUnits, count - capacity);
-                    capacity = count;
-                }
-            }
-        }
         hasReturns |= value.remaining() != null;
-        list.addLast(new Edge<>(reading, slot, value.remaining(), capacity));
+        list.addLast(new Edge<>(reading, slot, value.remaining()));
     }
 
     private void propagate() {
@@ -245,11 +177,6 @@ final class CapturedFlowSupport<K> implements AutoCloseable {
     // Input nodes remain indexed even if all alternatives using that
     // material were filtered out of the stock-only count model.
     Set<K> indexedInputs(Set<K> discovered) { return complete ? consumers.keySet() : discovered; }
-
-    int activeEntry(int index) {
-        var rule = rules.get(index);
-        return complete && rule != null && rule.outputs > 0 ? index : -1;
-    }
 
     boolean supports(K key) { return !complete || reached.containsKey(key); }
     boolean supportsEntry(int index) {

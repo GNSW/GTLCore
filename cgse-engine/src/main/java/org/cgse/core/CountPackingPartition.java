@@ -19,7 +19,7 @@ final class CountPackingPartition {
                 vectors.copy(start, min, 0, dimensions);
                 vectors.copy(start, max, 0, dimensions);
                 for (int sample = 1; sample < 8; sample++) {
-                    int id = order[begin + sample * (end - begin - 1) / 7] * dimensions;
+                    int id = order[begin + (int) ((long) sample * (end - begin - 1) / 7)] * dimensions;
                     budget.operations(PlanningBudget.Operation.INTEGER, 64, 2 * dimensions);
                     for (int r = 0; r < dimensions; r++) {
                         long value = vectors.get(id + r);

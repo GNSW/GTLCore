@@ -21,13 +21,14 @@ final class CountProbing implements AutoCloseable {
     private final List<CountConflict> learned = new ArrayList<>();
     private final BigInteger[] lower, upper;
     private final List<Integer> choices = new ArrayList<>();
-    private final long allowance;
     private CountBounds propagating;
     private CountBounds.Seed seed;
+    private CountProof.Sweep replay;
+    private int replayRow;
     private ExactLinearProgram.Constraint assumption;
     private BigInteger pivot;
     private int index, side, probes;
-    private long memory, work;
+    private long memory, replayBytes, work;
     private boolean initialized, complete, infeasible;
 
     CountProbing(List<ExactLinearProgram.Constraint> rows, BigInteger[] lower, BigInteger[] upper, PlanningBudget budget) {
@@ -35,39 +36,76 @@ final class CountProbing implements AutoCloseable {
         this.lower = lower.clone();
         this.upper = upper.clone();
         base = new ArrayList<>(rows);
-        allowance = Math.min(131_072, budget.remainingWork() / 16);
-        if (lower.length > 128 || rows.size() > 512 || allowance < 8192 || !CountBounds.supports(lower)) {
+        long bytes = 1024L + 832L * lower.length + 32L * rows.size();
+        if (!CountBounds.supports(lower)) {
             complete = true;
             return;
         }
-        for (int i = 0; i < lower.length; i++) {
-            base.add(new ExactLinearProgram.Constraint(Map.of(i, BigInteger.ONE.negate()), lower[i].negate()));
-            if (upper[i] != null) base.add(new ExactLinearProgram.Constraint(Map.of(i, BigInteger.ONE), upper[i]));
-            if (!lower[i].equals(upper[i])) choices.add(i);
-        }
-        // Probing is useful on small discrete decisions. Wide domains retain
-        // their algebraic/LP paths instead of repeatedly bisecting huge counts.
-        if (choices.stream().filter(i -> upper[i] != null && upper[i].subtract(lower[i]).compareTo(BigInteger.valueOf(32)) <= 0).count() < 2) {
-            complete = true;
-            return;
-        }
-        long bytes = 1024 + 512L * lower.length + base.stream().mapToLong(r -> 160L + 96L * r.terms().size()).sum();
         if (!budget.tryReserve(bytes)) {
             complete = true;
             return;
         }
         memory = bytes;
+        try {
+            prepare(base, choices, lower, upper, null, -1, false, budget);
+            complete = choices.isEmpty();
+        } catch (RuntimeException | Error failure) {
+            close();
+            throw failure;
+        }
+    }
+
+    /** Both types of probe start from the same explicit integer box. */
+    static void prepare(List<ExactLinearProgram.Constraint> rows, List<Integer> choices,
+                        BigInteger[] lower, BigInteger[] upper, ExactRational[] point, int fallback,
+                        boolean feedback, PlanningBudget budget) {
         int[] degree = new int[lower.length];
-        for (var row : rows) for (int id : row.terms().keySet()) degree[id]++;
-        choices.sort(Comparator.<Integer>comparingInt(i -> -degree[i]).thenComparingInt(i -> i));
+        for (var row : rows) {
+            // A row already true throughout the box cannot make a split
+            // useful. In particular, explicit domain rows should not
+            // cause two full propagation passes for every isolated column.
+            BigInteger maximum = BigInteger.ZERO;
+            for (var term : row.terms().entrySet()) {
+                budget.check();
+                int id = term.getKey();
+                BigInteger end = term.getValue().signum() > 0 ? upper[id] : lower[id];
+                if (end == null) {
+                    maximum = null;
+                    break;
+                }
+                maximum = CountBounds.addProduct(maximum, term.getValue(), end);
+            }
+            if (maximum != null && maximum.compareTo(row.upper()) <= 0) continue;
+            for (int id : row.terms().keySet()) degree[id]++;
+        }
+        for (int i = 0; i < lower.length; i++) {
+            budget.check();
+            rows.add(bound(i, lower[i], true));
+            if (upper[i] != null) rows.add(bound(i, upper[i], false));
+            if (lower[i].equals(upper[i]) || degree[i] == 0 && i != fallback) continue;
+            if (point == null || !point[i].integral()) choices.add(i);
+        }
+        // Binary decisions come first in allocation domains. In feedback
+        // regions the degree also reflects wider startup decisions.
+        choices.sort(Comparator.<Integer>comparingInt(i -> {
+            budget.check();
+            if (i == fallback) return -1;
+            return feedback || IntegerBounds.consecutive(lower[i], upper[i]) ? 0 : 1;
+        }).thenComparingInt(i -> -degree[i]).thenComparingInt(i -> i));
+    }
+
+    static ExactLinearProgram.Constraint bound(int id, BigInteger value, boolean minimum) {
+        return new ExactLinearProgram.Constraint(Map.of(id, minimum ? BigInteger.ONE.negate() : BigInteger.ONE),
+                minimum ? value.negate() : value);
     }
 
     boolean step() {
         if (complete) return true;
+        if (index == choices.size()) return finish("complete");
         long before = budget.threadTicks();
         try {
+            if (replay != null) return replayBound();
             budget.check();
-            if (work >= allowance) return finish("work_limit");
             if (!initialized) {
                 if (propagating == null) propagating = new CountBounds(lower.length, base, budget, base.size());
                 if (!propagating.step()) return false;
@@ -84,26 +122,17 @@ final class CountProbing implements AutoCloseable {
                 propagating.close();
                 propagating = null;
                 probes++;
-                if (blocked && certify()) {
-                    Map<Integer, BigInteger> terms = new LinkedHashMap<>();
-                    assumption.terms().forEach((id, value) -> terms.put(id, value.negate()));
-                    var cut = new ExactLinearProgram.Constraint(terms, assumption.upper().negate().subtract(BigInteger.ONE));
-                    cuts.add(cut);
-                    int id = choices.get(index);
-                    if (side == 0) lower[id] = lower[id].max(pivot.add(BigInteger.ONE));
-                    else upper[id] = upper[id] == null ? pivot : upper[id].min(pivot);
-                    if (upper[id] != null && lower[id].compareTo(upper[id]) > 0) {
-                        infeasible = true;
-                        return finish("proven_infeasible");
-                    }
-                }
-                if (++side == 2) {
-                    side = 0;
-                    index++;
-                }
+                if (!blocked) return conclude(false);
+                // The live checker owns two endpoints and two signed
+                // displacement vectors only while a split needs verification.
+                long bytes = 256L + 320L * lower.length;
+                if (!budget.tryReserve(bytes)) return conclude(false);
+                replayBytes = bytes;
+                budget.charge(1L + lower.length);
+                replay = new CountProof.Sweep(lower.length, budget::charge);
+                replayRow = 0;
                 return false;
             }
-            if (index >= Math.min(12, choices.size())) return finish("complete");
             int id = choices.get(index);
             if (side == 0) {
                 if (lower[id].equals(upper[id])) {
@@ -112,8 +141,7 @@ final class CountProbing implements AutoCloseable {
                 }
                 pivot = upper[id] == null ? lower[id] : lower[id].add(upper[id]).shiftRight(1);
             }
-            assumption = side == 0 ? new ExactLinearProgram.Constraint(Map.of(id, BigInteger.ONE), pivot) :
-                    new ExactLinearProgram.Constraint(Map.of(id, BigInteger.ONE.negate()), pivot.add(BigInteger.ONE).negate());
+            assumption = bound(id, side == 0 ? pivot : pivot.add(BigInteger.ONE), side != 0);
             var input = new ArrayList<>(base);
             input.addAll(cuts);
             int start = input.size();
@@ -125,20 +153,41 @@ final class CountProbing implements AutoCloseable {
         }
     }
 
-    private boolean certify() {
-        var clause = new CountConflict(List.of(assumption));
-        var candidates = new ArrayList<>(learned);
-        candidates.add(clause);
-        var proof = CountProof.certificate("bound_probe", lower.length, base, candidates, null, false);
-        long checkAllowance = Math.min(16_384, Math.min(allowance - work, budget.remainingWork() / 8));
-        if (checkAllowance < 256) return false;
-        // The independent checker has its own strict work counter. Conservatively
-        // charge its entire allowance; actual work is never refunded or hidden.
-        for (long i = 0; i < checkAllowance; i++) budget.check();
-        if (CountProof.verify(proof, checkAllowance) != CountProof.Verdict.VERIFIED) return false;
-        learned.add(clause);
-        budget.exportProof(sink -> sink.add(proof));
-        return true;
+    /** Independent row replay against this immutable box and the already
+     * verified prefix only. Trial bounds and propagation state are not premises. */
+    private boolean replayBound() {
+        int i = replayRow++;
+        var row = i < base.size() ? base.get(i)
+                : i - base.size() < cuts.size() ? cuts.get(i - base.size()) : assumption;
+        if (replay.rejects(row.terms(), row.upper())) return conclude(true);
+        if (i - base.size() < cuts.size()) return false;
+        if (replay.inductive()) return conclude(true);
+        if (!replay.advance()) return conclude(false);
+        replayRow = 0;
+        return false;
+    }
+
+    private boolean conclude(boolean verified) {
+        replay = null;
+        budget.release(replayBytes);
+        replayBytes = 0;
+        if (verified) {
+            learned.add(new CountConflict(List.of(assumption)));
+            budget.exportProof(sink -> sink.addCertificate("bound_probe", lower.length, base, learned, null, false));
+            int id = choices.get(index);
+            if (side == 0) lower[id] = lower[id].max(pivot.add(BigInteger.ONE));
+            else upper[id] = upper[id] == null ? pivot : upper[id].min(pivot);
+            cuts.add(bound(id, side == 0 ? lower[id] : upper[id], side == 0));
+            if (upper[id] != null && lower[id].compareTo(upper[id]) > 0) {
+                infeasible = true;
+                return finish("proven_infeasible");
+            }
+        }
+        if (++side == 2) {
+            side = 0;
+            index++;
+        }
+        return false;
     }
 
     private boolean finish(String detail) {
@@ -163,9 +212,10 @@ final class CountProbing implements AutoCloseable {
     public void close() {
         if (propagating != null) propagating.close();
         propagating = null;
+        replay = null;
         if (seed != null) seed.close();
         seed = null;
-        budget.release(memory);
-        memory = 0;
+        budget.release(memory + replayBytes);
+        memory = replayBytes = 0;
     }
 }

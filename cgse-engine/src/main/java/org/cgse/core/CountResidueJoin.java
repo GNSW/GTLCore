@@ -13,11 +13,29 @@ final class CountResidueJoin implements AutoCloseable {
     record Shape(int variables, int split, int first, int third, int residueBits,
                  int capacity, long bytes, long work) {
         static Shape create(int variables, long span) {
-            if (variables < 4 || variables > 52 || span <= 0 || span > Long.MAX_VALUE / 4) return null;
+            // Each pair code must remain a nonnegative int with room for
+            // 1 << split, and the reflected total uses at most four spans.
+            if (variables < 4 || variables > 2 * (Integer.SIZE - 2) ||
+                    span <= 0 || span > Long.MAX_VALUE / 4) return null;
             int split = (variables + 1) / 2, first = split / 2, third = (variables - split) / 2;
             int largest = Math.max(split - first, variables - split - third);
             int bits = Math.max(1, Math.max(split - 20,
                     Math.min(largest, variables - (64 - Long.numberOfLeadingZeros(span)) - 3)));
+            return layout(variables, split, first, third, bits);
+        }
+
+        // A larger residue key trades more groups for a smaller pair table.
+        // Stop when a quarter dominates the bucket size. All masks still
+        // have the same direct coordinate mapping and positive-only semantics.
+        Shape fit(long available) {
+            Shape result = this;
+            int largest = Math.max(split - first, variables - split - third);
+            for (int bits = residueBits + 1; bits <= largest && result.bytes > available; bits++)
+                result = layout(variables, split, first, third, bits);
+            return result.bytes <= available ? result : null;
+        }
+
+        private static Shape layout(int variables, int split, int first, int third, int bits) {
             int left = 1 << (split - bits), right = 1 << (variables - split - bits);
             int capacity = left * 2;
             long lists = (1L << first) + (1L << (split - first)) +
@@ -301,7 +319,6 @@ final class CountResidueJoin implements AutoCloseable {
     long progress() { return progress; }
     long candidate() { return candidate; }
     boolean probing() { return !done && phase == 3; }
-    long continuationWork() { return done ? 0 : shape.work; }
 
     @Override
     public void close() {

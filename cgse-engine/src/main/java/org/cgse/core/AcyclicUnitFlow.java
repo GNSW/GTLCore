@@ -6,230 +6,327 @@ package org.cgse.core;
 import java.math.BigInteger;
 import java.util.*;
 
-import static java.math.BigInteger.ONE;
 import static java.math.BigInteger.ZERO;
 
 /**
- * Optional ACYCLIC orientation for a closed transfer block feeding one fixed
- * order recipe. No production loop, external supply, state or boundary choice
- * is modeled here. A hint still needs ordinary recovery and physical checks.
+ * Orient a strongly connected block of reversible unit conversions for
+ * one fixed delivery. An ear is a directed path with new interior vertices
+ * and both ends in the earlier block. Removing ears backwards prices each
+ * transfer once. At least one arc of every ear has zero flow, so only a DAG
+ * is proposed. No production cycle or negative conclusion is exported.
  */
-final class AcyclicUnitFlow {
-    private static final int MAX_KEYS = 64;
-    private static final int MAX_EDGES = 96;
-    private static final int MAX_CIRCULATIONS = 16;
+final class AcyclicUnitFlow<K> implements AutoCloseable {
+    record Hint<K>(List<K> order, Map<K, BigInteger> missing,
+                   PlanStep.Sequence witness, Map<String, GraphRecipe<K>> bindings) {}
 
-    private AcyclicUnitFlow() {}
+    private static final class Vertex<K> {
+        final K key;
+        final List<Arc<K>> in = new ArrayList<>(), out = new ArrayList<>();
+        Arc<K> back;
+        BigInteger balance;
+        int degree;
+        boolean entered;
 
-    record Hint<K>(List<K> order, Map<String, BigInteger> counts, Map<K, BigInteger> missing) {}
+        Vertex(K key) { this.key = key; }
+    }
 
-    private record Edge(String id, int from, int to) {}
+    private static final class Arc<K> {
+        final GraphRecipe<K> recipe;
+        final Vertex<K> from, to;
+        boolean first;
+        BigInteger flow = ZERO;
 
-    static <K> Hint<K> propose(List<GraphRecipe<K>> recipes, Map<K, Long> stock, Set<K> external,
-                               Map<K, BigInteger> finalSeeds, K target, long amount, boolean forceCraft,
-                               PlanningBudget budget) {
-        // A network cut, if recorded, is local to these rows. Only a
-        // physically verified candidate can leave this projection.
-        if (!budget.acyclicUnitFlow() || recipes.size() < 3 ||
-                recipes.size() > MAX_EDGES + 1 || !finalSeeds.isEmpty() || amount <= 0 || external.contains(target) ||
-                (!forceCraft && PlanningInventory.exactAmount(stock, target).signum() != 0) ||
-                budget.remainingWork() < 65_536) return null;
-        long bytes = 65_536L + recipes.size() * 2048L;
-        if (!budget.tryReserve(bytes)) return null;
+        Arc(GraphRecipe<K> recipe, Vertex<K> from, Vertex<K> to) {
+            this.recipe = recipe;
+            this.from = from;
+            this.to = to;
+        }
+    }
+
+    private enum Phase { SCAN, BALANCE, SURPLUS, TREE, EXTEND, PRICE, APPLY, SOURCE, RANK, EMIT, DONE }
+
+    private final PlanningBudget budget;
+    private final Iterator<GraphRecipe<K>> recipes;
+    private final Map<K, Long> stock;
+    private final Set<K> external;
+    private final K target;
+    private final BigInteger amount;
+    private final Map<K, Vertex<K>> vertices = new LinkedHashMap<>();
+    private final Set<String> ids = new HashSet<>();
+    private final List<Arc<K>> path = new ArrayList<>();
+    private final Deque<Vertex<K>> queue = new ArrayDeque<>();
+    private final Map<String, GraphRecipe<K>> bindings = new LinkedHashMap<>();
+    private final List<PlanStep> batches = new ArrayList<>();
+    private final List<K> order = new ArrayList<>();
+    private GraphRecipe<K> terminal;
+    private Iterator<Vertex<K>> scan;
+    private Vertex<K> root, purchase;
+    private Arc<K> next;
+    private int cursor, entered, demanded;
+    private long memory;
+    private BigInteger total = ZERO, price = ZERO, offset = ZERO;
+    private Phase phase = Phase.SCAN;
+    private Hint<K> result;
+
+    static <K> AcyclicUnitFlow<K> open(List<GraphRecipe<K>> recipes, Map<K, Long> stock, Set<K> external,
+                                       Set<K> seeds, K target, long amount, boolean forceCraft, PlanningBudget budget) {
+        if (!budget.acyclicUnitFlow() || recipes.size() < 3 || !seeds.isEmpty() || amount <= 0 ||
+                external.contains(target) || !forceCraft && PlanningInventory.exactAmount(stock, target).signum() != 0)
+            return null;
+        // Only a true unit block allocates its ports. Charge the actual
+        // number of distinct vertices and arcs as the scan encounters them.
+        if (!budget.tryReserveSpare(1024L)) return null;
         try {
-            return build(recipes, stock, external, target, BigInteger.valueOf(amount), budget);
-        } finally {
-            budget.release(bytes);
+            var flow = new AcyclicUnitFlow<>(recipes.iterator(), stock, external, target, amount, budget);
+            flow.memory = 1024L;
+            return flow;
+        } catch (RuntimeException | Error failure) {
+            budget.release(1024L);
+            throw failure;
         }
     }
 
-    private static <K> Hint<K> build(List<GraphRecipe<K>> recipes, Map<K, Long> stock, Set<K> external,
-                                     K target, BigInteger amount, PlanningBudget budget) {
-        var indices = new LinkedHashMap<K, Integer>();
-        var edges = new ArrayList<Edge>();
-        var ids = new HashSet<String>();
-        GraphRecipe<K> terminal = null;
-        for (var recipe : recipes) {
-            budget.check();
-            if (recipe.outputs().size() != 1 || !recipe.configurationInputs().isEmpty() ||
-                    recipe.hasInputReturns() || !ids.add(recipe.id())) return null;
-            var product = recipe.outputs().entrySet().iterator().next();
-            if (product.getValue() != 1L) return null;
-            if (target.equals(product.getKey())) {
-                if (terminal != null || recipe.slots().isEmpty() || recipe.slots().size() > MAX_KEYS) return null;
-                terminal = recipe;
-                continue;
-            }
-            if (recipe.slots().size() != 1 || recipe.slots().get(0).amount() != 1L) return null;
-            K from = recipe.slots().get(0).key();
-            if (target.equals(from) || !budget.sameUnit(from, product.getKey())) return null;
-            int a = indices.computeIfAbsent(from, ignored -> indices.size());
-            int b = indices.computeIfAbsent(product.getKey(), ignored -> indices.size());
-            if (indices.size() > MAX_KEYS) return null;
-            edges.add(new Edge(recipe.id(), a, b));
-        }
-        if (terminal == null || !indices.keySet().containsAll(terminal.inputs().keySet())) return null;
-        var keys = List.copyOf(indices.keySet());
-        var outgoing = new ArrayList<List<Integer>>();
-        var incoming = new ArrayList<List<Integer>>();
-        for (int i = 0; i < keys.size(); i++) {
-            outgoing.add(new ArrayList<>());
-            incoming.add(new ArrayList<>());
-        }
-        for (int i = 0; i < edges.size(); i++) {
-            outgoing.get(edges.get(i).from()).add(i);
-            incoming.get(edges.get(i).to()).add(i);
-        }
-        if (!connected(edges, outgoing, false, budget) || !connected(edges, incoming, true, budget)) return null;
-        var balance = new BigInteger[keys.size()];
-        BigInteger total = ZERO;
-        for (int i = 0; i < keys.size(); i++) {
-            budget.check();
-            K key = keys.get(i);
-            if (external.contains(key) || !budget.sameUnit(keys.get(0), key)) return null;
-            BigInteger available = PlanningInventory.exactAmount(stock, key);
-            if (available.signum() < 0) return null;
-            BigInteger needed = amount.multiply(BigInteger.valueOf(terminal.inputs().getOrDefault(key, 0L)));
-            balance[i] = available.subtract(needed);
-            total = total.add(balance[i]);
-        }
-
-        // Summing the rows cancels every internal transfer. When total is
-        // negative, zero refill is impossible in this projection alone.
-        BigInteger gap = total.negate().max(ZERO);
-        int variables = edges.size() + (gap.signum() == 0 ? 0 : keys.size());
-        var rows = new ArrayList<ExactLinearProgram.Constraint>();
-        var terms = new ArrayList<Map<Integer, BigInteger>>();
-        for (int i = 0; i < keys.size(); i++) terms.add(new LinkedHashMap<>());
-        for (int i = 0; i < edges.size(); i++) {
-            var edge = edges.get(i);
-            terms.get(edge.from()).put(i, ONE);
-            terms.get(edge.to()).put(i, ONE.negate());
-        }
-        var refill = new LinkedHashMap<Integer, BigInteger>();
-        for (int i = 0; i < keys.size(); i++) {
-            budget.check();
-            if (gap.signum() > 0) {
-                terms.get(i).put(edges.size() + i, ONE.negate());
-                refill.put(edges.size() + i, ONE);
-            }
-            rows.add(new ExactLinearProgram.Constraint(terms.get(i), balance[i]));
-        }
-        if (!refill.isEmpty()) rows.add(new ExactLinearProgram.Constraint(refill, gap));
-
-        var lower = new BigInteger[variables];
-        Arrays.fill(lower, ZERO);
-        BigInteger[] flow;
-        try (var network = new CountNetwork(rows, lower, new BigInteger[variables], budget)) {
-            // CountNetwork caps its own work at 1/16 of the remaining search
-            // account. No minimization, retries, or second solve on failure.
-            while (!network.step()) {}
-            flow = network.counts();
-        }
-        if (flow == null) return null;
-        var missing = new LinkedHashMap<K, BigInteger>();
-        for (int i = 0; i < variables - edges.size(); i++) {
-            var added = flow[edges.size() + i];
-            if (added.signum() > 0) missing.put(keys.get(i), added);
-        }
-        int removed = cancelCirculations(edges, flow, outgoing, budget);
-        if (removed < 0) return null;
-
-        // Emit only positive transfers in topological order. Include every
-        // untouched vertex too, so the ordinary DAG filter can rank all ports.
-        int[] degree = new int[keys.size()];
-        for (int i = 0; i < edges.size(); i++) if (flow[i].signum() > 0) {
-            var edge = edges.get(i);
-            degree[edge.to()]++;
-        }
-        var queue = new ArrayDeque<Integer>();
-        // A purchased input with no incoming transfer is a source of this
-        // allocation. Rank it before idle vertices so an unused back edge
-        // does not reopen that supply boundary in the filtered catalog.
-        for (int i = 0; i < degree.length; i++)
-            if (degree[i] == 0 && missing.containsKey(keys.get(i))) queue.add(i);
-        for (int i = 0; i < degree.length; i++)
-            if (degree[i] == 0 && !missing.containsKey(keys.get(i))) queue.add(i);
-        var order = new ArrayList<K>();
-        var counts = new LinkedHashMap<String, BigInteger>();
-        while (!queue.isEmpty()) {
-            budget.check();
-            int from = queue.removeFirst();
-            order.add(keys.get(from));
-            for (int i : outgoing.get(from)) {
-                if (flow[i].signum() == 0) continue;
-                var edge = edges.get(i);
-                counts.put(edge.id(), flow[i]);
-                if (--degree[edge.to()] == 0) queue.addLast(edge.to());
-            }
-        }
-        if (order.size() != keys.size()) return null;
-        order.add(target);
-        counts.put(terminal.id(), amount);
-        budget.note("acyclic_unit_flow", "keys=" + keys.size() + "; edges=" + edges.size() +
-                "; removed=" + removed + "; gap=" + gap);
-        return new Hint<>(List.copyOf(order), Collections.unmodifiableMap(counts), Collections.unmodifiableMap(missing));
+    private AcyclicUnitFlow(Iterator<GraphRecipe<K>> recipes, Map<K, Long> stock, Set<K> external,
+                            K target, long amount, PlanningBudget budget) {
+        this.recipes = recipes;
+        this.stock = stock;
+        this.external = external;
+        this.target = target;
+        this.amount = BigInteger.valueOf(amount);
+        this.budget = budget;
     }
 
-    /** Require one reversible transfer block, not several unrelated sets of materials. */
-    private static boolean connected(List<Edge> edges, List<List<Integer>> ports, boolean reverse, PlanningBudget budget) {
-        var seen = new BitSet();
-        var queue = new ArrayDeque<Integer>();
-        queue.add(0);
-        seen.set(0);
-        while (!queue.isEmpty()) {
-            for (int i : ports.get(queue.removeFirst())) {
-                budget.check();
-                var edge = edges.get(i);
-                int next = reverse ? edge.from() : edge.to();
-                if (!seen.get(next)) {
-                    seen.set(next);
-                    queue.addLast(next);
-                }
-            }
+    Hint<K> result() { return result; }
+
+    /** One recipe, vertex or arc, with no recursion or retained time mark. */
+    boolean step() {
+        if (phase == Phase.DONE) return true;
+        budget.check();
+        switch (phase) {
+            case SCAN -> read();
+            case BALANCE -> balance();
+            case SURPLUS -> surplus();
+            case TREE -> reverse();
+            case EXTEND -> extend();
+            case PRICE -> price();
+            case APPLY -> apply();
+            case SOURCE -> source();
+            case RANK -> rank();
+            case EMIT -> emit();
+            default -> throw new IllegalStateException();
         }
-        return seen.cardinality() == ports.size();
+        return phase == Phase.DONE;
     }
 
-    /** Removing the minimum positive circulation preserves every material row.
-     * Each pass eliminates at least one edge, including for antiparallel pairs. */
-    private static int cancelCirculations(List<Edge> edges, BigInteger[] flow, List<List<Integer>> outgoing,
-                                          PlanningBudget budget) {
-        int size = outgoing.size();
-        int[] parent = new int[size], state = new int[size];
-        for (int removed = 0; removed <= MAX_CIRCULATIONS; removed++) {
-            Arrays.fill(parent, -1);
-            Arrays.fill(state, 0);
-            // DFS over positive edges. A grey successor is an ancestor.
-            boolean changed = false;
-            for (int i = 0; i < size && !changed; i++)
-                if (state[i] == 0) changed = cancelOne(i, edges, flow, outgoing, parent, state, budget);
-            if (!changed) return removed;
+    private void read() {
+        if (!recipes.hasNext()) {
+            if (terminal == null || root == null) { phase = Phase.DONE; return; }
+            scan = vertices.values().iterator();
+            phase = Phase.BALANCE;
+            return;
         }
-        return -1;
+        var recipe = recipes.next();
+        if (recipe.outputs().size() != 1 || !recipe.configurationInputs().isEmpty() || recipe.hasInputReturns()) {
+            phase = Phase.DONE;
+            return;
+        }
+        var product = recipe.outputs().entrySet().iterator().next();
+        if (product.getValue() != 1L) { phase = Phase.DONE; return; }
+        K to = product.getKey();
+        if (target.equals(to)) {
+            if (terminal != null || recipe.slots().isEmpty() || !ids.add(recipe.id())) phase = Phase.DONE;
+            else terminal = recipe;
+            return;
+        }
+        if (recipe.slots().size() != 1 || recipe.slots().get(0).amount() != 1L) { phase = Phase.DONE; return; }
+        K from = recipe.slots().get(0).key();
+        if (target.equals(from) || from.equals(to) || !budget.sameUnit(from, to)) { phase = Phase.DONE; return; }
+        // Per-key adjacency, queue, exact balances and final ordering.
+        long bytes = 480L +
+                (vertices.containsKey(from) ? 0 : 768) + (vertices.containsKey(to) ? 0 : 768);
+        if (!budget.tryReserveSpare(bytes)) { phase = Phase.DONE; return; }
+        memory += bytes;
+        if (!ids.add(recipe.id())) { phase = Phase.DONE; return; }
+        var edge = new Arc<>(recipe, vertices.computeIfAbsent(from, Vertex::new), vertices.computeIfAbsent(to, Vertex::new));
+        edge.from.out.add(edge);
+        edge.to.in.add(edge);
+        if (root == null) root = edge.from;
     }
 
-    private static boolean cancelOne(int from, List<Edge> edges, BigInteger[] flow, List<List<Integer>> outgoing,
-                                     int[] parent, int[] state, PlanningBudget budget) {
-        state[from] = 1;
-        for (int i : outgoing.get(from)) {
-            budget.check();
-            var edge = edges.get(i);
-            if (flow[i].signum() <= 0) continue;
-            int to = edge.to();
-            if (state[to] == 0) {
-                parent[to] = i;
-                if (cancelOne(to, edges, flow, outgoing, parent, state, budget)) return true;
-            } else if (state[to] == 1) {
-                BigInteger delta = flow[i];
-                for (int v = from; v != to; v = edges.get(parent[v]).from()) delta = delta.min(flow[parent[v]]);
-                flow[i] = flow[i].subtract(delta);
-                for (int v = from; v != to; v = edges.get(parent[v]).from())
-                    flow[parent[v]] = flow[parent[v]].subtract(delta);
-                return true;
-            }
+    private void balance() {
+        if (!scan.hasNext()) {
+            if (terminal.inputs().size() != demanded) { phase = Phase.DONE; return; }
+            scan = vertices.values().iterator();
+            phase = Phase.SURPLUS;
+            return;
         }
-        state[from] = 2;
-        return false;
+        var v = scan.next();
+        if (external.contains(v.key) || !budget.sameUnit(root.key, v.key)) { phase = Phase.DONE; return; }
+        var available = PlanningInventory.exactAmount(stock, v.key);
+        if (available.signum() < 0) { phase = Phase.DONE; return; }
+        var units = terminal.inputs().get(v.key);
+        if (units != null) demanded++;
+        v.balance = units == null ? available : available.subtract(amount.multiply(BigInteger.valueOf(units)));
+        total = total.add(v.balance);
+    }
+
+    private void surplus() {
+        // A unit transfer preserves the total. Leave any unnecessary
+        // surplus in its original stack instead of transporting it.
+        if (total.signum() > 0 && scan.hasNext()) {
+            var v = scan.next();
+            if (v.balance.signum() > 0) {
+                var unused = v.balance.min(total);
+                total = total.subtract(unused);
+                v.balance = v.balance.subtract(unused);
+            }
+            return;
+        }
+        queue.add(root);
+        phase = Phase.TREE;
+    }
+
+    // Reverse BFS gives each reachable vertex one arc closer to the root.
+    private void reverse() {
+        if (queue.isEmpty()) {
+            root.entered = true;
+            entered = 1;
+            queue.add(root);
+            phase = Phase.EXTEND;
+            return;
+        }
+        var v = queue.getFirst();
+        if (cursor == v.in.size()) { queue.removeFirst(); cursor = 0; return; }
+        var arc = v.in.get(cursor++);
+        if (arc.from != root && arc.from.back == null) {
+            arc.from.back = arc;
+            queue.add(arc.from);
+        }
+    }
+
+    // Follow a boundary arc, then the return tree until the first re-entry.
+    // A failed return or an untouched vertex is not one closed transfer block.
+    private void extend() {
+        if (next != null) {
+            path.add(next);
+            var v = next.to;
+            if (v.entered) { next = null; return; }
+            v.entered = true;
+            entered++;
+            queue.add(v);
+            next = v.back;
+            if (next == null) phase = Phase.DONE;
+            return;
+        }
+        if (queue.isEmpty()) {
+            if (entered != vertices.size()) { phase = Phase.DONE; return; }
+            cursor = path.size();
+            phase = Phase.PRICE;
+            return;
+        }
+        var v = queue.getFirst();
+        if (cursor == v.out.size()) { queue.removeFirst(); cursor = 0; return; }
+        var arc = v.out.get(cursor++);
+        if (!arc.to.entered) {
+            arc.first = true;
+            next = arc;
+        }
+    }
+
+    // f(out) = f(in) + balance. Start with last flow zero and derive
+    // all other flows backwards. Adding the same offset to every arc
+    // preserves every interior equation and makes the minimum flow zero.
+    private void price() {
+        if (cursor == 0) {
+            if (!root.balance.equals(total)) throw new IllegalStateException("Unit flow imbalance");
+            if (total.signum() < 0) purchase = root;
+            phase = Phase.SOURCE;
+            return;
+        }
+        var arc = path.get(--cursor);
+        arc.flow = price;
+        offset = offset.max(price.negate());
+        if (arc.first) {
+            var last = path.get(path.size() - 1);
+            arc.from.balance = arc.from.balance.subtract(price.add(offset));
+            last.to.balance = last.to.balance.add(offset);
+            phase = Phase.APPLY;
+        } else price = price.subtract(arc.from.balance);
+    }
+
+    private void apply() {
+        var arc = path.remove(path.size() - 1);
+        arc.flow = arc.flow.add(offset);
+        if (arc.flow.signum() > 0) {
+            arc.to.degree++;
+            arc.to.back = arc;
+        }
+        if (arc.first) {
+            offset = price = ZERO;
+            phase = Phase.PRICE;
+        }
+    }
+
+    // Move a conditional purchase to the source of a positive path so
+    // the projected recipe domain never charges a non-leaf shortfall.
+    private void source() {
+        if (purchase != null && purchase.degree > 0) {
+            var arc = purchase.back;
+            arc.flow = arc.flow.subtract(total);
+            purchase = arc.from;
+        } else {
+            if (purchase != null) queue.add(purchase);
+            scan = vertices.values().iterator();
+            phase = Phase.RANK;
+        }
+    }
+
+    private void rank() {
+        if (scan.hasNext()) {
+            var v = scan.next();
+            if (v.degree == 0 && v != purchase) queue.add(v);
+        } else phase = Phase.EMIT;
+    }
+
+    private void batch(GraphRecipe<K> recipe, BigInteger runs) {
+        bindings.put(recipe.id(), recipe);
+        batches.add(PlanStep.batch(recipe.id(), runs));
+    }
+
+    private void emit() {
+        if (queue.isEmpty()) {
+            if (order.size() != vertices.size()) throw new IllegalStateException("Cyclic transfer support");
+            order.add(target);
+            batch(terminal, amount);
+            result = new Hint<>(Collections.unmodifiableList(order),
+                    purchase == null ? Map.of() : Map.of(purchase.key, total.negate()),
+                    FrozenPlanSteps.owned(batches), Collections.unmodifiableMap(bindings));
+            budget.note("acyclic_unit_flow", "keys=" + vertices.size() + "; transfers=" + (bindings.size() - 1) +
+                    "; gap=" + total.negate());
+            phase = Phase.DONE;
+            return;
+        }
+        var v = queue.getFirst();
+        if (cursor == 0) order.add(v.key);
+        if (cursor == v.out.size()) { queue.removeFirst(); cursor = 0; return; }
+        var arc = v.out.get(cursor++);
+        if (arc.flow.signum() == 0) return;
+        batch(arc.recipe, arc.flow);
+        if (--arc.to.degree == 0) queue.add(arc.to);
+    }
+
+    /** The immutable result is now owned by the compiled domain. */
+    long transferReservation() {
+        if (result == null) throw new IllegalStateException();
+        long bytes = 512L + 320L * bindings.size() + 64L * (order.size() + (long) result.missing().size());
+        if (bytes > memory) throw new IllegalStateException("Unfunded flow result");
+        memory -= bytes;
+        return bytes;
+    }
+
+    @Override public void close() {
+        phase = Phase.DONE;
+        budget.release(memory);
+        memory = 0;
     }
 }

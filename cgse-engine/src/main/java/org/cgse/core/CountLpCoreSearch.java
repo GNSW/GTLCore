@@ -7,7 +7,7 @@ import java.math.BigInteger;
 import java.util.*;
 
 /**
- * Boolean LP cores. Free the fractional coordinates and a small number
+ * Boolean LP cores. Free the fractional coordinates and an expanding prefix
  * of cheap integral coordinates, then retain weighted Boolean conflict learning
  * inside that core. Unlike a bounded-flip neighborhood, all combinations of its
  * released coordinates are available. A negative answer covers the
@@ -15,16 +15,12 @@ import java.util.*;
  */
 final class CountLpCoreSearch implements AutoCloseable {
     private final PlanningBudget.Charges charges = new PlanningBudget.Charges();
-    private static final int MAX_CORE = 32, MAX_RELEASED = 16;
-    private static final long MAX_WORK = 4_194_304;
 
     private final List<ExactLinearProgram.Constraint> original;
     private final BigInteger[] lower, upper, seed;
     private final int[] fractional, integral;
     private final PlanningBudget budget;
-    private final long allowance;
-    private final int maximumReleased;
-    private long work, memory, projectionMemory, visitStarted, coreStarted;
+    private long work, memory, projectionMemory, visitStarted;
     private int released, cursor, attempts;
     private int[] map, free;
     private List<ExactLinearProgram.Constraint> projected;
@@ -32,18 +28,13 @@ final class CountLpCoreSearch implements AutoCloseable {
     private BigInteger[] counts;
     private boolean complete, infeasible;
 
-    private static final class Stop extends RuntimeException {
-        Stop() { super(null, null, false, false); }
-    }
-
     static CountLpCoreSearch create(List<ExactLinearProgram.Constraint> rows, BigInteger[] lower,
                                     BigInteger[] upper, double[] point, ExactLinearProgram.Constraint prices,
                                     PlanningBudget budget) {
         budget.checkpoint();
         int n = lower.length;
-        long allowance = Math.min(MAX_WORK, budget.remainingWork() / 8);
-        if (n < 2 || n > 128 || upper.length != n || point == null || point.length != n || prices == null ||
-                rows.isEmpty() || rows.size() > 64 || allowance < 262144) return null;
+        if (n < 2 || upper.length != n || point == null || point.length != n || prices == null ||
+                rows.isEmpty()) return null;
         long bytes = 2048L + 256L * n + 32L * rows.size();
         if (!budget.tryReserve(bytes)) return null;
         long started = budget.threadTicks();
@@ -61,12 +52,12 @@ final class CountLpCoreSearch implements AutoCloseable {
                 if (point[i] > 1e-6 && point[i] < 1 - 1e-6) fractional.add(i);
                 else integral.add(i);
             }
-            if (fractional.isEmpty() || fractional.size() >= MAX_CORE || integral.isEmpty()) return null;
+            if (fractional.isEmpty() || integral.isEmpty()) return null;
             // A price is an ordering hint only. No supplied row or floating
             // value becomes an axiom or an exclusion of the original domain.
             for (var term : prices.terms().entrySet()) {
                 budget.check();
-                if (term.getKey() < 0 || term.getKey() >= n || term.getValue().bitLength() > 1024) return null;
+                if (term.getKey() < 0 || term.getKey() >= n) return null;
             }
             integral.sort((a, b) -> {
                 var x = prices.terms().getOrDefault(a, BigInteger.ZERO);
@@ -75,7 +66,7 @@ final class CountLpCoreSearch implements AutoCloseable {
                 return x.abs().compareTo(y.abs());
             });
             var result = new CountLpCoreSearch(rows, lower, upper, seed, fractional, integral, budget,
-                    allowance, bytes, budget.threadTicks() - started);
+                    bytes, budget.threadTicks() - started);
             bytes = 0;
             return result;
         } finally { budget.release(bytes); }
@@ -83,7 +74,7 @@ final class CountLpCoreSearch implements AutoCloseable {
 
     private CountLpCoreSearch(List<ExactLinearProgram.Constraint> rows, BigInteger[] lower, BigInteger[] upper,
                                BigInteger[] seed, List<Integer> fractional, List<Integer> integral,
-                               PlanningBudget budget, long allowance, long memory, long preparationTicks) {
+                               PlanningBudget budget, long memory, long preparationTicks) {
         original = List.copyOf(rows);
         this.lower = lower.clone();
         this.upper = upper.clone();
@@ -91,11 +82,9 @@ final class CountLpCoreSearch implements AutoCloseable {
         this.fractional = fractional.stream().mapToInt(Integer::intValue).toArray();
         this.integral = integral.stream().mapToInt(Integer::intValue).toArray();
         this.budget = budget;
-        this.allowance = allowance;
         this.memory = memory;
         this.work = charges.addTicks(preparationTicks);
-        maximumReleased = Math.min(MAX_RELEASED, Math.min(integral.size(), MAX_CORE - fractional.size()));
-        released = Math.min(8, maximumReleased);
+        released = Math.min(fractional.size(), integral.size());
     }
 
     boolean step() {
@@ -103,24 +92,29 @@ final class CountLpCoreSearch implements AutoCloseable {
         budget.checkpoint();
         visitStarted = budget.threadTicks();
         try {
-            check();
-            if (projected == null && !beginCore()) return finish("workspace_declined");
-            if (cursor < original.size()) {
+            budget.check();
+            if (search == null && projected == null && !beginCore()) return finish("workspace_declined");
+            if (search == null && cursor < original.size()) {
                 var row = original.get(cursor++);
-                if (row.upper().bitLength() > 1024) return finish("magnitude_declined");
                 var terms = new TreeMap<Integer, BigInteger>();
                 var bound = row.upper();
                 for (var term : row.terms().entrySet()) {
-                    check();
+                    budget.check();
                     int id = term.getKey();
                     var a = term.getValue();
-                    if (id < 0 || id >= map.length || a.bitLength() > 1024) return finish("magnitude_declined");
-                    if (map[id] >= 0) terms.put(map[id], a);
-                    else if (seed[id].signum() != 0) {
-                        integer(Math.max(bound.bitLength(), a.bitLength()));
+                    if (id < 0 || id >= map.length) return finish("invalid_coordinate");
+                    if (map[id] >= 0) {
+                        // Charge for the ordered map and the immutable row copy only
+                        // where an actual nonzero is retained. Coefficients are shared.
+                        if (!retain(192)) return finish("workspace_declined");
+                        terms.put(map[id], a);
+                    } else if (seed[id].signum() != 0) {
+                        budget.operation(PlanningBudget.Operation.INTEGER, Math.max(bound.bitLength(), a.bitLength()));
                         bound = bound.subtract(a);
                     }
                 }
+                if (bound != row.upper() && !retain(48L + (bound.bitLength() + 7L) / 8))
+                    return finish("workspace_declined");
                 projected.add(new ExactLinearProgram.Constraint(terms, bound));
                 return false;
             }
@@ -129,69 +123,70 @@ final class CountLpCoreSearch implements AutoCloseable {
                 var high = new BigInteger[free.length];
                 Arrays.fill(low, BigInteger.ZERO);
                 Arrays.fill(high, BigInteger.ONE);
-                search = new CountCdcl(projected, low, high, budget, 65536).retained();
+                search = new CountCdcl(projected, low, high, budget);
             }
             if (!search.step()) return false;
             var candidate = search.counts();
             if (candidate != null) {
-                var restored = seed.clone();
-                for (int i = 0; i < free.length; i++) { check(); restored[free[i]] = candidate[i]; }
+                var restored = free == null ? candidate : seed.clone();
+                if (free != null) {
+                    for (int i = 0; i < free.length; i++) { budget.check(); restored[free[i]] = candidate[i]; }
+                }
                 if (!valid(restored)) return finish("candidate_rejected");
                 counts = restored;
                 return finish("verified_candidate");
             }
-            if (search.paused() && (released == maximumReleased || spent() - coreStarted < allowance / 4)) {
-                search.resume(Math.min(65536, Math.max(1, allowance - spent())));
-                return false;
-            }
-            // maximumReleased can be a policy cap. Only the actual
-            // number of non-fixed coordinates proves complete coverage.
-            if (released == integral.length && search.infeasible()) {
+            if (!search.infeasible()) return finish("core_unresolved");
+            if (released == integral.length) {
                 infeasible = true;
                 return finish("model_infeasible");
             }
             // Every expansion has different fixing assumptions. Discard the
             // old core's clauses, even when it was exhaustively closed.
             clearCore();
-            if (released == maximumReleased) return finish("core_unresolved");
-            released = Math.min(maximumReleased, 2 * released);
+            released += Math.min(released, integral.length - released);
             return false;
-        } catch (Stop stopped) {
-            return finish("work_limit");
         } finally { work += charges.add(budget, visitStarted); }
     }
 
+    private boolean retain(long bytes) {
+        if (!budget.tryReserveSpare(bytes)) return false;
+        projectionMemory += bytes;
+        return true;
+    }
+
     private boolean beginCore() {
-        long bytes = 1024L + 32L * lower.length + 128L * original.size() +
-                320L * original.size() * (fractional.length + released);
-        if (bytes > budget.availableBytes() / 8 || !budget.tryReserve(bytes)) return false;
-        projectionMemory = bytes;
+        // A completed projection already checked every input coordinate.
+        // On unrestricted expansion, CDCL can now read the original rows directly.
+        if (attempts++ > 0 && released == integral.length) {
+            search = new CountCdcl(original, lower, upper, budget);
+            return true;
+        }
+        if (!retain(1024L + 32L * lower.length + 128L * original.size())) return false;
         map = new int[lower.length];
         Arrays.fill(map, -1);
         free = new int[fractional.length + released];
         for (int i = 0; i < free.length; i++) {
-            check();
+            budget.check();
             free[i] = i < fractional.length ? fractional[i] : integral[i - fractional.length];
             map[free[i]] = i;
         }
         cursor = 0;
-        projected = new ArrayList<>();
-        coreStarted = spent();
-        attempts++;
+        projected = new ArrayList<>(original.size());
         return true;
     }
 
     private boolean valid(BigInteger[] candidate) {
         for (int i = 0; i < candidate.length; i++) {
-            check();
+            budget.check();
             if (candidate[i].compareTo(lower[i]) < 0 || candidate[i].compareTo(upper[i]) > 0) return false;
         }
         for (var row : original) {
             var sum = BigInteger.ZERO;
             for (var term : row.terms().entrySet()) {
-                check();
+                budget.check();
                 if (candidate[term.getKey()].signum() == 0) continue;
-                integer(Math.max(sum.bitLength(), term.getValue().bitLength()));
+                budget.operation(PlanningBudget.Operation.INTEGER, Math.max(sum.bitLength(), term.getValue().bitLength()));
                 sum = sum.add(term.getValue());
             }
             if (sum.compareTo(row.upper()) > 0) return false;
@@ -200,8 +195,6 @@ final class CountLpCoreSearch implements AutoCloseable {
     }
 
     private long spent() { return work + charges.pending(budget, visitStarted); }
-    private void check() { if (spent() >= allowance) throw new Stop(); budget.check(); }
-    private void integer(int bits) { if (spent() >= allowance) throw new Stop(); budget.operation(PlanningBudget.Operation.INTEGER, bits); }
     private boolean finish(String detail) {
         complete = true;
         budget.note("count_lp_core", detail + "; fractional=" + fractional.length + "; released=" + released +

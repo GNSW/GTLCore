@@ -6,14 +6,22 @@ package org.cgse.core;
 import java.math.BigInteger;
 import java.util.*;
 
-/** Sparse state equation of a bounded backward closure, including every source. */
+/** Sparse state equation of a backward closure, including every source. */
 final class RecipeCountModel<K> extends CountScheduleInput<K> {
-    static final long BASE_WORKSPACE = 512L * 1024;
+    // Model shell and collection headers. Closure traversal and live sparse
+    // rows are charged separately, on both fresh and cached models.
+    static final long BASE_WORKSPACE = 1024L;
 
+    // Producer ordinals belong to this exact ordered source catalog. A
+    // terminal, regional or funded projection has no authority to export them.
+    List<GraphRecipe<K>> sourceCatalog;
     List<GraphRecipe<K>> verificationRecipes;
     Set<String> verificationExcluded = Set.of();
     final Map<K, Integer> ids;
     final Map<K, BigInteger> productionGoals = new LinkedHashMap<>();
+    // Count both sides of a returned input, even when its net row cancels.
+    // The closure already paid for this pass. Branches must not rescan it.
+    final long incidences;
     final List<ExactLinearProgram.Constraint> constraints = new ArrayList<>();
     final List<K> rowKeys = new ArrayList<>();
     CountRecoveryTemplates<K> recoveryTemplates;
@@ -36,67 +44,80 @@ final class RecipeCountModel<K> extends CountScheduleInput<K> {
                                           PlanningBudget budget) {
         // Sparse preprocessing is sized by incidences, independently of the
         // much smaller dense-simplex limits in the integer branch strategy.
-        return create(compiler, target, amount, stock, seeds, external, excluded, force, budget, 8192, 8192);
+        return create(compiler, target, amount, stock, seeds, external, excluded, force, budget, false);
     }
 
     static <K> RecipeCountModel<K> forBounds(GraphCompiler<K> compiler, K target, long amount, Map<K, Long> stock,
                                              Map<K, Long> seeds, Set<K> external, Set<String> excluded, PlanningBudget budget) {
-        return create(compiler, target, amount, stock, seeds, external, excluded, false, budget, 8192, 8192);
+        return create(compiler, target, amount, stock, seeds, external, excluded, false, budget);
     }
 
     static <K> RecipeCountModel<K> forProofs(GraphCompiler<K> compiler, K target, long amount, Map<K, Long> stock,
                                              Map<K, Long> seeds, Set<K> external, Set<String> excluded, boolean force,
                                              PlanningBudget budget) {
-        return create(compiler, target, amount, stock, seeds, external, excluded, force, budget, 8192, 8192);
+        return create(compiler, target, amount, stock, seeds, external, excluded, force, budget);
+    }
+
+    /** Positive-only terminal proposal over the original physical bindings.
+     * Supplied inputs terminate discovery but do not replace target production. */
+    static <K> RecipeCountModel<K> terminalProposal(GraphCompiler<K> compiler, K target, long amount,
+                                                   Map<K, Long> stock, Map<K, Long> seeds, Set<K> supplied,
+                                                   Set<String> excluded, boolean force, PlanningBudget budget) {
+        return create(compiler, target, amount, stock, seeds, supplied, excluded, force, budget, true);
     }
 
     private static <K> RecipeCountModel<K> create(GraphCompiler<K> compiler, K target, long amount, Map<K, Long> stock,
                                                   Map<K, Long> seeds, Set<K> external, Set<String> excluded, boolean force,
-                                                  PlanningBudget budget, int maxKeys, int maxRecipes) {
-        // Limits apply to this aid, never to the engine's large compiled DAGs.
-        long workspace = BASE_WORKSPACE;
-        if (!budget.tryReserve(workspace)) {
-            budget.note("count_model", "skipped; workspace_bytes=" + workspace + "; insufficient memory");
-            return null;
-        }
+                                                  PlanningBudget budget, boolean terminal) {
+        long workspace = 0;
         try {
             CountCatalog<K> cached = null;
-            try {
+            if (!terminal) try {
                 cached = compiler.countCatalog(target, seeds.keySet(), excluded, external);
             } catch (RuntimeException failure) {
                 PlanRetention.secondaryFailure(budget, "count_lookup", failure);
             }
-            if (cached != null && (cached.keys.size() > maxKeys || cached.recipes.size() > maxRecipes))
-                cached = null;
             if (cached != null) budget.check();
             var closure = cached != null ? cached.closure() :
-                    compiler.countClosure(target, seeds.keySet(), excluded, maxKeys, maxRecipes, budget);
+                    compiler.countClosure(target, seeds.keySet(), excluded, budget,
+                            terminal ? external : Set.of());
             if (closure == null) return null;
             var recipes = closure.recipes();
             var keys = closure.keys();
             // The overlay borrows external in both paths. Its immutable cache
             // key is charged to the catalog, never to the sparse workspace.
-            long sparseBytes = 128L * closure.weight();
-            var goals = goals(target, amount, seeds);
-            if (force) sparseBytes += productionBytes(recipes.size(), PlanningInventory.exactAmount(stock, target),
-                    amount, goals.get(target), external.contains(target));
+            // Reserve the complete sparse model even if some immutable rows
+            // are shared. A concurrent cache eviction must not shrink the
+            // active request's memory charge or change its admission.
+            long fixed = BASE_WORKSPACE + 96L * (1L + seeds.size()) + 24L * recipes.size() + 384L * keys.size();
+            if (closure.incidences() > (Long.MAX_VALUE - fixed) / 128L) return null;
+            long sparseBytes = fixed + 128L * closure.incidences();
+            if (force) {
+                BigInteger goal = PlanningInventory.exactAmount(seeds, target).add(BigInteger.valueOf(amount));
+                long extra = productionBytes(recipes.size(), PlanningInventory.exactAmount(stock, target),
+                        amount, goal, external.contains(target));
+                if (sparseBytes > Long.MAX_VALUE - extra) return null;
+                sparseBytes += extra;
+            }
             if (!budget.tryReserve(sparseBytes)) {
                 budget.note("count_model", "skipped; sparse_bytes=" + sparseBytes + "; insufficient memory");
                 return null;
             }
             workspace += sparseBytes;
+            var goals = goals(target, amount, seeds);
             var model = cached != null ? new RecipeCountModel<>(cached, stock, external, budget, goals) :
-                    new RecipeCountModel<>(recipes, keys, stock, external, budget, goals,
-                            compiler.catalogIndex(), compiler.reuseCountCatalogs() ? compiler : null);
+                    new RecipeCountModel<>(recipes, keys, stock, external, budget, goals, closure.incidences(),
+                            compiler.catalogIndex(), !terminal && compiler.reuseCountCatalogs() ? compiler : null);
             model.attach(compiler, excluded);
+            if (!terminal) model.sourceCatalog = compiler.catalog();
             if (force) model.requireProduction(target, amount);
             if (cached != null) {
                 budget.note("count_catalog", "reused; recipes=" + recipes.size() + "; materials=" + keys.size());
-            } else if (compiler.reuseCountCatalogs() && GraphCompiler.cacheableCountCatalog(
+            } else if (!terminal && compiler.reuseCountCatalogs() && GraphCompiler.cacheableCountCatalog(
                     closure.weight() + external.size(), seeds.size(), excluded.size(), external.size())) {
                 try {
-                    compiler.rememberCountCatalog(target, seeds.keySet(), excluded, external,
-                            new CountCatalog<>(model, closure.incidences(), budget));
+                    var snapshot = CountCatalog.snapshot(model, closure.incidences(), budget);
+                    if (snapshot != null) compiler.rememberCountCatalog(target, seeds.keySet(), excluded, external, snapshot);
                 } catch (RuntimeException failure) {
                     PlanRetention.secondaryFailure(budget, "count_publish", failure);
                 }
@@ -109,65 +130,175 @@ final class RecipeCountModel<K> extends CountScheduleInput<K> {
         }
     }
 
-    private static final int REGION_ROWS = 256;
+    /** A selected region is a local relaxation. Keep upstream ports and projected
+     * co-products in the physical key table. Materialize only constrained rows,
+     * in their original order. A declined allocation yields no proof. */
+    static final class Region<K> implements AutoCloseable {
+        private final List<GraphRecipe<K>> recipes;
+        private final Map<K, BigInteger> goals;
+        private final Map<K, Long> stock;
+        private final Set<K> external;
+        private final PlanningBudget budget;
+        private final Map<K, Integer> ids = new LinkedHashMap<>();
+        private final List<K> keys = new ArrayList<>();
+        private final Set<K> supplied = new LinkedHashSet<>();
+        private final BitSet produced = new BitSet(), consumed = new BitSet();
+        private final List<ExactLinearProgram.RowBuilder> rows = new ArrayList<>();
+        // Index ports, open rows, append coefficients, freeze. Each cursor
+        // owns its iteration state so migration never restarts a large row.
+        private int phase, position;
+        private Iterator<K> ports;
+        private boolean outputs;
+        private long bytes, entries;
+        private RecipeCountModel<K> result;
+        private boolean finiteInputs;
+        private BigInteger residual = BigInteger.ZERO, cost = BigInteger.ZERO;
+        private boolean conserved = true;
 
-    /** Selected region only: upstream inputs are left for backward propagation. */
-    static <K> RecipeCountModel<K> region(List<GraphRecipe<K>> recipes, Map<K, BigInteger> goals,
-                                          Map<K, Long> stock, Set<K> external, PlanningBudget budget) {
-        return region(recipes, goals, stock, external, budget, false);
-    }
-
-    static <K> RecipeCountModel<K> region(List<GraphRecipe<K>> recipes, Map<K, BigInteger> goals,
-                                          Map<K, Long> stock, Set<K> external, PlanningBudget budget,
-                                          boolean projectSurplus) {
-        if (recipes.size() > 192) return null;
-        Set<K> keys = new LinkedHashSet<>(), produced = new LinkedHashSet<>();
-        long entries = 0;
-        boolean coProducts = false;
-        for (GraphRecipe<K> recipe : recipes) {
-            budget.check();
-            keys.addAll(recipe.inputs().keySet());
-            keys.addAll(recipe.outputs().keySet());
-            produced.addAll(recipe.outputs().keySet());
-            coProducts |= recipe.outputs().size() > 1;
-            entries += recipe.inputs().size() + recipe.outputs().size();
+        // The sum of the active balance rows is itself a valid row.
+        // If no nonnegative firing can raise this sum of resources,
+        // their total shortfall cannot be repaired within this opening.
+        // Accumulate while visiting the original sparse terms. Dropped
+        // rows (including external supply) must not enter either sum.
+        boolean aggregateConflict() {
+            return result != null && finiteInputs && conserved && residual.signum() < 0;
         }
-        // Upstream-only inputs are supplied by the enclosing demand solve and
-        // contribute no rows to this local count problem. Limit its constrained
-        // coordinates, not those boundary ports. They remain in the model and
-        // the original recipes for scheduling and exact demand restoration.
-        long bytes = (512L << 10) + 128L * entries;
-        if (!budget.tryReserve(bytes)) return null;
-        try {
-            Set<K> supplied = new LinkedHashSet<>(keys);
-            supplied.removeAll(produced);
-            supplied.addAll(external);
-            // In a demand solve a never-consumed output with no positive goal
-            // contributes only -sum(output * runs) <= opening. The physical
-            // keys and external supply set are unchanged for scheduling.
-            Set<K> active = projectSurplus && coProducts ? new HashSet<>() : null;
-            int constrained = 0;
-            for (K key : produced) {
-                budget.check();
-                if (supplied.contains(key)) continue;
-                if (active != null) {
-                    if (goals.getOrDefault(key, BigInteger.ZERO).signum() <= 0) continue;
-                    active.add(key);
+
+        /** A funded region has an explicit opening box. Raw ports are
+         * constrained too, except those explicitly supplied by the host. */
+        Region<K> retainInputBounds() {
+            if (phase != 0) throw new IllegalStateException("Region already indexed");
+            finiteInputs = true;
+            return this;
+        }
+
+        Region(List<GraphRecipe<K>> recipes, Map<K, BigInteger> goals, Map<K, Long> stock,
+               Set<K> external, PlanningBudget budget) {
+            this.recipes = recipes;
+            this.goals = goals;
+            this.stock = stock;
+            this.external = external;
+            this.budget = budget;
+        }
+
+        boolean step() {
+            if (phase == 0) {
+                if (!allocate(1024L + 96L * (goals.size() + (long) external.size()))) return true;
+                supplied.addAll(external);
+                phase = 1;
+            }
+            do {
+                if (phase == 1 || phase == 3) {
+                    if (position == recipes.size()) {
+                        if (phase == 3) result = new RecipeCountModel<>(this);
+                        phase++;
+                        position = 0;
+                        continue;
+                    }
+                    var recipe = recipes.get(position);
+                    if (ports == null) {
+                        budget.check();
+                        if (phase == 1) entries += recipe.inputs().size() + (long) recipe.outputs().size();
+                        ports = recipe.inputs().keySet().iterator();
+                    }
+                    if (!outputs && !ports.hasNext()) {
+                        outputs = true;
+                        ports = recipe.outputs().keySet().iterator();
+                    }
+                    if (ports.hasNext()) {
+                        K key = ports.next();
+                        if (phase == 1) {
+                            if (!index(key, outputs ? produced : consumed)) return true;
+                        } else if ((!outputs || !recipe.inputs().containsKey(key)) && !add(recipe, key)) return true;
+                        continue;
+                    }
+                    if (finiteInputs && phase == 3 && conserved) {
+                        conserved = cost.signum() >= 0;
+                        cost = BigInteger.ZERO;
+                    }
+                    ports = null;
+                    outputs = false;
+                } else {
+                    if (position == keys.size()) {
+                        if (phase == 4) return true;
+                        phase++;
+                        position = 0;
+                        continue;
+                    }
+                    K key = keys.get(position);
+                    budget.check();
+                    if (phase == 2) {
+                        if (!finiteInputs && !produced.get(position)) supplied.add(key);
+                        boolean active = !supplied.contains(key) && (consumed.get(position)
+                                || goals.getOrDefault(key, BigInteger.ZERO).signum() > 0);
+                        if (active && !allocate(224)) return true;
+                        rows.add(active ? new ExactLinearProgram.RowBuilder() : null);
+                    } else if (rows.get(position) != null) {
+                        var available = PlanningInventory.exactAmount(stock, key).subtract(result.goal(key));
+                        result.constraints.add(rows.get(position).build(available));
+                        if (finiteInputs && conserved) residual = residual.add(available);
+                        result.rowKeys.add(key);
+                    }
                 }
-                if (++constrained > REGION_ROWS) return null;
+                position++;
+            } while (!budget.yieldRequested());
+            return false;
+        }
+
+        private boolean allocate(long amount) {
+            if (!budget.tryReserve(amount)) return false;
+            bytes += amount;
+            return true;
+        }
+
+        private boolean index(K key, BitSet seen) {
+            budget.check();
+            Integer index = ids.get(key);
+            if (index == null) {
+                // Ordered id, physical key, optional boundary set and index bits.
+                if (!allocate(160)) return false;
+                ids.put(key, index = keys.size());
+                keys.add(key);
             }
-            if (active != null) for (var recipe : recipes) for (K key : recipe.inputs().keySet()) {
-                budget.check();
-                if (!supplied.contains(key) && active.add(key) && ++constrained > REGION_ROWS) return null;
+            seen.set(index);
+            return true;
+        }
+
+        private boolean add(GraphRecipe<K> recipe, K key) {
+            budget.check();
+            var row = rows.get(ids.get(key));
+            if (row == null) return true;
+            BigInteger value = coefficient(recipe, key);
+            if (value.signum() != 0) {
+                if (!allocate(128)) return false;
+                if (finiteInputs && conserved) cost = cost.add(value);
+                row.add(position, value);
             }
-            var model = new RecipeCountModel<>(recipes, List.copyOf(keys), stock, Set.copyOf(supplied), budget, goals,
-                    null, null, active);
+            return true;
+        }
+
+        RecipeCountModel<K> take() {
+            if (result == null) return null;
+            if (position != keys.size() || phase != 4) throw new IllegalStateException("Unfinished region");
+            var model = result;
+            result = null;
             model.memory = bytes;
             bytes = 0;
             return model;
-        } finally {
-            budget.release(bytes);
         }
+
+        @Override
+        public void close() {
+            budget.release(bytes);
+            bytes = 0;
+        }
+    }
+
+    private RecipeCountModel(Region<K> region) {
+        super(region.recipes, Collections.unmodifiableList(region.keys), region.stock,
+                Collections.unmodifiableSet(region.supplied), region.budget, region.goals);
+        incidences = region.entries;
+        ids = Collections.unmodifiableMap(region.ids);
     }
 
     private static <K> Map<K, BigInteger> goals(K target, long amount, Map<K, Long> seeds) {
@@ -193,7 +324,8 @@ final class RecipeCountModel<K> extends CountScheduleInput<K> {
         for (BigInteger goal : goals.values()) bytes += 64L + (goal.bitLength() + 7L) / 8;
         if (!budget.tryReserve(bytes)) return null;
         try {
-            var result = new RecipeCountModel<>(List.copyOf(recipes), List.copyOf(keys), stock, external, budget, goals);
+            var result = new RecipeCountModel<>(List.copyOf(recipes), List.copyOf(keys), stock, external, budget, goals,
+                    entries, null, null);
             result.memory = bytes;
             bytes = 0;
             return result;
@@ -250,20 +382,10 @@ final class RecipeCountModel<K> extends CountScheduleInput<K> {
     }
 
     private RecipeCountModel(List<GraphRecipe<K>> recipes, List<K> keys, Map<K, Long> stock,
-                             Set<K> external, PlanningBudget budget, Map<K, BigInteger> goals) {
-        this(recipes, keys, stock, external, budget, goals, null, null);
-    }
-
-    private RecipeCountModel(List<GraphRecipe<K>> recipes, List<K> keys, Map<K, Long> stock,
-                             Set<K> external, PlanningBudget budget, Map<K, BigInteger> goals,
+                             Set<K> external, PlanningBudget budget, Map<K, BigInteger> goals, long incidences,
                              GraphCatalogIndex<K> index, GraphCompiler<K> rowOwner) {
-        this(recipes, keys, stock, external, budget, goals, index, rowOwner, null);
-    }
-
-    private RecipeCountModel(List<GraphRecipe<K>> recipes, List<K> keys, Map<K, Long> stock,
-                             Set<K> external, PlanningBudget budget, Map<K, BigInteger> goals,
-                             GraphCatalogIndex<K> index, GraphCompiler<K> rowOwner, Set<K> active) {
         super(recipes, keys, stock, external, budget, goals);
+        this.incidences = incidences;
         var indices = new LinkedHashMap<K, Integer>();
         for (K key : keys) indices.put(key, indices.size());
         ids = Collections.unmodifiableMap(indices);
@@ -279,8 +401,14 @@ final class RecipeCountModel<K> extends CountScheduleInput<K> {
                     if (terms == null) {
                         terms = new LinkedHashMap<>();
                         for (int i = 0; i < recipes.size(); i++) {
+                            // A new goal or a previously supplied material can
+                            // lack a donor row. Inspect both ports before any
+                            // configuration arithmetic or exact term allocation.
+                            var recipe = recipes.get(i);
+                            budget.operations(PlanningBudget.Operation.SCAN, 0, 2);
+                            if (!recipe.inputs().containsKey(key) && !recipe.outputs().containsKey(key)) continue;
                             budget.check();
-                            BigInteger value = coefficient(recipes.get(i), key);
+                            BigInteger value = coefficient(recipe, key);
                             if (value.signum() != 0) terms.put(i, value);
                         }
                     }
@@ -292,7 +420,7 @@ final class RecipeCountModel<K> extends CountScheduleInput<K> {
             }
         }
         Map<K, ExactLinearProgram.RowBuilder> rows = new LinkedHashMap<>();
-        for (K key : keys) if (!external.contains(key) && (active == null || active.contains(key)))
+        for (K key : keys) if (!external.contains(key))
             rows.put(key, new ExactLinearProgram.RowBuilder());
         // Cold construction and unshared regions keep the original sparse
         // incidence pass. A completed request may lend its immutable row terms
@@ -328,6 +456,7 @@ final class RecipeCountModel<K> extends CountScheduleInput<K> {
     private RecipeCountModel(RecipeCountModel<K> source, Set<K> relaxed) {
         super(source.recipes, source.keys, source.stock, relaxed, source.budget, source.goals);
         ids = source.ids;
+        incidences = source.incidences;
         graphMode = source.graphMode;
         verificationRecipes = source.verificationRecipes;
         verificationExcluded = source.verificationExcluded;
@@ -360,6 +489,7 @@ final class RecipeCountModel<K> extends CountScheduleInput<K> {
                              Set<K> external, PlanningBudget budget, Map<K, BigInteger> goals) {
         super(structure.recipes, structure.keys, stock, external, budget, goals);
         ids = structure.ids;
+        incidences = structure.incidences;
         for (int i = 0; i < keys.size(); i++) {
             K key = keys.get(i);
             if (external.contains(key)) continue;

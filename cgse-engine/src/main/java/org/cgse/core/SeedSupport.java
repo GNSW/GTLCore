@@ -49,8 +49,9 @@ final class SeedSupport<K> {
         // seed enabled. This checks the scope of the clause, not just the
         // failed assignment that suggested it.
         if (!verified(cut)) throw new IllegalStateException("Invalid startup support explanation");
-        long started = budget.threadTicks();
-        for (int i = cut.nextSetBit(0); i >= 0 && budget.workSince(started) < 8192; i = cut.nextSetBit(i + 1)) {
+        // Shortening a verified cut is optional. Yield only between
+        // independent rechecks, retaining every untested selector.
+        for (int i = cut.nextSetBit(0); i >= 0 && !budget.yieldRequested(); i = cut.nextSetBit(i + 1)) {
             cut.clear(i);
             if (!verified(cut)) cut.set(i);
         }

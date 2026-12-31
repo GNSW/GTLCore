@@ -18,15 +18,15 @@ final class BalanceTrial<K> implements AutoCloseable {
     private final BalancedFlow<K> flow;
     private final Map<String, GraphRecipe<K>> recipes = new LinkedHashMap<>();
     private final Map<K, BigInteger> funded = new LinkedHashMap<>();
-    private final PlanningBudget.Meter service = new PlanningBudget.Meter();
-    private long memory, scheduleStart, allowance;
+    private long memory;
     private int index;
     private BigInteger[] values;
     private CountScheduleInput<K> model;
     private CountSchedule<K> schedule;
     private AllocationSearch.Candidate<K> assembly;
+    private PlanVerification<K> packetReplay;
     private GraphPlan<K> proposal;
-    private Map<K, BigInteger> incumbent;
+    private boolean repricing;
     private Map<K, Long> required = Map.of();
 
     BalanceTrial(GraphCompiler<K> compiler, K target, long amount, Map<K, Long> stock, Set<K> external,
@@ -34,24 +34,23 @@ final class BalanceTrial<K> implements AutoCloseable {
         this.compiler = compiler;
         this.target = target;
         this.amount = amount;
-        this.stock = stock;
+        // Share an owned snapshot with both the balance and the schedule.
+        // Explicit zero entries must not create a different stock domain.
+        this.stock = PlanningInventory.snapshot(stock);
         this.external = external;
         this.preserve = preserve;
         this.budget = budget;
         this.started = started;
-        try (var visit = service.enter(budget)) {
-            flow = new BalancedFlow<>(compiler, null, null, target, amount, stock, external, preview, budget);
-            flow.preserve(preserve);
-        }
+        flow = new BalancedFlow<>(compiler, null, null, target, amount, this.stock, external, preview, budget);
+        flow.preserve(preserve);
     }
 
-    /** Preserve assembly and short schedules across an optional handoff.
-     * Long-running order recovery can yield once it has spent half as much
-     * work as finding these counts. Its exact continuation stays live. */
+    /** The first productive scan and replay deliver a pending proposal.
+     * Order retries yield to other live frontiers without dropping the cursor. */
     boolean checking() {
+        if (flow.offeredPacket() != null) return true;
         if (paired != null) return assembly != null;
-        return values != null && (schedule == null || assembly != null || schedule.checkingOrder() ||
-                service.search() - scheduleStart < scheduleStart / 2);
+        return values != null && (schedule == null || assembly != null || schedule.deliveringOrder());
     }
 
     int discoveredRecipes() { return flow.discoveredRecipes(); }
@@ -80,6 +79,10 @@ final class BalanceTrial<K> implements AutoCloseable {
 
     void priceAgainst(Map<K, Long> actual) { physicalStock = actual; }
 
+    boolean paymentPending() { return flow.paymentPending() || paired != null && !paired.gaps().isEmpty(); }
+
+    boolean solvingStock() { return paired == null && flow.solvingStock(); }
+
     boolean preferCounts() { return flow.preferCounts(); }
 
     boolean needsExchange() { return flow.needsExchange(); }
@@ -88,20 +91,15 @@ final class BalanceTrial<K> implements AutoCloseable {
 
     void improve(GraphPlan<K> plan, Map<K, Long> required) {
         this.required = required;
-        incumbent = plan.missingExact();
+        repricing = true;
         flow.improve(plan);
     }
 
     // A paused order may be interleaved with a different count proposal.
     // Keep the global ledger shared and charge this scan only its own steps.
-    boolean step() {
-        try (var visit = service.enter(budget)) {
-            return advance();
-        }
-    }
-
     private CountReverseSchedule<K> reverse;
-    private CountPairedDemand<K> paired;
+    private CountPairedDemand<K> paired, probe;
+    private boolean probed, suspendedFlow;
 
     private void assemble(PlanStep word) {
         assembly = new AllocationSearch.Candidate<>(word, recipes, target, amount,
@@ -110,17 +108,10 @@ final class BalanceTrial<K> implements AutoCloseable {
                 .startupCatalog(compiler.verificationCatalog(), Set.of());
     }
 
-    private void beginSchedule() {
-        scheduleStart = service.search();
-        allowance = budget.remainingWork() / 8;
-    }
-
     // A fixed firing word can finish validation after the proposal turn.
     // Failure must not start rescaling, new counts, or another schedule.
     boolean settleAssembly() {
-        try (var visit = service.enter(budget)) {
-            return assembly == null || checkAssembly(true);
-        }
+        return assembly == null || checkAssembly(true);
     }
 
     private boolean checkAssembly(boolean settling) {
@@ -129,14 +120,57 @@ final class BalanceTrial<K> implements AutoCloseable {
         var expected = paired == null ? flow.gaps() : paired.gaps();
         if (physicalStock != null) {
             if (expected.isEmpty()) proposal = plan;
-            return true;
+            if (!suspendedFlow) return true;
+        } else if (plan != null && (repricing || plan.missingExact().equals(expected))) {
+            // A proposed bill can have a different stock opening. Compare
+            // the replayed word at the caller's receipt boundary.
+            proposal = plan;
         }
-        if (plan != null && (incumbent == null ? plan.missingExact().equals(expected) :
-                improves(plan.missingExact()))) proposal = plan;
-        return proposal != null || paired != null || settling || finishOrder();
+        if (proposal != null || settling) return true;
+        if (!suspendedFlow) return paired != null || finishOrder();
+        assembly.close();
+        assembly = null;
+        paired.close();
+        paired = null;
+        suspendedFlow = false;
+        recipes.clear();
+        return false;
     }
 
-    private boolean advance() {
+    boolean step() {
+        var packet = flow.offeredPacket();
+        if (packet != null) {
+            String before = budget.failureDetail();
+            try {
+                if (assembly == null) {
+                    assembly = new AllocationSearch.Candidate<>(packet.proposal, packet.bindings, target, amount,
+                            physicalStock == null ? stock : physicalStock, required, external,
+                            preserve, true, false, budget, started, GraphMode.FULL)
+                            .startupCatalog(compiler.verificationCatalog(), Set.of());
+                }
+                // A balanced binary assignment is a proposal only. A stop
+                // before completion of the first replay must not expose it
+                // through result(), including during a portfolio handoff.
+                if (packetReplay == null) {
+                    if (!assembly.step()) return false;
+                    if (assembly.plan != null) packetReplay = assembly.pendingReplay();
+                }
+                if (assembly.plan != null) {
+                    if (packetReplay != null && !packetReplay.step()) return false;
+                    proposal = assembly.plan;
+                    return true;
+                }
+            } catch (PlanningBudget.Exhausted limit) {
+                if (limit.limit() != PlanningBudget.Limit.MEMORY_LIMIT) throw limit;
+                budget.failureDetail(before);
+            }
+            if (packetReplay != null) { packetReplay.close(); packetReplay = null; }
+            if (assembly != null) assembly.close();
+            assembly = null;
+            flow.declinePacket();
+            // Fall through. The next flow step retires the optional
+            // word and continues with the original inventory.
+        }
         if (reverse != null) {
             if (!reverse.step()) return false;
             var fold = reverse.fold();
@@ -149,7 +183,6 @@ final class BalanceTrial<K> implements AutoCloseable {
         }
         if (assembly != null) return checkAssembly(false);
         if (paired != null) {
-            if (service.search() - scheduleStart >= allowance) return true;
             budget.check();
             if (!paired.step()) return false;
             if (paired.witness() == null) return true;
@@ -158,23 +191,40 @@ final class BalanceTrial<K> implements AutoCloseable {
             return false;
         }
         if (schedule != null) {
-            if (!schedule.step()) return service.search() - scheduleStart >= allowance &&
-                    !schedule.checkingOrder() && finishOrder();
+            if (!schedule.step()) return false;
             if (schedule.witness() == null) return finishOrder();
             assemble(schedule.witness());
             assembly.fromSchedule(schedule.takeFold());
             return false;
         }
         if (values == null) {
-            if (!flow.step()) return false;
+            if (!flow.step()) {
+                // A stalled stock relaxation has already built the physical
+                // rows. Advance one suffix cursor on each yield, keeping the
+                // dictionary live. Only a complete proposal can displace it.
+                if (!probed && !repricing && flow.preferCounts()) {
+                    probe = flow.paired();
+                    probed = probe != null;
+                }
+                if (probe != null && probe.step()) {
+                    var completed = probe;
+                    probe = null;
+                    if (completed.witness() == null) completed.close();
+                    else {
+                        paired = completed;
+                        suspendedFlow = true;
+                        paired.bindings(recipes);
+                        assemble(paired.witness());
+                    }
+                }
+                return false;
+            }
             if (!flow.success()) {
-                // The count search had no point to schedule. Use its unused
-                // ordering phase for a constructive suffix instead.
-                beginSchedule();
-                paired = allowance > 0 ? flow.paired() : null;
+                paired = probed ? probe : flow.paired();
+                probe = null;
                 return paired == null;
             }
-            if (incumbent != null && !improves(flow.gaps())) return true;
+            if (probe != null) { probe.close(); probe = null; }
             int size = flow.active().size();
             if (!reserve(512L + 192L * size)) return true;
             values = new BigInteger[size];
@@ -200,9 +250,8 @@ final class BalanceTrial<K> implements AutoCloseable {
         model = CountScheduleInput.fixed(flow.active(), Map.of(target, BigInteger.valueOf(amount)), available, external, budget);
         if (model == null) return true;
         model.graphMode = GraphMode.FULL;
-        beginSchedule();
         if (flow.reversing()) {
-            reverse = new CountReverseSchedule<>(model, values, budget, allowance);
+            reverse = new CountReverseSchedule<>(model, values, budget);
             return false;
         }
         schedule = CountSchedule.forFlow(model, values, budget, false).lotQuotas(flow.quotas()).retainWitnessForAssembly();
@@ -225,17 +274,6 @@ final class BalanceTrial<K> implements AutoCloseable {
         return false;
     }
 
-    private boolean improves(Map<K, BigInteger> bill) {
-        boolean less = bill.size() < incumbent.size();
-        for (var entry : bill.entrySet()) {
-            budget.check();
-            int order = entry.getValue().compareTo(incumbent.getOrDefault(entry.getKey(), BigInteger.ZERO));
-            if (order > 0) return false;
-            less |= order < 0;
-        }
-        return less;
-    }
-
     private boolean reserve(long bytes) {
         if (!budget.tryReserve(bytes)) return false;
         memory += bytes;
@@ -243,6 +281,8 @@ final class BalanceTrial<K> implements AutoCloseable {
     }
 
     @Override public void close() {
+        if (packetReplay != null) packetReplay.close();
+        if (probe != null) probe.close();
         if (paired != null) paired.close();
         if (reverse != null) reverse.close();
         if (assembly != null) assembly.close();

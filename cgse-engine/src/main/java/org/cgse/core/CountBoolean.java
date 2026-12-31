@@ -9,15 +9,17 @@ import java.util.*;
 /**
  * Sparse pseudo-Boolean witness search after integer bounds. Propagation keeps
  * exact weighted rows; conflicts explain themselves in terms of decisions and
- * backjump over unrelated choices. Trial fixed counts and local cutoffs never
- * become infeasibility proofs for the parent integer model.
+ * backjump over unrelated choices. A width-one variable is represented
+ * by its offset, including in learned literals and independently replayed cuts.
+ * Any wider count pinned to its lower end is a trial, never a full proof.
  */
 final class CountBoolean implements CountContinuation.WithProof {
 
-    private record Row(int[] variables, BigInteger[] coefficients, BigInteger upper, Integer cardinality) {
+    private record Row(int[] variables, BigInteger[] coefficients, BigInteger upper, Integer cardinality, boolean cover) {
 
         Row(int[] variables, BigInteger[] coefficients, BigInteger upper) {
-            this(variables, coefficients, upper, cardinality(coefficients, upper));
+            this(variables, coefficients, upper, cardinality(coefficients, upper),
+                    upper.equals(BigInteger.ONE.negate()) && Arrays.stream(coefficients).allMatch(BigInteger.ONE.negate()::equals));
         }
 
         private static Integer cardinality(BigInteger[] coefficients, BigInteger upper) {
@@ -38,32 +40,29 @@ final class CountBoolean implements CountContinuation.WithProof {
     private final BitSet queued = new BitSet();
     private final List<Integer> trail = new ArrayList<>();
     private final PlanningBudget budget;
-    private final BigInteger[] fixed, originalLower, originalUpper;
-    private final int[] values, levels;
-    private final BitSet[] reasons;
-    private final double[] activity, polarity, positiveActivity, negativeActivity;
-    private long allowance;
-    private boolean retaining, paused;
+    private BigInteger[] originalLower, originalUpper;
+    private boolean[] active;
+    private int[] values, levels;
+    private BitSet[] reasons;
+    private double[] activity, polarity, positiveActivity, negativeActivity;
     private long memory, work;
     private int rowIndex, level, decisions, conflicts, pinned;
     private boolean complete, infeasible;
     private BigInteger[] counts;
-    private final List<CountConflict> learned = new ArrayList<>();
-    private final List<CountConflict> proofSteps = new ArrayList<>();
-    private List<ExactLinearProgram.Constraint> proofScope;
+    private int cardinalityRows;
+    private CountConflict blockedFace;
 
     /** Unit-weight Boolean rows need propagation before expensive integer factoring. */
     static boolean preferred(List<ExactLinearProgram.Constraint> rows, BigInteger[] lower,
                              BigInteger[] upper, PlanningBudget budget) {
-        if (lower.length > 1024) return false;
         int choices = 0;
         for (int i = 0; i < lower.length; i++) {
             budget.check();
             if (lower[i].equals(upper[i])) continue;
-            if (lower[i].signum() != 0 || !BigInteger.ONE.equals(upper[i])) return false;
+            if (!choice(lower[i], upper[i])) return false;
             choices++;
         }
-        if (choices < 8) return false;
+        if (choices == 0) return false;
         for (var row : rows) for (var entry : row.terms().entrySet()) {
             budget.check();
             int id = entry.getKey();
@@ -72,13 +71,39 @@ final class CountBoolean implements CountContinuation.WithProof {
         return true;
     }
 
+    static boolean choice(BigInteger low, BigInteger high) {
+        return high != null && (low.signum() == 0 ? high.equals(BigInteger.ONE) : high.subtract(low).equals(BigInteger.ONE));
+    }
+
+    /** Wider positive production counts may be pinned to their mandatory
+     * amount to generate a candidate. Keep every width-one count live. */
+    static boolean admits(BigInteger[] lower, BigInteger[] upper, PlanningBudget budget) {
+        boolean any = false;
+        for (int i = 0; i < lower.length; i++) {
+            budget.wordOperations(0, 1);
+            if (lower[i].equals(upper[i])) continue;
+            if (choice(lower[i], upper[i])) any = true;
+            else if (upper[i] == null || lower[i].signum() <= 0 || lower[i].compareTo(upper[i]) > 0) return false;
+        }
+        return any;
+    }
+
     CountBoolean(List<ExactLinearProgram.Constraint> constraints, BigInteger[] lower,
                  BigInteger[] upper, PlanningBudget budget) {
-        original = constraints;
+        this.budget = budget;
+        // A decision literal is 2*variable+polarity, an index into BitSet.
+        if (lower.length > Integer.MAX_VALUE / 2 || !admits(lower, upper, budget) ||
+                !reserve(constraints, lower.length)) {
+            original = constraints;
+            complete = true;
+            return;
+        }
+        // The owner can append cuts while this cursor is running. Freeze
+        // the row references so its proof and propagation see one domain.
+        original = List.copyOf(constraints);
         originalLower = lower.clone();
         originalUpper = upper.clone();
-        this.budget = budget;
-        fixed = lower.clone();
+        active = new boolean[lower.length];
         values = new int[lower.length];
         levels = new int[lower.length];
         reasons = new BitSet[lower.length];
@@ -87,39 +112,30 @@ final class CountBoolean implements CountContinuation.WithProof {
         positiveActivity = new double[lower.length];
         negativeActivity = new double[lower.length];
         Arrays.fill(values, -1);
-        allowance = Math.min(262_144, budget.remainingWork() / 8);
-        if (lower.length > 1024 || !CountPartition.binaryChoices(lower, upper, 1) || allowance < 1024) {
-            complete = true;
-            return;
-        }
-        long entries = constraints.stream().mapToLong(row -> row.terms().size()).sum();
-        long bytes = 1024 + 128L * entries + 192L * constraints.size() + 256L * lower.length;
-        if (!budget.tryReserve(bytes)) {
-            complete = true;
-            return;
-        }
-        memory = bytes;
-        if (budget.proofJournal() != null) {
-            proofScope = new ArrayList<>(constraints);
-            for (int i = 0; i < lower.length; i++) {
-                proofScope.add(new ExactLinearProgram.Constraint(Map.of(i, BigInteger.ONE.negate()), lower[i].negate()));
-                if (upper[i] != null) proofScope.add(new ExactLinearProgram.Constraint(Map.of(i, BigInteger.ONE), upper[i]));
-            }
-        }
         for (int i = 0; i < lower.length; i++) {
             affected.add(new ArrayList<>());
-            if (!lower[i].equals(upper[i]) && lower[i].signum() == 0) fixed[i] = null;
-            else if (!lower[i].equals(upper[i])) pinned++;
+            active[i] = choice(lower[i], upper[i]);
+            if (!active[i] && !lower[i].equals(upper[i])) pinned++;
         }
     }
 
-    public boolean step() {
-        if (complete || paused) return true;
-        charge();
-        if (work >= allowance) {
-            if (retaining) return paused = true;
-            return finish("work_limit");
+    private boolean reserve(List<ExactLinearProgram.Constraint> constraints, int columns) {
+        long bytes = 1024L + 192L * constraints.size() + 256L * columns;
+        for (var row : constraints) {
+            budget.wordOperations(0, 1);
+            if ((Long.MAX_VALUE - bytes) / 128 < row.terms().size()) return false;
+            bytes += 128L * row.terms().size();
         }
+        if (!budget.tryReserveSpare(bytes)) return false;
+        memory = bytes;
+        return true;
+    }
+
+    boolean admitted() { return memory > 0; }
+
+    public boolean step() {
+        if (complete) return true;
+        charge();
         if (rowIndex < original.size()) {
             var row = original.get(rowIndex++);
             var variables = new ArrayList<Integer>();
@@ -128,8 +144,8 @@ final class CountBoolean implements CountContinuation.WithProof {
             for (var term : row.terms().entrySet()) {
                 charge();
                 int id = term.getKey();
-                if (fixed[id] != null) upper = upper.subtract(term.getValue().multiply(fixed[id]));
-                else if (term.getValue().signum() != 0) {
+                if (originalLower[id].signum() != 0) upper = upper.subtract(term.getValue().multiply(originalLower[id]));
+                if (active[id] && term.getValue().signum() != 0) {
                     variables.add(id);
                     coefficients.add(term.getValue());
                     // Complementary sources remain one decision after compiling
@@ -153,14 +169,14 @@ final class CountBoolean implements CountContinuation.WithProof {
         int next = -1;
         for (int i = 0; i < values.length; i++) {
             charge();
-            if (fixed[i] == null && values[i] < 0 && (next < 0 || activity[i] > activity[next])) next = i;
+            if (active[i] && values[i] < 0 && (next < 0 || activity[i] > activity[next])) next = i;
         }
         int required = -1, smallest = Integer.MAX_VALUE;
         for (Row row : rows) {
             // Branch on the most constrained unmet positive clause. This is
             // also the exact-cover choice exposed by saturated resource rows.
-            if (row.cardinality() == null || row.cardinality() != row.variables().length - 1 ||
-                    Arrays.stream(row.coefficients()).anyMatch(v -> v.signum() >= 0))
+            budget.wordOperations(0, 1);
+            if (!row.cover())
                 continue;
             int live = 0, candidate = -1;
             boolean satisfied = false;
@@ -194,10 +210,10 @@ final class CountBoolean implements CountContinuation.WithProof {
             BitSet reason = new BitSet();
             reason.set(2 * next + value);
             assign(next, value, reason);
-            return false;
+            return complete;
         }
-        BigInteger[] candidate = fixed.clone();
-        for (int i = 0; i < candidate.length; i++) if (candidate[i] == null) candidate[i] = BigInteger.valueOf(values[i]);
+        BigInteger[] candidate = originalLower.clone();
+        for (int i = 0; i < candidate.length; i++) if (values[i] == 1) candidate[i] = originalUpper[i];
         // Check the untouched model, including every coupled resource row.
         for (var row : original) {
             BigInteger sum = BigInteger.ZERO;
@@ -235,8 +251,8 @@ final class CountBoolean implements CountContinuation.WithProof {
             charge();
             int id = row.variables()[i];
             BigInteger coefficient = row.coefficients()[i];
-            if (values[id] < 0 && coefficient.abs().compareTo(slack) > 0)
-                assign(id, coefficient.signum() > 0 ? 0 : 1, explanation);
+            if (values[id] < 0 && coefficient.abs().compareTo(slack) > 0 &&
+                    !assign(id, coefficient.signum() > 0 ? 0 : 1, explanation)) return;
         }
     }
 
@@ -259,7 +275,7 @@ final class CountBoolean implements CountContinuation.WithProof {
         for (int i = 0; i < row.variables().length; i++) {
             charge();
             int id = row.variables()[i];
-            if (values[id] < 0) assign(id, row.coefficients()[i].signum() > 0 ? 0 : 1, explanation);
+            if (values[id] < 0 && !assign(id, row.coefficients()[i].signum() > 0 ? 0 : 1, explanation)) return;
         }
     }
 
@@ -285,51 +301,40 @@ final class CountBoolean implements CountContinuation.WithProof {
         return reason;
     }
 
-    private void assign(int variable, int value, BitSet explanation) {
+    private boolean assign(int variable, int value, BitSet explanation) {
+        // Base workspace covers the trail and reference arrays. Allocate only
+        // the words retained by this assignment until its backjump.
+        long bytes = 8L * ((explanation.length() + 63L) >>> 6);
+        if (bytes != 0 && !budget.tryReserveSpare(bytes)) {
+            finish("reason_memory");
+            return false;
+        }
+        memory += bytes;
         values[variable] = value;
         levels[variable] = level;
         reasons[variable] = (BitSet) explanation.clone();
         trail.add(variable);
+        budget.wordOperations(0, affected.get(variable).size());
         affected.get(variable).forEach(this::enqueue);
+        return true;
     }
 
     private void learn(BitSet explanation) {
         conflicts++;
-        if (learned.size() < 128 || proofScope != null) {
-            List<ExactLinearProgram.Constraint> premises = new ArrayList<>();
-            for (int i = 0; i < fixed.length; i++) if (fixed[i] != null) {
-                premises.add(new ExactLinearProgram.Constraint(Map.of(i, BigInteger.ONE), fixed[i]));
-                premises.add(new ExactLinearProgram.Constraint(Map.of(i, BigInteger.ONE.negate()), fixed[i].negate()));
-            }
-            for (int bit = explanation.nextSetBit(0); bit >= 0; bit = explanation.nextSetBit(bit + 1)) {
-                boolean one = (bit & 1) == 1;
-                premises.add(new ExactLinearProgram.Constraint(Map.of(bit / 2, one ? BigInteger.ONE.negate() : BigInteger.ONE), one ? BigInteger.ONE.negate() : BigInteger.ZERO));
-            }
-            long bytes = 128L + 144L * premises.size();
-            if (budget.tryReserve(bytes)) {
-                memory += bytes;
-                CountConflict conflict = new CountConflict(premises);
-                if (learned.size() < 128) learned.add(conflict);
-                if (proofScope != null) proofSteps.add(conflict);
-            } else if (proofScope != null) {
-                budget.exportProof(sink -> sink.markIncomplete());
-                proofScope = null;
-            }
-        }
         if (explanation.isEmpty()) {
             // The empty explanation closes the searched Boolean domain. Only
             // a full domain (no trial-fixed positive counts) closes this branch
             // of the original integer model as well.
             infeasible = pinned == 0;
+            if (!infeasible && budget.tryReserveSpare(128L + 576L * pinned)) {
+                memory += 128L + 576L * pinned;
+                blockedFace = new CountConflict(guards());
+            }
             finish(infeasible ? "proven_infeasible" : "candidate_face_blocked");
             return;
         }
-        if (conflicts > 512) {
-            finish("conflict_limit");
-            return;
-        }
         long bytes = 192L + 128L * explanation.cardinality();
-        if (!budget.tryReserve(bytes)) {
+        if (rows.size() == Integer.MAX_VALUE - 8 || !budget.tryReserveSpare(bytes)) {
             finish("memory_limit");
             return;
         }
@@ -357,6 +362,9 @@ final class CountBoolean implements CountContinuation.WithProof {
             int id = trail.remove(trail.size() - 1);
             values[id] = -1;
             levels[id] = 0;
+            long released = 8L * ((reasons[id].length() + 63L) >>> 6);
+            memory -= released;
+            budget.release(released);
             reasons[id] = null;
             affected.get(id).forEach(this::enqueue);
         }
@@ -365,6 +373,7 @@ final class CountBoolean implements CountContinuation.WithProof {
 
     private void add(Row row) {
         int id = rows.size();
+        if (row.cardinality() != null) cardinalityRows++;
         rows.add(row);
         for (int variable : row.variables()) affected.get(variable).add(id);
         enqueue(id);
@@ -382,13 +391,53 @@ final class CountBoolean implements CountContinuation.WithProof {
         work++;
     }
 
-    private boolean finish(String detail) {
-        if (!complete && proofScope != null) {
-            budget.exportProof(sink -> sink.addCertificate("boolean_domain:" + detail, values.length, proofScope, proofSteps, null, infeasible));
+    private List<ExactLinearProgram.Constraint> guards() {
+        var guards = new ArrayList<ExactLinearProgram.Constraint>(2 * pinned);
+        if (pinned != 0) for (int i = 0; i < values.length; i++) {
+            if (!active[i] && !originalLower[i].equals(originalUpper[i])) {
+                guards.add(CountConflict.bound(i, originalLower[i], false));
+                guards.add(CountConflict.bound(i, originalLower[i], true));
+            }
         }
+        return guards;
+    }
+
+    /** Learned rows are already the compact journal. Decode them in original
+     * coordinates only when an archive actually wants the certificate. */
+    private void export(CountProof.Export sink, String detail) {
+        int learned = rows.size() - original.size();
+        long scopeRows = original.size() + 2L * values.length;
+        if (learned < 0 || scopeRows > Integer.MAX_VALUE ||
+                !sink.prepareCertificate(values.length, (int) scopeRows, learned, scopeRows + learned)) return;
+        long literals = 2L * pinned * learned;
+        for (int i = original.size(); i < rows.size(); i++) literals += rows.get(i).variables().length;
+        if (!sink.prepare(literals, 352L * literals)) return;
+        var scope = new ArrayList<>(original);
+        for (int i = 0; i < values.length; i++) {
+            scope.add(CountConflict.bound(i, originalLower[i], true));
+            scope.add(CountConflict.bound(i, originalUpper[i], false));
+        }
+        var proof = new ArrayList<CountConflict>(learned);
+        var guards = guards();
+        for (int i = original.size(); i < rows.size(); i++) {
+            budget.checkpoint();
+            var row = rows.get(i);
+            var premises = new ArrayList<>(guards);
+            for (int j = 0; j < row.variables().length; j++) {
+                int id = row.variables()[j];
+                boolean one = row.coefficients()[j].signum() > 0;
+                premises.add(CountConflict.bound(id, one ? originalUpper[id] : originalLower[id], one));
+            }
+            proof.add(new CountConflict(premises));
+        }
+        sink.addCertificate("boolean_domain:" + detail, values.length, scope, proof, null, infeasible);
+    }
+
+    private boolean finish(String detail) {
         complete = true;
+        budget.exportProof(sink -> export(sink, detail));
         budget.note("count_boolean", detail + "; variables=" + values.length + "; rows=" + original.size() +
-                "; cardinality_rows=" + rows.stream().filter(row -> row.cardinality() != null).count() +
+                "; cardinality_rows=" + cardinalityRows +
                 "; trial_counts=" + pinned + "; decisions=" + decisions + "; learned=" + conflicts + "; work=" + work);
         return true;
     }
@@ -398,7 +447,9 @@ final class CountBoolean implements CountContinuation.WithProof {
     }
 
     List<CountConflict> learnedConflicts() {
-        return List.copyOf(learned);
+        // Individual nogoods only describe this internal face. When it
+        // closes, its full guard subsumes every one of them.
+        return blockedFace == null ? List.of() : List.of(blockedFace);
     }
 
     @Override
@@ -406,23 +457,15 @@ final class CountBoolean implements CountContinuation.WithProof {
         return complete && infeasible;
     }
 
-    CountBoolean retained() { retaining = true; return this; }
-    public boolean paused() { return paused; }
     public long work() { return work; }
     public long progress() { return conflicts; }
     public boolean matches(List<ExactLinearProgram.Constraint> rows, BigInteger[] low, BigInteger[] high) {
         return original.equals(rows) && Arrays.equals(originalLower, low) && Arrays.equals(originalUpper, high);
     }
-    public void resume(long quantum) {
-        if (!paused || complete) throw new IllegalStateException("Boolean search is not paused");
-        allowance = CountContinuation.deadline(work, quantum, budget);
-        paused = false;
-    }
 
     @Override
     public void close() {
         complete = true;
-        paused = false;
         budget.release(memory);
         memory = 0;
     }

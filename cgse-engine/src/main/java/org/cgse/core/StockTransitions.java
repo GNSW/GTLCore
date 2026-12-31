@@ -9,7 +9,7 @@ import java.util.Map;
 import static org.cgse.core.StockLanes.atLeast;
 import static org.cgse.core.StockLanes.expand;
 
-/** Partial-order reduction for a closed, fixed stock frontier with one raw lot. */
+/** Partial-order reduction for a fixed stock frontier. */
 final class StockTransitions {
     static final long BYTES = 1856;
     private final long[] producers = new long[Long.SIZE];
@@ -38,14 +38,14 @@ final class StockTransitions {
         }
     }
 
-    void seed(long initial) {
-        raw = expand(high ^ returned, high);
+    void seed(long initial, long meter) {
+        raw = expand(meter != 0 ? meter : high ^ returned, high);
         remember(initial);
     }
 
-    // Equal internal markings differ only by the quantity of one raw lot
-    // already debited. All raw fields decrease together, without carries.
-    // The larger packed word can fund every suffix of the smaller one.
+    // Strip either the single designated meter or all components of
+    // one proportional raw lot. Keep independent balances in the key.
+    // A larger matching word can fund every suffix of a smaller one.
     boolean dominated(long stock) {
         var previous = best.get(stock & ~raw);
         return previous != null && previous >= stock;

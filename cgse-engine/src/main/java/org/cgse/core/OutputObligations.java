@@ -653,9 +653,7 @@ public final class OutputObligations<K> {
     public Snapshot<K> snapshot() {
         var saved = new ArrayList<Flight<K>>(flights);
         for (var t = oldest; t != null; t = t.after) {
-            var choices = t.choices.stream().map(owner -> new ReturnChoice<>(owner.choice.inputSlot(),
-                    owner.choice.predicted(), owner.choice.allowed(), owner.remaining)).toList();
-            saved.add(new Flight<>(t.id, t.recipe, t.runs, t.remaining(), t.ambiguous, choices));
+            saved.add(new Flight<>(t.id, t.recipe, t.runs, t.remaining(), t.ambiguous, t.remainingChoices()));
         }
         return new Snapshot<>(external, saved, nextId);
     }
@@ -708,6 +706,18 @@ public final class OutputObligations<K> {
             if (first == last) return Collections.singletonMap(first.key, first.amount);
             var result = new LinkedHashMap<K, Long>();
             for (var due = first; due != null; due = due.next) result.put(due.key, due.amount);
+            return result;
+        }
+
+        List<ReturnChoice<K>> remainingChoices() {
+            if (choices.isEmpty()) return List.of();
+            var result = new ArrayList<ReturnChoice<K>>(choices.size());
+            for (var owner : choices) {
+                // Untouched return contracts are immutable. Only split receipts need a copy.
+                var c = owner.choice;
+                result.add(owner.remaining == c.amount() ? c :
+                        new ReturnChoice<>(c.inputSlot(), c.predicted(), c.allowed(), owner.remaining));
+            }
             return result;
         }
     }

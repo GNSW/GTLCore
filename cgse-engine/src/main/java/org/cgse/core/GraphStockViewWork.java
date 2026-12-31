@@ -3,7 +3,6 @@
 
 package org.cgse.core;
 
-import java.util.ArrayDeque;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -20,7 +19,9 @@ final class GraphStockViewWork<K> implements AutoCloseable {
     private Map<K, Long> seeds;
     private final Set<K> external;
     private final Set<String> baseExcluded, excluded = new LinkedHashSet<>();
-    private final Set<K> leaves = new HashSet<>();
+    // All views share the immutable inventory. A view owns only the stock
+    // leaves it has opened after actually observing a shortfall.
+    private final Set<K> opened = new HashSet<>();
     private final Map<K, Set<String>> triedSources = new LinkedHashMap<>();
     private final Map<K, GraphRecipe<K>> sourceHints = new LinkedHashMap<>();
     private final boolean preserve, force;
@@ -29,6 +30,12 @@ final class GraphStockViewWork<K> implements AutoCloseable {
     private GraphSourceRanking<K> ranking;
     private final java.util.function.Supplier<GraphSourceRanking<K>> rankingFactory;
     private GraphCompilation<K> compiling;
+    // Immutable non-default source ordinals shared with the compiler.
+    // A forced workspace trim can rewind just this round, once, without
+    // repeating source selection or dropping any completed repair.
+    private Map<K, Integer> route;
+    private GraphSourceAssignment<K> assignment;
+    private boolean compacted;
     private GraphCompiler.Compiled<K> graph;
     private GraphSolve<K> solving;
     private GraphPlan<K> result;
@@ -38,8 +45,9 @@ final class GraphStockViewWork<K> implements AutoCloseable {
     private GraphSeedEntries<K> entryRepair;
     private GraphStockViewWork<K> fork;
     private boolean forkTried;
-    private long memory, graphMemory, compileMemory, choiceMemory;
+    private long memory, graphMemory, compileMemory;
     private final int variant;
+    private boolean multipleSources;
     private int rounds;
     private final PlanningBudget.Meter service = new PlanningBudget.Meter();
     private long completedWork, roundCost;
@@ -86,12 +94,8 @@ final class GraphStockViewWork<K> implements AutoCloseable {
         memory += bytes;
     }
 
-    private void resetLeaves() {
-        leaves.clear();
-        for (var entry : stock.entrySet()) {
-            check();
-            if (entry.getValue() > 0 && !(force && target.equals(entry.getKey()))) leaves.add(entry.getKey());
-        }
+    private boolean stockLeaf(K key) {
+        return !(force && target.equals(key)) && stock.getOrDefault(key, 0L) > 0 && !opened.contains(key);
     }
 
     boolean step() {
@@ -104,23 +108,21 @@ final class GraphStockViewWork<K> implements AutoCloseable {
         String previousFailure = budget.failureDetail();
         try (var visit = service.enter(budget)) {
             if (done) return true;
-            if (compiling == null) check();
+            if (compiling == null && assignment == null) check();
             if (!initialized) {
-                // Admission precedes copying inventory boundaries or exclusions.
-                // All of these sets are private to this positive proposal.
-                reserve(1024L + 96L * (stock.size() + (long) seeds.size()) + 128L * baseExcluded.size());
+                reserve(1024L + 96L * seeds.size() + 128L * baseExcluded.size());
                 seeds = new LinkedHashMap<>(seeds);
                 for (String id : baseExcluded) {
                     check();
                     excluded.add(id);
                 }
-                resetLeaves();
                 if (variant != 0) {
                     ranking = rankingFactory.get();
                     if (ranking == null) throw Stopped.INSTANCE;
                 }
                 initialized = true;
             }
+            if (ranking != null && !ranking.step()) return false;
             return advance();
         } catch (Stopped ignored) {
             done = true;
@@ -157,7 +159,7 @@ final class GraphStockViewWork<K> implements AutoCloseable {
             budget.release(graphMemory);
             graphMemory = 0;
             graph = null;
-            if (!refined || rounds >= 64) return done = true;
+            if (!refined) return done = true;
         }
         if (compiling != null) {
             if (!compiling.step()) return false;
@@ -173,6 +175,11 @@ final class GraphStockViewWork<K> implements AutoCloseable {
             solving = new GraphSolve<>(graph, target, amount, stock, external, seeds, preserve, force,
                     budget, started, policy, stock, compiler.mode()).program(compiler.demandProgram(graph, budget))
                     .startupCatalog(compiler.mode() == GraphMode.FULL ? compiler.verificationCatalog() : compiler.catalog(), baseExcluded).scoutRegions().deferMissingStartup();
+            return false;
+        }
+        if (compacted && solving == null && graph == null && route != null) {
+            beginCompilation();
+            budget.note("stock_view", "resume_checkpoint; round=" + rounds + "; variant=" + variant);
             return false;
         }
         GraphCompiler.Region<K> unresolved = null;
@@ -215,6 +222,7 @@ final class GraphStockViewWork<K> implements AutoCloseable {
             unresolved = solving.unresolvedRegion();
             solving.close();
             solving = null;
+            releaseRoute();
             long spent = Math.max(1, usedWork() - completedWork);
             completedWork = usedWork();
             roundCost = roundCost == 0 ? spent : (3 * roundCost + spent) / 4;
@@ -247,7 +255,9 @@ final class GraphStockViewWork<K> implements AutoCloseable {
             boolean refined = entryRefined || unresolved != null && changeRegionSource(unresolved);
             for (K key : candidate.missingExact().keySet()) {
                 check();
-                if (!compiler.producers(key).isEmpty() && leaves.remove(key)) {
+                if (!compiler.producers(key).isEmpty() && stockLeaf(key)) {
+                    reserve(96);
+                    opened.add(key);
                     refined = true;
                     // A stock cut may have hidden the producer of the last
                     // startup token. Expand its leaf and carry the newly
@@ -265,7 +275,7 @@ final class GraphStockViewWork<K> implements AutoCloseable {
                     candidate.result() == GraphPlan.Result.MISSING_SEED) && (variant < 6 || variant >= 8)) {
                 if (compiler.mode() == GraphMode.FULL && variant == 9 && !entryChecked) {
                     entryRepair = new GraphSeedEntries<>(compiler, graph, candidate.missingExact().keySet(), stock,
-                            external, excluded, triedSources, budget, Math.min(16_384, budget.remainingWork()));
+                            external, excluded, triedSources, budget);
                     repairCandidate = candidate;
                     return false;
                 }
@@ -313,25 +323,69 @@ final class GraphStockViewWork<K> implements AutoCloseable {
             graphMemory = 0;
             graph = null;
             clearStartupLoans();
-            if (!refined || rounds >= 64) {
+            if (!refined) {
                 done = true;
                 return true;
             }
         }
-        Map<K, Integer> choices = choices();
-        try {
-            // GraphCompilation copies all three maps/sets. Retain their own
-            // reservation until that compilation is finished or abandoned.
-            long bytes = 512L + 160L * choices.size() + 96L * (leaves.size() + (long) excluded.size());
-            if (!budget.tryReserve(bytes)) throw Stopped.INSTANCE;
-            compileMemory = bytes;
-            compiling = compiler.beginStockView(target, seeds.keySet(), choices, excluded, leaves, budget);
-        } finally {
-            budget.release(choiceMemory);
-            choiceMemory = 0;
-        }
+        if (assignment == null) assignment = new GraphSourceAssignment<>(compiler, target, amount, stock,
+                seeds.keySet(), seeds, key -> stockLeaf(key) || external.contains(key), excluded, triedSources,
+                sourceHints, force, variant == 2 || variant == 4 || variant == 6 || variant == 9, variant == 3, budget);
+        boolean ready = assignment.step(ranking);
+        multipleSources |= assignment.multipleSources();
+        if (!ready) return false;
+        var choices = assignment.result();
+        if (choices == null) throw Stopped.INSTANCE;
+        reserve(160L * choices.size());
+        route = Map.copyOf(choices);
+        assignment.close();
+        assignment = null;
+        compacted = false;
+        beginCompilation();
         rounds++;
         return false;
+    }
+
+    private void beginCompilation() {
+        // The owner cannot change opened until this round has completed.
+        long bytes = 512L + 96L * excluded.size();
+        if (!budget.tryReserve(bytes)) throw Stopped.INSTANCE;
+        compileMemory = bytes;
+        compiling = new GraphCompilation<>(compiler, target, seeds.keySet(), route, excluded, this::stockLeaf, budget);
+    }
+
+    private void releaseRoute() {
+        if (route == null) return;
+        long bytes = 160L * route.size();
+        budget.release(bytes);
+        memory -= bytes;
+        route = null;
+    }
+
+    boolean uses(GraphSourceRanking<K> index) { return ranking == index; }
+
+    long discardableBytes() {
+        return done || result != null || repairCandidate != null || validationRejected ? 0 :
+                memory + graphMemory + compileMemory + (assignment == null ? 0 : assignment.bytes());
+    }
+
+    void detach(GraphSourceRanking<K> index) {
+        if (ranking == index) ranking = null;
+    }
+
+    boolean compact() {
+        // No proposal awaiting validation, no retry of a different execution
+        // policy and no completed evidence is ever a checkpoint victim.
+        if (route == null || compacted || done || solving == null && compiling == null) return false;
+        if (compiling != null) compiling.close();
+        if (solving != null) solving.close();
+        compiling = null;
+        solving = null;
+        graph = null;
+        budget.release(compileMemory + graphMemory);
+        graphMemory = compileMemory = 0;
+        compacted = true;
+        return true;
     }
 
     /** Keep both repair choices without repeating their common expansion. */
@@ -339,13 +393,13 @@ final class GraphStockViewWork<K> implements AutoCloseable {
         var branch = new GraphStockViewWork<>(compiler, target, amount, stock, external, seeds, baseExcluded,
                 preserve, force, policy, budget, started, variant == 2 ? 6 : 7, rankingFactory).neighborhood(neighborhood);
         try {
-            branch.reserve(1024L + 96L * (stock.size() + (long) seeds.size()) + 128L * excluded.size());
+            branch.reserve(1024L + 96L * (opened.size() + (long) seeds.size()) + 128L * excluded.size());
             branch.seeds = new LinkedHashMap<>(seeds);
             branch.startupLoans = startupLoans;
             branch.startupLoanMemory = startupLoanMemory;
             branch.reserve(startupLoanMemory);
-            long copiedEntries = (long) leaves.size() + excluded.size() + seeds.size();
-            branch.leaves.addAll(leaves);
+            long copiedEntries = (long) opened.size() + excluded.size() + seeds.size();
+            branch.opened.addAll(opened);
             branch.excluded.addAll(excluded);
             branch.reserve(160L * sourceHints.size());
             branch.sourceHints.putAll(sourceHints);
@@ -417,6 +471,7 @@ final class GraphStockViewWork<K> implements AutoCloseable {
             var source = graph.selected().get(key);
             if (source == null) continue;
             Set<String> tried = triedSources.get(key);
+            if (tried != null && tried.contains(source.id())) continue;
             for (var other : compiler.producers(key)) {
                 check();
                 if (other == source || excluded.contains(other.id()) || tried != null && tried.contains(other.id())) continue;
@@ -444,93 +499,6 @@ final class GraphStockViewWork<K> implements AutoCloseable {
         return changed;
     }
 
-    private Map<K, Integer> choices() {
-        boolean retained = false;
-        try {
-            var pending = new ArrayDeque<K>();
-            Set<K> queued = new HashSet<>();
-            Map<K, Integer> choices = new LinkedHashMap<>();
-            Map<K, Long> demand = new LinkedHashMap<>();
-            demand.put(target, amount);
-            seeds.forEach((key, count) -> demand.merge(key, count, Math::max));
-            enqueue(target, pending, queued);
-            for (K seed : seeds.keySet()) {
-                check();
-                enqueue(seed, pending, queued);
-            }
-            while (!pending.isEmpty()) {
-                check();
-                K key = pending.removeFirst();
-                if (leaves.contains(key) || external.contains(key)) continue;
-                var sources = compiler.producers(key);
-                long needed = Math.max(1, demand.getOrDefault(key, 1L) - (force && target.equals(key) ? 0 : stock.getOrDefault(key, 0L)));
-                long rankingWork = Math.min(262_144, budget.remainingWork());
-                GraphRecipe<K> chosen = null;
-                int ordinal = 0;
-                var hint = sourceHints.get(key);
-                if (hint != null && !excluded.contains(hint.id()) && !triedSources.getOrDefault(key, Set.of()).contains(hint.id())) {
-                    int index = 0;
-                    for (var option : sources) {
-                        check();
-                        if (excluded.contains(option.id())) continue;
-                        if (option == hint) {
-                            chosen = hint;
-                            ordinal = index;
-                            break;
-                        }
-                        index++;
-                    }
-                }
-                if (chosen == null && variant != 0) {
-                    var choice = ranking.choose(key, variant == 2 || variant == 4 || variant == 6 || variant == 9,
-                            needed, variant == 3, excluded, triedSources.getOrDefault(key, Set.of()), rankingWork);
-                    if (choice != null) {
-                        chosen = choice.recipe();
-                        ordinal = choice.ordinal();
-                    }
-                }
-                if (chosen == null) {
-                    for (var recipe : sources) {
-                        check();
-                        if (excluded.contains(recipe.id())) continue;
-                        if (!triedSources.getOrDefault(key, Set.of()).contains(recipe.id())) {
-                            chosen = recipe;
-                            break;
-                        }
-                        ordinal++;
-                    }
-                }
-                if (chosen == null) continue;
-                if (ordinal != 0) choices.put(key, ordinal);
-                long output = Math.max(1, chosen.executionOutputs().getOrDefault(key, 0L) - chosen.inputs().getOrDefault(key, 0L));
-                long runs = needed / output + (needed % output == 0 ? 0 : 1);
-                for (var input : chosen.inputs().entrySet()) {
-                    check();
-                    // This saturation affects ranking only. Real demand and
-                    // accepted execution still use exact graph arithmetic.
-                    long estimate = runs > Long.MAX_VALUE / input.getValue() ? Long.MAX_VALUE : runs * input.getValue();
-                    demand.merge(input.getKey(), estimate, Math::max);
-                    enqueue(input.getKey(), pending, queued);
-                }
-            }
-            retained = true;
-            return choices;
-        } finally {
-            if (!retained) {
-                budget.release(choiceMemory);
-                choiceMemory = 0;
-            }
-        }
-    }
-
-    private void enqueue(K key, ArrayDeque<K> pending, Set<K> queued) {
-        if (queued.contains(key)) return;
-        if (!budget.tryReserve(320)) throw Stopped.INSTANCE;
-        choiceMemory += 320;
-        queued.add(key);
-        pending.addLast(key);
-    }
-
     GraphPlan<K> result() {
         return result;
     }
@@ -550,6 +518,10 @@ final class GraphStockViewWork<K> implements AutoCloseable {
         validationRejected = true;
     }
 
+    boolean fundedStartupPending() {
+        return solving != null && solving.fundedStartupPending();
+    }
+
     boolean compilationActive() {
         return compiling != null;
     }
@@ -558,16 +530,10 @@ final class GraphStockViewWork<K> implements AutoCloseable {
         return rounds > 1;
     }
 
-    boolean sampled() {
-        return roundCost != 0 || usedWork() >= 131_072;
-    }
-
-    boolean quantitative() {
-        return variant >= 8;
-    }
-
-    int missingKeys() {
-        return !unresolvedRound && missingKeys > 0 ? missingKeys : Integer.MAX_VALUE;
+    /** A pure chain has one route under every ranking. A failed attempt
+     * can still open another stock leaf or require entry-seed repair. */
+    boolean rankingUseful() {
+        return multipleSources || roundCost != 0;
     }
 
     double estimatedRepairCost() {
@@ -596,13 +562,17 @@ final class GraphStockViewWork<K> implements AutoCloseable {
         if (compiling != null) compiling.close();
         compiling = null;
         ranking = null;
-        budget.release(graphMemory + memory + compileMemory + choiceMemory);
-        graphMemory = memory = compileMemory = choiceMemory = 0;
+        if (assignment != null) assignment.close();
+        assignment = null;
+        budget.release(graphMemory + memory + compileMemory);
+        graphMemory = memory = compileMemory = 0;
         startupLoanMemory = 0; startupLoans = Map.of();
+        route = null;
+        seeds = Map.of();
         graph = null;
         if (solving != null) solving.close();
         solving = null;
-        leaves.clear();
+        opened.clear();
         excluded.clear();
         triedSources.clear();
         sourceHints.clear();

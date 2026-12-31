@@ -6,11 +6,44 @@ package org.cgse.core;
 import java.math.BigInteger;
 import java.util.HashSet;
 import java.util.Iterator;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.BooleanSupplier;
 
 /** An explicit old execution witness is a proposal, never a cached conclusion. */
 final class PlanReuseVerification<K> implements AutoCloseable {
+
+    /** Validate a retained word and advance the ordinary search on the same
+     * service clock. Only the inactive replay can yield space to its owner. */
+    static final class Race implements PlanningBudget.Reclaimable {
+        private final PlanningBudget budget;
+        private final AnytimeQueue queue;
+        private final AnytimeQueue.Ticket replay;
+        private final Runnable discard;
+
+        Race(PlanningBudget budget, Runnable discard) {
+            this.budget = budget;
+            this.discard = discard;
+            queue = new AnytimeQueue(budget);
+            replay = queue.add("replay");
+            queue.add("search");
+        }
+
+        boolean step(BooleanSupplier verify, BooleanSupplier search) {
+            var next = queue.select();
+            try (var turn = next.begin()) {
+                if (next == replay) return verify.getAsBoolean();
+                try (var parked = budget.retained(this)) {
+                    return search.getAsBoolean();
+                }
+            }
+        }
+
+        @Override public void trim(long request, PlanningBudget.Pressure level) {
+            if (level == PlanningBudget.Pressure.RETIRE) discard.run();
+        }
+    }
 
     private final GraphPlan<K> proposed;
     private final GraphCompiler<K> compiler;
@@ -25,7 +58,10 @@ final class PlanReuseVerification<K> implements AutoCloseable {
     private final Set<String> matched = new HashSet<>();
     private Iterator<Map.Entry<K, BigInteger>> inputs;
     private Iterator<Map.Entry<K, Long>> seeds;
-    private Iterator<GraphRecipe<K>> catalog;
+    private Iterator<GraphRecipe<K>> selected, producers;
+    private String anchor;
+    private Map<K, List<GraphRecipe<K>>> physical;
+    private long probes;
     private PlanVerification<K> verification;
     private ForceCraftProof<K> production;
     private SeedStartupGuard<K> startup;
@@ -56,6 +92,12 @@ final class PlanReuseVerification<K> implements AutoCloseable {
         this.forceCraft = forceCraft;
         this.budget = budget;
         this.started = started;
+    }
+
+    // The first extra lookup or non-linear fold admits ordinary search.
+    // Neither the index nor this scheduling signal validates a binding.
+    boolean expanded() {
+        return probes > proposed.recipes().size() || verification != null && verification.expanded();
     }
 
     boolean step() {
@@ -96,26 +138,37 @@ final class PlanReuseVerification<K> implements AutoCloseable {
                         if (proposed.seeds().getOrDefault(seed.getKey(), 0L) < seed.getValue())
                             return reject("required_seeds");
                     } else {
-                        catalog = compiler.catalog().iterator();
+                        if (compiler.catalog() instanceof GraphRecipeCatalog<K> catalog && catalog.producerIndexAvailable()) {
+                            physical = catalog.producerIndex();
+                            selected = proposed.recipes().values().iterator();
+                        } else producers = compiler.catalog().iterator();
                         phase = 3;
                     }
                 }
                 case 3 -> {
-                    // Scan the immutable current catalog once; equal IDs alone
-                    // do not certify bindings, slots, configuration or returns.
-                    for (int i = 0; i < 32 && catalog.hasNext(); i++) {
-                        budget.check();
-                        var recipe = catalog.next();
+                    // One physical output identifies a complete bucket in this compiler.
+                    // Only an exact match for every requested binding authorizes replay.
+                    if (matched.size() == proposed.recipes().size() &&
+                            (selected != null || !producers.hasNext())) {
+                        verification = PlanVerification.delivery(proposed, budget, forceCraft);
+                        phase = 4;
+                    } else if (producers != null && producers.hasNext()) {
+                        probes++;
+                        var recipe = producers.next();
                         var previous = proposed.recipes().get(recipe.id());
-                        if (previous == null) continue;
+                        if (previous == null) return false;
                         if (excluded.contains(recipe.id())) return reject("recipe_excluded");
                         if (!previous.equals(recipe)) return reject("recipe_semantics");
                         matched.add(recipe.id());
+                    } else {
+                        if (selected == null || anchor != null && !matched.contains(anchor) || !selected.hasNext())
+                            return reject("recipe_removed");
+                        var recipe = selected.next();
+                        if (matched.contains(recipe.id())) return false;
+                        anchor = recipe.id();
+                        var output = recipe.executionOutputs().keySet().iterator().next();
+                        producers = physical.getOrDefault(output, List.of()).iterator();
                     }
-                    if (catalog.hasNext()) return false;
-                    if (matched.size() != proposed.recipes().size()) return reject("recipe_removed");
-                    verification = PlanVerification.delivery(proposed, budget, forceCraft);
-                    phase = 4;
                 }
                 case 4 -> {
                     if (!verification.step()) return false;
@@ -197,7 +250,8 @@ final class PlanReuseVerification<K> implements AutoCloseable {
         if (startup != null) startup.close();
         startup = null;
         matched.clear();
-        catalog = null;
+        producers = selected = null;
+        physical = null;
         inputs = null;
         seeds = null;
         budget.release(memory);

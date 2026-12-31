@@ -25,10 +25,10 @@ final class ConservationKernel<K> {
 
     static <K> ConservationKernel<K> capture(List<K> keys, List<BigInteger[]> source, PlanningBudget budget) {
         int n = keys.size();
-        if (n > 192 || source.size() > 16) return null;
         // The compiler reserves a separate preparation workspace. Neither its
         // memory nor these scans borrow from the current order's solver quota.
         long bytes = 192L + 16L * n + 32L * source.size();
+        if (bytes > MAX_BYTES) return null;
         for (var vector : source) {
             if (vector.length != n) return null;
             if (!budget.tryCacheScan(n)) return null;
@@ -52,14 +52,16 @@ final class ConservationKernel<K> {
         return new ConservationKernel<>(keys, vectors, signs, bytes, rays);
     }
 
-    boolean sameOrder(List<K> current) { return keys.equals(current); }
+    boolean sameOrder(List<K> current, PlanningBudget budget) {
+        if (keys.size() != current.size()) return false;
+        budget.operations(PlanningBudget.Operation.SCAN, 0, keys.size());
+        return keys.equals(current);
+    }
 
     /** Different targets may borrow only globally nonnegative rays as hints.
      * Mixed-sign bases depend on the free-column order and must be recomputed. */
-    boolean canProbe(Map<K, Integer> current, PlanningBudget budget, long allowance) {
+    boolean canProbe(Map<K, Integer> current, PlanningBudget budget) {
         if (rays == 0 || current.size() != keys.size()) return false;
-        long work = 1L + keys.size() * (2L + 3L * rays);
-        if (work > allowance / 16 || work > budget.remainingWork() / 32) return false;
         budget.operations(PlanningBudget.Operation.SCAN, 0, keys.size());
         return keys.stream().allMatch(current::containsKey);
     }

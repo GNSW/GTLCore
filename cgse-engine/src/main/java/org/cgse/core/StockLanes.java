@@ -25,13 +25,61 @@ final class StockLanes<K> {
     private final Map<K, Long> stock;
     private final PlanningBudget budget;
     private Lane deliver;
-    long high, initial, goal, credit;
+    long high, initial, goal, credit, meter;
 
     StockLanes(Map<K, Long> stock, Set<K> external, Set<K> produced, PlanningBudget budget) {
         this.stock = stock;
         this.external = external;
         this.produced = produced;
         this.budget = budget;
+    }
+
+    static final class Demand {
+        long unit, largest;
+        long minDebit = Long.MAX_VALUE, maxGain;
+        int payments;
+        boolean produced;
+
+        void observe(long amount, boolean input) {
+            unit = CheckedAmounts.commonUnit(unit, amount);
+            largest = Math.max(largest, amount);
+            if (input) payments++; else produced = true;
+        }
+    }
+
+    // Fit the opening, goal and largest single payment or receipt.
+    // A later carry drops that candidate only and cannot prove a deficit.
+    // Residue below the gcd of all ports is invariant. The target starts
+    // empty, so its required number of units rounds up.
+    boolean encodeStock(Map<K, Demand> keys, K target, long amount, int size, BigInteger limit) {
+        int shift = 0;
+        for (var entry : keys.entrySet()) {
+            budget.compilationCheck();
+            var key = entry.getKey();
+            var span = entry.getValue();
+            var have = PlanningInventory.exactAmount(stock, key).divide(BigInteger.valueOf(span.unit));
+            long need = key.equals(target) ? 1 + (amount - 1) / span.unit : 0;
+            int width = Math.max(have.bitLength(), Long.SIZE - Long.numberOfLeadingZeros(
+                    Math.max(need, span.largest / span.unit)));
+            if (limit != null && span.maxGain > 0) {
+                // At most limit further firings. Every change is divisible
+                // by this lane's gcd, even when a key is returned.
+                budget.compilationCheck();
+                var gain = BigInteger.valueOf(span.maxGain / span.unit);
+                width = Math.max(width, have.add(limit.multiply(gain)).bitLength());
+            }
+            if (have.signum() < 0 || width > 31 || shift + width > 63) return false;
+            long flag = 1L << (shift + width - 1);
+            lanes.put(key, new Lane(shift, span.unit, (1L << width) - 1));
+            high |= flag;
+            initial |= have.longValue() << shift;
+            goal |= need << shift;
+            if (span.payments == size && !span.produced && have.signum() > 0)
+                meter = flag;
+            shift += width;
+        }
+        deliver = lanes.get(target);
+        return meter != 0 && deliver != null;
     }
 
     boolean encode(Set<K> keys, ToLongFunction<K> units, K target, long amount, boolean force,

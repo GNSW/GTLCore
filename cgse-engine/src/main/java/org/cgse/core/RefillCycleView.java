@@ -19,7 +19,7 @@ final class RefillCycleView<K> implements AutoCloseable {
     private Trace active, walking;
     private int sourceAt, inputAt;
     private List<GraphRecipe<K>> path;
-    private long memory, workspace;
+    private long memory, workspace, published;
 
     private final class Trace {
         final RefillProducerOrder<K>.Node node;
@@ -35,7 +35,7 @@ final class RefillCycleView<K> implements AutoCloseable {
         this.plan = plan; this.order = order; this.budget = budget; roots = sources.entrySet().iterator();
     }
 
-    /** One vertex/edge/path operation, charged by the independent diagnostic allowance. */
+    /** One vertex, edge or path operation per diagnostic visit. */
     boolean advance() {
         if (path != null) {
             if (!reserve(96)) return true;
@@ -46,6 +46,7 @@ final class RefillCycleView<K> implements AutoCloseable {
                 // Publish only after the entire return path is known. A budget
                 // stop before this point cannot display a fabricated half-cycle.
                 cycles.add(Collections.unmodifiableList(path));
+                published += 96L * (path.size() + 1L);
                 path = null; walking = null; reset();
             }
         } else if (root == null) {
@@ -87,8 +88,17 @@ final class RefillCycleView<K> implements AutoCloseable {
     }
 
     List<List<GraphRecipe<K>>> cycles() { return cycles; }
+    // Transfer only completed traces. Visited nodes and an unfinished
+    // path are not needed by the next invoice in the archive.
+    long takeCharge() {
+        long bytes = published;
+        published = 0;
+        memory -= bytes;
+        return bytes;
+    }
+
     private boolean reserve(long bytes) {
-        if (!budget.tryReserve(bytes)) return false;
+        if (!budget.tryReserveSpare(bytes)) return false;
         memory += bytes; return true;
     }
     private boolean reserveWorkspace(long bytes) {
@@ -100,7 +110,7 @@ final class RefillCycleView<K> implements AutoCloseable {
         root = null; active = null; source = null; seen = null; queue = null;
     }
     @Override public void close() {
-        budget.release(memory); memory = workspace = 0;
+        budget.release(memory); memory = workspace = published = 0;
         root = null; source = null; active = walking = null; path = null; seen = null; queue = null;
     }
 }

@@ -315,6 +315,12 @@ public class MEStockingPatternBufferPartMachine extends MEPatternBufferPartMachi
         return map;
     }
 
+    public @NotNull Object2LongMap<FluidStack> getStockingFluidMap() {
+        var map = new Object2LongOpenHashMap<FluidStack>();
+        addStockFluidMap(map);
+        return map;
+    }
+
     protected void addStockFluidMap(Object2LongOpenHashMap<FluidStack> map) {
         for (var entry : Object2LongMaps.fastIterable(stockFluidHandler.stockMap)) {
             long amount = entry.getLongValue();

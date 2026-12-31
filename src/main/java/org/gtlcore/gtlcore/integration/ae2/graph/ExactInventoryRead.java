@@ -108,7 +108,8 @@ final class ExactInventoryRead implements AutoCloseable {
         Class<?> type = storage.getClass();
         boolean transparent = type == NetworkStorage.class || type == CompositeStorage.class ||
                 type == DelegatingMEInventory.class || type == MEInventoryHandler.class || type == DriveWatcher.class ||
-                typeName.equals("appeng.parts.storagebus.StorageBusPart$StorageBusInventory");
+                typeName.equals("appeng.parts.storagebus.StorageBusPart$StorageBusInventory") ||
+                typeName.equals("com.glodblock.github.extendedae.common.parts.base.PartSpecialStorageBus$StorageBusInventory");
         if (transparent && storage instanceof ThroughputStorageView view) {
             if (storage instanceof MEInventoryHandlerDisplayAccessor filter &&
                     (!filter.gtlcore$allowsDisplayExtraction() ||

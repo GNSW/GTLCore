@@ -9,6 +9,13 @@ import java.util.*;
 /** Exact, bounded weighted hitting sets for soft cores; costs never pass through floating point. */
 final class CountHittingSet implements AutoCloseable {
 
+    private static final class Stop extends RuntimeException {
+
+        Stop() {
+            super(null, null, false, false);
+        }
+    }
+
     private record Node(long chosen, long excluded, BigInteger cost, BigInteger bound) {}
 
     private static final class Component {
@@ -29,6 +36,7 @@ final class CountHittingSet implements AutoCloseable {
 
     private final PlanningBudget budget;
     private final BigInteger[] weights;
+    private final long allowance;
     private final List<Component> components = new ArrayList<>();
     private long memory, work, branches, bounds;
     private int current;
@@ -42,13 +50,15 @@ final class CountHittingSet implements AutoCloseable {
      * of these rows, and each compact cover lifts with exactly the same cost.
      * Equivalence is local to this set of clauses, never to the seed choices.
      */
-    static CountHittingSet unitCosts(List<BitSet> input, int width, PlanningBudget budget) {
-        if (width <= 64) return units(input, width, budget);
+    static CountHittingSet unitCosts(List<BitSet> input, int width, PlanningBudget budget, long maximumWork) {
+        if (width <= 64) return units(input, width, budget, maximumWork);
+        long grant = Math.min(maximumWork, budget.remainingWork() / 16);
         int rows = input.size();
+        if (rows > 128 || grant < 257L + rows) return null;
+        budget.charge(rows);
         int end = 0;
         long words = 0;
         for (var bits : input) {
-            budget.check();
             if (bits.length() > width) throw new IllegalArgumentException("Hitting-set element outside domain");
             end = Math.max(end, bits.length());
             words += (bits.length() + 63L) / 64;
@@ -57,9 +67,10 @@ final class CountHittingSet implements AutoCloseable {
         // Refine blocks of selectors with word operations on whole supports.
         // Every pair left in a block after row r has identical membership
         // in rows 0..r. Never charge or store a dense choices-by-cuts matrix.
+        long remaining = grant - rows - words - 2 * span - 1;
         long retained = 384L + 8L * width;
         long bytes = retained + 8192L + 128L * rows + 8L * 65 * span;
-        if (!budget.tryReserveSpare(bytes)) return null;
+        if (remaining < 256 || !budget.tryReserve(bytes)) return null;
         try {
             budget.charge(words + 2 * span);
             var active = new BitSet(end);
@@ -68,6 +79,7 @@ final class CountHittingSet implements AutoCloseable {
             int[] ids;
             if (n <= 64) {
                 long cost = (rows + 1L) * n + span;
+                if ((remaining -= cost) < 256) return null;
                 budget.charge(cost);
                 ids = new int[n];
                 for (int i = 0, id = -1; i < n; i++) ids[i] = id = active.nextSetBit(id + 1);
@@ -78,6 +90,7 @@ final class CountHittingSet implements AutoCloseable {
                 for (var row : input) {
                     int before = blocks.size();
                     long cost = (5 * span + 1) * before;
+                    if ((remaining -= cost) < 256) return null;
                     budget.charge(cost);
                     for (int i = 0; i < before; i++) {
                         var part = blocks.get(i);
@@ -94,6 +107,7 @@ final class CountHittingSet implements AutoCloseable {
                 }
                 n = blocks.size();
                 long cost = n * (rows + span);
+                if ((remaining -= cost) < 256) return null;
                 budget.charge(cost);
                 ids = new int[n];
                 for (int i = 0; i < n; i++) ids[i] = blocks.get(i).nextSetBit(0);
@@ -105,7 +119,7 @@ final class CountHittingSet implements AutoCloseable {
                 reduced.add(bits);
             }
             budget.note("count_hitting_set_projection", "columns=" + width + "->" + n + "; rows=" + rows);
-            var result = units(reduced, n, budget);
+            var result = units(reduced, n, budget, remaining);
             result.representative = ids;
             result.originalWidth = width;
             result.memory += retained;
@@ -116,30 +130,29 @@ final class CountHittingSet implements AutoCloseable {
         }
     }
 
-    private static CountHittingSet units(List<BitSet> input, int width, PlanningBudget budget) {
+    private static CountHittingSet units(List<BitSet> input, int width, PlanningBudget budget, long maximumWork) {
         var weights = new BigInteger[width];
         Arrays.fill(weights, BigInteger.ONE);
-        return new CountHittingSet(input, weights, budget);
+        return new CountHittingSet(input, weights, budget, maximumWork);
     }
 
-    CountHittingSet(List<BitSet> input, BigInteger[] weights, PlanningBudget budget) {
+    CountHittingSet(List<BitSet> input, BigInteger[] weights, PlanningBudget budget, long maximumWork) {
         this.weights = weights.clone();
         this.budget = budget;
-        // One long represents the selectors of a row. Rows themselves
-        // are independent entries and do not consume bits in that word.
-        if (weights.length > Long.SIZE) {
+        allowance = Math.min(maximumWork, budget.remainingWork() / 16);
+        if (weights.length > 64 || input.size() > 128 || allowance < 256) {
             complete = true;
             return;
         }
         for (var w : weights) if (w == null || w.signum() <= 0) throw new IllegalArgumentException("Nonpositive hitting-set weight");
         long bytes = 4096L + 2048L * weights.length + 256L * input.size();
-        if (!budget.tryReserveSpare(bytes)) {
+        if (!budget.tryReserve(bytes)) {
             complete = true;
             return;
         }
         memory = bytes;
         try {
-            var levels = new TreeMap<Integer, Set<Long>>();
+            var cores = new ArrayList<Long>();
             for (var bits : input) {
                 charge();
                 if (bits.length() > weights.length) throw new IllegalArgumentException("Hitting-set element outside domain");
@@ -149,59 +162,44 @@ final class CountHittingSet implements AutoCloseable {
                     return;
                 }
                 long core = bits.toLongArray()[0];
-                levels.computeIfAbsent(Long.bitCount(core), ignored -> new LinkedHashSet<>()).add(core);
-            }
-            var cores = new ArrayList<Long>();
-            var anchored = new HashMap<Integer, List<Long>>();
-            for (var level : levels.values()) {
-                // Strict subsets are shorter and contain some selector in
-                // this candidate. Index them by one such selector. Equal
-                // cardinalities only need the duplicate check above.
-                int start = cores.size();
-                candidates:
-                for (long core : level) {
-                    if (start != 0) for (long bits = core; bits != 0; bits &= bits - 1) {
-                        budget.operation(PlanningBudget.Operation.SCAN, 0);
-                        var smaller = anchored.get(Long.numberOfTrailingZeros(bits));
-                        if (smaller == null) continue;
-                        for (long old : smaller) {
-                            budget.operation(PlanningBudget.Operation.SCAN, 0);
-                            if ((old & core) == old) continue candidates;
-                        }
+                boolean subsumed = false;
+                for (long old : cores) {
+                    charge();
+                    if ((old & core) == old) {
+                        subsumed = true;
+                        break;
                     }
-                    cores.add(core);
                 }
-                // Preserve reverse registration order among equally narrow
-                // supports, as in the previous component traversal.
-                budget.operations(PlanningBudget.Operation.SCAN, 0, cores.size() - start);
-                Collections.reverse(cores.subList(start, cores.size()));
-                for (int i = start; i < cores.size(); i++) {
-                    long core = cores.get(i);
-                    anchored.computeIfAbsent(Long.numberOfTrailingZeros(core), ignored -> new ArrayList<>()).add(core);
-                }
+                if (subsumed) continue;
+                cores.removeIf(old -> (old & core) == core);
+                cores.add(core);
             }
-            // Components share selectors, independent of recipe SCCs.
-            var parent = IndexForest.singletons(weights.length);
-            for (long core : cores) {
-                int root = IndexForest.root(parent, Long.numberOfTrailingZeros(core));
-                for (long rest = core & (core - 1); rest != 0; rest &= rest - 1) {
-                    budget.operation(PlanningBudget.Operation.SCAN, 0);
-                    parent[IndexForest.root(parent, Long.numberOfTrailingZeros(rest))] = root;
-                }
-            }
-            var groups = new LinkedHashMap<Integer, List<Long>>();
-            for (long core : cores) {
-                budget.operation(PlanningBudget.Operation.SCAN, 0);
-                int root = IndexForest.root(parent, Long.numberOfTrailingZeros(core));
-                groups.computeIfAbsent(root, ignored -> new ArrayList<>()).add(core);
-            }
-            for (var group : groups.values()) {
-                long union = 0;
-                for (long core : group) union |= core;
+            // Components are separated by SHARED SELECTORS, not recipe SCCs.
+            // No constraint or objective term crosses the resulting boundary.
+            while (!cores.isEmpty()) {
+                long union = cores.remove(cores.size() - 1);
+                var group = new ArrayList<Long>();
+                group.add(union);
+                boolean changed;
+                do {
+                    changed = false;
+                    for (int j = cores.size() - 1; j >= 0; j--) {
+                        charge();
+                        long core = cores.get(j);
+                        if ((core & union) == 0) continue;
+                        group.add(core);
+                        union |= core;
+                        cores.remove(j);
+                        changed = true;
+                    }
+                } while (changed);
+                group.sort(Comparator.comparingInt(Long::bitCount));
                 components.add(new Component(List.copyOf(group), union, cost(union)));
             }
             ready = true;
             if (components.isEmpty()) optimal = complete = true;
+        } catch (Stop stopped) {
+            complete = true;
         } catch (RuntimeException | Error failure) {
             close();
             throw failure;
@@ -210,73 +208,73 @@ final class CountHittingSet implements AutoCloseable {
 
     boolean step() {
         if (complete) return true;
-        charge();
-        Component part = components.get(current);
-        if (!part.seeded) {
-            long greedy = 0;
-            while (true) {
-                int next = choose(part, greedy, 0, -1L);
-                if (next < 0) break;
-                greedy |= 1L << next;
-            }
-            improve(part, greedy, cost(greedy));
-            part.seeded = true;
-        }
-        Node node = part.open.peek();
-        long chosen = node.chosen, excluded = node.excluded;
-        BigInteger cost = node.cost;
-        boolean dead = false;
-        for (long core : part.cores) {
+        try {
             charge();
-            if ((core & chosen) != 0) continue;
-            long rest = core & ~excluded;
-            if (rest == 0) {
-                dead = true;
-                break;
+            Component part = components.get(current);
+            if (!part.seeded) {
+                long greedy = 0;
+                while (uncovered(part, greedy)) greedy |= 1L << choose(part, greedy, 0, -1L);
+                improve(part, greedy, cost(greedy));
+                part.seeded = true;
             }
-            if (Long.bitCount(rest) == 1) {
-                chosen |= rest;
-                cost = cost.add(weights[Long.numberOfTrailingZeros(rest)]);
-            }
-        }
-        long branch = 0;
-        if (!dead && cost.compareTo(part.cost) < 0) {
+            Node node = part.open.peek();
+            long chosen = node.chosen, excluded = node.excluded;
+            BigInteger cost = node.cost;
+            boolean dead = false;
             for (long core : part.cores) {
                 charge();
                 if ((core & chosen) != 0) continue;
                 long rest = core & ~excluded;
-                if (branch == 0 || Long.bitCount(rest) < Long.bitCount(branch)) branch = rest;
+                if (rest == 0) {
+                    dead = true;
+                    break;
+                }
+                if (Long.bitCount(rest) == 1) {
+                    chosen |= rest;
+                    cost = cost.add(weights[Long.numberOfTrailingZeros(rest)]);
+                }
             }
-            if (branch == 0) improve(part, chosen, cost);
-        }
-        BigInteger bound = node.bound;
-        int id = -1;
-        if (!dead && branch != 0 && cost.compareTo(part.cost) < 0) {
-            bound = bound.max(cost.add(packing(part, chosen, excluded)));
-            if (bound.compareTo(part.cost) < 0) {
-                id = choose(part, chosen, excluded, branch);
-                if (id < 0) throw new IllegalStateException("No uncovered hitting-set element");
+            long branch = 0;
+            if (!dead && cost.compareTo(part.cost) < 0) {
+                for (long core : part.cores) {
+                    charge();
+                    if ((core & chosen) != 0) continue;
+                    long rest = core & ~excluded;
+                    if (branch == 0 || Long.bitCount(rest) < Long.bitCount(branch)) branch = rest;
+                }
+                if (branch == 0) improve(part, chosen, cost);
             }
+            BigInteger bound = node.bound;
+            int id = -1;
+            if (!dead && branch != 0 && cost.compareTo(part.cost) < 0) {
+                bound = bound.max(cost.add(packing(part, chosen, excluded)));
+                if (bound.compareTo(part.cost) < 0) id = choose(part, chosen, excluded, branch);
+            }
+            // Keep the current node on the frontier until all metered work is
+            // done, so interruption cannot accidentally certify a closed tree.
+            part.open.pop();
+            if (id >= 0) {
+                long bit = 1L << id;
+                part.open.push(new Node(chosen, excluded | bit, cost, bound));
+                part.open.push(new Node(chosen | bit, excluded, cost.add(weights[id]), bound));
+                branches++;
+            }
+            part.lower = part.cost;
+            for (Node pending : part.open) part.lower = part.lower.min(pending.bound);
+            // The lower bound is the minimum over the remaining tree,
+            // capped by the verified incumbent. Equality closes this
+            // component, including when the tree has just become empty.
+            if (part.lower.equals(part.cost) && ++current == components.size()) {
+                optimal = true;
+                return finish("optimal");
+            }
+            return false;
+        } catch (Stop stopped) {
+            // Completed nodes already contributed a safe lower bound.
+            // A cutoff must not erase equality with a verified incumbent.
+            optimal = ready && !infeasible && lowerBound().equals(cost());
+            return finish(optimal ? "optimal" : "local_limit");
         }
-        // Keep the current node on the frontier until all metered work is
-        // done, so interruption cannot accidentally certify a closed tree.
-        part.open.pop();
-        if (id >= 0) {
-            long bit = 1L << id;
-            part.open.push(new Node(chosen, excluded | bit, cost, bound));
-            part.open.push(new Node(chosen | bit, excluded, cost.add(weights[id]), bound));
-            branches++;
-        }
-        part.lower = part.cost;
-        for (Node pending : part.open) part.lower = part.lower.min(pending.bound);
-        // The lower bound is the minimum over the remaining tree,
-        // capped by the verified incumbent. Equality closes this
-        // component, including when the tree has just become empty.
-        if (part.lower.equals(part.cost) && ++current == components.size()) {
-            optimal = true;
-            return finish("optimal");
-        }
-        return false;
     }
 
     /** A feasible dual packing, with independently recomputed capacity checks. */
@@ -293,11 +291,8 @@ final class CountHittingSet implements AutoCloseable {
                 charge();
                 var value = remaining[Long.numberOfTrailingZeros(bits)];
                 amount = amount == null ? value : amount.min(value);
-                if (amount.signum() == 0) break;
             }
             if (amount == null) throw new IllegalStateException("Empty uncovered core");
-            // An exhausted selector leaves no dual capacity to price or replay.
-            if (amount.signum() == 0) continue;
             for (long bits = rest; bits != 0; bits &= bits - 1) {
                 charge();
                 int id = Long.numberOfTrailingZeros(bits);
@@ -338,6 +333,7 @@ final class CountHittingSet implements AutoCloseable {
         for (int i = 0; i < cover.length; i++) if (cover[i] > 0 && (best < 0 ||
                 weights[i].multiply(BigInteger.valueOf(cover[best])).compareTo(weights[best].multiply(BigInteger.valueOf(cover[i]))) < 0))
             best = i;
+        if (best < 0) throw new IllegalStateException("No uncovered hitting-set element");
         return best;
     }
 
@@ -368,7 +364,7 @@ final class CountHittingSet implements AutoCloseable {
 
     private void charge() {
         budget.check();
-        work++;
+        if (++work > allowance) throw new Stop();
     }
 
     private boolean finish(String detail) {

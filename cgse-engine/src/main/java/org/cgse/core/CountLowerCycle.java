@@ -44,23 +44,13 @@ final class CountLowerCycle {
     // improvements are increases. Candidates come from the minimizing
     // corner of a row. Keep two to exclude the pivot's own coordinate.
     private int first = -1, second = -1;
-    private long staleThrough;
     private boolean jumped;
-
-    /** Bounds can loosen only on rollback. Previous causes then have no
-     * standing in the restored domain, including previously finite maxima. */
-    void restore(long sequence) {
-        staleThrough = sequence;
-        conflict = null;
-        jumped = false;
-        beginRow();
-    }
 
     void beginRow() { first = second = -1; }
 
     void observe(int v, boolean negated) {
         int key = 2 * v + (negated ? 1 : 0);
-        if (changed[key] <= staleThrough) return;
+        if (changed[key] == 0) return;
         if (first < 0 || changed[first] < changed[key]) {
             second = first;
             first = key;
@@ -86,7 +76,7 @@ final class CountLowerCycle {
         // propagation wave need not walk and re-eliminate the same ring
         // from every successive pivot.
         origin[variable] = pivot < 0 ? sequence : origin[pivot];
-        if (pivot < 0 || last <= staleThrough || last < origin[variable]) return false;
+        if (pivot < 0 || last == 0 || last < origin[variable]) return false;
         long before = sequence;
         for (int v = pivot; v != variable; v = via[v]) {
             charge.run();
@@ -105,7 +95,6 @@ final class CountLowerCycle {
     private boolean project(int start) {
         // left*z_start >= right*z_v + constant, initially equality.
         BigInteger left = BigInteger.ONE, right = BigInteger.ONE, constant = BigInteger.ZERO;
-        BigInteger stride = BigInteger.ONE, coefficient = BigInteger.ONE, rhs = BigInteger.ZERO;
         BitSet premises = reasons != null ? new BitSet() : null;
         int v = start;
         do {
@@ -134,44 +123,22 @@ final class CountLowerCycle {
                 // The left side is a multiple of common for every integer assignment.
                 left = left.divide(common);
                 right = right.divide(common);
-                var qr = constant.divideAndRemainder(common);
-                // A rounded inequality can be tight with slack in an
-                // earlier prefix. Only subsequent prefixes remain eligible.
-                if (qr[1].signum() != 0) stride = BigInteger.ONE;
-                constant = qr[1].signum() > 0 ? qr[0].add(BigInteger.ONE) : qr[0];
+                constant = constant.signum() > 0 ? CheckedAmounts.ceilDiv(constant, common) : constant.divide(common);
             }
             if (left.bitLength() > 2048 || right.bitLength() > 2048 || constant.bitLength() > 2048) return false;
-            if (right.compareTo(stride) > 0) {
-                stride = right;
-                coefficient = left;
-                rhs = constant;
-            }
             v = prev;
         } while (v != start);
         BigInteger margin = left.subtract(right);
         int key = start >> 1;
         boolean high = (start & 1) != 0;
         BigInteger current = high ? upper[key].negate() : lower[key];
-        BigInteger next;
-        if (margin.signum() == 0 && constant.signum() == 0 && stride.compareTo(BigInteger.ONE) > 0) {
-            // Every multiplier is positive. In a zero-slack closed
-            // chain the prefix must be tight too, so coefficient*z =
-            // stride*z_prev + rhs. Retain the old bound as a premise
-            // when moving to the first allowed integer in its interval.
-            charge.run();
-            var residue = CountResiduePresolve.coprimeResidue(coefficient, rhs, stride);
-            next = current.add(residue.subtract(current).mod(stride));
-            if (next.equals(current)) return false;
-            if (premises != null) union(premises, high ? reasons.upper[key] : reasons.lower[key]);
-        } else {
-            if (margin.multiply(current).compareTo(constant) >= 0) return false;
-            if (margin.signum() <= 0) {
-                if (premises != null && margin.signum() < 0)
-                    union(premises, high ? reasons.upper[key] : reasons.lower[key]);
-                return contradiction(premises);
-            }
-            next = constant.signum() > 0 ? CheckedAmounts.ceilDiv(constant, margin) : constant.divide(margin);
+        if (margin.multiply(current).compareTo(constant) >= 0) return false;
+        if (margin.signum() <= 0) {
+            if (premises != null && margin.signum() < 0)
+                union(premises, high ? reasons.upper[key] : reasons.lower[key]);
+            return contradiction(premises);
         }
+        BigInteger next = constant.signum() > 0 ? CheckedAmounts.ceilDiv(constant, margin) : constant.divide(margin);
         if (high) next = next.negate();
         if (high ? next.compareTo(lower[key]) < 0 : upper[key] != null && next.compareTo(upper[key]) > 0) {
             if (premises != null) union(premises, high ? reasons.lower[key] : reasons.upper[key]);

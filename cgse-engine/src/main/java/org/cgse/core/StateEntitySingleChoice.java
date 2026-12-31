@@ -22,7 +22,7 @@ final class StateEntitySingleChoice {
      * this exact inventory; it is never a count constraint or global proof. */
     static <K> Result<K> select(StateEntityAllocation.Demand demand, Map<K, BigInteger> owned,
             StateFamily<K> family, boolean shared, ToIntFunction<K> preference, ToLongFunction<K> cost, PlanningBudget budget) {
-        if (demand.mixed()) return null;
+        if (demand.mixed() || owned.size() > 128) return null;
         budget.checkpoint();
         BigInteger required = BigInteger.valueOf(demand.amount()), available = BigInteger.ZERO, bestCount = null;
         K best = null;

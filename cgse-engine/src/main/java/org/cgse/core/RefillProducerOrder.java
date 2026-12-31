@@ -6,6 +6,7 @@ import java.util.*;
 
 /** Well-founded production ranks over material OR nodes and shared recipe AND nodes. */
 final class RefillProducerOrder<K> implements AutoCloseable {
+    private static final int OPERATIONS_PER_STEP = 64;
 
     abstract class Vertex {
         final int increment;
@@ -67,8 +68,6 @@ final class RefillProducerOrder<K> implements AutoCloseable {
             Comparator.comparingInt(Source::nextOrdinal));
     private final Deque<Vertex> dfs = new ArrayDeque<>(), component = new ArrayDeque<>();
     private int phase, next, serial, outputSerial;
-    private boolean cyclic, joint, several, special;
-    private K terminal;
     private long memory;
 
     private Node building, propagating;
@@ -102,34 +101,13 @@ final class RefillProducerOrder<K> implements AutoCloseable {
         return node;
     }
     Node get(K key) { return indexed.get(key); }
-    Source binding(GraphRecipe<K> recipe) { return shared.get(recipe); }
-    boolean contains(GraphCompiler<K> domain, GraphRecipe<K> recipe) {
-        return domain == compiler && shared.containsKey(recipe);
-    }
-    // The positive-gain supply index already accounts for exclusions and
-    // external inputs. Projecting purchase domains needs no catalogue rescan.
-    Iterator<Node> materials() { return nodes.iterator(); }
-    boolean produces(K key) {
-        var node = indexed.get(key);
-        return node != null && !node.sources.isEmpty();
-    }
-    boolean singleInput() { return !joint; }
-    boolean onlyTerminal(K key) { return terminal != null && !several && terminal.equals(key); }
-    boolean hasCycles() { return cyclic; }
-    // On an ordinary DAG every expanded intermediate has a
-    // descending whole-source choice. Payment moves therefore
-    // terminate on unproduced resources, even with co-products.
-    boolean terminalOnly() {
-        return !cyclic && !special && excluded.isEmpty() && external.isEmpty() &&
-                compiler.mode() == GraphMode.FULL;
-    }
     int rank(K key) { Node node = get(key); return node == null ? 0 : node.rank; }
 
     boolean step() {
-        do {
+        for (int i = 0; i < OPERATIONS_PER_STEP; i++) {
             budget.check();
             if (advance()) return true;
-        } while (budget.continueTurn());
+        }
         return false;
     }
 
@@ -142,13 +120,7 @@ final class RefillProducerOrder<K> implements AutoCloseable {
             if (next == nodes.size()) { next = 0; phase = 3; }
             else {
                 Node node = nodes.get(next++);
-                if (node.sources.isEmpty()) {
-                    if (!external.contains(node.key)) {
-                        several |= terminal != null;
-                        terminal = node.key;
-                    }
-                    node.assign(0);
-                }
+                if (node.sources.isEmpty()) node.assign(0);
                 else if (node.free) node.assign(1);
             }
         } else if (phase == 3 || phase == 5) {
@@ -165,7 +137,6 @@ final class RefillProducerOrder<K> implements AutoCloseable {
             if (inputs.hasNext()) {
                 reserve(48);
                 Node dependency = node(inputs.next());
-            special |= linking.recipe.outputs().containsKey(dependency.key);
                 linking.inputs.add(dependency); dependency.consumers.add(linking);
             }
             if (!inputs.hasNext()) { inputs = null; linking = null; }
@@ -178,8 +149,6 @@ final class RefillProducerOrder<K> implements AutoCloseable {
                     recipe.inputs().getOrDefault(building.key, 0L)) return;
             Source source = shared.get(recipe);
             if (source == null) {
-                special |= !recipe.configurationInputs().isEmpty();
-                joint |= !RefillBatchCounts.ordinary(recipe, building.key);
                 reserve(192); source = new Source(recipe); shared.put(recipe, source);
                 if (source.remaining != 0) { linking = source; inputs = recipe.inputs().keySet().iterator(); }
             }
@@ -268,7 +237,6 @@ final class RefillProducerOrder<K> implements AutoCloseable {
         } else if (memberAt < members.size()) {
             Vertex member = members.get(memberAt++);
             member.cycle = members.size() > 1 || closing.selfLoop;
-            cyclic |= member.cycle;
             member.componentId = closing.index;
             // Recipe-only components add no material level. A cyclic component
             // has one shared rank above its outside material feedstocks, just

@@ -10,7 +10,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
-/** Replay a single finite-capture proposal against the current domain. */
+/** Replay a single finite-capture proposal before normal domain discovery. */
 final class CapturedPlanReuse<K> implements AutoCloseable {
 
     private record Source(String id, BigInteger total, boolean complete, List<BigInteger> ordinals) {}
@@ -41,7 +41,7 @@ final class CapturedPlanReuse<K> implements AutoCloseable {
     private PlanVerification<K> verification;
     private ForceCraftProof<K> production;
     private CapturedStartupVerification<K> startup;
-    private long memory, probes;
+    private long memory;
     private int phase;
 
     CapturedPlanReuse(GraphPlan<K> previous, List<CapturedCatalog.Entry<K>> entries, Map<K, List<Integer>> producers,
@@ -60,10 +60,6 @@ final class CapturedPlanReuse<K> implements AutoCloseable {
         this.budget = budget;
         this.started = started;
         observation = budget.observeCandidate(PlanningBudget.CandidateOrigin.PLAN_REUSE);
-    }
-
-    boolean expanded() {
-        return rewrite != null || probes > previous.recipes().size() || verification != null && verification.expanded();
     }
 
     boolean step() {
@@ -169,7 +165,6 @@ final class CapturedPlanReuse<K> implements AutoCloseable {
             providers = producers.getOrDefault(product, List.of()).iterator();
             return false;
         }
-        probes++;
         var entry = entries.get(providers.next());
         if (!repair && !source.equals(entry.id())) return false;
         if (!repair && !expected.binding().equals(entry.binding()))

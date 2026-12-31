@@ -206,10 +206,6 @@ public final class GraphRecipe<K> {
     }
 
     public static <K> Map<K, Long> amounts(Map<K, Long> source) {
-        return amounts(source, false);
-    }
-
-    static <K> Map<K, Long> amounts(Map<K, Long> source, boolean index) {
         if (PlanningInventory.hasWideAmounts(source))
             throw new IllegalArgumentException("Physical amount exceeds transfer range");
         // Size and iteration may observe different revisions of a copy-on-write map.
@@ -223,10 +219,10 @@ public final class GraphRecipe<K> {
             CheckedAmounts.nonNegative(value);
             if (result == null) {
                 if (!entries.hasNext()) return value == 0 ? Collections.emptyMap() : Collections.singletonMap(key, value);
-                result = index ? new ReceiptAmounts<>() : new LinkedHashMap<>();
+                result = new LinkedHashMap<>();
             }
             if (value != 0) result.put(key, value);
         } while (entries.hasNext());
-        return ReceiptAmounts.freeze(result);
+        return Collections.unmodifiableMap(result);
     }
 }

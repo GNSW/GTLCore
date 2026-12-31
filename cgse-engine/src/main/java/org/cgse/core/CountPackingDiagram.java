@@ -90,6 +90,7 @@ final class CountPackingDiagram implements AutoCloseable {
     // The leading packing is an independent, soft observation. Item count
     // is invariant under population order. No reference to the pool escapes.
     void observe(long[] best) {
+        if (budget.remainingWork() < 2L * best.length) return;
         budget.wordOperations(2 * best.length, best.length);
         observed = 0;
         for (long word : best) observed += Long.bitCount(word);
@@ -98,9 +99,11 @@ final class CountPackingDiagram implements AutoCloseable {
     // The caller establishes CountPackingStructure's long-safe literal
     // binary domain. All retained input arrays are immutable.
     static CountPackingDiagram create(long[][] a, long[] rhs, long[] c, long wanted, double[] x, double[] price,
-            double[] loss, int[] rank, PlanningBudget budget) {
+            double[] loss, int[] rank, PlanningBudget budget, long work) {
         int d = rhs.length + 2, n = c.length;
-        if ((n + BLOCK - 1L) / BLOCK > Integer.MAX_VALUE / PATTERNS) return null;
+        // Even the first scalar pass needs a binary search on temperature.
+        long startup = Integer.SIZE * (19L * n + 3L * rhs.length + 3) / 4 + 2L * n;
+        if (work < startup || budget.remainingWork() < startup) return null;
         double gap = -wanted;
         for (int i = 0; i < n; i++) gap += c[i] * x[i];
         budget.wordOperations(2 * n, 2 * n);
@@ -171,14 +174,14 @@ final class CountPackingDiagram implements AutoCloseable {
         }
     }
 
-    private void face() {
+    private void face(long work) {
         // Leave less than half an expected reversal in the fixed tail.
         double omitted = 0;
         n = all;
         while (n > 0 && (omitted += logistic(loss[rank[n - 1]] / hi)) <= .5) n--;
         integers += (all - n + 1) * 8;
         scans += 2 * all;
-        if (n == 0) {
+        if (n == 0 || work < (long) n * d * d) {
             stage = Stage.DONE;
             return;
         }
@@ -758,19 +761,36 @@ final class CountPackingDiagram implements AutoCloseable {
 
     double[] completionPrices() { return z; }
 
+    // After a rejected diagram the prices are read-only. A consumer
+    // outliving the relay can keep the vector with its existing charge.
+    static long priceBytes(double[] prices) { return 24L + 8L * prices.length; }
+
+    long closeKeepingPrices() {
+        if (memory == 0) throw new IllegalStateException("Diagram already closed");
+        long bytes = priceBytes(z);
+        memory -= bytes;
+        close();
+        return bytes;
+    }
     int completionWidth() { return rejected() && !conditioned && !displaced ? width : 0; }
 
     boolean rejected() { return rejected && n < all && memory != 0; }
+    boolean preparing() { return blend == null && (rejected() || stage == Stage.ROW || stage == Stage.TEST); }
 
     // The ordinary row filter only permutes terminal masks. On failure,
     // try the priced endpoints or a fixed choice contradicted by the live
     // population. Unanimity and truncation imply no domain restrictions.
-    boolean reopen(long[] differences, int[] order) {
+    boolean reopen(long[] differences, int[] order, long room) {
         if (!rejected()) return false;
         budget.checkpoint();
+        room = Math.min(room, budget.remainingWork());
         rejected = false;
         int arithmetic = 4 * all;
         int reads = 6 * all + width;
+        // Both routes need the full integer ledger. The original external
+        // route also scans at least one axis per dissenting column.
+        room -= (2 * arithmetic + reads + 3) / 4 + (m + 1L) * (groups * PATTERNS + (groups + 1L) * width);
+        if (room < width + 2L * n) return false;
         budget.wordOperations(arithmetic, reads);
         Arrays.fill(norm, 0);
         for (int w = 0; w < differences.length; w++) {
@@ -783,7 +803,7 @@ final class CountPackingDiagram implements AutoCloseable {
         for (int i = 0; i < n; i++) norm[ids[i]] = 0;
         limit = n;
         for (int i = 0; i < all; i++) if (norm[i] != 0) ids[limit++] = i;
-        if (!conditioned && limit == n) return false;
+        if (!conditioned && (limit == n || room < (long) (limit - n) * width + 2L * n)) return false;
         long bytes = 128L + 4L * (n + d) + width * (32L + 8L * (m + 1));
         if (!budget.tryReserveSpare(bytes)) return false;
         memory += bytes;
@@ -967,12 +987,12 @@ final class CountPackingDiagram implements AutoCloseable {
 
     private long rootBytes() { return 512L + 9L * WIDTH + 12L * Math.min(WIDTH, all - n); }
 
-    private void roots() {
+    private void roots(long room, boolean borrowed) {
         long bytes = rootBytes();
         stage = Stage.ESCAPE;
         integers += 24;
         if (width <= 1 || !(h[d - 1][d - 1] > 0.) ||
-                !budget.tryReserveSpare(bytes)) return;
+                (!borrowed && room < (long) n * d * (refit ? d : 1)) || !budget.tryReserveSpare(bytes)) return;
         memory += bytes;
         blend = new Blend();
         j = 0;
@@ -1271,6 +1291,12 @@ final class CountPackingDiagram implements AutoCloseable {
             complete(-1, -1);
         }
 
+        private long need() {
+            if (offered < all) return 3L * d + 8;
+            if (axis <= m) return 2L * width + 8L * STRIDE + 8;
+            return checking ? 2L * n + 3L * d + 32 : (6L + 2L * words) * d + 16;
+        }
+
         private void advance() {
             if (offered < all) offer();
             else if (axis <= m) index();
@@ -1284,14 +1310,17 @@ final class CountPackingDiagram implements AutoCloseable {
     // nor an exhausted neighborhood certifies infeasibility.
     private Exchanges exchanges;
 
-    private void neighborhood() {
+    private void neighborhood(long room) {
         stage = displaced ? Stage.ROOTS : Stage.ESCAPE;
         if (conditioned && width > 1) {
             conditioned = false;
             long span = (width + 63L) >>> 6;
+            // Each endpoint is read both for its extrema and for its bin.
+            // Refuse an index that cannot finish even those two passes.
+            long setup = (m + 1L) * (6L * width + 2 * Bridge.STRIDE * span);
             long charge = 512 + 12L * all + 24L * d + 8L * span * (1 + d * Bridge.STRIDE);
             integers += 20;
-            if (budget.tryReserveSpare(charge)) {
+            if (room >= setup && budget.tryReserveSpare(charge)) {
                 memory += charge;
                 bridge = new Bridge(charge);
                 stage = Stage.BRIDGE;
@@ -1312,7 +1341,7 @@ final class CountPackingDiagram implements AutoCloseable {
         for (int i = 0; i < groups; i++) picked += Integer.bitCount(current[0][i]);
         integers += 2 * groups;
         scans += groups;
-        if (Math.min(picked, n - picked) <= d) return;
+        if (Math.min(picked, n - picked) <= d || room < (long) d * (n + width) + n) return;
         long words = (n + 63) >>> 6;
         long bytes = 1152L + 32 * words + d * (72 + 8 * Exchanges.STRIDE * words);
         if (!budget.tryReserveSpare(bytes)) return;
@@ -1641,6 +1670,20 @@ final class CountPackingDiagram implements AutoCloseable {
             complete(give, take);
         }
 
+        private long need() {
+            return switch (move) {
+                case INDEX -> 5L * n + 640;
+                case SCREEN -> (21L + 4L * words) * d;
+                case ANCHOR -> 4L * d + words + 8;
+                case ORDER -> 4L * width;
+                case PICK -> 80 + 6L * d + 4L * groups;
+                case MATES -> 2L * d + 8;
+                case REFIT -> 3L * n + (10L + 3L * words) * d + 40;
+                case MATCH -> (8L + 3L * words) * d + 6L * words + 12;
+                case VERIFY -> 2L * n + 3L * d + words + 20;
+            };
+        }
+
         private void act() {
             switch (move) {
                 case INDEX -> index();
@@ -1660,17 +1703,63 @@ final class CountPackingDiagram implements AutoCloseable {
     }
 
     boolean[] result() { return accepted ? fixed : null; }
+    private boolean parked;
 
-    boolean advance() {
+    boolean parked() { return parked; }
+
+    // A normal visit owns its decreasing grant, even across worker migration.
+    boolean advance(long allowance) {
+        return advance(allowance, false);
+    }
+
+    // A sampler may lend only its remaining turn. Hitting that turn's
+    // boundary yields the diagram without consuming the sampler's next step.
+    boolean advance(long allowance, boolean borrowed) {
+        parked = false;
         if (stage == Stage.DONE) return true;
         budget.checkpoint();
+        long room = Math.min(allowance, budget.remainingWork());
         integers = scans = 0;
-        Stage before = stage;
-        for (int item = 0; item < Long.SIZE && stage != Stage.DONE; item++) {
-            if (stage != before && 2L * integers + scans >= 4) break;
+        while (stage != Stage.DONE) {
+            long available = room - ((2 * integers + scans + 3) >> 2);
+            long need = switch (stage) {
+                case PRICE,FACE -> 6L*all+d;
+                case BOUNDS -> 4L*all+16;
+                case TERMS,PIVOT,INITIAL -> (long)d*(d+12)+32;
+                case SOLVE -> (long)d*(d+12)+32+2*n;
+                case CAVITY -> (long)d*(d+8)+40;
+                case LINE,PRIOR,SHRINK -> 12L*d+32;
+                case SORT -> 8L*n+d*d;
+                case INVERSE -> 3L*d*d+6*d+10;
+                case INITIALIZE -> 2L*d + (blend == null ? 0 : 4);
+                case BLOCKS -> BLOCK*(2L*d+3)+PATTERNS;
+                case SELECT -> 5L * (layer.span() + 1);
+                case SCORE,COPY -> groups+16L;
+                case ROW -> 2L*PATTERNS + (balance == null || blend != null ? 0L : 3L * (limit - n));
+                case TEST -> groups+2L*n+(blend == null ? 4 : 16);
+                case ROOTS -> all + 16L;
+                case RESTORE -> 8L*d+16;
+                case ROOT_COST -> 2L*d*d+11*d+20;
+                case PROJECT -> 3L*d+6;
+                case NEIGHBORHOOD -> 2L * groups + (conditioned ?
+                        (adjustment == Adjustment.NONE ? 2L : 3L) * all + 32 : all + 12);
+                case BRIDGE -> bridge.need();
+                case EXCHANGES -> exchanges.need();
+                case ESCAPE -> (j == n ? 6L : 3L) * d + 12;
+                case CHOOSE -> width+2L*d+12;
+                case PARTNER -> 6L*d+2L*n+18;
+                case SWAP -> 2L*d+2L*n+16;
+                case DONE -> 0L;
+            };
+            if (available < need) {
+                if (borrowed) parked = true;
+                else stage = Stage.DONE;
+                break;
+            }
+            if (2*integers+scans>0 && ((2*integers+scans+3)>>2)+need>CountPortfolioPolicy.MIN_QUANTUM) break;
             switch(stage) {
                 case PRICE -> price();
-                case FACE -> face();
+                case FACE -> face(available);
                 case BOUNDS -> bounds();
                 case INITIAL -> initial();
                 case TERMS -> term();
@@ -1689,12 +1778,12 @@ final class CountPackingDiagram implements AutoCloseable {
                 case COPY -> copy();
                 case ROW -> row();
                 case TEST -> test();
-                case NEIGHBORHOOD -> neighborhood();
+                case NEIGHBORHOOD -> neighborhood(available);
                 case BRIDGE -> bridge.advance();
                 case EXCHANGES -> exchanges.act();
                 case ESCAPE -> escape();
                 case CHOOSE -> choose();
-                case ROOTS -> roots();
+                case ROOTS -> roots(available, borrowed);
                 case RESTORE -> blend.restore();
                 case ROOT_COST -> blend.root();
                 case PROJECT -> blend.project();
@@ -1703,18 +1792,13 @@ final class CountPackingDiagram implements AutoCloseable {
                 case DONE -> {}
             }
         }
-        try {
-            budget.wordOperations(integers, scans);
-        } catch (RuntimeException failure) {
-            accepted = false;
-            close();
-            throw failure;
-        }
+        budget.wordOperations(integers,scans);
         return stage==Stage.DONE;
     }
 
     @Override public void close() {
         stage = Stage.DONE;
+        parked = false;
         bridge = null;
         blend = null;
         budget.release(memory);

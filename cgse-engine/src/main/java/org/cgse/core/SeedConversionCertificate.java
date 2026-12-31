@@ -12,12 +12,13 @@ import java.util.*;
  */
 final class SeedConversionCertificate<K> implements AutoCloseable {
     private record Edge(int from, int to, ExactRational ratio) {}
-    private enum Phase { FORWARD, COMPONENT, COLLECT, RECIPES, OUTPUTS, INPUTS, EXTRA,
+    private enum Phase { COUNT, ALLOCATE, FORWARD, COMPONENT, COLLECT, RECIPES, OUTPUTS, INPUTS, EXTRA,
         WEIGHTS, RELAX, EQUAL_SETUP, EQUAL, READY, REMOVE, DONE }
     private final Map<K, List<GraphRecipe<K>>> producers;
     private final Map<K, List<GraphRecipe<K>>> returned;
     private final Set<GraphRecipe<K>> collected = Collections.newSetFromMap(new IdentityHashMap<>());
     private final List<GraphRecipe<K>> relevant = new ArrayList<>();
+    private final Set<K> visited;
     private final PlanningBudget budget;
     private final K current;
     private final Map<K, List<K>> forward = new HashMap<>();
@@ -34,19 +35,19 @@ final class SeedConversionCertificate<K> implements AutoCloseable {
     private K producing, source, destination;
     private ExactRational[] weights;
     private int[] incoming;
-    private int index, round, removed;
+    private int terms, index, round, removed;
     private boolean changed, extraProduct, certified, collectingReturns;
     private boolean uniform = true, simple = true, recipeSimple, recipeExtra;
     private BigInteger internalInput, internalOutput;
     private long memory;
-    private Phase phase = Phase.FORWARD;
+    private Phase phase = Phase.COUNT;
 
     SeedConversionCertificate(Map<K, List<GraphRecipe<K>>> producers, Map<K, List<GraphRecipe<K>>> returned,
                               Set<K> visited, K current,
                               PlanningBudget budget) {
         this.producers = producers; this.returned = returned;
-        this.current = current; this.budget = budget;
-        if (!reserve(4608L + 4096L * visited.size())) phase = Phase.DONE;
+        this.visited = visited; this.current = current; this.budget = budget;
+        if (visited.size() > 128 || !reserve(512)) phase = Phase.DONE;
         else keys = visited.iterator();
     }
 
@@ -58,15 +59,20 @@ final class SeedConversionCertificate<K> implements AutoCloseable {
 
     private boolean advance() {
         switch (phase) {
+            case COUNT -> {
+                if (recipes != null && recipes.hasNext()) {
+                    terms += recipes.next().inputs().size();
+                    if (terms > 1024) phase = Phase.DONE;
+                } else if (keys.hasNext()) recipes = producers.getOrDefault(keys.next(), List.of()).iterator();
+                else phase = Phase.ALLOCATE;
+            }
+            case ALLOCATE -> {
+                if (!reserve(4096L + 4096L * visited.size() + 256L * terms)) phase = Phase.DONE;
+                else { keys = visited.iterator(); recipes = null; phase = Phase.FORWARD; }
+            }
             case FORWARD -> {
                 if (ports != null && ports.hasNext()) forward.computeIfAbsent(ports.next(), ignored -> new ArrayList<>()).add(producing);
-                else if (recipes != null && recipes.hasNext()) {
-                    // Price the reverse incidences once as their source rows
-                    // become visible. A partial graph cannot certify anything.
-                    var inputs = recipes.next().inputs();
-                    if (!reserve(256L * inputs.size())) phase = Phase.DONE;
-                    else ports = inputs.keySet().iterator();
-                }
+                else if (recipes != null && recipes.hasNext()) ports = recipes.next().inputs().keySet().iterator();
                 else if (keys.hasNext()) { producing = keys.next(); recipes = producers.getOrDefault(producing, List.of()).iterator(); }
                 else { ids.put(current, 0); queue.add(current); neighbors = null; phase = Phase.COMPONENT; }
             }
@@ -74,6 +80,7 @@ final class SeedConversionCertificate<K> implements AutoCloseable {
                 if (neighbors != null && neighbors.hasNext()) {
                     K next = neighbors.next();
                     if (!ids.containsKey(next)) { ids.put(next, ids.size()); queue.add(next); }
+                    if (ids.size() > 64) phase = Phase.DONE;
                 } else if (!queue.isEmpty()) neighbors = forward.getOrDefault(queue.removeFirst(), List.of()).iterator();
                 else { keys = ids.keySet().iterator(); recipes = null; phase = Phase.COLLECT; }
             }
@@ -84,7 +91,7 @@ final class SeedConversionCertificate<K> implements AutoCloseable {
                 if (recipes != null && recipes.hasNext()) {
                     var next = recipes.next();
                     if (collected.add(next)) {
-                        if (!reserve(96)) phase = Phase.DONE;
+                        if (relevant.size() >= 1024 || !reserve(96)) phase = Phase.DONE;
                         else relevant.add(next);
                     }
                 } else if (collectingReturns) {
@@ -116,7 +123,7 @@ final class SeedConversionCertificate<K> implements AutoCloseable {
                         else destination = key;
                     }
                 } else if (destination == null) phase = Phase.RECIPES;
-                else if (!reserve(256)) phase = Phase.DONE;
+                else if (edges.size() >= 1024 || !reserve(256)) phase = Phase.DONE;
                 else { ports = recipe.inputs().keySet().iterator(); phase = Phase.INPUTS; }
             }
             case INPUTS -> {

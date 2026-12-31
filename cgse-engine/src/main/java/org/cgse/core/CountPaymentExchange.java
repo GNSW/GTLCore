@@ -22,18 +22,21 @@ final class CountPaymentExchange<K> implements AutoCloseable {
     }
 
     private final RecipeCountModel<K> model;
-    // The owner supplies a fresh point only from an idle, eligible branch.
-    // It may withdraw the source between visits. No chromosome is borrowed.
+    // The source is read only while the sole count branch is paused. Each
+    // point is a fresh array, never a borrowed chromosome.
     private final IntFunction<BigInteger[]> parent;
     private final int parentCount;
+    private final long effort;
     final GraphPlan<K> receipt;
     private final PlanningBudget budget;
+    private final PlanningBudget.Meter service = new PlanningBudget.Meter();
     private final List<Row> rows = new ArrayList<>();
     private final int n;
     private BigInteger[] values;
     private int[] present;
     private Integer[] order;
     private int rank;
+    private long remaining;
     private int row, add, remove, end, winner = -1, drop;
     private long memory, witnessBytes, price = Long.MAX_VALUE;
     private CountSchedule<K> schedule;
@@ -44,10 +47,11 @@ final class CountPaymentExchange<K> implements AutoCloseable {
     GraphPlan<K> result;
 
     CountPaymentExchange(RecipeCountModel<K> model, GraphPlan<K> receipt, PlanningBudget budget,
-                         int parentCount, IntFunction<BigInteger[]> parent) {
+                         long effort, int parentCount, IntFunction<BigInteger[]> parent) {
         this.model = model;
         this.parent = parent;
         this.parentCount = parentCount;
+        this.effort = effort;
         this.receipt = receipt;
         this.budget = budget;
         n = model.recipes.size();
@@ -110,6 +114,9 @@ final class CountPaymentExchange<K> implements AutoCloseable {
             return Long.compare(a[j], a[i]);
         });
         reload();
+        // A second parent may spend the probes saved by pruning the first.
+        // Across the archive test at most one unpruned neighborhood's pairs.
+        remaining = (long) end * (n + 1 - end);
     }
 
     private void reload() {
@@ -120,7 +127,7 @@ final class CountPaymentExchange<K> implements AutoCloseable {
 
     private boolean rotate() {
         var other = parent.apply(++rank);
-        if (other == null || other.length != values.length) return false;
+        if (other.length != values.length) return false;
         for (int j = 0; j < n; j++) {
             budget.check();
             if (other[j].equals(values[j])) continue;
@@ -138,37 +145,36 @@ final class CountPaymentExchange<K> implements AutoCloseable {
     /** Among bills inside the incumbent's componentwise box, prefer a
      * smaller total. This ranking is used only to select a proposal. */
     private boolean walk() {
-        do {
-            budget.operation(PlanningBudget.Operation.SCAN, 0);
+        int arithmetic = 0, scans = 0;
+        outer:
+        while (remaining > 0 && add < n && price > 0 && arithmetic + scans < CountPortfolioPolicy.MIN_QUANTUM) {
+            scans++;
             if (values[add].signum() != 0 || remove == end) {
-                add++;
-                remove = 0;
-            } else {
-                int out = present[remove++];
-                long amount = 0;
-                boolean improves = true;
-                for (int i = 0; i < rows.size(); i++) {
-                    var bound = rows.get(i);
-                    budget.wordOperations(2, 1);
-                    long gap = bound.a[add] - bound.a[out] - bound.spare;
-                    if (gap <= 0) continue;
-                    if (gap > bound.allowance || gap >= price - amount) {
-                        if (i == 0) remove = end;
-                        improves = false;
-                        break;
-                    }
-                    budget.wordOperations(2, 0);
-                    amount += gap;
-                }
-                if (improves) {
-                    price = amount;
-                    winner = add;
-                    drop = out;
-                }
+                add++; remove = 0;
+                continue;
             }
-            if (add == n || price == 0) return true;
-        } while (budget.continueTurn());
-        return false;
+            remaining--;
+            int out = present[remove++];
+            long amount = 0;
+            for (int i = 0; i < rows.size(); i++) {
+                var bound = rows.get(i);
+                arithmetic += 2;
+                scans++;
+                long gap = bound.a[add] - bound.a[out] - bound.spare;
+                if (gap <= 0) continue;
+                if (gap > bound.allowance || gap >= price - amount) {
+                    if (i == 0) remove = end;
+                    continue outer;
+                }
+                amount += gap;
+                arithmetic += 2;
+            }
+            price = amount;
+            winner = add;
+            drop = out;
+        }
+        budget.wordOperations(arithmetic, scans);
+        return remaining == 0 || add == n || price == 0;
     }
 
     private boolean improves(Map<K, BigInteger> bill) {
@@ -186,7 +192,7 @@ final class CountPaymentExchange<K> implements AutoCloseable {
     boolean step(GraphCompiler<K> compiler, Map<K, Long> stock, Map<K, Long> mandatory,
                  Set<K> external, Set<String> excluded, boolean force, long started) {
         var parked = budget.parked(null);
-        try {
+        try (var visit = service.enter(budget)) {
             budget.checkpoint();
             if (check != null) {
                 if (!check.step(assembly.plan, true)) return false;
@@ -204,6 +210,7 @@ final class CountPaymentExchange<K> implements AutoCloseable {
                 check = new RefillWitnessCheck<>(compiler, stock, external, mandatory, excluded, force, budget);
                 return false;
             }
+            if (service.search() >= effort) return true;
             if (schedule != null) {
                 if (!schedule.step()) return false;
                 if (schedule.witness() == null) return true;
@@ -215,10 +222,10 @@ final class CountPaymentExchange<K> implements AutoCloseable {
                 return false;
             }
             if (values == null) {
-                if (n == 0 || n == Integer.MAX_VALUE || parentCount <= 0 ||
+                if (budget.remainingWork() < 2L * n + model.constraints.size() ||
                         !reserve(2048L + 64L * n + 96L * receipt.missingExact().size())) return true;
                 values = parent.apply(0);
-                if (values == null || values.length != n) return true;
+                if (values.length != n) return true;
                 // Equality cannot improve the old bill inside its own box.
                 price = 0;
                 for (var item : receipt.missingExact().entrySet()) {
@@ -245,7 +252,7 @@ final class CountPaymentExchange<K> implements AutoCloseable {
             }
             if (!walk()) return false;
             if (winner < 0) {
-                if (rank + 1 == parentCount) return true;
+                if (remaining == 0 || rank + 1 == parentCount) return true;
                 return !rotate();
             }
             // The order no longer needs the dense rows or sorted columns.

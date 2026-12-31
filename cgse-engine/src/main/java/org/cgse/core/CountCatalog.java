@@ -23,16 +23,7 @@ final class CountCatalog<K> {
     final long incidences;
     private final Map<GraphRecipe<K>, Integer> columns;
 
-    static <K> CountCatalog<K> snapshot(RecipeCountModel<K> model, long entries, PlanningBudget budget) {
-        // Only the optional immutable snapshot uses the cache account. Looking
-        // up a donor and translating its actual rows are current-order work.
-        long scans = 2L * model.recipes.size() + 3L * model.keys.size() +
-                model.rowKeys.size() + model.external.size();
-        if (scans > Integer.MAX_VALUE || !budget.tryCacheScan((int) scans)) return null;
-        return new CountCatalog<>(model, entries, budget);
-    }
-
-    private CountCatalog(RecipeCountModel<K> model, long entries, PlanningBudget budget) {
+    CountCatalog(RecipeCountModel<K> model, long entries, PlanningBudget budget) {
         recipes = List.copyOf(model.recipes);
         keys = List.copyOf(model.keys);
         ids = model.ids;
@@ -72,54 +63,38 @@ final class CountCatalog<K> {
      */
     Map<K, Map<Integer, BigInteger>> unchangedRows(List<GraphRecipe<K>> current, List<K> currentKeys,
                                                 Set<K> supplied, PlanningBudget budget) {
-        if (current.isEmpty() || recipes.isEmpty() || columns.size() != recipes.size() ||
-                incidences <= currentKeys.size()) return Map.of();
-        // The request already owns storage for its final rows. Do not evict
-        // any continuation to make room for the temporary translation.
-        long scratch = 256L + 4L * recipes.size() + 24L * current.size() + 80L * keys.size();
-        if (!budget.tryReserveSpare(scratch)) return Map.of();
-        try {
-            return translateRows(current, currentKeys, supplied, budget);
-        } finally {
-            budget.release(scratch);
-        }
-    }
-
-    private Map<K, Map<Integer, BigInteger>> translateRows(List<GraphRecipe<K>> current, List<K> currentKeys,
-                                                           Set<K> supplied, PlanningBudget budget) {
-        // Matching immutable identities is a sparse scan. A repeated identity
-        // has no one-to-one translation and must use cold construction.
-        // Encode a matched column as its index plus one. The zeroed
-        // array already marks every unmatched donor column.
+        int columns = Math.max(recipes.size(), current.size());
+        // Only inspect a donor when enough work remains to profit from it.
+        if (columns == 0 || incidences < 4L * columns || columns > budget.remainingWork() / 32) return Map.of();
         int[] mapped = new int[recipes.size()];
+        Arrays.fill(mapped, -1);
         var added = new ArrayList<Integer>();
         int unchanged = 0;
         boolean moved = false;
         for (int i = 0; i < current.size(); i++) {
-            budget.operation(PlanningBudget.Operation.SCAN, 0);
+            budget.check();
             Integer old = this.columns.get(current.get(i));
             if (old == null) added.add(i);
             else {
-                if (mapped[old] != 0) return Map.of();
-                mapped[old] = i + 1;
+                mapped[old] = i;
                 unchanged++;
                 moved |= old != i;
             }
         }
-        if (unchanged == 0) return Map.of();
+        if (unchanged * 4L < columns * 3L) return Map.of();
         Set<K> changed = new HashSet<>();
         for (int i = 0; i < recipes.size(); i++) {
-            budget.operation(PlanningBudget.Operation.SCAN, 0);
-            if (mapped[i] == 0) {
+            budget.check();
+            if (mapped[i] < 0) {
                 var recipe = recipes.get(i);
-                for (K key : recipe.inputs().keySet()) { budget.operation(PlanningBudget.Operation.SCAN, 0); changed.add(key); }
-                for (K key : recipe.outputs().keySet()) { budget.operation(PlanningBudget.Operation.SCAN, 0); changed.add(key); }
+                for (K key : recipe.inputs().keySet()) { budget.check(); changed.add(key); }
+                for (K key : recipe.outputs().keySet()) { budget.check(); changed.add(key); }
             }
         }
         long saved = 0;
         int rebuilt = 0;
         for (K key : currentKeys) {
-            budget.operation(PlanningBudget.Operation.SCAN, 0);
+            budget.check();
             if (supplied.contains(key)) continue;
             Integer id = ids.get(key);
             if (id == null || external.contains(key)) { rebuilt++; continue; }
@@ -127,7 +102,7 @@ final class CountCatalog<K> {
         }
         // Reconstructing affected rows uses direct recipe lookups. If that
         // rectangular scan costs more than the sparse pass, keep the cold path.
-        if (saved <= (long) rebuilt * current.size() + currentKeys.size()) return Map.of();
+        if (saved <= (long) rebuilt * current.size() + columns + currentKeys.size()) return Map.of();
         // Analyze only newly participating recipes. A new producer's exact
         // contribution joins the same material row; it cannot hide behind an
         // old row signature or a stale source-completeness claim.
@@ -158,7 +133,7 @@ final class CountCatalog<K> {
                     // Coordinate lookup/reference copy, not another exact
                     // material-delta calculation. Use the existing scan cost.
                     budget.operation(PlanningBudget.Operation.SCAN, 0);
-                    int next = mapped[term.getKey()] - 1;
+                    int next = mapped[term.getKey()];
                     if (next >= 0) row.add(next, term.getValue());
                 }
                 var extra = additions.get(key);

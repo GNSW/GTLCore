@@ -20,24 +20,22 @@ final class CountLotMix implements AutoCloseable {
     private Map<Integer, BigInteger> terms;
     private BigInteger rhs;
     private CountLotFit fit;
-    private long entries;
+    private int entries;
+    private boolean estimated;
     private int preferActive;
-    private boolean proposing, retry;
+    private boolean proposing;
     private CountSlotSupply supply;
     private BitSet avoid;
     private double[] hint;
-    private final AnytimeQueue queue;
-    private final AnytimeQueue.Ticket suggestion, exact;
     private CountLcg search;
     private BigInteger[] point;
     private long bytes;
 
     static CountLotMix create(int columns, int rows, long entries, PlanningBudget budget) {
-        if (!CountModelViews.representable(columns, rows, entries)) return null;
-        long fixed = 640L + 96L * columns + 280L * rows;
-        if (entries > (Long.MAX_VALUE - fixed) / 192L) return null;
-        long bytes = fixed + 192L * entries;
-        if (!budget.tryReserveSpare(bytes)) return null;
+        if (!CountModelViews.admissible(columns, rows, entries, budget)) return null;
+        long bytes = 640L + 96L * columns + 280L * rows + 192L * entries;
+        if (budget.availableBytes() - bytes < CountLcg.workspaceBytes(columns, rows, entries) ||
+                !budget.tryReserve(bytes)) return null;
         return new CountLotMix(columns, budget, bytes);
     }
 
@@ -45,9 +43,6 @@ final class CountLotMix implements AutoCloseable {
         this.columns = columns;
         this.budget = budget;
         this.bytes = bytes;
-        queue = new AnytimeQueue(budget);
-        suggestion = queue.add("lot proposal");
-        exact = queue.add("integer lots");
     }
 
     void begin(BigInteger balance) {
@@ -61,8 +56,8 @@ final class CountLotMix implements AutoCloseable {
 
     boolean project(int column, BigInteger net) {
         long extra = terms.isEmpty() ? 280L + 192L : 192L;
-        if (!CountModelViews.representable(columns, rows.size() + 1, entries + terms.size() + 1)
-                || !budget.tryReserveSpare(extra)) return false;
+        if (!CountModelViews.admissible(columns, rows.size() + 1, entries + (long) terms.size() + 1, budget)
+                || !budget.tryReserve(extra)) return false;
         bytes += extra;
         term(column, net);
         return true;
@@ -80,7 +75,7 @@ final class CountLotMix implements AutoCloseable {
     // balances. Encourage one lot from every conversion first. A conflict
     // in this smaller box must not exclude a point using fewer routes.
     void preferActive(int conversions) {
-        if (conversions != 0) suggestion.finish();
+        estimated = true;
         preferActive = conversions;
         proposing = conversions == 0;
     }
@@ -93,54 +88,30 @@ final class CountLotMix implements AutoCloseable {
     }
 
     boolean step() {
-        if (point != null) return true;
-        var choice = queue.select();
-        if (choice == null) return true;
-        try (var turn = choice.begin()) {
-            if (choice == suggestion) {
-                if (!suggest()) return false;
-                suggestion.finish();
-                exact.ready(true);
-                retry = point != null;
-            } else {
-                if (!integer()) return false;
-                exact.finish();
-            }
-            return point != null;
-        }
-    }
-
-    private boolean suggest() {
         if (proposing) {
-            if (supply == null) supply = CountSlotSupply.create(rows, columns, null, budget);
-            if (supply == null) return true;
+            proposing = false;
+            supply = CountSlotSupply.create(rows, columns, null, budget);
+        }
+        if (supply != null) {
             if (!supply.step()) return false;
             point = supply.counts();
             supply.close();
             supply = null;
-        } else {
-            if (entries > Integer.MAX_VALUE) return true;
-            if (fit == null) fit = CountLotFit.create(rows, columns, (int) entries, budget);
-            if (fit == null) return true;
+            if (point != null) return true;
+        }
+        if (!estimated) {
+            estimated = true;
+            fit = CountLotFit.create(rows, columns, entries, budget);
+        }
+        if (fit != null) {
             if (!fit.step()) return false;
             hint = fit.hint();
-            if (search != null && hint != null) search.guide(hint);
             point = fit.proposal();
             fit.close();
             fit = null;
+            if (point != null) return true;
         }
-        return true;
-    }
-
-    private boolean integer() {
         if (search == null) {
-            // If these workspaces cannot coexist, wake the integer proposal
-            // when the fit releases its arrays. Never expire a parked search.
-            if ((fit != null || supply != null) &&
-                    budget.availableBytes() < CountLcg.workspaceBytes(columns, rows.size(), entries)) {
-                exact.ready(false);
-                return false;
-            }
             var low = new BigInteger[columns];
             Arrays.fill(low, BigInteger.ZERO);
             // Keep learned rows local to the box that licensed them.
@@ -148,9 +119,8 @@ final class CountLotMix implements AutoCloseable {
             var high = new BigInteger[columns];
             if (avoid != null) for (int i = avoid.nextSetBit(0); i >= 0; i = avoid.nextSetBit(i + 1))
                 high[i] = BigInteger.ZERO;
-            // Learning mutates the integer row set. Keep the sparse proposal
-            // on the original matrix, including during a restricted retry.
-            search = CountLcg.proposal(new ArrayList<>(rows), low, high, budget, false);
+            search = new CountLcg(preferActive > 0 || avoid != null ? new ArrayList<>(rows) : rows,
+                    low, high, budget, budget.remainingWork());
             if (hint != null) search.guide(hint);
         }
         if (!search.step()) return false;
@@ -168,8 +138,7 @@ final class CountLotMix implements AutoCloseable {
     boolean solved() { return point != null; }
 
     boolean retry() {
-        if (!retry) return false;
-        retry = false;
+        if (search != null) return false;
         point = null;
         return true;
     }

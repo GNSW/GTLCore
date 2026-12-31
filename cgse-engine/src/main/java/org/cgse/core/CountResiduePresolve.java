@@ -14,14 +14,10 @@ final class CountResiduePresolve implements AutoCloseable {
     private final BigInteger[] initialLower, initialUpper, lower, upper, modulus, residue;
     private final List<ExactLinearProgram.Constraint> equations = new ArrayList<>(), cuts = new ArrayList<>();
     private final BitSet touched = new BitSet();
-    private final Map<Map<Integer, BigInteger>, ExactLinearProgram.Constraint> known = new LinkedHashMap<>();
-    private final List<List<Integer>> incident = new ArrayList<>();
-    private final Deque<Integer> pending = new ArrayDeque<>();
-    private final BitSet queued = new BitSet();
-    private Iterator<ExactLinearProgram.Constraint> pairs;
+    private final long allowance;
     private long memory, work;
-    private int cursor, tightened, merged;
-    private boolean indexed, complete, blocked;
+    private int cursor, rounds, tightened, merged;
+    private boolean indexed, changed, complete, blocked;
 
     CountResiduePresolve(List<ExactLinearProgram.Constraint> rows, BigInteger[] low, BigInteger[] high, PlanningBudget budget) {
         source = rows;
@@ -34,73 +30,63 @@ final class CountResiduePresolve implements AutoCloseable {
         residue = new BigInteger[low.length];
         Arrays.fill(modulus, BigInteger.ONE);
         Arrays.fill(residue, BigInteger.ZERO);
+        allowance = Math.min(16_384, budget.remainingWork() / 32);
         long terms = rows.stream().mapToLong(row -> row.terms().size()).sum();
         long bytes = 1024L + 768L * low.length + 192L * rows.size() + 160L * terms;
-        if (!budget.tryReserve(bytes)) complete = true;
-        else {
-            memory = bytes;
-            for (int i = 0; i < low.length; i++) incident.add(new ArrayList<>());
-        }
+        if (low.length > 2048 || rows.size() > 8192 || terms > 32768 || allowance < 256 || !budget.tryReserve(bytes)) complete = true;
+        else memory = bytes;
     }
 
     boolean step() {
         if (complete) return true;
-        charge();
-        if (!indexed) {
-            if (cursor < source.size()) {
-                index(source.get(cursor++));
+        try {
+            charge();
+            if (!indexed) {
+                index();
+                indexed = true;
                 return false;
             }
-            if (pairs == null) pairs = known.values().iterator();
-            if (pairs.hasNext()) {
-                pair(pairs.next());
-                return false;
+            if (cursor == equations.size()) {
+                if (!changed || ++rounds == 8) return finish();
+                cursor = 0;
+                changed = false;
             }
-            pairs = null;
-            known.clear();
-            indexed = true;
+            if (cursor < equations.size()) propagate(equations.get(cursor++));
+            return blocked ? finish() : false;
+        } catch (LocalLimit ignored) {
+            // A partial pass contains only proved consequences. Its unfinished
+            // work is never an inconsistency and leaves every other value free.
+            return finish();
         }
-        if (pending.isEmpty()) return finish();
-        int id = pending.removeFirst();
-        queued.clear(id);
-        propagate(equations.get(id));
-        return blocked || pending.isEmpty() ? finish() : false;
     }
 
-    private void index(ExactLinearProgram.Constraint row) {
-        if (row.terms().isEmpty() || row.upper().bitLength() > 512) return;
-        for (var coefficient : row.terms().values()) {
+    private void index() {
+        Map<Map<Integer, BigInteger>, ExactLinearProgram.Constraint> known = new LinkedHashMap<>();
+        for (var row : source) {
+            boolean small = row.upper().bitLength() <= 512;
+            for (var coefficient : row.terms().values()) {
+                charge();
+                small &= coefficient.bitLength() <= 512;
+            }
+            if (!small) continue;
+            var normalized = CountReduction.normalize(row);
+            var previous = known.get(normalized.terms());
+            if (previous == null || normalized.upper().compareTo(previous.upper()) < 0) known.put(normalized.terms(), normalized);
+        }
+        Set<Map<Integer, BigInteger>> used = new HashSet<>();
+        for (var row : known.values()) {
             charge();
-            if (coefficient.bitLength() > 512) return;
-        }
-        var normalized = CountReduction.normalize(row);
-        var previous = known.get(normalized.terms());
-        if (previous == null || normalized.upper().compareTo(previous.upper()) < 0)
-            known.put(normalized.terms(), normalized);
-    }
-
-    private void pair(ExactLinearProgram.Constraint row) {
-        // Normalize the orientation by the least column, independently of map order.
-        int lead = Integer.MAX_VALUE;
-        for (int id : row.terms().keySet()) lead = Math.min(lead, id);
-        if (lead == Integer.MAX_VALUE || row.terms().get(lead).signum() <= 0) return;
-        var opposite = new LinkedHashMap<Integer, BigInteger>();
-        for (var term : row.terms().entrySet()) {
-            charge();
-            opposite.put(term.getKey(), term.getValue().negate());
-        }
-        var reverse = known.get(opposite);
-        if (reverse == null || !row.upper().negate().equals(reverse.upper())) return;
-        int next = equations.size();
-        equations.add(row);
-        enqueue(next);
-        for (int id : row.terms().keySet()) incident.get(id).add(next);
-    }
-
-    private void enqueue(int id) {
-        if (!queued.get(id)) {
-            queued.set(id);
-            pending.addLast(id);
+            if (row.terms().isEmpty() || used.contains(row.terms())) continue;
+            Map<Integer, BigInteger> opposite = new LinkedHashMap<>();
+            for (var term : row.terms().entrySet()) {
+                charge();
+                opposite.put(term.getKey(), term.getValue().negate());
+            }
+            var reverse = known.get(opposite);
+            if (reverse == null || !row.upper().negate().equals(reverse.upper())) continue;
+            equations.add(row);
+            used.add(row.terms());
+            used.add(opposite);
         }
     }
 
@@ -150,15 +136,10 @@ final class CountResiduePresolve implements AutoCloseable {
             }
             BigInteger m = g.divide(d);
             if (m.equals(BigInteger.ONE)) continue;
-            BigInteger r = coprimeResidue(a.divide(d), rhs.divide(d), m);
+            BigInteger r = rhs.divide(d).multiply(a.divide(d).mod(m).modInverse(m)).mod(m);
             merge(id, m, r);
             if (blocked) return;
         }
-    }
-
-    /** The coefficient and modulus have already been divided by their gcd. */
-    static BigInteger coprimeResidue(BigInteger coefficient, BigInteger rhs, BigInteger modulus) {
-        return rhs.multiply(coefficient.mod(modulus).modInverse(modulus)).mod(modulus);
     }
 
     private void merge(int id, BigInteger nextModulus, BigInteger nextResidue) {
@@ -170,9 +151,10 @@ final class CountResiduePresolve implements AutoCloseable {
         BigInteger quotient = nextModulus.divide(gcd), combined = old.multiply(quotient);
         if (combined.bitLength() > 512) return;
         if (!quotient.equals(BigInteger.ONE)) {
-            BigInteger multiplier = coprimeResidue(old.divide(gcd), difference.divide(gcd), quotient);
+            BigInteger multiplier = difference.divide(gcd).multiply(old.divide(gcd).mod(quotient).modInverse(quotient)).mod(quotient);
             residue[id] = residue[id].add(old.multiply(multiplier)).mod(combined);
             modulus[id] = combined;
+            changed = true;
             merged++;
         }
         BigInteger lo = lower[id].add(residue[id].subtract(lower[id]).mod(combined));
@@ -185,18 +167,14 @@ final class CountResiduePresolve implements AutoCloseable {
         if (!lo.equals(lower[id]) || !Objects.equals(hi, upper[id])) {
             lower[id] = lo;
             upper[id] = hi;
-            // Propagation uses only coefficients and columns already fixed.
-            // A new singleton is the only change to another equation's input.
-            if (lo.equals(hi)) for (int row : incident.get(id)) {
-                charge();
-                enqueue(row);
-            }
+            changed = true;
             tightened++;
             touched.set(id);
         }
     }
 
     private void charge() {
+        if (work >= allowance) throw LocalLimit.INSTANCE;
         budget.check();
         work++;
     }
@@ -244,6 +222,15 @@ final class CountResiduePresolve implements AutoCloseable {
 
     BigInteger[] residues() {
         return residue.clone();
+    }
+
+    private static final class LocalLimit extends RuntimeException {
+
+        private static final LocalLimit INSTANCE = new LocalLimit();
+
+        private LocalLimit() {
+            super(null, null, false, false);
+        }
     }
 
     @Override

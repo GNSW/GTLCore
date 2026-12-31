@@ -15,10 +15,15 @@ final class LoopBatching {
     private LoopBatching() {}
 
     static Map<String, BigInteger> counts(PlanStep body) {
-        var counts = PlanCountComputation.bounded(body, 128);
-        if (counts.size() > PipelineScheduler.WINDOW ||
-                counts.values().stream().anyMatch(count -> count.compareTo(MAX) > 0)) return Map.of();
-        return counts;
+        var computation = new PlanCountComputation(body);
+        // Limit structural work, not expanded call occurrences. Large shared
+        // loop bodies can still have just a handful of distinct program nodes.
+        for (int slice = 0; slice < 128; slice++) if (computation.step(null)) {
+            var counts = computation.result();
+            if (counts.size() > PipelineScheduler.WINDOW || counts.values().stream().anyMatch(count -> count.compareTo(MAX) > 0)) return Map.of();
+            return counts;
+        }
+        return Map.of();
     }
 
     static boolean fixedPerRun(GraphRecipe<?> recipe) {

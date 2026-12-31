@@ -227,9 +227,7 @@ final class TerminalBlend<K> implements BatchResidual.Lots {
         if (upper == null) {
             long cells = (n + (long) constraints) * constraints;
             long bytes = 1536L + 64L * (n + (long) constraints) + 16L * cells;
-            // A dense tableau would lose the sparse representation's
-            // linear memory bound. Keep the residual integer route there.
-            if (cells > 8L * incidences || !reserve(bytes)) {
+            if (cells > 8L * incidences || (long) n * n > 8L * incidences && (n + constraints) * (long)(constraints + 1) > budget.remainingWork() / 256 || bytes > budget.availableBytes() || !reserve(bytes)) {
                 fixed = n;
                 return true;
             }
@@ -345,7 +343,7 @@ final class TerminalBlend<K> implements BatchResidual.Lots {
         return true;
     }
 
-    boolean packing() { return sorted && packing && unfunded <= 0 && constraints > 0 && sources.size() > 1; }
+    boolean packing() { return sorted && packing && unfunded <= 0 && CountPackingStructure.supportsSize(sources.size()); }
     boolean matched() { return matched; }
     long runs(int i) { return counts[i]; }
 }

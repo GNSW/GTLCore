@@ -52,14 +52,22 @@ final class CountPackingExchange implements AutoCloseable {
         // the original sparse trial keeps its existing query order.
         leafSize = flexible == 0 ? 8 : Math.max(8, Integer.highestOneBit(Math.max(1, dimensions - 1)) << 1);
         split = size / 2;
-        if (size < 2 || size > 64 || a.length != dimensions)
-            throw new IllegalArgumentException("Exchange shape");
-        long allRows = CountPackingQuery.rowMask(dimensions);
+        if (size < 2 || size > 64 || dimensions < 1 || dimensions > 35 || a.length != dimensions)             throw new IllegalArgumentException("Exchange shape");
         if (size < 64 && (flexible >>> size) != 0) throw new IllegalArgumentException("Flexible coordinates outside face");
         this.budget = budget;
         this.seed = seed;
-        int leftFree = Long.bitCount(flexible & ((1L << split) - 1));
-        int combinations = combinations(split, radius, leftFree, budget);
+        int combinations = 1, chosen = 1;
+        for (int k = 1; k <= Math.min(radius, split); k++) { chosen = chosen * (split - k + 1) / k; combinations += chosen; }
+        if (flexible != 0) {
+            int cap = otherRadius < 0 ? combinations(Math.max(split, size - split), 4, 0, budget) : 65536;
+            int leftFree = Long.bitCount(flexible & ((1L << split) - 1));
+            int rightFree = Long.bitCount(flexible >>> split);
+            while (otherRadius < 0 && radius > 0 && (combinations(split, radius, leftFree, budget) > cap ||
+                    combinations(size - split, radius, rightFree, budget) > cap)) radius--;
+            combinations = combinations(split, radius, leftFree, budget);
+            if (combinations > cap || combinations(size - split, otherRadius < 0 ? radius : otherRadius, rightFree, budget) > cap)
+                throw new IllegalArgumentException("Unbounded flexible exchange");
+        }
         rightRadius = otherRadius < 0 ? radius : otherRadius;
         // Keep every 2+2 pair. Also index a second copy of each 0/1-paid
         // left subset with the cheapest paid right bit flipped. Pairing it
@@ -68,19 +76,20 @@ final class CountPackingExchange implements AutoCloseable {
         long movable = ~flexible & (-1L << split) & (-1L >>> (64 - size));
         int extra = 0;
         if (allowTransfer && radius == 2 && rightRadius == 2 && flexible != 0 && movable != 0) {
+            int leftFree = Long.bitCount(flexible & ((1L << split) - 1));
             int copies = combinations(split, 1, leftFree, budget);
-            if (copies <= Integer.MAX_VALUE / dimensions - combinations) extra = copies;
+            if (copies <= 65536 - combinations) extra = copies;
         }
         var baseWidth = CountPackingValues.width(a, 0, split, budget);
         var width = extra == 0 || baseWidth == CountPackingValues.Width.LONG ? baseWidth :
                 CountPackingValues.width(a, 0, Long.numberOfTrailingZeros(movable) + 1, budget);
         long bytes = workspace(combinations + extra, width);
-        boolean reserved = bytes != Long.MAX_VALUE && budget.tryReserveSpare(bytes);
+        boolean reserved = budget.tryReserve(bytes);
         if (extra != 0 && !reserved) {
             extra = 0;
             width = baseWidth;
             bytes = workspace(combinations, width);
-            reserved = bytes != Long.MAX_VALUE && budget.tryReserveSpare(bytes);
+            reserved = budget.tryReserve(bytes);
         }
         transfer = extra == 0 ? 0 : Long.lowestOneBit(movable);
         points = combinations + extra;
@@ -146,7 +155,7 @@ final class CountPackingExchange implements AutoCloseable {
             maximum = new long[dimensions];
             spread = new long[dimensions];
             stricter = new long[capacity];
-            stricter[0] = allRows;
+            stricter[0] = (1L << dimensions) - 1;
             from = new int[capacity];
             to = new int[capacity];
             left = new int[capacity];
@@ -167,15 +176,11 @@ final class CountPackingExchange implements AutoCloseable {
     private int capacity(int count) {
         // Median splits need a power-of-two leaf bound, including partial leaves.
         int leaves = 1;
-        while ((long) leaves * leafSize < count) leaves <<= 1;
+        while (leaves * leafSize < count) leaves <<= 1;
         return 2 * leaves;
     }
 
     private long workspace(int count, CountPackingValues.Width width) {
-        // The streamed side has no cardinality limit. Indexing and the
-        // flattened point and node arrays must each fit Java int offsets.
-        if (count >= Integer.MAX_VALUE || count > Integer.MAX_VALUE / dimensions ||
-                capacity(count) > Integer.MAX_VALUE / dimensions) return Long.MAX_VALUE;
         return 8192L + count * (16L + width.bytes * dimensions) +
                 capacity(count) * (28L + 8L * dimensions) + 32L * size * dimensions;
     }
@@ -406,9 +411,13 @@ final class CountPackingExchange implements AutoCloseable {
         void reset(int start, int end) {
             this.start = start;
             this.end = end;
-            // Visit cheaper ranked changes first on the streamed half. A
-            // newly admitted expensive bit cannot postpone the prefix.
-            reverse = ranked && start > 0 ? start : end;
+            // The indexed half is completed before probing. On the
+            // streamed half keep half the free prefix as outer branches.
+            // Inside each branch visit suffix sets by increasing largest
+            // changed rank, so increasing the radius need not push every
+            // low-rank combination behind newly admitted expensive flips.
+            reverse = ranked && start > 0
+                    ? start + Long.numberOfTrailingZeros(~(flexible >>> start)) / 2 : end;
             count = 0;
             changed = 0;
             previous = 0;

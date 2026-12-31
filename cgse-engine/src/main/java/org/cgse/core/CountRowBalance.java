@@ -22,6 +22,7 @@ final class CountRowBalance implements AutoCloseable {
     private long lcm = 1;
     private final long[] divisor;
     private boolean content, normalize;
+    private final long allowance;
     private final int[] first, next, index, group, size, link, tail, touched, lower, upper;
     private final long[] weight, balance, prefix;
     private final byte[] signs;
@@ -36,8 +37,8 @@ final class CountRowBalance implements AutoCloseable {
     private boolean valid;
     private final boolean nonnegative;
     private boolean residual;
-    private boolean surveyed, proportionalTried;
-    private long gap;
+    private boolean surveyed;
+    private long gap, cap;
     private int shared, closed;
     private BitSet reflected;
     BitSet reflected() { return valid && reflected != null && !reflected.isEmpty() ? reflected : null; }
@@ -45,27 +46,28 @@ final class CountRowBalance implements AutoCloseable {
 
     // A positive residual is a valid row for nonnegative physical counts.
     // Signed or projected coordinates still require exact cancellation.
-    static CountRowBalance physical(List<ExactLinearProgram.Constraint> rows, int n, PlanningBudget b) {
-        return open(rows,n,true,true,b);
+    static CountRowBalance physical(List<ExactLinearProgram.Constraint> rows, int n, PlanningBudget b, long quantum) {
+        return open(rows,n,true,true,b,quantum);
     }
 
     static CountRowBalance open(List<ExactLinearProgram.Constraint> rows, int n, boolean projectEndpoints,
-                                PlanningBudget budget) {
-        return open(rows,n,projectEndpoints,false,budget);
+                                PlanningBudget budget, long quantum) {
+        return open(rows,n,projectEndpoints,false,budget,quantum);
     }
 
     private static CountRowBalance open(List<ExactLinearProgram.Constraint> rows, int n, boolean projectEndpoints,
-                                        boolean nonnegative, PlanningBudget budget) {
+                                        boolean nonnegative, PlanningBudget budget, long quantum) {
         int m = rows.size();
-        if (m < 2 || n < 1) return null;
+        long grant = Math.min(quantum, budget.remainingWork());
+        if (m < 2 || n < 1 || grant < (long)m + n) return null;
         long mark = budget.threadTicks(), entries = 0;
         budget.wordOperations(0, m);
         for (var row : rows) entries += row.terms().size();
-        if (entries == 0 || entries + m > Integer.MAX_VALUE) return null;
+        if (entries == 0 || entries + m > Integer.MAX_VALUE || estimate(n,m,entries) > grant) return null;
         long bytes = 8192L + 256L*n + 352L*m + 144L*entries;
         if (!budget.tryReserve(bytes)) return null;
         try {
-            var trial = new CountRowBalance(rows,n,(int)entries,projectEndpoints,nonnegative,budget,bytes);
+            var trial = new CountRowBalance(rows,n,(int)entries,projectEndpoints,nonnegative,budget,grant,bytes);
             trial.service.includeSearchTicks(budget.threadTicks() - mark);
             return trial;
         } catch (RuntimeException | Error ex) {
@@ -74,12 +76,24 @@ final class CountRowBalance implements AutoCloseable {
         }
     }
 
+    // One incidence build, one column gather and one filtering pass, plus
+    // room for copying and replaying a negative certificate. Revisits are
+    // data dependent and the owner may pause before the next column.
+    private static long estimate(int n, int m, long entries) {
+        long scans = 3L*n + m + 3L*entries;
+        long integers = m + 3L*entries;
+        long first = PlanningBudget.units(scans*PlanningBudget.Operation.SCAN.ticks +
+                                         integers*PlanningBudget.Operation.INTEGER.ticks);
+        return first + 3L*m + 2L*entries;
+    }
+
     private CountRowBalance(List<ExactLinearProgram.Constraint> rows, int n, int entries, boolean projectEndpoints,
-                            boolean nonnegative, PlanningBudget budget, long bytes) {
+                            boolean nonnegative, PlanningBudget budget, long allowance, long bytes) {
         this.rows = rows; this.budget = budget; this.n = n; this.m = rows.size();
         this.projectEndpoints = projectEndpoints;
         this.nonnegative = nonnegative;
         memory = bytes;
+        this.allowance = allowance;
         maxBits = 62 - (32 - Integer.numberOfLeadingZeros(m - 1));
         first = new int[n]; next = new int[entries]; index = new int[entries]; weight = new long[entries];
         Arrays.fill(first,-1);
@@ -95,6 +109,7 @@ final class CountRowBalance implements AutoCloseable {
         if (stage == Stage.END) return true;
         try (var ignored = service.enter(budget)) {
             budget.checkpoint();
+            if (service.work() >= allowance) return decline();
             switch (stage) {
                 case INDEX -> {
                     if (!add(cursor)) return decline();
@@ -150,11 +165,11 @@ final class CountRowBalance implements AutoCloseable {
                 }
                 case SURVEY, PRIORITY, DROP -> {
                     try {
+                        if (service.work() >= cap) return decline();
                         repair();
                     } catch (ArithmeticException unsupported) {
-                        // An unavailable endpoint or an overflow declines
-                        // this ordering, not a different exact price basis.
-                        return proportional();
+                        // Unavailable endpoint or checked arithmetic overflow.
+                        return decline();
                     }
                 }
                 case OWNERS, CAPACITY, DEMAND -> {
@@ -244,6 +259,7 @@ final class CountRowBalance implements AutoCloseable {
     // common factors. Only a missed discovery can justify a second pass.
     private boolean retry() {
         if (normalize || !content || surveyed) return survey();
+        if (estimate(n,m,weight.length) > Math.min(allowance-service.work(), budget.remainingWork())) return decline();
         budget.wordOperations(0,n);
         Arrays.fill(first,-1);
         budget.wordOperations(0,n);
@@ -325,13 +341,23 @@ final class CountRowBalance implements AutoCloseable {
     // Scores never certify anything. LIFT reconstructs original prices and
     // the caller independently checks any proposed negative certificate.
     private boolean survey() {
-        if (!nonnegative || used == 0) return decline();
-        // Deletion requires a shared column whose residual is closed.
-        // Otherwise move directly to proportional capacity pricing.
-        if (surveyed || closed == 0) return proportional();
+        if (surveyed || !nonnegative || used == 0) return decline();
+        // Fund a single ordering from previously observed cancellation.
+        // Without residual closure the ordinary searches retain their turn.
+        if (closed == 0) return proportional();
+        // closed <= shared. Split the product to avoid overflowing a
+        // request whose work counter is close to Long.MAX_VALUE.
+        long paid = service.work();
+        long grant = Math.min(allowance-paid, paid/shared*closed + paid%shared*closed/shared);
+        // Mandatory scans before the first deletion. Heap comparisons
+        // and the live re-evaluation of winning rows are paid as they occur.
+        long setup = PlanningBudget.units((m + 7L*used + 3L*n)*PlanningBudget.Operation.INTEGER.ticks +
+                (2L*n + 3L*m + 5L*used)*PlanningBudget.Operation.SCAN.ticks);
+        if (grant < setup) return proportional();
         long extra = 256L + 96L*m;
-        if (!budget.tryReserveSpare(extra)) return proportional();
+        if (!budget.tryReserveSpare(extra)) return decline();
         memory += extra;
+        cap = paid + grant;
         surveyed = residual = true;
         normalize = false;
         lcm = 1;
@@ -349,12 +375,13 @@ final class CountRowBalance implements AutoCloseable {
         return false;
     }
 
-    // Reuse original incidence and the group arrays. Every inferred
-    // multiplier must still lift against the original, unscaled rows.
+    // Reuse the incidence and group workspace after both binary price
+    // visits fail and the deletion visit cannot fund its setup.
     private boolean proportional() {
-        if (shared == 0 || proportionalTried) return decline();
-        proportionalTried = true;
-        rank = null;
+        if (shared == 0) return decline();
+        long setup = PlanningBudget.units((3L*m + 2L*n + 2L*used)*PlanningBudget.Operation.SCAN.ticks +
+                2L*used*PlanningBudget.Operation.INTEGER.ticks);
+        if (Math.min(allowance-service.work(), budget.remainingWork()) < setup) return decline();
         budget.wordOperations(0,2*n + m);
         Arrays.fill(first,-1);
         Arrays.fill(sum,0);
@@ -505,7 +532,7 @@ final class CountRowBalance implements AutoCloseable {
                 stage = Stage.DROP;
             }
         } else if (rank.isEmpty()) {
-            proportional();
+            decline();
         } else {
             // Queue priorities may be stale after a deletion. Reprice on
             // the live sum before modifying the selected row set.
@@ -621,53 +648,6 @@ final class CountRowBalance implements AutoCloseable {
         price[id] = BigInteger.valueOf(Math.abs(value));
         rhs = rhs.add(price[id].multiply(rows.get(id).upper()));
         return true;
-    }
-
-    // Try to expose capacities outside the sparse price support, too.
-    // Let P and D sum the positive and the negated negative right sides.
-    // Pricing capacities by D and demands by P cancels the entire RHS.
-    // Recheck every *original* column: if the combination is nonnegative
-    // on physical counts, every row has zero slack. The modular verifier
-    // then needs only the capacities, without any projected assumptions.
-    CountCongruence tightCapacities() {
-        if (!nonnegative || !valid || rhs.signum() != 0) return null;
-        BigInteger capacity = ZERO, demand = ZERO;
-        long terms = 0;
-        for (var row : rows) {
-            budget.check();
-            if (row.upper().signum() < 0) demand = demand.subtract(row.upper());
-            else {
-                capacity = capacity.add(row.upper());
-                terms += row.terms().size();
-            }
-        }
-        if (capacity.signum() == 0 || demand.signum() == 0) return null;
-        long bytes = 4096L + 128L * n + 256L * m + 160L * terms;
-        if (!budget.tryReserveSpare(bytes)) return null;
-        try {
-            var residual = new BigInteger[n];
-            Arrays.fill(residual, ZERO);
-            for (var row : rows) {
-                var multiplier = row.upper().signum() < 0 ? capacity : demand;
-                for (var term : row.terms().entrySet()) {
-                    budget.check();
-                    int id = term.getKey();
-                    residual[id] = residual[id].add(multiplier.multiply(term.getValue()));
-                }
-            }
-            budget.wordOperations(0, n);
-            for (var value : residual) if (value.signum() < 0) return null;
-            var pairs = new ArrayList<ExactLinearProgram.Constraint>();
-            for (var row : rows) {
-                if (row.upper().signum() < 0 || row.terms().size() < 2) continue;
-                budget.wordOperations(0, row.terms().size());
-                var reverse = new ExactLinearProgram.RowBuilder();
-                row.terms().forEach((id, value) -> reverse.add(id, value.negate()));
-                pairs.add(row);
-                pairs.add(reverse.build(row.upper().negate()));
-            }
-            return pairs.isEmpty() ? null : new CountCongruence(pairs, n, budget);
-        } finally { budget.release(bytes); }
     }
 
     private boolean decline() { stage=Stage.END; return true; }

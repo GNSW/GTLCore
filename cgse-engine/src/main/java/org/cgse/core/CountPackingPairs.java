@@ -26,12 +26,8 @@ final class CountPackingPairs implements AutoCloseable {
     private final long[][] points, balances;
     private final int[] hash;
     private final double[] loss;
-    private int worst, count;
-    // The extra slot holds the active query. New offers can evict
-    // buffered hints but cannot change an index halfway through probing.
-    private final int focus;
-    private final boolean[] pending;
-    private int waiting;
+    private int worst, count, focus;
+    private final long prepareCost, rowCost, probeCost;
     private long memory;
 
     private long[] index, before, base, possible;
@@ -41,12 +37,12 @@ final class CountPackingPairs implements AutoCloseable {
     private boolean solved, start = true, checking;
 
     static CountPackingPairs create(PlanningBudget b, long[][] load, long[] value, long target, Integer[] rank,
-            double[] scale, int radius, int bits) {
+            double[] scale, int radius, int bits, long grant) {
         int inner = Math.min(INNER, radius), extent = Math.min(rank.length, radius + radius / 2);
         int window = Integer.SIZE - Integer.numberOfLeadingZeros(rank.length);
-        if (extent < 4) return null;
-        long bytes = 512L + 4L * extent + 8L * scale.length + 24L + window
-                + (80L + 8L * (bits + scale.length)) * (window + 1L);
+        int pairs = inner / 2 * (inner - inner / 2);
+        if (extent < 4 || grant < (long) pairs * scale.length) return null;
+        long bytes = 512L + 4L * extent + 8L * scale.length + (80L + 8L * (bits + scale.length)) * window;
         if (!b.tryReserveSpare(bytes)) return null;
         try {
             b.wordOperations(0, extent + scale.length);
@@ -70,11 +66,17 @@ final class CountPackingPairs implements AutoCloseable {
         this.inner = inner;
         words = (inner / 2 * (inner - inner / 2) + 63) >>> 6;
         d = scale.length;
+        // Hold back one indivisible operation from the global account.
+        // The request and the population are charged only for visited entries.
+        int pairs = inner / 2 * (inner - inner / 2);
+        prepareCost = units(d * (d + 3) / 2 + 3 * extent + 7 * pairs + 2 * words * inner,
+                window + 2 * inner * words + extent);
+        rowCost = units(3 * inner + 4 + 5 * pairs + BINS * words, BINS * words);
+        int rows = Math.min(d, INDEX_ROWS);
+        probeCost = units(words + 5 + rows * (7 + words) + 14 + 9 * d, words * rows + words);
         memory = bytes;
-        focus = window;
-        pending = new boolean[window];
-        points = new long[window + 1][bits];
-        balances = new long[window + 1][d];
+        points = new long[window][bits];
+        balances = new long[window][d];
         hash = new int[window];
         loss = new double[window];
     }
@@ -86,8 +88,6 @@ final class CountPackingPairs implements AutoCloseable {
         for (int k = 0; k < count; k++) if (hash[k] == label) return;
         budget.wordOperations(0, bits.length + d);
         int id = count < loss.length ? count++ : worst;
-        if (!pending[id]) waiting++;
-        pending[id] = true;
         loss[id] = cost;
         hash[id] = label;
         System.arraycopy(bits, 0, points[id], 0, bits.length);
@@ -115,19 +115,12 @@ final class CountPackingPairs implements AutoCloseable {
         return r == d - 1 ? -value[col] : load[col][r];
     }
 
-    boolean ready() { return waiting > 0 || !start; }
-
     private boolean prepare() {
-        int next = -1;
-        for (int i = 0; i < count; i++)
-            if (pending[i] && (next < 0 || loss[i] < loss[next])) next = i;
-        if (next < 0) return false;
-        pending[next] = false;
-        waiting--;
+        focus = 0;
+        for (int i = 1; i < count; i++) if (loss[i] < loss[focus]) focus = i;
+        if (!Double.isFinite(loss[focus])) return false;
+        loss[focus] = Double.POSITIVE_INFINITY;
         long[] bits = points[focus], slack = balances[focus];
-        System.arraycopy(points[next], 0, bits, 0, bits.length);
-        System.arraycopy(balances[next], 0, slack, 0, d);
-        scans += bits.length + d;
         sideA = sideB = out = into = 0;
         for (int k = 0; k < rank.length; k++) {
             int j = rank[k];
@@ -245,11 +238,19 @@ final class CountPackingPairs implements AutoCloseable {
         return true;
     }
 
+    private static long units(int operations, int scans) {
+        return PlanningBudget.units((long) operations * PlanningBudget.Operation.INTEGER.ticks
+                + (long) scans * PlanningBudget.Operation.SCAN.ticks);
+    }
+
     // One mask query or one exact hit per iteration. Even if all columns
     // collide in a bucket, the remaining bits survive a service boundary.
-    boolean step() {
+    boolean step(long credit) {
         if (solved) return true;
         budget.checkpoint();
+        long room = Math.min(credit, Math.min(budget.remainingWork(), CountPortfolioPolicy.MIN_QUANTUM));
+        long needed = start ? prepareCost : cursor < Math.min(d, INDEX_ROWS) ? rowCost : probeCost;
+        if (room < needed) return true;
         arithmetic = scans = 0;
         if (start) {
             if (index == null && !open()) return true;
@@ -258,7 +259,6 @@ final class CountPackingPairs implements AutoCloseable {
         } else if (cursor < Math.min(d, INDEX_ROWS)) {
             row();
         } else {
-            int left = Long.SIZE;
             do {
                 if (!checking && query()) {
                     word = 0;
@@ -287,15 +287,9 @@ final class CountPackingPairs implements AutoCloseable {
                         break;
                     }
                 }
-            } while (--left > 0);
+            } while (units(arithmetic, scans) + probeCost <= room);
         }
-        try {
-            budget.wordOperations(arithmetic, scans);
-        } catch (RuntimeException failure) {
-            solved = false;
-            close();
-            throw failure;
-        }
+        budget.wordOperations(arithmetic, scans);
         return solved;
     }
 

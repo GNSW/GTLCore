@@ -9,10 +9,11 @@ import java.util.*;
 /** Necessary integer equalities: sparse unimodular elimination, independently checked. */
 final class CountCongruence implements AutoCloseable {
 
-    private static final int MAX_BITS = 512;
+    private static final int MAX_COLUMNS = 512, MAX_EQUATIONS = 256, MAX_BITS = 512;
     private static final long ENTRY_BYTES = 128;
     private final PlanningBudget budget;
     private final int variables;
+    private final long allowance;
     private final List<ExactLinearProgram.Constraint> equations = new ArrayList<>();
     private final List<CountProof.Row> axioms = new ArrayList<>();
     private BigInteger[][] matrix, explanations;
@@ -24,22 +25,27 @@ final class CountCongruence implements AutoCloseable {
     CountCongruence(List<ExactLinearProgram.Constraint> rows, int variables, PlanningBudget budget) {
         this.budget = budget;
         this.variables = variables;
+        allowance = Math.min(262_144, budget.remainingWork() / 32);
+        if (variables > 16384 || allowance < 1024) {
+            complete = true;
+            return;
+        }
         try {
-            var pairs = CountEqualityPairs.select(rows, variables, budget);
-            if (pairs == null) throw new Stop();
-            memory += pairs.memory;
-            workTicks += pairs.ticks;
-            var active = pairs.active;
-            equations.addAll(pairs.equations);
-            axioms.addAll(pairs.axioms);
+            Set<Integer> active;
+            if (rows.size() <= 1024) active = collect(rows);
+            else {
+                var pairs = CountEqualityPairs.select(rows, variables, MAX_COLUMNS, MAX_EQUATIONS, budget, allowance);
+                if (pairs == null) throw new Stop();
+                memory += pairs.memory;
+                workTicks += pairs.ticks;
+                active = pairs.active;
+                equations.addAll(pairs.equations);
+                axioms.addAll(pairs.axioms);
+            }
+            if (equations.size() < 2) throw new Stop();
             columns = active.size();
             int size = equations.size();
-            // Dense reference grids share ZERO. Only live coefficients get
-            // an additional magnitude reservation.
-            long fixed = 4096L + 192L * (columns + (long) size);
-            long rowBytes = 16L * (columns + 1L + size);
-            if (size > (Long.MAX_VALUE - fixed) / rowBytes) throw new Stop();
-            reserve(fixed + size * rowBytes);
+            reserve(4096L + 16L * size * (columns + size + 1L) + 192L * (columns + size));
             matrix = new BigInteger[size][columns + 1];
             explanations = new BigInteger[size][size];
             rowColumns = bits(size);
@@ -68,6 +74,42 @@ final class CountCongruence implements AutoCloseable {
         }
     }
 
+    private Set<Integer> collect(List<ExactLinearProgram.Constraint> rows) {
+        long terms = 0;
+        for (var row : rows) terms += row.terms().size();
+        // Pairing and original-coordinate proof rows are accounted before
+        // they are copied. Dense reference grids contain shared ZERO values;
+        // only live nonzero values receive the additional magnitude charge.
+        reserve(4096L + 192L * rows.size() + 192L * terms);
+        Map<Map<Integer, BigInteger>, BigInteger> known = new HashMap<>();
+        for (var row : rows) {
+            scan();
+            known.merge(row.terms(), row.upper(), BigInteger::min);
+        }
+        Set<Map<Integer, BigInteger>> used = new HashSet<>();
+        var active = new TreeSet<Integer>();
+        for (var row : rows) {
+            scan();
+            if (row.terms().size() < 2 || used.contains(row.terms())) continue;
+            var opposite = new TreeMap<Integer, BigInteger>();
+            for (var term : row.terms().entrySet()) {
+                scan();
+                if (term.getKey() < 0 || term.getKey() >= variables || oversized(term.getValue())) throw new Stop();
+                opposite.put(term.getKey(), term.getValue().negate());
+            }
+            if (!row.upper().negate().equals(known.get(opposite))) continue;
+            if (oversized(row.upper())) throw new Stop();
+            used.add(row.terms());
+            used.add(opposite);
+            equations.add(row);
+            axioms.add(CountProof.row(row));
+            axioms.add(new CountProof.Row(opposite, row.upper().negate()));
+            active.addAll(row.terms().keySet());
+            if (equations.size() > MAX_EQUATIONS || active.size() > MAX_COLUMNS) throw new Stop();
+        }
+        return active;
+    }
+
     private static BitSet[] bits(int size) {
         var result = new BitSet[size];
         for (int i = 0; i < size; i++) result[i] = new BitSet();
@@ -78,7 +120,7 @@ final class CountCongruence implements AutoCloseable {
         if (complete) return true;
         budget.checkpoint();
         try {
-            if (pivot == equations.size()) return complete = true;
+            if (work() >= allowance || pivot == equations.size()) return complete = true;
             if (!positioned) {
                 int r = -1, c = -1;
                 search:
@@ -166,9 +208,11 @@ final class CountCongruence implements AutoCloseable {
         // Unimodular column operations preserve coefficient GCDs. Rebuild the
         // signed combination of paired ORIGINAL rows; no transformed matrix or
         // numerical status is trusted by this independent checker.
-        long before = budget.threadTicks();
-        infeasible = CountProof.replay(proof, budget, CountProof::verify) == CountProof.Verdict.VERIFIED;
-        workTicks += budget.threadTicks() - before;
+        long remaining = Math.max(0, allowance - work());
+        if (remaining > 0) infeasible = CountProof.verify(proof, remaining, used -> {
+            budget.charge(used);
+            workTicks += used * PlanningBudget.WORK_SCALE;
+        }) == CountProof.Verdict.VERIFIED;
         if (infeasible) {
             budget.exportProof(sink -> sink.add(proof));
             budget.note("count_congruence", "verified_infeasible; equalities=" + equations.size() +
@@ -228,9 +272,11 @@ final class CountCongruence implements AutoCloseable {
     private long work() { return PlanningBudget.units(workTicks); }
     private void scan() {
         workTicks += budget.operation(PlanningBudget.Operation.SCAN, 0);
+        if (work() >= allowance) throw new Stop();
     }
     private void integer(int bits) {
         workTicks += budget.operation(PlanningBudget.Operation.INTEGER, bits);
+        if (work() >= allowance) throw new Stop();
     }
     private void reserve(long bytes) {
         if (!budget.tryReserve(bytes)) throw new Stop();

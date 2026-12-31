@@ -9,6 +9,13 @@ import java.util.*;
 /** Exact multiple-choice packing relaxation with interchangeable-bin state dominance. */
 final class CountBinPackingSearch implements AutoCloseable {
 
+    private static final class Stop extends RuntimeException {
+
+        Stop() {
+            super(null, null, false, false);
+        }
+    }
+
     private record Node(int depth, int[] room, long profit, Node parent, int bin) {}
 
     private record State(int depth, List<Integer> room) {}
@@ -18,22 +25,29 @@ final class CountBinPackingSearch implements AutoCloseable {
     private final List<ExactLinearProgram.Constraint> original;
     private final BigInteger[] lower, upper;
     private final PlanningBudget budget;
+    private long allowance;
     private final Deque<Node> open = new ArrayDeque<>();
-    private final Map<State, Long> reached = new LinkedHashMap<>();
+    private final Map<State, Long> reached = new HashMap<>();
     private Item[] items;
     private long goal, work, memory, nodes, dominated;
     private boolean complete, infeasible;
+    private boolean retaining, paused;
     private BigInteger[] counts;
 
     CountBinPackingSearch(List<ExactLinearProgram.Constraint> rows, BigInteger[] lower,
-                          BigInteger[] upper, PlanningBudget budget) {
+                          BigInteger[] upper, PlanningBudget budget, long maximumWork) {
         original = rows;
         this.lower = lower;
         this.upper = upper;
         this.budget = budget;
+        allowance = Math.min(maximumWork, budget.remainingWork());
+        if (lower.length > 512 || rows.size() > 1024 || allowance < 1024) {
+            complete = true;
+            return;
+        }
         // Inspect the variable domains using just the mask. Charging a
         // matrix here can evict an unrelated paused search on rejection.
-        long mask = 64L + 8L * ((lower.length + 63L) >>> 6);
+        long mask = 64L + 8L * ((lower.length + 63) >>> 6);
         if (!budget.tryReserve(mask)) {
             complete = true;
             return;
@@ -41,6 +55,8 @@ final class CountBinPackingSearch implements AutoCloseable {
         memory = mask;
         try {
             prepare(rows);
+        } catch (Stop stopped) {
+            finish(false, "local_limit");
         } catch (RuntimeException | Error failure) {
             close();
             throw failure;
@@ -62,7 +78,7 @@ final class CountBinPackingSearch implements AutoCloseable {
         for (var row : source) {
             charge();
             entries += row.terms().size();
-            if (entries > (Long.MAX_VALUE - 8192L - 1024L * lower.length - 256L * source.size()) / 384) {
+            if (entries > 32768) {
                 complete = true;
                 return;
             }
@@ -106,7 +122,7 @@ final class CountBinPackingSearch implements AutoCloseable {
             groups.add(members);
             members.forEach(j -> owner[j] = id);
         }
-        if (groups.size() < 2) {
+        if (groups.size() < 2 || groups.size() > 128) {
             finish(false, "unsupported_groups");
             return;
         }
@@ -120,8 +136,8 @@ final class CountBinPackingSearch implements AutoCloseable {
         List<Integer> capacities = new ArrayList<>();
         for (var row : rows) {
             charge();
-            if (row.upper().signum() < 0 || row.upper().bitLength() > 31 ||
-                    row.terms().values().stream().anyMatch(v -> v.signum() <= 0 || v.bitLength() > 31))
+            if (row.upper().signum() < 0 || row.upper().bitLength() > 20 ||
+                    row.terms().values().stream().anyMatch(v -> v.signum() <= 0 || v.bitLength() > 20))
                 continue;
             BitSet covered = new BitSet();
             boolean eligible = true;
@@ -142,7 +158,7 @@ final class CountBinPackingSearch implements AutoCloseable {
                 weight[term.getKey()] = term.getValue().intValueExact();
             }
         }
-        if (capacities.size() < 2) {
+        if (capacities.size() < 2 || capacities.size() > 16) {
             finish(false, "unsupported_bins");
             return;
         }
@@ -155,7 +171,7 @@ final class CountBinPackingSearch implements AutoCloseable {
             objective = row;
             break;
         }
-        if (objective == null || objective.upper().negate().bitLength() > 63) {
+        if (objective == null || objective.upper().bitLength() > 40) {
             finish(false, "unsupported_goal");
             return;
         }
@@ -189,14 +205,7 @@ final class CountBinPackingSearch implements AutoCloseable {
             return c;
         });
         items = ordered.toArray(Item[]::new);
-        // Each DFS level can retain one child per bin plus the skip child.
-        long level = 256L * (items.length + 1L);
-        long choices = capacities.size() + 1L;
-        if (level > Long.MAX_VALUE / choices / choices) {
-            finish(false, "stack_overflow");
-            return;
-        }
-        long stackBytes = level * choices * choices;
+        long stackBytes = 256L * (items.length + 1) * (capacities.size() + 1) * (capacities.size() + 1);
         if (!budget.tryReserve(stackBytes)) {
             finish(false, "memory_limit");
             return;
@@ -206,81 +215,68 @@ final class CountBinPackingSearch implements AutoCloseable {
     }
 
     boolean step() {
-        if (complete) return true;
-        charge();
-        Node node = open.peek();
-        nodes++;
-        if (node.profit >= goal) return witness(node);
-        if (node.depth == items.length) {
-            return prune();
-        }
-        int[] sorted = node.room.clone();
-        for (int ignored : sorted) charge();
-        Arrays.sort(sorted);
-        List<Integer> canonical = new ArrayList<>(sorted.length);
-        long room = 0;
-        for (int value : sorted) {
-            canonical.add(value);
-            room += value;
-        }
-        State state = new State(node.depth, canonical);
-        Long previous = reached.get(state);
-        if (previous != null && previous >= node.profit) {
-            dominated++;
-            return prune();
-        }
-        long maximum = node.profit;
-        for (int i = node.depth; i < items.length; i++) {
+        if (complete || paused) return true;
+        if (retaining && work >= allowance) return paused = true;
+        try {
             charge();
-            Item item = items[i];
-            if (room >= item.weight) {
-                room -= item.weight;
-                maximum += item.profit;
-            } else {
-                maximum += item.profit * room / item.weight;
-                break;
+            Node node = open.peek();
+            nodes++;
+            if (node.profit >= goal) return witness(node);
+            if (node.depth == items.length) {
+                return prune();
             }
-        }
-        if (maximum < goal) {
-            return prune();
-        }
-        // Dominance entries only skip revisited subtrees. Losing them
-        // cannot invalidate the active DFS stack or the upper bound.
-        if (previous != null) {
+            int[] sorted = node.room.clone();
+            for (int ignored : sorted) charge();
+            Arrays.sort(sorted);
+            List<Integer> canonical = new ArrayList<>(sorted.length);
+            long room = 0;
+            for (int value : sorted) {
+                canonical.add(value);
+                room += value;
+            }
+            State state = new State(node.depth, canonical);
+            Long previous = reached.get(state);
+            if (previous != null && previous >= node.profit) {
+                dominated++;
+                return prune();
+            }
+            long maximum = node.profit;
+            for (int i = node.depth; i < items.length; i++) {
+                charge();
+                Item item = items[i];
+                if (room >= item.weight) {
+                    room -= item.weight;
+                    maximum += item.profit;
+                } else {
+                    maximum += item.profit * room / item.weight;
+                    break;
+                }
+            }
+            if (maximum < goal) {
+                return prune();
+            }
+            if (previous == null) {
+                long bytes = 256L + 32L * sorted.length;
+                if (reached.size() >= 65536 || !budget.tryReserve(bytes)) return finish(false, "state_memory_limit");
+                memory += bytes;
+            }
             reached.put(state, node.profit);
-        } else if (budget.tryReserveSpare(entryBytes())) {
-            memory += entryBytes();
-            reached.put(state, node.profit);
-        }
-        Item item = items[node.depth];
-        List<Node> children = new ArrayList<>();
-        Set<Integer> seen = new HashSet<>();
-        for (int b = 0; b < node.room.length; b++) {
-            charge();
-            if (node.room[b] < item.weight || !seen.add(node.room[b])) continue;
-            int[] next = node.room.clone();
-            next[b] -= item.weight;
-            children.add(new Node(node.depth + 1, next, node.profit + item.profit, node, b));
-        }
-        open.pop();
-        open.push(new Node(node.depth + 1, node.room, node.profit, node, -1));
-        for (int i = children.size() - 1; i >= 0; i--) open.push(children.get(i));
-        return false;
-    }
-
-    private long entryBytes() {
-        return 256L + 32L * items[0].variables.length;
-    }
-
-    void trim(long request, PlanningBudget.Pressure level) {
-        if (level != PlanningBudget.Pressure.CACHE || reached.isEmpty()) return;
-        var it = reached.keySet().iterator();
-        long bytes = entryBytes();
-        while (it.hasNext() && budget.shortage(request) > 0) {
-            it.next();
-            it.remove();
-            memory -= bytes;
-            budget.release(bytes);
+            Item item = items[node.depth];
+            List<Node> children = new ArrayList<>();
+            Set<Integer> seen = new HashSet<>();
+            for (int b = 0; b < node.room.length; b++) {
+                charge();
+                if (node.room[b] < item.weight || !seen.add(node.room[b])) continue;
+                int[] next = node.room.clone();
+                next[b] -= item.weight;
+                children.add(new Node(node.depth + 1, next, node.profit + item.profit, node, b));
+            }
+            open.pop();
+            open.push(new Node(node.depth + 1, node.room, node.profit, node, -1));
+            for (int i = children.size() - 1; i >= 0; i--) open.push(children.get(i));
+            return false;
+        } catch (Stop stopped) {
+            return finish(false, "local_limit");
         }
     }
 
@@ -306,6 +302,7 @@ final class CountBinPackingSearch implements AutoCloseable {
     }
 
     private void charge() {
+        if (!retaining && work >= allowance) throw new Stop();
         budget.check();
         work++;
     }
@@ -323,6 +320,21 @@ final class CountBinPackingSearch implements AutoCloseable {
 
     boolean infeasible() {
         return infeasible;
+    }
+
+    CountBinPackingSearch retained() {
+        retaining = true;
+        return this;
+    }
+
+    boolean paused() {
+        return paused;
+    }
+
+    void resume(long quantum) {
+        if (!retaining || complete || quantum <= 0) throw new IllegalStateException("Packing search cannot resume");
+        allowance = work + Math.min(quantum, budget.requireSearchRoom());
+        paused = false;
     }
 
     @Override

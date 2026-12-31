@@ -7,7 +7,6 @@ import java.math.BigInteger;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
-import java.util.Iterator;
 import java.util.List;
 import java.util.NoSuchElementException;
 import java.util.Map;
@@ -164,115 +163,6 @@ public final class CapturedRecipeDomain<K> implements AutoCloseable {
 
     CapturedInputAllocation<K> rematch(BiFunction<K, BigInteger, BigInteger> capacity) {
         return CapturedInputAllocation.rematch(recipe, this, capacity, budget);
-    }
-
-    /**
-     * Starting from one assigned word, substitute each input key wherever
-     * it can replace a constrained slot. Pure stacks occupy the first n
-     * ranks even for mixed rows. Adding digit offsets therefore covers one
-     * or two endpoints per key without building a product or disturbing other slots.
-     * This is a proposal cursor, never a domain-coverage statement.
-     */
-    final class Endpoints implements AutoCloseable {
-        private final BigInteger base;
-        private final java.util.function.Predicate<K> constrained;
-        private final Map<K, Long> stock;
-        private final Map<K, BigInteger> unspent = new LinkedHashMap<>();
-        private final Map<K, Point> points = new LinkedHashMap<>();
-        private boolean funded;
-        private BigInteger pending;
-
-        private final class Point {
-            int changed = -1;
-            BigInteger whole = base, deficit = base;
-        }
-        private BigInteger remaining, rank, stride = ONE;
-        private int slot = choices.length - 1, index;
-        private long reserved;
-        private Iterator<Point> values;
-
-        Endpoints(BigInteger base, Map<K, Long> stock, java.util.function.Predicate<K> constrained) {
-            remaining = this.base = base;
-            this.stock = stock;
-            this.constrained = constrained;
-            reserved = 384L + 8L * integerBytes(size.bitLength() + 1L);
-            reserve(reserved);
-        }
-
-        boolean collecting() { return slot >= 0; }
-
-        void step() {
-            budget.compilationCheck();
-            var row = recipe.inputs().get(slot);
-            var candidates = row.candidates();
-            if (rank == null) {
-                var qr = remaining.divideAndRemainder(choices[slot]);
-                remaining = qr[0];
-                rank = qr[1];
-                funded = false;
-                if (rank.compareTo(BigInteger.valueOf(candidates.size())) < 0) {
-                    var used = candidates.get(rank.intValue()).stack();
-                    K key = used.what();
-                    if (candidates.size() == 1 || !constrained.test(key)) index = candidates.size();
-                    // If the base spends a stack more than once, retain both
-                    // endpoints: substitute all uses, or just unpaid slots.
-                    if (stock.getOrDefault(key, 0L) > 0 && choices.length > 1) {
-                        var available = unspent.get(key);
-                        if (available == null) {
-                            reserve(192);
-                            reserved += 192;
-                            available = PlanningInventory.exactAmount(stock, key);
-                        }
-                        var amount = BigInteger.valueOf(used.amount()).multiply(BigInteger.valueOf(row.multiplier()));
-                        funded = available.compareTo(amount) >= 0;
-                        unspent.put(key, funded ? available.subtract(amount) : available);
-                    }
-                }
-            }
-            if (index == candidates.size()) {
-                stride = stride.multiply(choices[slot--]);
-                index = 0;
-                rank = null;
-                return;
-            }
-            int choice = index++;
-            var stack = candidates.get(choice).stack();
-            if (stack.amount() > Long.MAX_VALUE / row.multiplier()) return;
-            K key = stack.what();
-            var digit = BigInteger.valueOf(choice);
-            if (digit.equals(rank)) return;
-            var point = points.get(key);
-            if (point == null) {
-                long bytes = 192L + 2L * integerBytes(size.bitLength());
-                reserve(bytes);
-                reserved += bytes;
-                points.put(key, point = new Point());
-            }
-            if (point.changed == slot) return;
-            point.changed = slot;
-            var delta = stride.multiply(digit.subtract(rank));
-            point.whole = point.whole.add(delta);
-            if (!funded) point.deficit = point.deficit.add(delta);
-        }
-
-        BigInteger next() {
-            if (pending != null) {
-                var next = pending;
-                pending = null;
-                return next;
-            }
-            if (values == null) values = points.values().iterator();
-            if (!values.hasNext()) return null;
-            var point = values.next();
-            if (point.deficit.equals(base) || point.deficit.equals(point.whole)) return point.whole;
-            pending = point.whole;
-            return point.deficit;
-        }
-
-        @Override public void close() {
-            release(reserved);
-            reserved = 0;
-        }
     }
 
     /** Restore an independently solved slot allocation to its canonical variant. */

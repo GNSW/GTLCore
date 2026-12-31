@@ -82,8 +82,7 @@ final class CountSplitRepair<K> implements AutoCloseable {
     static <K> CountSplitRepair<K> propose(RecipeCountModel<K> root, RecipeCountModel<K> terminal,
                                             Set<K> payable, BigInteger[] lower, PlanningBudget budget) {
         int relaxations = root.rowKeys.size() - terminal.rowKeys.size();
-        // Every payable source must identify two distinct unused siblings.
-        if (relaxations < 1 || relaxations > lower.length / 2) return null;
+        if (relaxations < 2 || relaxations > lower.length / 2) return null;
         var p = CountSplitRepair.<K>open(List.of(), lower, null, budget);
         if (p != null) { p.root = root; p.terminal = terminal; p.payable = payable; }
         return p;
@@ -161,7 +160,6 @@ final class CountSplitRepair<K> implements AutoCloseable {
     // promote it. An unused or declined proposal changes no row.
     static <K> CountSplitRepair<K> stock(List<BalancedFlow.Material<K>> rows, Map<K, Long> stock,
                                         int columns, BigInteger amount, PlanningBudget budget) {
-        if (columns < 3 || rows.isEmpty()) return null;
         var target = rows.get(0);
         if (target.terms.size() != 1) return null;
         var term = target.terms.entrySet().iterator().next();
@@ -547,7 +545,7 @@ final class CountSplitRepair<K> implements AutoCloseable {
             begin();
             // Compare the weighted deficit with a unit in root-mean-square
             // supplier rates. Prefer the ordinary single-move scan near completion.
-            if (stage == Stage.MOVE && stock != null && score * groups.size() > 1 && beginTrade()) {
+            if (stage == Stage.MOVE && stock != null && score * groups.size() > 1 && beginTrade(true)) {
                 trade.remaining = groups.size();
                 stage = Stage.TRADE;
             }
@@ -609,7 +607,7 @@ final class CountSplitRepair<K> implements AutoCloseable {
         if (cursor == order.length) {
             if (lowest < score) apply();
             else if (root != null && !deferred && cover()) stage = Stage.LIFT;
-            else if (stock != null && beginTrade()) stage = Stage.TRADE;
+            else if (stock != null && beginTrade(false)) stage = Stage.TRADE;
             else { cursor = source = 0; stage = Stage.EXCHANGE; }
         }
     }
@@ -680,7 +678,7 @@ final class CountSplitRepair<K> implements AutoCloseable {
     // when no individual transfer improves it. Index pairs of one-lot
     // transfers by their combined product change. The index is lossy,
     // so a miss says nothing about feasibility.
-    private boolean beginTrade() {
+    private boolean beginTrade(boolean probe) {
         int n = groups.size();
         // The exchange index targets exact deliveries. For net
         // slack the usual two-column descent can trade it directly.
@@ -690,19 +688,22 @@ final class CountSplitRepair<K> implements AutoCloseable {
         if (surplus != 0) return false;
         long moves = 2L * n + 1;
         if (moves > Integer.MAX_VALUE) return false;
-        // Head zero needs at most one slot per signed move. Size the
-        // pair index only after discovering which moves are legal.
-        int start = (int) Long.highestOneBit(Math.min(Integer.MAX_VALUE, 2 * moves - 1));
+        long slots = Math.min(budget.remainingWork(), moves * moves);
+        if (slots < moves) return false;
+        int length = Integer.highestOneBit((int) Math.min(slots, Integer.MAX_VALUE));
+        // Head zero needs a table linear in the signed move count.
+        int start = probe ? (int) Math.min(length, 2L * Integer.highestOneBit((int) moves)) : length;
         long bytes = 768L + 32L * n + 8L * start;
         if (!budget.tryReserveSpare(bytes)) return false;
         memory += bytes;
-        trade = new Trade(start);
+        trade = new Trade(length, start);
         return true;
     }
 
     private final class Trade {
         final int[] gain = new int[groups.size()];
         final int[] moves = new int[2 * groups.size() + 1];
+        final int limit;
         boolean changed;
         long[] pairs;
         final SplittableRandom weights = new SplittableRandom(0);
@@ -710,7 +711,8 @@ final class CountSplitRepair<K> implements AutoCloseable {
         final SplittableRandom offers = new SplittableRandom(0);
         int remaining;
 
-        Trade(int start) {
+        Trade(int length, int start) {
+            this.limit = length;
             budget.wordOperations(1, start);
             pairs = new long[start];
         }
@@ -721,7 +723,7 @@ final class CountSplitRepair<K> implements AutoCloseable {
             // contains at most k(k+1)/2 index entries for k legal moves.
             if (changed) eligibleMoves();
             long slots = eligible * (eligible + 1L) / 2;
-            int length = (int) Long.highestOneBit(Math.min(Integer.MAX_VALUE, 2 * slots - 1));
+            int length = slots >= limit ? limit : (int) Long.highestOneBit(2 * slots - 1);
             budget.wordOperations(6, 0);
             if (length > pairs.length && budget.tryReserveSpare(8L * length)) {
                 memory += 8L * length;
@@ -750,10 +752,7 @@ final class CountSplitRepair<K> implements AutoCloseable {
             budget.wordOperations(3 * gain.length + 5, gain.length);
             goal -= weight * (int) (long) band.balance;
             for (int i = 0; i < gain.length; i++) gain[i] += weight * (int) (long) band.change[i];
-            if (product == bands.size()) {
-                eligibleMoves();
-                if (remaining == 0) rebase();
-            }
+            if (product == bands.size()) eligibleMoves();
         }
 
         void eligibleMoves() {

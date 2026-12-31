@@ -5,7 +5,7 @@ package org.cgse.core;
 
 import java.util.*;
 
-/** Exact opposite rows and sparse support for integer equality proofs. */
+/** Exact pairs only, for proof engines that declined the ambient shape. */
 final class CountEqualityPairs {
     final Set<ExactLinearProgram.Constraint> known = new HashSet<>();
     final List<ExactLinearProgram.Constraint> equations = new ArrayList<>();
@@ -38,23 +38,29 @@ final class CountEqualityPairs {
         return 1L << ((id ^ (id >>> 6) ^ (length * 17)) & 63);
     }
 
-    // On success the caller takes over the reservation.
-    static CountEqualityPairs select(List<ExactLinearProgram.Constraint> rows, int variables, PlanningBudget budget) {
-        // Both original-coordinate certificate formats encode at most 16,384 columns.
-        if (variables < 2 || variables > 16_384 || rows.size() < 4) return null;
+    // On success the caller takes over the reservation and includes the scan
+    // in its local allowance. Every other exit leaves no retained storage.
+    static CountEqualityPairs select(List<ExactLinearProgram.Constraint> rows, int variables,
+                                     int maxColumns, int maxEquations, PlanningBudget budget, long allowance) {
+        long limit = Math.min(4096, allowance / 4) * PlanningBudget.WORK_SCALE;
+        if (variables < 2 || variables > 16384 || rows.size() > 8192 || rows.size() < 4 ||
+                (long) rows.size() * PlanningBudget.Operation.SCAN.ticks > limit) return null;
         var pairs = new CountEqualityPairs();
         boolean keep = false;
         try {
-            keep = pairs.collect(rows, variables, budget);
+            keep = pairs.collect(rows, variables, maxColumns, maxEquations, budget, limit);
             return keep ? pairs : null;
         } finally {
             if (!keep) budget.release(pairs.memory);
         }
     }
 
-    private boolean collect(List<ExactLinearProgram.Constraint> rows, int variables, PlanningBudget budget) {
+    private boolean collect(List<ExactLinearProgram.Constraint> rows, int variables, int maxColumns,
+                            int maxEquations, PlanningBudget budget, long limit) {
         // Do not allocate an index for a large collection of bounds or
         // one-sided rows. Two exact pairs need two leads of each sign.
+        long bytes = 4096L + 112L * rows.size() + 192L * Math.min(variables, maxColumns);
+        if (budget.availableBytes() < bytes) return false;
         long potential = -1L;
         if (rows instanceof Compiled compiled && compiled.fresh()) {
             potential = compiled.positive & compiled.negative;
@@ -63,9 +69,9 @@ final class CountEqualityPairs {
             int plus = 0, minus = 0;
             long positiveLeads = 0, negativeLeads = 0;
             for (var row : rows) {
-                scan(budget, 1);
+                if (!scan(budget, 1, limit)) return false;
                 int size = row.terms().size();
-                if (size < 2) continue;
+                if (size < 2 || size > maxColumns) continue;
                 var first = row.terms().entrySet().iterator().next();
                 // Colliding columns can only cause an extra exact lookup.
                 long bit = signature(first.getKey(), size);
@@ -76,11 +82,7 @@ final class CountEqualityPairs {
             }
             if (plus < 2 || minus < 2 || (positiveLeads & negativeLeads) == 0) return false;
         }
-        // Rows are borrowed. Charge the deduplication set and positive
-        // references once per row. Negative leads need one bit per column,
-        // even when many constraints have the same leading coordinate.
-        long leadBytes = Long.BYTES * ((variables + 63L) / Long.SIZE);
-        if (!reserve(budget, 4096L + 112L * rows.size() + leadBytes)) return false;
+        if (!reserve(budget, bytes)) return false;
         // Constraint iteration is in original column order. Only the positive
         // leading row needs an opposite lookup, and only if its lead occurs
         // with a negative sign. Neither test by itself establishes equality.
@@ -89,9 +91,9 @@ final class CountEqualityPairs {
         int negatives = 0;
         outer: for (var row : rows) {
             int size = row.terms().size();
-            scan(budget, 1);
-            if (row.upper().bitLength() > 512) continue;
-            scan(budget, size);
+            if (!scan(budget, 1, limit)) return false;
+            if (size > maxColumns || row.upper().bitLength() > 512) continue;
+            if (!scan(budget, size, limit)) return false;
             for (var term : row.terms().entrySet())
                 if (term.getKey() < 0 || term.getKey() >= variables || term.getValue().bitLength() > 512)
                     continue outer;
@@ -106,17 +108,18 @@ final class CountEqualityPairs {
         }
         if (negatives < 2 || positive.size() < 2) return false;
         for (var row : positive) {
-            scan(budget, 1);
+            if (!scan(budget, 1, limit)) return false;
             if (!negative.get(row.terms().keySet().iterator().next())) continue;
             int size = row.terms().size();
-            scan(budget, 2 * size + 1);
+            if (!scan(budget, 2 * size + 1, limit)) return false;
             var opposite = new ExactLinearProgram.RowBuilder();
             row.terms().forEach((id, value) -> opposite.add(id, value.negate()));
             var reverse = opposite.build(row.upper().negate());
             if (!known.contains(reverse)) continue;
-            scan(budget, 3 * size);
-            if (!reserve(budget, 384L + 320L * size)) return false;
+            if (equations.size() == maxEquations || !scan(budget, 3 * size, limit) ||
+                    !reserve(budget, 384L + 320L * size)) return false;
             active.addAll(row.terms().keySet());
+            if (active.size() > maxColumns) return false;
             equations.add(row);
             axioms.add(CountProof.row(row));
             axioms.add(CountProof.row(reverse));
@@ -124,8 +127,10 @@ final class CountEqualityPairs {
         return equations.size() >= 2;
     }
 
-    private void scan(PlanningBudget budget, int count) {
+    private boolean scan(PlanningBudget budget, int count, long limit) {
+        if (ticks + (long) count * PlanningBudget.Operation.SCAN.ticks > limit) return false;
         ticks += budget.operations(PlanningBudget.Operation.SCAN, 0, count);
+        return true;
     }
 
     private boolean reserve(PlanningBudget budget, long bytes) {

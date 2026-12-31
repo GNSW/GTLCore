@@ -375,7 +375,7 @@ final class CountLotProjection<K> implements AutoCloseable {
                 var need = balance(output).negate();
                 if (available.signum() >= 0 && need.signum() > 0) {
                     if (!reserve(512L + active.columns.size() * 256L)) return;
-                    cover = new BatchCoverSearch(need, budget);
+                    cover = new BatchCoverSearch(need, budget, budget.availableBytes());
                     slot = 0;
                     phase = Phase.LOTS;
                 }

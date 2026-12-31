@@ -9,6 +9,13 @@ import java.util.*;
 /** Exact quantity-only factorization; lifted counts still require global scheduling. */
 final class CountComponents implements AutoCloseable {
 
+    private static final class LocalLimit extends RuntimeException {
+
+        LocalLimit() {
+            super(null, null, false, false);
+        }
+    }
+
     private record Component(int[] variables, List<ExactLinearProgram.Constraint> rows,
                              BigInteger[] lower, BigInteger[] upper) {}
 
@@ -18,105 +25,161 @@ final class CountComponents implements AutoCloseable {
     private final List<List<Integer>> groups = new ArrayList<>();
     private final List<Component> components = new ArrayList<>();
     private BigInteger[] widths, totals, counts;
-    private final BitSet resolved = new BitSet();
+    private BitSet resolved = new BitSet();
+    private CountPartition partition;
+    private CountDiophantine equation;
+    private CountReduction aggregationReduction;
     private CountScale scaling;
     private BigInteger[] scaleOrigin;
     private long scalingMemory;
-    private AnytimeQueue local;
-    private AnytimeQueue.Ticket scaled;
+    private CountMeetInMiddle matching;
+    private CountBoolean binary;
     private CountQuickSolve polishing;
     private int cursor;
-    private long memory;
+    private long memory, work, allowance;
     private boolean prepared, complete, infeasible, unresolved;
-    private final CountMapping.Archive learned;
+    private final List<CountConflict> learned = new ArrayList<>();
 
     CountComponents(List<ExactLinearProgram.Constraint> rows, BigInteger[] lower, BigInteger[] upper, PlanningBudget budget) {
         original = rows;
-        this.budget = budget;
-        learned = new CountMapping.Archive(budget);
-        long bytes = 2048 + 768L * lower.length + 256L * rows.size();
-        for (var row : rows) {
-            budget.wordOperations(0, 1);
-            if ((Long.MAX_VALUE - bytes) / 384L < row.terms().size()) {
-                bytes = Long.MAX_VALUE;
-                break;
-            }
-            bytes += 384L * row.terms().size();
-        }
-        if (bytes == Long.MAX_VALUE || !budget.tryReserveSpare(bytes)) {
-            this.lower = this.upper = null;
-            complete = true;
-            return;
-        }
-        memory = bytes;
         this.lower = lower.clone();
         this.upper = upper.clone();
+        this.budget = budget;
+        long entries = rows.stream().mapToLong(row -> row.terms().size()).sum();
+        allowance = Math.min(524_288, budget.remainingWork() / 8);
+        long bytes = 2048 + 768L * lower.length + 256L * rows.size() + 384L * entries;
+        if (allowance < 1024 || !budget.tryReserve(bytes)) complete = true;
+        else memory = bytes;
     }
 
     boolean step() {
         if (complete) return true;
-        try (var scope = budget.retained(learned)) { return advance(); }
-    }
-
-    private boolean advance() {
         budget.check();
         if (!prepared) {
             prepared = true;
-            prepare();
+            try {
+                prepare();
+            } catch (LocalLimit limit) {
+                complete = true;
+            }
             return complete;
         }
-        if (local != null) {
-            var ticket = local.select();
-            if (ticket == null) {
-                accept(null, false);
-                return complete;
+        if (aggregationReduction != null && equation == null) {
+            if (!aggregationReduction.step()) return false;
+            if (aggregationReduction.infeasible()) {
+                fail();
+                return true;
             }
-            try (var turn = ticket.begin()) {
-                if (ticket == scaled) {
-                    if (!scaling.step()) return false;
-                    var found = scaling.counts();
-                    if (found != null) {
-                        for (int i = 0; i < found.length; i++) found[i] = found[i].subtract(scaleOrigin[i]);
-                        accept(found, false);
-                    } else {
-                        releaseScaling();
-                        ticket.finish();
-                    }
-                } else {
-                    if (!polishing.step()) return false;
-                    var found = polishing.counts();
-                    boolean impossible = polishing.infeasible();
-                    if (found != null || impossible) accept(found, impossible);
-                    else {
-                        if (!learned.collect(polishing, polishing::learnedConflicts, this::pullback)) return false;
-                        polishing.close();
-                        polishing = null;
-                        ticket.finish();
-                    }
+            var component = components.get(cursor);
+            if (aggregationReduction.variables() <= 3 && aggregationReduction.variables() < component.lower.length) {
+                equation = new CountDiophantine(aggregationReduction.rows(), aggregationReduction.lower(), aggregationReduction.upper(), budget);
+            } else {
+                // Prefer recompilation when it exposes the direct small-
+                // equation path. Otherwise preserve the representation used
+                // by the established high-dimensional candidate heuristics.
+                aggregationReduction.close();
+                aggregationReduction = null;
+                equation = new CountDiophantine(component.rows, component.lower, component.upper, budget);
+            }
+            return false;
+        }
+        if (equation != null) {
+            if (!equation.step()) return false;
+            var found = equation.counts();
+            equation.close();
+            equation = null;
+            if (aggregationReduction != null) {
+                found = aggregationReduction.expand(found);
+                aggregationReduction.close();
+                aggregationReduction = null;
+                if (found == null) {
+                    var component = components.get(cursor);
+                    equation = new CountDiophantine(component.rows, component.lower, component.upper, budget);
+                    return false;
                 }
             }
+            if (found != null) accept(found, false);
+            else {
+                var component = components.get(cursor);
+                partition = new CountPartition(component.rows, component.lower, component.upper, budget);
+            }
+            return complete;
+        }
+        if (partition != null) {
+            if (!partition.step()) return false;
+            var found = partition.counts();
+            partition.close();
+            partition = null;
+            if (found != null) accept(found, false);
+            else {
+                var component = components.get(cursor);
+                // Independent modules can repeat at unrelated large factors.
+                // Their union need not have a useful common GCD. Try a local
+                // divisible witness without recursively factoring its submodel.
+                if (Arrays.stream(component.upper).anyMatch(value -> value != null && value.bitLength() >= 16))
+                    beginScaling(component);
+                else beginMatching();
+            }
+            return complete;
+        }
+        if (scaling != null) {
+            if (!scaling.step()) return false;
+            var found = scaling.counts();
+            scaling.close();
+            scaling = null;
+            if (found != null) for (int i = 0; i < found.length; i++) found[i] = found[i].subtract(scaleOrigin[i]);
+            scaleOrigin = null;
+            budget.release(scalingMemory);
+            scalingMemory = 0;
+            if (found != null) accept(found, false);
+            else beginMatching(); // A failed divisible candidate proves nothing.
+            return complete;
+        }
+        if (matching != null) {
+            if (!matching.step()) return false;
+            var found = matching.counts();
+            boolean impossible = matching.infeasible();
+            matching.close();
+            matching = null;
+            if (found != null || impossible) accept(found, impossible);
+            else {
+                var component = components.get(cursor);
+                binary = new CountBoolean(component.rows, component.lower, component.upper, budget);
+            }
+            return complete;
+        }
+        if (binary != null) {
+            if (!binary.step()) return false;
+            var found = binary.counts();
+            boolean impossible = binary.infeasible();
+            if (found == null && !impossible) importConflicts(binary.learnedConflicts());
+            binary.close();
+            binary = null;
+            if (found != null || impossible) accept(found, impossible);
+            else {
+                var component = components.get(cursor);
+                polishing = new CountQuickSolve(component.rows, component.lower, component.upper, budget, false, false);
+            }
+            return complete;
+        }
+        if (polishing != null) {
+            if (!polishing.step()) return false;
+            var found = polishing.counts();
+            boolean impossible = polishing.infeasible();
+            if (found == null && !impossible) importConflicts(polishing.learnedConflicts());
+            polishing.close();
+            polishing = null;
+            accept(found, impossible);
             return complete;
         }
         if (cursor < components.size()) {
             var component = components.get(cursor);
-            if (component.variables.length == 1) {
-                // Identical columns often leave a single interval. Its
-                // exact intersection needs no second compilation.
-                for (var row : component.rows) {
-                    budget.check();
-                    intersect(row, component.lower, component.upper);
-                }
-                if (component.upper[0] != null && component.lower[0].compareTo(component.upper[0]) > 0) fail();
-                else accept(component.lower, false);
-                return complete;
-            }
-            // One non-recursive search already owns reduction, equation,
-            // binary choices, matching and interval reasoning for this block.
-            local = new AnytimeQueue(budget);
-            local.add(CountQuickSolve.class);
-            polishing = new CountQuickSolve(component.rows, component.lower, component.upper, budget, false, false);
-            if (Arrays.stream(component.upper).anyMatch(v -> v == null || v.compareTo(BigInteger.ONE) > 0))
-                beginScaling(component);
+            // Aggregating identical providers can expose a new complement
+            // equality. Compile that relation before estimating an enumeration
+            // domain; a duplicate provider must not hide the small equation.
+            if (Arrays.stream(component.variables).anyMatch(id -> groups.get(id).size() > 1))
+                aggregationReduction = new CountReduction(component.rows, component.lower, component.upper, budget);
+            else equation = new CountDiophantine(component.rows, component.lower, component.upper, budget);
             return false;
         }
         complete = true;
@@ -143,7 +206,10 @@ final class CountComponents implements AutoCloseable {
     private void beginScaling(Component component) {
         long bytes = 128L * component.variables.length + 64L * component.rows.size() +
                 64L * component.rows.stream().mapToLong(row -> row.terms().size()).sum();
-        if (!budget.tryReserveSpare(bytes)) return;
+        if (!budget.tryReserve(bytes)) {
+            beginMatching();
+            return;
+        }
         scalingMemory = bytes;
         scaleOrigin = new BigInteger[component.variables.length];
         BigInteger[] high = new BigInteger[scaleOrigin.length];
@@ -168,48 +234,32 @@ final class CountComponents implements AutoCloseable {
         // Work in actual aggregate counts: subtracting propagated, rounded
         // lower bounds can hide the module's common repetition factor.
         scaling = new CountScale(rows, scaleOrigin, high, budget, false);
-        scaled = local.add(CountScale.class);
     }
 
-    private void releaseScaling() {
-        if (scaling != null) scaling.close();
-        scaling = null;
-        scaleOrigin = null;
-        budget.release(scalingMemory);
-        scalingMemory = 0;
-    }
-
-    private void releaseComponent() {
-        releaseScaling();
-        if (polishing != null) {
-            learned.abandon(polishing);
-            polishing.close();
-        }
-        polishing = null;
-        local = null;
-        scaled = null;
-    }
-
-    private static void intersect(ExactLinearProgram.Constraint row, BigInteger[] low, BigInteger[] high) {
-        var term = row.terms().entrySet().iterator().next();
-        int id = term.getKey();
-        BigInteger a = term.getValue();
-        if (a.signum() > 0) {
-            BigInteger value = IntegerBounds.floor(row.upper(), a);
-            high[id] = high[id] == null ? value : high[id].min(value);
-        } else if (a.signum() < 0) low[id] = low[id].max(IntegerBounds.floor(row.upper(), a.negate()).negate());
+    private void beginMatching() {
+        var component = components.get(cursor);
+        boolean weighted = component.rows.stream().flatMap(row -> row.terms().values().stream())
+                .anyMatch(value -> value.abs().compareTo(BigInteger.ONE) > 0);
+        if (weighted) matching = new CountMeetInMiddle(component.rows, component.lower, component.upper, budget);
+        else binary = new CountBoolean(component.rows, component.lower, component.upper, budget);
     }
 
     private void prepare() {
         // Absorb unary rows before comparing columns: bounds are private to
         // each variable, whereas every other distinguishing row is retained.
         for (var row : original) if (row.terms().size() == 1) {
-            budget.check();
-            intersect(row, lower, upper);
+            charge();
+            var term = row.terms().entrySet().iterator().next();
+            int id = term.getKey();
+            BigInteger a = term.getValue();
+            if (a.signum() > 0) {
+                BigInteger value = IntegerBounds.floor(row.upper(), a);
+                upper[id] = upper[id] == null ? value : upper[id].min(value);
+            } else if (a.signum() < 0) lower[id] = lower[id].max(IntegerBounds.floor(row.upper(), a.negate()).negate());
         }
         widths = new BigInteger[lower.length];
         for (int i = 0; i < lower.length; i++) {
-            budget.check();
+            charge();
             if (upper[i] != null) {
                 widths[i] = upper[i].subtract(lower[i]);
                 if (widths[i].signum() < 0) {
@@ -223,7 +273,7 @@ final class CountComponents implements AutoCloseable {
             Map<Integer, BigInteger> terms = new LinkedHashMap<>();
             BigInteger bound = row.upper(), minimum = BigInteger.ZERO, maximum = BigInteger.ZERO;
             for (var term : row.terms().entrySet()) {
-                budget.check();
+                charge();
                 int id = term.getKey();
                 BigInteger coefficient = term.getValue();
                 bound = bound.subtract(coefficient.multiply(lower[id]));
@@ -242,22 +292,21 @@ final class CountComponents implements AutoCloseable {
         var columns = new ArrayList<Map<Integer, BigInteger>>();
         for (int i = 0; i < lower.length; i++) columns.add(new LinkedHashMap<>());
         for (int r = 0; r < rows.size(); r++) for (var term : rows.get(r).terms().entrySet()) {
-            budget.check();
+            charge();
             columns.get(term.getKey()).put(r, term.getValue());
         }
-        Map<ExactLinearProgram.RowKey, Integer> identical = new LinkedHashMap<>();
+        Map<Map<Integer, BigInteger>, Integer> identical = new LinkedHashMap<>();
         int[] groupIds = new int[lower.length];
         Arrays.fill(groupIds, -1);
         int live = 0;
         for (int i = 0; i < lower.length; i++) {
-            budget.check();
+            charge();
             if (columns.get(i).isEmpty()) continue;
             live++;
-            var key = new ExactLinearProgram.RowKey(columns.get(i));
-            Integer group = identical.get(key);
+            Integer group = identical.get(columns.get(i));
             if (group == null) {
                 group = groups.size();
-                identical.put(key, group);
+                identical.put(columns.get(i), group);
                 groups.add(new ArrayList<>());
             }
             groups.get(group).add(i);
@@ -267,7 +316,7 @@ final class CountComponents implements AutoCloseable {
         for (int g = 0; g < groups.size(); g++) {
             high[g] = BigInteger.ZERO;
             for (int id : groups.get(g)) {
-                budget.check();
+                charge();
                 if (widths[id] == null) {
                     high[g] = null;
                     break;
@@ -281,7 +330,7 @@ final class CountComponents implements AutoCloseable {
             Map<Integer, BigInteger> terms = new LinkedHashMap<>();
             int first = -1;
             for (var term : row.terms().entrySet()) {
-                budget.check();
+                charge();
                 int g = groupIds[term.getKey()];
                 // Equal columns multiply their SUM, not sum * group size.
                 terms.put(g, term.getValue());
@@ -291,31 +340,22 @@ final class CountComponents implements AutoCloseable {
             aggregated.add(new ExactLinearProgram.Constraint(terms, row.upper()));
         }
         Map<Integer, List<Integer>> parts = new LinkedHashMap<>();
-        for (int i = 0; i < parent.length; i++) {
-            budget.wordOperations(0, 1);
-            parts.computeIfAbsent(IndexForest.root(parent, i), unused -> new ArrayList<>()).add(i);
-        }
+        for (int i = 0; i < parent.length; i++) parts.computeIfAbsent(IndexForest.root(parent, i), unused -> new ArrayList<>()).add(i);
         if (parts.size() <= 1 && groups.size() == live) {
             complete = true;
             return;
         }
-        // Index each row by its connected component once. A disconnected
-        // graph must not rescan the entire model for every isolated block.
-        var blocks = new HashMap<Integer, List<ExactLinearProgram.Constraint>>();
-        int[] ids = new int[parent.length];
-        for (var part : parts.values()) for (int i = 0; i < part.size(); i++) ids[part.get(i)] = i;
-        for (var row : aggregated) {
-            budget.check();
-            int first = row.terms().keySet().iterator().next();
-            var local = blocks.computeIfAbsent(IndexForest.root(parent, first), k -> new ArrayList<>());
-            Map<Integer, BigInteger> terms = new LinkedHashMap<>();
-            budget.wordOperations(0, row.terms().size());
-            row.terms().forEach((id, value) -> terms.put(ids[id], value));
-            local.add(new ExactLinearProgram.Constraint(terms, row.upper()));
-        }
-        for (var entry : parts.entrySet()) {
-            var part = entry.getValue();
-            var local = blocks.get(entry.getKey());
+        for (var part : parts.values()) {
+            Map<Integer, Integer> ids = new HashMap<>();
+            for (int i = 0; i < part.size(); i++) ids.put(part.get(i), i);
+            List<ExactLinearProgram.Constraint> local = new ArrayList<>();
+            for (var row : aggregated) {
+                charge();
+                if (!ids.containsKey(row.terms().keySet().iterator().next())) continue;
+                Map<Integer, BigInteger> terms = new LinkedHashMap<>();
+                row.terms().forEach((id, value) -> terms.put(ids.get(id), value));
+                local.add(new ExactLinearProgram.Constraint(terms, row.upper()));
+            }
             BigInteger[] low = new BigInteger[part.size()], up = new BigInteger[part.size()];
             Arrays.fill(low, BigInteger.ZERO);
             for (int i = 0; i < up.length; i++) up[i] = high[part.get(i)];
@@ -323,11 +363,10 @@ final class CountComponents implements AutoCloseable {
         }
         totals = new BigInteger[groups.size()];
         Arrays.fill(totals, BigInteger.ZERO);
-        budget.note("count_components", "variables=" + live + "->" + groups.size() + "; components=" + parts.size());
+        budget.note("count_components", "variables=" + live + "->" + groups.size() + "; component_sizes=" + parts.values().stream().map(List::size).toList());
     }
 
     private void accept(BigInteger[] found, boolean impossible) {
-        releaseComponent();
         if (impossible) {
             fail();
             return;
@@ -356,6 +395,11 @@ final class CountComponents implements AutoCloseable {
         return true;
     }
 
+    private void charge() {
+        budget.check();
+        if (++work > allowance) throw new LocalLimit();
+    }
+
     private void fail() {
         complete = infeasible = true;
         budget.note("count_components", "proven_infeasible; component=" + cursor);
@@ -369,14 +413,14 @@ final class CountComponents implements AutoCloseable {
         return !resolved.isEmpty();
     }
 
-    private CountMapping pullback() {
+    private void importConflicts(List<CountConflict> values) {
         var component = components.get(cursor);
         List<List<Integer>> localGroups = Arrays.stream(component.variables).mapToObj(groups::get).toList();
-        return CountMapping.sums(localGroups, lower);
+        memory += CountMapping.retain(learned, CountMapping.sums(localGroups, lower).conflicts(values, budget), budget);
     }
 
     List<CountConflict> learnedConflicts() {
-        return learned.snapshot();
+        return List.copyOf(learned);
     }
 
     boolean infeasible() {
@@ -400,8 +444,16 @@ final class CountComponents implements AutoCloseable {
 
     @Override
     public void close() {
-        releaseComponent();
-        learned.close();
+        if (equation != null) equation.close();
+        if (aggregationReduction != null) aggregationReduction.close();
+        aggregationReduction = null;
+        if (partition != null) partition.close();
+        if (scaling != null) scaling.close();
+        budget.release(scalingMemory);
+        scalingMemory = 0;
+        if (matching != null) matching.close();
+        if (binary != null) binary.close();
+        if (polishing != null) polishing.close();
         budget.release(memory);
         memory = 0;
     }

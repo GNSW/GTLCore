@@ -11,6 +11,10 @@ import com.google.gson.JsonParser;
 import com.lowdragmc.lowdraglib.client.model.custommodel.LDLMetadataSection;
 import org.jetbrains.annotations.Nullable;
 
+import java.io.ByteArrayInputStream;
+import java.io.InputStreamReader;
+import java.io.SequenceInputStream;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -81,11 +85,19 @@ record ConditionalSprites(Set<ResourceLocation> blocks, Set<ResourceLocation> sp
 
     private static void discoverFaces(ResourceManager resources, Set<ResourceLocation> fullModels, Set<ResourceLocation> result) {
         Map<ResourceLocation, Definition> definitions = new HashMap<>();
+        // Most models are tiny. Avoid allocating a decoder and a buffered reader
+        // for every JSON file. Stream larger definitions without a size limit.
+        byte[] scratch = new byte[8192];
         resources.listResources("models", id -> id.getPath().endsWith(".json")).forEach((id, resource) -> {
-            try (var reader = resource.openAsReader()) {
+            try (var input = resource.open()) {
+                int size = input.readNBytes(scratch, 0, scratch.length);
+                JsonElement json = size < scratch.length ?
+                        JsonParser.parseString(new String(scratch, 0, size, StandardCharsets.UTF_8)) :
+                        JsonParser.parseReader(new InputStreamReader(new SequenceInputStream(
+                                new ByteArrayInputStream(scratch), input), StandardCharsets.UTF_8));
                 String path = id.getPath();
                 var model = new ResourceLocation(id.getNamespace(), path.substring(7, path.length() - 5));
-                definitions.put(model, Definition.parse(JsonParser.parseReader(reader).getAsJsonObject()));
+                definitions.put(model, Definition.parse(json.getAsJsonObject()));
             } catch (Exception ignored) {
                 // Custom loaders can use other schemas. Their actual tinted quads report demand.
             }

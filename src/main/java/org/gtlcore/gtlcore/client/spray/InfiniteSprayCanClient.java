@@ -76,17 +76,16 @@ public final class InfiniteSprayCanClient {
 
     @SubscribeEvent
     public static void renderSelection(RenderLevelStageEvent event) {
+        if (event.getStage() != RenderLevelStageEvent.Stage.AFTER_TRANSLUCENT_BLOCKS) return;
         ItemStack stack = sprayCan();
-        if (event.getStage() != RenderLevelStageEvent.Stage.AFTER_TRANSLUCENT_BLOCKS || stack.isEmpty()) {
-            return;
-        }
+        if (stack.isEmpty() || !InfiniteSprayCanBehavior.isRangeMode(stack)) return;
         BlockPos selectedStart = InfiniteSprayCanBehavior.getRangeStart(stack);
         String selectedDimension = InfiniteSprayCanBehavior.getRangeDimension(stack);
         if (selectedStart == null && rangeMode) {
             selectedStart = rangeStart;
             selectedDimension = rangeDimension;
         }
-        if (!InfiniteSprayCanBehavior.isRangeMode(stack) || selectedStart == null) return;
+        if (selectedStart == null) return;
 
         Minecraft minecraft = Minecraft.getInstance();
         if (minecraft.level == null ||

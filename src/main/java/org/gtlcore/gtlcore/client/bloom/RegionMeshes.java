@@ -15,6 +15,24 @@ final class RegionMeshes {
     private static final int PAGE_BYTES = 1024 * 1024;
     private final Long2ObjectOpenHashMap<Group> groups = new Long2ObjectOpenHashMap<>();
 
+    private long uploadedBytes, allocations, patches;
+
+    long uploadedBytes() {
+        return uploadedBytes;
+    }
+
+    long allocations() {
+        return allocations;
+    }
+
+    long patches() {
+        return patches;
+    }
+
+    void resetStatistics() {
+        uploadedBytes = allocations = patches = 0;
+    }
+
     Slice upload(int x, int y, int z, int size, ByteBuffer vertices) {
         long key = SectionPos.asLong(x >> 2, y >> 2, z >> 2);
         Group group = groups.computeIfAbsent(key, ignored -> new Group(x & ~3, y & ~3, z & ~3));
@@ -35,7 +53,8 @@ final class RegionMeshes {
         try {
             page.ensureCapacity();
             Slice slice = new Slice(page, offset, size, (x & 3) * 16, (y & 3) * 16, (z & 3) * 16);
-            slice.updateVertices(0, vertices);
+            slice.write(0, vertices);
+            allocations++;
             page.live++;
             return slice;
         } catch (RuntimeException | Error failure) {
@@ -121,6 +140,11 @@ final class RegionMeshes {
 
         /** The caller owns this upload scratch buffer; CPU model/template bytes are untouched. */
         void updateVertices(int offset, ByteBuffer vertices) {
+            write(offset, vertices);
+            patches++;
+        }
+
+        private void write(int offset, ByteBuffer vertices) {
             if (closed || offset < 0 || offset % 128 != 0 || vertices.remaining() % 128 != 0 ||
                     (long) offset + vertices.remaining() > capacity)
                 throw new IllegalArgumentException("Vertex update outside section allocation");
@@ -130,6 +154,7 @@ final class RegionMeshes {
                 vertices.put(i + 30, (byte) z);
             }
             page.mesh.updateVertices(start + offset, vertices);
+            uploadedBytes += vertices.remaining();
         }
 
         void select(int[] counts, long[] offsets, int ranges, boolean changed) {

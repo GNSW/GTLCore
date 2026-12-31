@@ -37,7 +37,8 @@ import java.util.Set;
 /** Immutable, full-bright OBJ geometry. Instances contain only their original render transforms. */
 final class HarmonyModelCache implements AutoCloseable {
 
-    static final String[] NAMES = { "the_nether", "overworld", "the_end", "space", "star" };
+    // ORDER follows this list. Draw all solid meshes before the translucent star.
+    static final String[] NAMES = { "the_nether", "overworld", "the_end", "space", "climber", "star" };
     private static final int STRIDE = DefaultVertexFormat.BLOCK.getVertexSize();
     private static final int MAX_INSTANCES = 4096;
     // BufferBuilder owns native memory without a close method. Keep bounded scratch buffers
@@ -101,7 +102,11 @@ final class HarmonyModelCache implements AutoCloseable {
         // Keep their original renderer, including quad sorting and sprite activation, in that case.
         if (model.getClass() != SimpleBakedModel.class) return false;
         var resources = Minecraft.getInstance().getResourceManager();
-        String mesh = name.equals("space") ? "space" : "star";
+        // Only the three orbiting bodies reuse another model's OBJ and material library.
+        String mesh = switch (name) {
+            case "the_nether", "overworld", "the_end" -> "star";
+            default -> name;
+        };
         if (!original(resources, GTLCore.id("models/obj/" + name + ".json")) ||
                 !original(resources, GTLCore.id("models/obj/" + mesh + ".obj")) ||
                 !original(resources, GTLCore.id("models/obj/" + mesh + ".mtl")))
@@ -126,6 +131,7 @@ final class HarmonyModelCache implements AutoCloseable {
                 return false;
             // The bundled star is an opaque JPEG, although it uses the translucent render type.
             if (name.equals("star") && !id.equals(GTLCore.id("block/obj/star_layer"))) return false;
+            if (name.equals("climber") && !id.equals(GTLCore.id("block/obj/climber_overlay"))) return false;
         }
         return true;
     }

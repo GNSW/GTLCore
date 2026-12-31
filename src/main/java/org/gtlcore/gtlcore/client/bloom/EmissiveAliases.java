@@ -31,8 +31,6 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.ConcurrentLinkedQueue;
-import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * Gives emissive model faces a private atlas identity without changing the shared source texture.
@@ -46,10 +44,8 @@ public final class EmissiveAliases {
     // Unknown procedural faces cannot be predicted from model JSON. Remember only sprite IDs,
     // never sprites or baked models from a previous atlas. Worker threads only publish demand.
     private static final Set<ResourceLocation> observed = ConcurrentHashMap.newKeySet();
-    private static final AtomicBoolean restitch = new AtomicBoolean();
     private static volatile Set<ResourceLocation> discovered = Set.of();
     private static volatile Set<ResourceLocation> fullBlockTargets = Set.of();
-    private static final ConcurrentLinkedQueue<ResourceLocation> requests = new ConcurrentLinkedQueue<>();
     private static volatile Binding binding = new Binding();
     private static final Direction[] SIDES = Direction.values();
 
@@ -65,7 +61,8 @@ public final class EmissiveAliases {
 
         public List<BakedQuad> replace(List<BakedQuad> input, @Nullable BlockState state) {
             Map<ResourceLocation, TextureAtlasSprite> available = sprites;
-            if (available == null || input.isEmpty() || !ShaderEmissionBridge.nativeActive() || !BloomConfig.generatedMaterialsEnabled() || !ShaderEmissionBridge.aliasesSupported()) return input;
+            if (available == null || input.isEmpty() || this != binding ||
+                    !ShaderEmissionBridge.nativeActive() || !BloomConfig.generatedMaterialsEnabled()) return input;
             boolean fullBlock = state != null && BloomRules.fullBlock(state);
             List<BakedQuad> result = null;
             int i = -1;
@@ -75,7 +72,7 @@ public final class EmissiveAliases {
                 ResourceLocation sprite = quad.getSprite().contents().name();
                 TextureAtlasSprite replacement = available.get(sprite);
                 if (replacement == null) {
-                    if (this == binding) request(sprite);
+                    observe(sprite);
                     continue;
                 }
                 if (replacement == quad.getSprite()) continue;
@@ -139,10 +136,9 @@ public final class EmissiveAliases {
         binding = new Binding();
         if (!ShaderEmissionBridge.aliasesSupported()) return;
         // A client loaded in OFF / FORCE_LOCAL does not pay for discovery, wrappers or UV space.
-        // Entering PBR for the first time will request the normal resource load on the client.
-        boolean enabled = BloomConfig.generatedMaterialsEnabled();
-        restitch.set(!enabled);
-        if (!enabled) return;
+        // Newly enabled PBR can use existing materials immediately. New UVs belong to
+        // the next user/pack-initiated stitch, never to a frame or chunk callback.
+        if (!BloomConfig.generatedMaterialsEnabled()) return;
         Set<ResourceLocation> candidates;
         try {
             candidates = discover(resources);
@@ -158,7 +154,11 @@ public final class EmissiveAliases {
             var base = resources.getResource(texture(source));
             // Globally emissive albedo already has its own LabPBR emission, including animated
             // sprites. Script rules are mutable so only immutable pack metadata allows elision.
-            if (base.isEmpty() || BloomMetadata.marked(source, base.get())) continue;
+            if (base.isEmpty()) {
+                observed.remove(source);
+                continue;
+            }
+            if (BloomMetadata.marked(source, base.get())) continue;
             // SingleFile's resourceId selects the original PNG AND its animation metadata; spriteId
             // gives the separately allocated sprite its own atlas coordinates and material identity.
             sources.add(new SingleFile(source, Optional.of(replacement)));
@@ -179,35 +179,11 @@ public final class EmissiveAliases {
         return targets.sprites();
     }
 
-    static void addedBlock(ResourceLocation block) {
-        if (!fullBlockTargets.contains(block)) restitch.set(true);
-    }
-
-    /** Called on the client thread. One reload covers all new rules and procedural sprites. */
-    static void applyRequests() {
-        if (!restitch.get() && requests.isEmpty()) return;
-        var minecraft = net.minecraft.client.Minecraft.getInstance();
-        if (minecraft.getOverlay() != null) return;
-        // Wait for the current batch of terrain workers to finish before adding procedural UVs.
-        if (!restitch.get() && minecraft.level != null && !minecraft.levelRenderer.hasRenderedAllChunks()) return;
-        boolean changed = restitch.getAndSet(false);
-        ResourceLocation sprite;
-        while ((sprite = requests.poll()) != null) {
-            if (changed || discovered.contains(sprite) || BloomMetadata.matchesTexture(sprite)) continue;
-            var resources = minecraft.getResourceManager();
-            changed = resources.getResource(texture(sprite)).isPresent() &&
-                    resources.getResource(texture(alias(sprite))).isEmpty();
-        }
-        if (changed) {
-            GTLCore.LOGGER.info("Refreshing atlas for new conditional emissive materials");
-            minecraft.reloadResourcePacks();
-        }
-    }
-
-    private static void request(ResourceLocation sprite) {
-        // A missing file, unsupported custom sprite or occupied alias can never cause a loop.
-        if (!reserved(sprite) && !sprite.getPath().equals("missingno") && !discovered.contains(sprite) && !observed.contains(sprite) &&
-                !BloomMetadata.matchesTexture(sprite) && observed.add(sprite)) requests.add(sprite);
+    // A stitched atlas has no free UV contract. Keep the original quad until a normal
+    // resource load picks up this ID. No world/queue polling or resource I/O on workers.
+    private static void observe(ResourceLocation sprite) {
+        if (!reserved(sprite) && !sprite.getPath().equals("missingno") && !discovered.contains(sprite) &&
+                !observed.contains(sprite) && !BloomMetadata.matchesTexture(sprite)) observed.add(sprite);
     }
 
     static boolean reserved(ResourceLocation sprite) {

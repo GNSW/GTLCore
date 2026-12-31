@@ -3,6 +3,7 @@ package org.gtlcore.gtlcore.client.bloom;
 import org.gtlcore.gtlcore.config.PbrStyle;
 
 import java.awt.image.BufferedImage;
+import java.awt.image.DataBufferInt;
 import java.util.Objects;
 
 /**
@@ -25,6 +26,14 @@ public final class SurfaceMaterialPixels {
     public static Result generate(BufferedImage base, String category, int frameWidth, int frameHeight,
                                   BufferedImage heightMask, double strength, double normalStrength,
                                   PbrStyle style, boolean panel) {
+        return generate(base, category, frameWidth, frameHeight, heightMask, strength, normalStrength,
+                style, panel, true, true);
+    }
+
+    /** Panel shape affects both channels, regardless of which channel the atlas requested. */
+    static Result generate(BufferedImage base, String category, int frameWidth, int frameHeight,
+                           BufferedImage heightMask, double strength, double normalStrength,
+                           PbrStyle style, boolean panel, boolean writeSpecular, boolean writeNormal) {
         Objects.requireNonNull(base, "base");
         bounded(strength);
         bounded(normalStrength);
@@ -51,9 +60,12 @@ public final class SurfaceMaterialPixels {
             throw new IllegalArgumentException("Height masks require one exact static frame");
         boolean glass = category.equals("glass");
         panel &= !glass && style != PbrStyle.CLASSIC && frameWidth >= 7 && frameHeight >= 7;
-        var specular = new BufferedImage(w, h, BufferedImage.TYPE_INT_ARGB);
-        boolean relief = !glass && (heightMask != null || panel && normalStrength > 0);
+        var specular = writeSpecular ? new BufferedImage(w, h, BufferedImage.TYPE_INT_ARGB) : null;
+        boolean relief = writeNormal && !glass && (heightMask != null || panel && normalStrength > 0);
         var normal = relief ? new BufferedImage(w, h, BufferedImage.TYPE_INT_ARGB) : null;
+        if (!writeSpecular && !relief) return new Result(null, null);
+        int[] specularData = writeSpecular ? ((DataBufferInt) specular.getRaster().getDataBuffer()).getData() : null;
+        int[] normalData = relief ? ((DataBufferInt) normal.getRaster().getDataBuffer()).getData() : null;
         int[] pixels = base.getRGB(0, 0, w, h, null, 0, w);
         int[] heights = heightMask == null ? null : heightMask.getRGB(0, 0, w, h, null, 0, w);
         // Compute each local material texel once. Its roughness and normal are invariant
@@ -69,7 +81,7 @@ public final class SurfaceMaterialPixels {
                 if (solid && heights != null && style != PbrStyle.CLASSIC &&
                         (pixels[i - w - 1] & pixels[i - w + 1] & pixels[i + w - 1] & pixels[i + w + 1]) >>> 24 != 255)
                     solid = false;
-                if (glass || strength == 0 || pixels[i] >>> 24 == 0) continue;
+                if (!writeSpecular || glass || strength == 0 || pixels[i] >>> 24 == 0) continue;
                 sum += edge(pixels, i, x, y, w, frameWidth, frameHeight);
                 samples++;
             }
@@ -98,8 +110,9 @@ public final class SurfaceMaterialPixels {
                 }
             }
             for (int v = y; v < h; v += frameHeight) for (int u = x; u < w; u += frameWidth) {
-                specular.setRGB(u, v, pixels[v * w + u] >>> 24 == 0 ? 0xff000000 : material);
-                if (normal != null) normal.setRGB(u, v, vector);
+                int i = v * w + u;
+                if (specularData != null) specularData[i] = pixels[i] >>> 24 == 0 ? 0xff000000 : material;
+                if (normalData != null) normalData[i] = vector;
             }
         }
         return new Result(specular, normal);

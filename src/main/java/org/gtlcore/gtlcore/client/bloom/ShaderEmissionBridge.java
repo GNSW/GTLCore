@@ -10,7 +10,9 @@ import net.minecraft.resources.ResourceLocation;
 import net.minecraft.server.packs.resources.Resource;
 import net.minecraft.server.packs.resources.ResourceManager;
 
+import java.awt.image.BufferedImage;
 import java.io.ByteArrayInputStream;
+import java.io.IOException;
 import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodHandles;
 import java.util.*;
@@ -51,6 +53,7 @@ public final class ShaderEmissionBridge {
     private static final ThreadLocal<Session> pending = new ThreadLocal<>();
     private static volatile long pbrCacheEpoch;
     private static BloomPolicy appliedPolicy;
+    private static boolean blockRulesChanged, textureRulesChanged;
     private static BloomConfig.Materials appliedMaterials;
     private static volatile String materialFailure;
     private static boolean samplerResetFailed;
@@ -99,14 +102,22 @@ public final class ShaderEmissionBridge {
         boolean changed = previous == null || previous.mode() != mode || previous.shaders() != shaders ||
                 previous.materialBridge() != supportedOculus;
         BloomPolicy policy = changed ? new BloomPolicy(mode, shaders, supportedOculus) : previous;
-        if (policy.pbr()) EmissiveAliases.applyRequests();
         boolean tuningChanged = policy.pbr() && !current(appliedMaterials);
-        if (!changed && !tuningChanged) return;
+        if (!changed && !tuningChanged && !blockRulesChanged && !textureRulesChanged) return;
+        boolean blocks = policy.pbr() && blockRulesChanged;
+        boolean textures = policy.pbr() && textureRulesChanged;
+        blockRulesChanged = textureRulesChanged = false;
         appliedPolicy = policy;
         if (tuningChanged) appliedMaterials = BloomConfig.materials();
         if (previous != null) {
             if (policy.resetLocalPipeline(previous)) BloomClient.pauseLocalPipeline();
-            if (policy.refreshMaterials(previous, tuningChanged)) refreshMaterials();
+            if (policy.refreshMaterials(previous, tuningChanged || textures)) clearPbrTextures();
+            // Material pixels do not affect baked UVs. Only switching the alias path
+            // or changing which block states use it requires new terrain geometry.
+            if (policy.pbr() != previous.pbr() || blocks) {
+                var minecraft = net.minecraft.client.Minecraft.getInstance();
+                if (minecraft.level != null) minecraft.levelRenderer.allChanged();
+            }
         }
         reason = switch (mode) {
             case OFF -> "Integrated bloom disabled";
@@ -179,17 +190,18 @@ public final class ShaderEmissionBridge {
         clearPbrTextures();
     }
 
-    /** Texture registrations can change without a full resource reload. Rebuild the PBR atlas once. */
     public static void rulesChanged() {
-        if (!BloomConfig.generatedMaterialsEnabled() || !active || !aliasesSupported()) return;
-        net.minecraft.client.Minecraft.getInstance().execute(ShaderEmissionBridge::refreshMaterials);
+        rulesChanged(true, true);
     }
 
-    private static void refreshMaterials() {
-        resourceReload();
-        if (aliasesSupported()) clearPbrTextures();
-        var minecraft = net.minecraft.client.Minecraft.getInstance();
-        if (minecraft.level != null) minecraft.levelRenderer.allChanged();
+    // Coalesce script registrations until the next render update. The two kinds
+    // of changes invalidate different caches and neither requires a resource reload.
+    static void rulesChanged(boolean blocks, boolean textures) {
+        if (!BloomConfig.generatedMaterialsEnabled() || !active || !aliasesSupported()) return;
+        net.minecraft.client.Minecraft.getInstance().execute(() -> {
+            blockRulesChanged |= blocks;
+            textureRulesChanged |= textures;
+        });
     }
 
     private static void clearPbrTextures() {
@@ -287,19 +299,18 @@ public final class ShaderEmissionBridge {
         return emission(session, sprite, source, existing);
     }
 
+    private static BufferedImage pixels(Session session, Resource source) throws IOException {
+        BufferedImage generated = session.surfaces.decoded(source);
+        if (generated != null) return generated;
+        try (var input = source.open()) {
+            return LabPbrPixels.decodePng(input.readAllBytes());
+        }
+    }
+
     private static Optional<Resource> emission(Session session, ResourceLocation sprite, Resource source, Optional<Resource> existing) {
         try {
-            java.awt.image.BufferedImage albedo;
-            try (var input = source.open()) {
-                albedo = LabPbrPixels.decodePng(input.readAllBytes());
-            }
-            java.awt.image.BufferedImage material = null;
-            if (existing.isPresent()) {
-                try (var input = existing.get().open()) {
-                    material = LabPbrPixels.decodePng(input.readAllBytes());
-                }
-                material = LabPbrPixels.alignMaterial(albedo, material);
-            }
+            BufferedImage albedo = pixels(session, source);
+            BufferedImage material = existing.isPresent() ? LabPbrPixels.alignMaterial(albedo, pixels(session, existing.get())) : null;
             double strength = EmissionTuning.strength(source);
             byte[] png = LabPbrPixels.encodePng(LabPbrPixels.generate(albedo, material, true, strength,
                     BloomConfig.style(), BloomConfig.contrast()));

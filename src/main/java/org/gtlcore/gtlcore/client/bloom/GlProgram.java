@@ -7,8 +7,11 @@ import net.minecraft.resources.ResourceLocation;
 
 import org.joml.Matrix4f;
 import org.lwjgl.system.MemoryStack;
+import org.lwjgl.system.MemoryUtil;
 
 import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.IntBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.HashMap;
 import java.util.Map;
@@ -27,6 +30,7 @@ final class GlProgram implements AutoCloseable {
         try {
             fs = compile(GL_FRAGMENT_SHADER, fragment);
             program = glCreateProgram();
+            if (program == 0) throw new IOException("Cannot create bloom program for " + fragment);
             glAttachShader(program, vs);
             glAttachShader(program, fs);
             glBindAttribLocation(program, 0, "Position");
@@ -36,8 +40,10 @@ final class GlProgram implements AutoCloseable {
             glBindFragDataLocation(program, 0, "fragColor");
             glLinkProgram(program);
             if (glGetProgrami(program, GL_LINK_STATUS) == 0) {
-                throw new IOException("Bloom program link failed: " + glGetProgramInfoLog(program));
+                throw new IOException("Bloom program link failed for " + fragment + ": " + glGetProgramInfoLog(program));
             }
+            glDetachShader(program, vs);
+            glDetachShader(program, fs);
             id = program;
         } catch (IOException | RuntimeException e) {
             if (program != 0) glDeleteProgram(program);
@@ -54,15 +60,28 @@ final class GlProgram implements AutoCloseable {
         try (var input = Minecraft.getInstance().getResourceManager().open(location)) {
             text = new String(input.readAllBytes(), StandardCharsets.UTF_8);
         }
+        if (text.indexOf('\0') >= 0) throw new IOException("Embedded NUL in " + location);
         int shader = glCreateShader(type);
-        glShaderSource(shader, text);
-        glCompileShader(shader);
-        if (glGetShaderi(shader, GL_COMPILE_STATUS) == 0) {
-            String error = glGetShaderInfoLog(shader);
+        if (shader == 0) throw new IOException("Cannot create shader " + location);
+        try {
+            // AMD Windows drivers can read past a length-delimited string (#349).
+            // Supply one terminated UTF-8 string with a NULL lengths pointer. Resource
+            // packs can provide large sources, so only the pointer lives on the stack.
+            ByteBuffer source = MemoryUtil.memUTF8(text, true);
+            try (var stack = MemoryStack.stackPush()) {
+                glShaderSource(shader, stack.pointers(source), (IntBuffer) null);
+            } finally {
+                MemoryUtil.memFree(source);
+            }
+            glCompileShader(shader);
+            if (glGetShaderi(shader, GL_COMPILE_STATUS) == 0) {
+                throw new IOException(location + ": " + glGetShaderInfoLog(shader));
+            }
+            return shader;
+        } catch (IOException | RuntimeException | Error e) {
             glDeleteShader(shader);
-            throw new IOException(location + ": " + error);
+            throw e;
         }
-        return shader;
     }
 
     void use() {
@@ -87,6 +106,14 @@ final class GlProgram implements AutoCloseable {
 
     void vec3(String name, float x, float y, float z) {
         glUniform3f(location(name), x, y, z);
+    }
+
+    void vec4(String name, float x, float y, float z, float w) {
+        glUniform4f(location(name), x, y, z, w);
+    }
+
+    void vec3s(String name, float[] values) {
+        glUniform3fv(location(name), values);
     }
 
     void matrix(String name, Matrix4f matrix) {

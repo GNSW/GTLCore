@@ -15,10 +15,9 @@ final class RegionMeshes {
     private static final int PAGE_BYTES = 1024 * 1024;
     private final Long2ObjectOpenHashMap<Group> groups = new Long2ObjectOpenHashMap<>();
 
-    Slice upload(int x, int y, int z, ByteBuffer vertices) {
+    Slice upload(int x, int y, int z, int size, ByteBuffer vertices) {
         long key = SectionPos.asLong(x >> 2, y >> 2, z >> 2);
         Group group = groups.computeIfAbsent(key, ignored -> new Group(x & ~3, y & ~3, z & ~3));
-        int size = vertices.remaining();
         Page page = null;
         int offset = -1;
         for (Page candidate : group.pages) {
@@ -89,7 +88,8 @@ final class RegionMeshes {
     final class Slice implements AutoCloseable {
 
         private final Page page;
-        private final int start, capacity, x, y, z;
+        private final int start, x, y, z;
+        private int capacity;
         private int[] counts;
         private long[] offsets;
         private int ranges;
@@ -103,6 +103,20 @@ final class RegionMeshes {
             this.x = x;
             this.y = y;
             this.z = z;
+        }
+
+        boolean grow(int bytes) {
+            if (closed || !page.slots.grow(start, capacity, bytes)) return false;
+            if (bytes > capacity) {
+                try {
+                    page.ensureCapacity();
+                } catch (RuntimeException | Error failure) {
+                    page.slots.release(start + capacity, bytes - capacity);
+                    throw failure;
+                }
+                capacity = bytes;
+            }
+            return true;
         }
 
         /** The caller owns this upload scratch buffer; CPU model/template bytes are untouched. */

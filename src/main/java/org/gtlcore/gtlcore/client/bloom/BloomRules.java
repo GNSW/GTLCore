@@ -153,13 +153,29 @@ public final class BloomRules {
         }
     }
 
+    static Set<ResourceLocation> conditionalBlocks(ResourceManager resources) {
+        Set<ResourceLocation> blocks = new HashSet<>();
+        try {
+            for (BlockRule rule : read(resources).blocks()) blocks.add(rule.block());
+        } catch (RuntimeException failure) {
+            GTLCore.LOGGER.debug("Cannot read block rules during atlas discovery: {}", failure.toString());
+        }
+        synchronized (BloomRules.class) {
+            for (BlockRule rule : scriptBlocks) blocks.add(rule.block());
+        }
+        return Set.copyOf(blocks);
+    }
+
     public static synchronized void install(Data data) {
         loaded = data;
         publish();
     }
 
     static synchronized void scriptBlock(BlockRule rule, boolean add) {
-        if (add ? scriptBlocks.add(rule) : scriptBlocks.remove(rule)) publish();
+        if (add ? scriptBlocks.add(rule) : scriptBlocks.remove(rule)) {
+            if (add) EmissiveAliases.addedBlock(rule.block());
+            publish();
+        }
     }
 
     static synchronized void scriptTexture(ResourceLocation texture, boolean add) {

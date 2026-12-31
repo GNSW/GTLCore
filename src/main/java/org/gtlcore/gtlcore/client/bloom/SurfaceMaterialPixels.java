@@ -1,13 +1,15 @@
 package org.gtlcore.gtlcore.client.bloom;
 
+import org.gtlcore.gtlcore.config.PbrStyle;
+
 import java.awt.image.BufferedImage;
 import java.util.Objects;
 
 /**
- * Conservative load-time material synthesis. Albedo and authored materials are never modified.
+ * Load-time material synthesis. Albedo and authored materials are never modified.
  * Material identity comes from a hash-bound semantic profile, never from RGB or luminance.
  * RGB differences control a small, optional roughness variation within that known material only.
- * Geometric relief requires a separately reviewed height mask; no color-to-height inference exists.
+ * Relief comes from a height mask or explicit panel geometry, never brightness.
  */
 public final class SurfaceMaterialPixels {
 
@@ -17,6 +19,12 @@ public final class SurfaceMaterialPixels {
 
     public static Result generate(BufferedImage base, String category, int frameWidth, int frameHeight,
                                   BufferedImage heightMask, double strength, double normalStrength) {
+        return generate(base, category, frameWidth, frameHeight, heightMask, strength, normalStrength, PbrStyle.CLASSIC, false);
+    }
+
+    public static Result generate(BufferedImage base, String category, int frameWidth, int frameHeight,
+                                  BufferedImage heightMask, double strength, double normalStrength,
+                                  PbrStyle style, boolean panel) {
         Objects.requireNonNull(base, "base");
         bounded(strength);
         bounded(normalStrength);
@@ -41,72 +49,104 @@ public final class SurfaceMaterialPixels {
             throw new IllegalArgumentException("Invalid frame layout");
         if (heightMask != null && (heightMask.getWidth() != w || heightMask.getHeight() != h || w != frameWidth || h != frameHeight))
             throw new IllegalArgumentException("Height masks require one exact static frame");
-        BufferedImage specular = new BufferedImage(w, h, BufferedImage.TYPE_INT_ARGB);
-        BufferedImage normal = heightMask == null ? null : new BufferedImage(w, h, BufferedImage.TYPE_INT_ARGB);
-        // Animated surfaces use ONE spatial roughness field across all canvas frames. Taking the
-        // mean of contrast at each local texel avoids roughness pulsing with animated color/highlights.
-        double[] edges = new double[frameWidth * frameHeight];
-        int[] samples = new int[edges.length];
-        if (!category.equals("glass") && strength > 0) {
-            for (int y = 0; y < h; y++) for (int x = 0; x < w; x++) {
-                if ((base.getRGB(x, y) >>> 24) == 0) continue;
-                int i = (y % frameHeight) * frameWidth + x % frameWidth;
-                edges[i] += edge(base, x, y, frameWidth, frameHeight);
-                samples[i]++;
+        boolean glass = category.equals("glass");
+        panel &= !glass && style != PbrStyle.CLASSIC && frameWidth >= 7 && frameHeight >= 7;
+        var specular = new BufferedImage(w, h, BufferedImage.TYPE_INT_ARGB);
+        boolean relief = !glass && (heightMask != null || panel && normalStrength > 0);
+        var normal = relief ? new BufferedImage(w, h, BufferedImage.TYPE_INT_ARGB) : null;
+        int[] pixels = base.getRGB(0, 0, w, h, null, 0, w);
+        int[] heights = heightMask == null ? null : heightMask.getRGB(0, 0, w, h, null, 0, w);
+        // Compute each local material texel once. Its roughness and normal are invariant
+        // across the animation, even if the albedo changes hue or a hole appears in one frame.
+        for (int y = 0; y < frameHeight; y++) for (int x = 0; x < frameWidth; x++) {
+            double sum = 0;
+            int samples = 0;
+            boolean solid = relief && x > 0 && y > 0 && x + 1 < frameWidth && y + 1 < frameHeight;
+            for (int v = y; v < h; v += frameHeight) for (int u = x; u < w; u += frameWidth) {
+                int i = v * w + u;
+                if (solid && !opaqueCross(pixels, i, w)) solid = false;
+                // Scharr also samples the diagonals. A hole must not contribute its hidden height.
+                if (solid && heights != null && style != PbrStyle.CLASSIC &&
+                        (pixels[i - w - 1] & pixels[i - w + 1] & pixels[i + w - 1] & pixels[i + w + 1]) >>> 24 != 255)
+                    solid = false;
+                if (glass || strength == 0 || pixels[i] >>> 24 == 0) continue;
+                sum += edge(pixels, i, x, y, w, frameWidth, frameHeight);
+                samples++;
             }
-        }
-        for (int y = 0; y < h; y++) for (int x = 0; x < w; x++) {
-            int coverage = base.getRGB(x, y) >>> 24;
-            int i = (y % frameHeight) * frameWidth + x % frameWidth;
-            double contrast = samples[i] == 0 ? 0 : edges[i] / samples[i];
-            // Deliberately small authored interpretation: panel interiors slightly smoother,
-            // color-region boundaries slightly rougher. No stochastic noise or metal inference.
-            double offset = category.equals("glass") ? 0 : 8.0 - 24.0 * Math.min(1.0, contrast / 0.25);
-            int smooth = (int) Math.round(baseline + strength * offset);
-            specular.setRGB(x, y, coverage == 0 ? 0xff000000 : 0xff000000 | (smooth << 16) | (reflectance << 8));
-            if (normal != null) {
-                // B=255 means no AO; A=255 means no POM depth. Cutout perimeter and outer
-                // sprite border stay flat; sampled holes never create a raised silhouette.
-                double nx = 0, ny = 0;
-                if (coverage == 255 && x > 0 && y > 0 && x < w - 1 && y < h - 1 && opaque(base, x - 1, y) && opaque(base, x + 1, y) && opaque(base, x, y - 1) && opaque(base, x, y + 1)) {
-                    double dx = (heightMask.getRGB(x + 1, y) & 255) - (heightMask.getRGB(x - 1, y) & 255);
-                    double dy = (heightMask.getRGB(x, y + 1) & 255) - (heightMask.getRGB(x, y - 1) & 255);
-                    double sx = Math.max(-0.12, Math.min(0.12, -dx / 128.0)) * normalStrength;
-                    // DirectX Y- normal convention, image coordinates increase downward.
-                    double sy = Math.max(-0.12, Math.min(0.12, -dy / 128.0)) * normalStrength;
-                    double inv = 1.0 / Math.sqrt(1 + sx * sx + sy * sy);
-                    nx = sx * inv;
-                    ny = sy * inv;
+            double detail = samples == 0 ? 0 : Math.min(1.0, 4.0 * sum / samples);
+            int dx = Math.min(x, frameWidth - 1 - x), dy = Math.min(y, frameHeight - 1 - y);
+            int band = Math.min(dx, dy);
+            // Smooth rim, recessed rougher seam. Keep reflective identity in G and avoid
+            // stochastic roughness in glass or at atlas tile boundaries.
+            double finish = glass ? 0 : 8 - 24 * detail;
+            if (panel) finish += band == 1 ? 14 : band == 2 ? -12 : 0;
+            int smooth = (int) Math.round(baseline + style.polish + strength * style.detail * finish);
+            int material = 0xff000000 | smooth << 16 | reflectance << 8;
+            int vector = 0xff8080ff;
+            if (solid && normalStrength > 0) {
+                if (heights != null) {
+                    int i = y * w + x;
+                    double gx = slope(heights, i, 1, w, style);
+                    double gy = slope(heights, i, w, 1, style);
+                    vector = normal(gx, gy, normalStrength * style.relief);
+                } else if (band <= 2) {
+                    // Frame-local bevel. The outer texels, interior and cutouts stay flat.
+                    double slope = band == 1 ? 0.145 : -0.105;
+                    double gx = dx == band ? (2 * x < frameWidth ? -slope : slope) : 0;
+                    double gy = dy == band ? (2 * y < frameHeight ? -slope : slope) : 0;
+                    vector = normal(gx, gy, normalStrength * style.relief * (dx == dy ? 0.70710678 : 1));
                 }
-                int r = (int) Math.round((nx * .5 + .5) * 255), g = (int) Math.round((ny * .5 + .5) * 255);
-                normal.setRGB(x, y, 0xff0000ff | (r << 16) | (g << 8));
+            }
+            for (int v = y; v < h; v += frameHeight) for (int u = x; u < w; u += frameWidth) {
+                specular.setRGB(u, v, pixels[v * w + u] >>> 24 == 0 ? 0xff000000 : material);
+                if (normal != null) normal.setRGB(u, v, vector);
             }
         }
         return new Result(specular, normal);
     }
 
-    private static boolean opaque(BufferedImage image, int x, int y) {
-        return (image.getRGB(x, y) >>> 24) == 255;
+    private static boolean opaqueCross(int[] p, int i, int w) {
+        return (p[i] & p[i - 1] & p[i + 1] & p[i - w] & p[i + w]) >>> 24 == 255;
+    }
+
+    private static double slope(int[] heights, int i, int axis, int cross, PbrStyle style) {
+        int delta = (heights[i - axis] & 255) - (heights[i + axis] & 255);
+        if (style == PbrStyle.CLASSIC) return Math.max(-0.12, Math.min(0.12, delta / 128.0));
+        // Scharr derivative on an explicit height map, with a smooth limit for large steps.
+        int a = (heights[i - axis - cross] & 255) - (heights[i + axis - cross] & 255);
+        int b = (heights[i - axis + cross] & 255) - (heights[i + axis + cross] & 255);
+        double gradient = (10 * delta + 3 * (a + b)) / (16.0 * 128.0);
+        return gradient / Math.sqrt(1 + gradient * gradient / (0.16 * 0.16));
+    }
+
+    private static int normal(double x, double y, double strength) {
+        // DirectX Y-, with unoccluded AO and zero displacement.
+        double scale = strength / Math.sqrt(1 + strength * strength * (x * x + y * y));
+        int r = (int) Math.round((x * scale * .5 + .5) * 255);
+        int g = (int) Math.round((y * scale * .5 + .5) * 255);
+        return 0xff0000ff | r << 16 | g << 8;
     }
 
     private static void bounded(double value) {
         if (!Double.isFinite(value) || value < 0 || value > 1) throw new IllegalArgumentException("Strength outside [0,1]");
     }
 
-    private static double edge(BufferedImage image, int x, int y, int fw, int fh) {
-        int minX = x / fw * fw, minY = y / fh * fh, maxX = minX + fw - 1, maxY = minY + fh - 1;
-        int center = image.getRGB(x, y);
-        double total = 0;
-        int n = 0;
-        int[] xx = { Math.max(minX, x - 1), Math.min(maxX, x + 1), x, x };
-        int[] yy = { y, y, Math.max(minY, y - 1), Math.min(maxY, y + 1) };
-        for (int k = 0; k < 4; k++) {
-            int p = image.getRGB(xx[k], yy[k]);
-            if ((p >>> 24) == 0) continue;
-            // Relative color difference, not absolute brightness. All three channels are used.
-            total += (Math.abs(((p >> 16) & 255) - ((center >> 16) & 255)) + Math.abs(((p >> 8) & 255) - ((center >> 8) & 255)) + Math.abs((p & 255) - (center & 255))) / 765.0;
-            n++;
-        }
-        return n == 0 ? 0 : total / n;
+    private static double edge(int[] p, int i, int x, int y, int stride, int fw, int fh) {
+        int c = p[i];
+        int left = x == 0 ? c : p[i - 1], right = x == fw - 1 ? c : p[i + 1];
+        int top = y == 0 ? c : p[i - stride], bottom = y == fh - 1 ? c : p[i + stride];
+        int count = sample(left) + sample(right) + sample(top) + sample(bottom);
+        if (count == 0) return 0;
+        return (difference(c, left) + difference(c, right) + difference(c, top) + difference(c, bottom)) / count;
+    }
+
+    private static int sample(int pixel) {
+        return pixel >>> 24 == 0 ? 0 : 1;
+    }
+
+    private static double difference(int a, int b) {
+        if (b >>> 24 == 0) return 0;
+        return (Math.abs((a >> 16 & 255) - (b >> 16 & 255)) + Math.abs((a >> 8 & 255) - (b >> 8 & 255)) +
+                Math.abs((a & 255) - (b & 255))) / 765.0;
     }
 }

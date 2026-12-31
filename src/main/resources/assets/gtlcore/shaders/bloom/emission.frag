@@ -5,6 +5,8 @@ uniform vec2 DepthScale;
 uniform vec2 DepthOffset;
 uniform mat4 Projection;
 uniform int Textured;
+uniform int Quality;
+uniform float Tint;
 uniform float FogStart;
 uniform float FogEnd;
 in vec4 vertexColor;
@@ -14,6 +16,8 @@ out vec4 fragColor;
 void main() {
     vec4 color = vertexColor;
     if (Textured != 0) color *= texture(Atlas, texCoord);
+    // Keep derivatives in uniform control flow, including cutout edges.
+    float depthSlope = fwidth(gl_FragCoord.z);
     if (color.a < 0.1) discard;
     ivec2 depthSize = textureSize(SceneDepth, 0);
     vec2 depthPixel = gl_FragCoord.xy * DepthScale + DepthOffset * vec2(depthSize);
@@ -30,12 +34,19 @@ void main() {
     } else {
         quantizationBias = abs(Projection[2][2]) * 0.0005;
     }
-    float epsilon = max(0.0000002, fwidth(gl_FragCoord.z) * 0.75 / min(DepthScale.x, DepthScale.y)) + quantizationBias;
+    float epsilon = max(0.0000002, depthSlope * 0.75 / min(DepthScale.x, DepthScale.y)) + quantizationBias;
     if (gl_FragCoord.z > sceneDepth + epsilon) discard;
     float fog = clamp((FogEnd - fogDistance) / max(FogEnd - FogStart, 0.001), 0.0, 1.0);
-    vec3 radiance = color.rgb * color.a * fog;
+    // Monotone shoulder or toe on each channel. Pure primaries keep their hue
+    // and a new light cannot suppress a channel already present in the mask.
+    vec3 light = color.rgb + Tint * color.rgb * (1.0 - color.rgb);
+    if (Quality != 0) {
+        // Decode before filtering. Coverage and fog attenuate light, not its encoding.
+        light = mix(light / 12.92, pow((light + 0.055) / 1.055, vec3(2.4)), greaterThan(light, vec3(0.04045)));
+    }
+    vec3 radiance = light * color.a * fog;
     // Resolve visibility at the full-resolution source, including opaque frame rails.
-    // The following optical blur carries only light, never a brightness-weighted depth
-    // or the background's depth; either would make unrelated halos cut each other off.
+    // The blur builds its depth guide separately from scene geometry so a brighter
+    // foreground light cannot change the occlusion weights of another halo.
     fragColor = vec4(radiance, 0.0);
 }

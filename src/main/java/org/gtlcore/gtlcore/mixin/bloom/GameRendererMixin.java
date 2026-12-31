@@ -12,6 +12,11 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 @Mixin(GameRenderer.class)
 public abstract class GameRendererMixin {
 
+    @Inject(method = "close", at = @At("HEAD"), remap = false)
+    private void gtlcore$bloom$shutdown(CallbackInfo ci) {
+        BloomClient.shutdown();
+    }
+
     @Inject(method = "renderLevel", at = @At("HEAD"))
     private void gtlcore$bloom$begin(CallbackInfo ci) {
         BloomClient.beginFrame();

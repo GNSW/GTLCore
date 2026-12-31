@@ -1,28 +1,48 @@
 #version 150
 // Gaussian kernel derived from Shimmer's separable blur (MIT, Low-Drag-MC).
 uniform sampler2D Source;
-uniform vec2 OutSize;
-uniform vec2 BlurDir;
-uniform int Radius;
-in vec2 texCoord;
+uniform sampler2D SceneDepth;
+uniform vec2 DepthScale;
+uniform vec2 DepthOffset;
+uniform float FarDepth;
+uniform float Occlusion;
+uniform float VerticalScale;
+uniform vec3 Kernel[9]; // normalised UV step and radiance weight
+uniform int Count;
+uniform int SeedDepth;
 out vec4 fragColor;
-float gaussianPdf(float x, float sigma) {
-    return 0.39894 * exp(-0.5 * x * x / (sigma * sigma)) / sigma;
+
+// The unused alpha lane carries a geometry-only guide through the pyramid.
+// Bilinear downsampling averages the same footprint as the radiance taps.
+// Encode proximity instead of window Z to keep distant detail in half floats.
+float proximity(vec2 uv) {
+    float depth = texture(SceneDepth, uv * DepthScale + DepthOffset).r;
+    return FarDepth > 0.0 ? FarDepth - depth : 1.0 - depth;
 }
+
+vec3 attenuate(vec4 a, vec4 b, float center, float unit) {
+    if (Occlusion == 0.0) return a.rgb + b.rgb;
+    // Across a silhouette a mixed centre represents partial foreground coverage.
+    // Use the depth span of the two taps to avoid saturating on its first pixel.
+    float span = max(0.35 * unit, abs(a.a - b.a));
+    vec2 blocked = smoothstep(0.06 * unit, span, center - vec2(a.a, b.a));
+    return a.rgb * (1.0 - Occlusion * blocked.x) + b.rgb * (1.0 - Occlusion * blocked.y);
+}
+
 void main() {
-    // Emission has already rejected hidden source pixels. Bloom is optical scatter
-    // of that visible image, not light attached to the background's surfaces.
-    // Testing scene depth again would cut halos at bevels, create black speckles
-    // at raster edges and make the separable passes depend on their direction.
-    float sigma = float(Radius);
-    float weights = gaussianPdf(0.0, sigma);
-    vec3 result = texture(Source, texCoord).rgb * weights;
-    vec2 step = BlurDir / OutSize;
-    for (int i = 1; i < Radius; ++i) {
-        float w = gaussianPdf(float(i), sigma);
-        vec2 offset = step * float(i);
-        result += (texture(Source, texCoord + offset).rgb + texture(Source, texCoord - offset).rgb) * w;
-        weights += 2.0 * w;
+    vec2 uv = gl_FragCoord.xy * Kernel[0].xy;
+    vec4 center = texture(Source, uv);
+    float unit = FarDepth > 0.0 ? max(1e-6, center.a) : 1.0;
+    vec3 result = center.rgb * Kernel[0].z;
+    float guide = center.a;
+    for (int i = 1; i < Count; ++i) {
+        vec2 offset = Kernel[i].xy * vec2(1.0, VerticalScale);
+        vec4 a = texture(Source, uv + offset);
+        vec4 b = texture(Source, uv - offset);
+        result += attenuate(a, b, center.a, unit) * Kernel[i].z;
+        // A small tent filter limits aliasing in the next coarser level. Never
+        // average depth over the full Gaussian radius or depend on light colour.
+        if (i == 1) guide = 0.5 * center.a + 0.25 * (a.a + b.a);
     }
-    fragColor = vec4(result / weights, 0.0);
+    fragColor = vec4(result, SeedDepth != 0 ? proximity(uv) : guide);
 }

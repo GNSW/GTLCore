@@ -36,7 +36,7 @@ final class CapturedInputAllocation<K> implements AutoCloseable {
     private CountSlotSupply supply;
     private int slot, candidate;
     private long memory;
-    private boolean built, done, repricing, split;
+    private boolean built, done, split;
     private List<BigInteger> results = List.of();
     private CapturedAllocationRecovery<K> recovery;
 
@@ -48,7 +48,7 @@ final class CapturedInputAllocation<K> implements AutoCloseable {
     CapturedInputAllocation(CapturedRecipe<K> recipe, CapturedRecipeDomain<K> domain, Map<K, Long> stock,
                            Set<K> external, long firings, PlanningBudget budget) {
         this(recipe, domain, key -> external.contains(key) ? null : PlanningInventory.exactAmount(stock, key), firings, budget);
-        if (recipe.inputs().size() > 256 || budget.remainingWork() < 8192 || !reserve(512)) done = true;
+        if (!reserve(512)) done = true;
     }
 
     private CapturedInputAllocation(CapturedRecipe<K> recipe, CapturedRecipeDomain<K> domain,
@@ -82,7 +82,7 @@ final class CapturedInputAllocation<K> implements AutoCloseable {
             if (!binding.step()) return false;
             var allocation = binding.result();
             if (allocation != null) results = List.of(domain.ordinal(allocation));
-            repricing = binding.needsPrices();
+            boolean repricing = binding.needsPrices();
             binding = null;
             return done = !repricing;
         }
@@ -106,7 +106,7 @@ final class CapturedInputAllocation<K> implements AutoCloseable {
                 // Each slot removes one degree of freedom. Fixed payments
                 // plus at most one binary choice have no batch distribution
                 // to recover: preserve the integer search's original tie.
-                if (budget.nextEnabled() && (split || variables.size() > recipe.inputs().size() + 1))
+                if ((split || variables.size() > recipe.inputs().size() + 1))
                     supply = CountSlotSupply.create(rows, variables.size(), upper.toArray(BigInteger[]::new), budget);
                 built = true;
             }
@@ -125,8 +125,7 @@ final class CapturedInputAllocation<K> implements AutoCloseable {
             var bounds = upper.toArray(BigInteger[]::new);
             BigInteger[] low = new BigInteger[variables.size()];
             Arrays.fill(low, BigInteger.ZERO);
-            search = new CountLcg(rows, low, bounds, budget,
-                    Math.min(32768, budget.remainingWork() / 8));
+            search = CountLcg.proposal(rows, low, bounds, budget, false);
         }
         return done;
     }
@@ -161,7 +160,7 @@ final class CapturedInputAllocation<K> implements AutoCloseable {
             if (amount.signum() <= 0 || amount.bitLength() > 63) return;
             var balance = available.apply(value.stack().what());
             if (balance != null && amount.compareTo(balance) > 0) return;
-            if ((!repricing && variables.size() >= 1024) || !reserve(768)) { done = true; return; }
+            if (!reserve(768)) { done = true; return; }
             int id = variables.size();
             variables.add(new Variable(slot, at));
             BigInteger maximum = BigInteger.valueOf(mix ? input.multiplier() : 1).multiply(BigInteger.valueOf(firings));

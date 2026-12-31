@@ -25,7 +25,7 @@ final class CountPeriodWindow<K> implements AutoCloseable {
     private int cursor, unfinished, span = 1;
     private long memory, programBytes;
     private Iterator<Map.Entry<K, Place>> opening;
-    private boolean scanning, shared;
+    private boolean scanning, shared, batchSensitive, blockedEndpoint;
     // Each restart restores the primitive counts and both inventories.
     // Only the selection of contested firings differs between passes.
     private enum Order { LATE, EARLY, BALANCED, PREFIX, ACCESS, SUFFIX }
@@ -47,7 +47,7 @@ final class CountPeriodWindow<K> implements AutoCloseable {
         long baseIn, baseOut, low, head, tail;
         long offered, threshold, spare = Long.MAX_VALUE;
         int epoch;
-        int consumers, suppliers, users, producers;
+        int consumers, suppliers, users, producers, transfers;
         Watch forward, reverse;
         ReturnStock hold;
     }
@@ -93,7 +93,20 @@ final class CountPeriodWindow<K> implements AutoCloseable {
         }
     }
 
-    private record Port(Place place, long in, long out) {}
+    private record Port(Place place, long in, long out) {
+        // index() and open() bound limit * debit from both ends.
+        int payable(boolean reverse, long available, int limit) {
+            long debit = reverse ? out : in;
+            if (available < debit) return 0;
+            long loss = debit - (reverse ? in : out);
+            return loss > 0 && (limit - 1L) * loss > available - debit
+                    ? 1 + (int) ((available - debit) / loss) : limit;
+        }
+
+        long nextDebit(boolean reverse, int paid) {
+            return reverse ? out + paid * (out - in) : in + paid * (in - out);
+        }
+    }
 
     private static final class Side {
         final boolean reverse;
@@ -103,6 +116,7 @@ final class CountPeriodWindow<K> implements AutoCloseable {
         final BitSet dirty, ready;
         final int[] conflicts, degree, placed;
         final boolean[] sensitive;
+        final Place[] waiting;
         int postpone = -1;
         final ArrayList<PlanStep> steps = new ArrayList<>();
 
@@ -114,30 +128,50 @@ final class CountPeriodWindow<K> implements AutoCloseable {
             degree = new int[n];
             placed = new int[n];
             sensitive = new boolean[n];
+            waiting = new Place[n];
         }
 
-        void changed(Watch first, long before, long after, boolean resolved, int[] left, PlanningBudget budget) {
+        void changed(Place place, Watch first, long before, long after, boolean resolved, int[] left, PlanningBudget budget) {
             if (first == null || !resolved && (before == after ||
                     Math.min(before, after) >= first.maximum || Math.max(before, after) < first.minimum)) return;
+            // A blocked recipe only needs its first unpaid input to
+            // wake it. A partial batch clears that hint because a different
+            // port can limit the next firing. Undo dirties both ends.
             budget.charge(first.size);
             for (var w = first; w != null; w = w.next) {
-                if (left[w.index] > 0 && (resolved || (before >= w.need) != (after >= w.need))) dirty.set(w.index);
+                if (left[w.index] == 0) continue;
+                // A blocked action cannot become ready by losing
+                // stock or a competitor. It needs an upward crossing.
+                // Initial scans and journal restores dirty it explicitly.
+                if (ready.get(w.index) ? resolved || after < w.need
+                        : (waiting[w.index] == null || waiting[w.index] == place) && before < w.need && after >= w.need)
+                    dirty.set(w.index);
             }
         }
     }
 
     static <K> CountPeriodWindow<K> create(CountScheduleInput<K> model, BigInteger[] counts,
-                                           long incidences, int maxLength, BigInteger minimumRepeat, PlanningBudget budget) {
+                                           long incidences, BigInteger minimumRepeat, PlanningBudget budget) {
         BigInteger divisor = BigInteger.ZERO, sum = BigInteger.ZERO;
+        // Integer arrays must address a whole lifted word. Let actual memory
+        // and array indices bound it, including the extra terminal prefix.
+        long base = 1576L + 160L * counts.length + 352L * incidences;
+        if (base >= budget.memoryLimitBytes()) return null;
+        int maxLength = (int) Math.min(Integer.MAX_VALUE - 8L, (budget.memoryLimitBytes() - base) / 128L);
+        BigInteger limit = BigInteger.valueOf(maxLength);
         for (var count : counts) if (count.signum() > 0) {
             budget.check();
-            divisor = divisor.gcd(count);
+            // A gcd can only decrease by divisibility. Once it is one
+            // neither a common repeat nor a shorter word can appear.
+            if (!divisor.equals(BigInteger.ONE)) divisor = divisor.gcd(count);
             sum = sum.add(count);
+            if (divisor.equals(BigInteger.ONE) &&
+                    (minimumRepeat.compareTo(BigInteger.ONE) > 0 || sum.compareTo(limit) > 0)) return null;
         }
         if (divisor.signum() == 0 || divisor.compareTo(minimumRepeat) < 0) return null;
         var period = sum.divide(divisor);
-        if (period.compareTo(BigInteger.valueOf(maxLength)) > 0) return null;
-        long bytes = 1536L + 144L * counts.length + 344L * incidences + 128L * period.intValue();
+        if (period.compareTo(limit) > 0) return null;
+        long bytes = base + 128L * period.intValue();
         if (!budget.tryReserve(bytes)) return null;
         try {
             return new CountPeriodWindow<>(model, counts, divisor, period.intValueExact(), maxLength, budget, bytes);
@@ -200,7 +234,8 @@ final class CountPeriodWindow<K> implements AutoCloseable {
                     // N = (q-1)k + (k+r). An isolated r may be too small
                     // to start. Admit one longer final block instead.
                     if (qr[0].compareTo(BigInteger.ONE) > 0) bulk = PlanStep.repeat(body, qr[0].subtract(BigInteger.ONE));
-                    return restart(span + qr[1].intValueExact());
+                    int rest = qr[1].intValueExact();
+                    return rest > maxSpan - span || restart(span + rest);
                 }
             }
             return true;
@@ -218,6 +253,15 @@ final class CountPeriodWindow<K> implements AutoCloseable {
                 layers = new Layers();
             }
             if (layers.advance()) return false;
+            // Only a full-length vector with fixed ports supports a cut.
+            // A narrow repeated window might lack the opening resources
+            // of a longer block, even when the whole order can run.
+            if (repetitions.equals(BigInteger.ONE) && layers.done < layers.seen) {
+                blockedEndpoint = !batchSensitive;
+                budget.note("count_schedule_window", "blocked_endpoint=" + order +
+                        "; reached=" + layers.done + "/" + layers.seen);
+                return true;
+            }
             var side = order == Order.LATE ? back : front;
             fire(side, choose(side), 1);
             return false;
@@ -257,6 +301,10 @@ final class CountPeriodWindow<K> implements AutoCloseable {
     // leaves every intermediate prefix at least as well funded. After
     // the second conversion both balances are identical. At the other
     // end, the inputs and outputs exchange roles.
+    private static boolean directTransfer(Port[] p) {
+        return p.length == 2 && p[0].out == 0 && p[1].in == 0;
+    }
+
     private boolean dominates(Side side, int i, int j) {
         var a = ports[i];
         var b = ports[j];
@@ -267,21 +315,59 @@ final class CountPeriodWindow<K> implements AutoCloseable {
                 : a[0].in <= b[0].in && a[1].out >= b[1].out;
     }
 
-    private long layerBytes() { return 192L + 8L * left.length; }
+    private long layerBytes() { return 384L + 29L * left.length; }
 
     /**
-     * An optimistic firing level from the opposite boundary of a period.
-     * Each recipe grants all of its positive net receipts on first ignition.
-     * Do not charge losses here. A later level is a reason to place a step
-     * nearer the other end, never permission to spend an absent input.
+     * Start at the original endpoint, independently of any prefix/suffix
+     * choices. Give each port all positive net gains and ignore competing
+     * losses. A recipe's k-th firing still needs its gross debit plus
+     * (k-1) of its own net losses. Inductively, every real prefix fits this
+     * relaxation. First activation ranks are only an ordering hint.
      *
-     * Until activated, -level counts unsatisfied input thresholds. A port
-     * can cross its threshold only once. FIFO processing therefore assigns
-     * the first possible round of this relaxation independent of rule order.
+     * Before ignition -level counts unpaid inputs. Afterwards wait on one
+     * binding threshold at a time. It can wake without a grant if a second
+     * input is equally tight. At most one queue entry per recipe is live.
      */
     private final class Layers {
         final int[] level = new int[left.length], queue = new int[left.length];
-        int index, first, last, seen;
+        final int[] covered = new int[left.length];
+        final Place[] waiting = new Place[left.length];
+        final long[] next = new long[left.length];
+        final BitSet leaders = new BitSet(left.length);
+        int index, first, last, seen, done, lateUnfinished, highest;
+        int wave, endOfWave;
+        boolean byCompletion, hasRival;
+        Side selection;
+
+        private void offer(int i) {
+            if (leaders.isEmpty() || level[i] > highest) {
+                leaders.clear();
+                highest = level[i];
+                hasRival = false;
+            }
+            if (level[i] == highest) {
+                leaders.set(i);
+                var p = ports[i];
+                hasRival |= directTransfer(p) && p[0].place.transfers > 1 && p[1].place.producers > 1;
+            }
+        }
+
+        BitSet candidates(Side side) {
+            if (byCompletion) return side.ready;
+            if (side != selection) {
+                selection = side;
+                leaders.clear();
+            }
+            if (leaders.isEmpty()) {
+                // At a new maximum identify the whole tier in one pass.
+                budget.operations(PlanningBudget.Operation.SCAN, 0, side.ready.cardinality());
+                for (int i = side.ready.nextSetBit(0); i >= 0; i = side.ready.nextSetBit(i + 1)) offer(i);
+            }
+            // Before comparing levels, a direct transfer may dominate
+            // another transfer. If a leader can take part, scan all peers.
+            // Otherwise, every leader beats every lower rank.
+            return hasRival ? side.ready : leaders;
+        }
 
         boolean advance() {
             boolean reverse = order == Order.EARLY;
@@ -289,12 +375,15 @@ final class CountPeriodWindow<K> implements AutoCloseable {
                 int i = index++;
                 if (total[i] == 0) return true;
                 seen++;
+                waiting[i] = null;
+                covered[i] = 0;
                 int missing = 0;
                 budget.operations(PlanningBudget.Operation.SCAN, 0, (reverse ? front : back).degree[i]);
                 for (int u = portStart(i, reverse), endPort = portEnd(i, reverse); u < endPort; u++) {
                     var v = ports[i][u];
                     var p = v.place;
                     p.offered = p.low + (reverse ? p.tail : p.head);
+                    p.threshold = 0;
                     if ((reverse ? v.out : v.in) > p.offered) missing++;
                 }
                 level[i] = missing == 0 ? 1 : -missing;
@@ -302,7 +391,37 @@ final class CountPeriodWindow<K> implements AutoCloseable {
                 return true;
             }
             if (first == last) return false;
-            int i = queue[first++];
+            // Multiple receipts by one recipe can occur several
+            // waves apart. Stamp consumers with the current wave, even
+            // when the grant comes from a much earlier starter.
+            if (first == endOfWave) {
+                endOfWave = last;
+                wave++;
+            }
+            grant(queue[first++ % queue.length], reverse);
+            return true;
+        }
+
+        private void grant(int i, boolean reverse) {
+            int n = total[i];
+            if (n > 1) {
+                budget.operations(PlanningBudget.Operation.SCAN, 0, (reverse ? front : back).degree[i]);
+                for (int u = portStart(i, reverse), end = portEnd(i, reverse); u < end; u++) {
+                    var v = ports[i][u];
+                    int paid = v.payable(reverse, v.place.offered, n);
+                    if (paid < n) {
+                        n = paid;
+                        waiting[i] = v.place;
+                        next[i] = v.nextDebit(reverse, n);
+                    }
+                }
+            }
+            if (n == total[i]) done++;
+            else waiting[i].threshold = Math.max(waiting[i].threshold, next[i]);
+            assert n >= covered[i];
+            if (n == covered[i]) return;
+            int copies = n - covered[i];
+            covered[i] = n;
             budget.operations(PlanningBudget.Operation.SCAN, 0, (reverse ? back : front).degree[i]);
             for (int u = portStart(i, !reverse), endPort = portEnd(i, !reverse); u < endPort; u++) {
                 var v = ports[i][u];
@@ -313,19 +432,20 @@ final class CountPeriodWindow<K> implements AutoCloseable {
                 if (w == null) continue;
                 long before = p.offered;
                 // Opening + all positive deltas fits by the check in open().
-                long after = before + gain * total[i];
+                long after = before + gain * copies;
                 p.offered = after;
-                if (w.maximum <= before || w.minimum > after) continue;
+                if (Math.max(p.threshold, w.maximum) <= before || w.minimum > after) continue;
                 budget.operations(PlanningBudget.Operation.SCAN, 0, w.size);
                 for (; w != null; w = w.next) {
                     int j = w.index;
-                    if (before < w.need && w.need <= after && ++level[j] == 0) {
-                        level[j] = level[i] + 1;
-                        queue[last++] = j;
-                    }
+                    if (waiting[j] == p && next[j] <= after) {
+                        waiting[j] = null;
+                    } else if (before < w.need && w.need <= after && ++level[j] == 0) {
+                        level[j] = wave + 1;
+                    } else continue;
+                    queue[last++ % queue.length] = j;
                 }
             }
-            return true;
         }
     }
 
@@ -334,17 +454,28 @@ final class CountPeriodWindow<K> implements AutoCloseable {
         // turn, balance local placements as well as total placements.
         // After a dead end or regrouping, retry with global proportions.
         boolean local = span == 1 && (journal == null || journal.removed == 0);
-        int best = side.ready.nextSetBit(0);
+        var choices = layers == null ? side.ready : layers.candidates(side);
+        int best = choices.nextSetBit(0);
         // Membership stays constant throughout this scan. Charge the
         // same number of comparisons with a single budget update.
-        budget.charge(side.ready.cardinality() - 1);
-        for (int i = side.ready.nextSetBit(best + 1); i >= 0; i = side.ready.nextSetBit(i + 1)) {
+        budget.charge(choices.cardinality() - 1);
+        for (int i = choices.nextSetBit(best + 1); i >= 0; i = choices.nextSetBit(i + 1)) {
             if (dominates(side, i, best)) { best = i; continue; }
             if (dominates(side, best, i)) continue;
             // An alternative often leads straight back to the failed
             // choice. Give other ready actions a chance to release stock.
             if (i == side.postpone) continue;
             if (best == side.postpone) { best = i; continue; }
+            if (layers != null && layers.byCompletion) {
+                // Compare virtual completion (already placed + 1) / total
+                // in exact arithmetic. Both products fit in a signed long.
+                long a = (side.placed[i] + 1L) * total[best];
+                long b = (side.placed[best] + 1L) * total[i];
+                if (a != b) {
+                    if (a < b) best = i;
+                    continue;
+                }
+            }
             if (layers != null && layers.level[i] != layers.level[best]) {
                 if (layers.level[i] > layers.level[best]) best = i;
                 continue;
@@ -352,15 +483,55 @@ final class CountPeriodWindow<K> implements AutoCloseable {
             long ratio = (long) left[i] * total[best] - (long) left[best] * total[i];
             if (local)
                 ratio += (long) side.placed[best] * total[i] - (long) side.placed[i] * total[best];
-            if (ratio > 0 || ratio == 0 && (side.conflicts[i] < side.conflicts[best] ||
-                    side.conflicts[i] == side.conflicts[best] && side.degree[i] > side.degree[best])) best = i;
+            if (ratio == 0) ratio = Integer.compare(side.conflicts[best], side.conflicts[i]);
+            if (ratio == 0) ratio = Integer.compare(side.degree[i], side.degree[best]);
+            // At the suffix, equal input degrees leave only output-only
+            // keys to compare. Prefer committing fewer such balances;
+            // the competing prefix can still use the other receipts.
+            if (ratio == 0 && side.reverse && order == Order.BALANCED)
+                ratio = Integer.compare(ports[best].length, ports[i].length);
+            if (ratio > 0) best = i;
         }
         if (!protectsReturns(side, best)) {
             for (int i = side.ready.nextSetBit(0); i >= 0; i = side.ready.nextSetBit(i + 1)) {
                 if (i != best && protectsReturns(side, i)) return i;
             }
         }
+        // On the first balanced pass, placing a producer's final batch at
+        // the end can strand a second producer just below its output threshold.
+        // Prefer a competing conversion that leaves those receipts available.
+        // Transfers, catalyst returns and journal retries have their own order.
+        if (side == back && order == Order.BALANCED && local && left[best] == 1 &&
+                repetitions.equals(BigInteger.ONE) && !model.recipes.get(best).hasInputReturns() &&
+                back.ready.cardinality() > 1 && displacesWriter(best)) {
+            int alternative = -1;
+            for (int i = back.ready.nextSetBit(0); i >= 0; i = back.ready.nextSetBit(i + 1)) {
+                budget.check();
+                if (i == best || back.conflicts[i] > back.conflicts[best] || directTransfer(ports[i]) ||
+                        model.recipes.get(i).hasInputReturns() || !protectsReturns(back, i) || displacesWriter(i)) continue;
+                if (alternative < 0 || (long) left[i] * total[alternative] > (long) left[alternative] * total[i])
+                    alternative = i;
+            }
+            if (alternative >= 0) return alternative;
+        }
         return best;
+    }
+
+    // Ordinary producers only. A reverse step debits the whole output.
+    private boolean displacesWriter(int i) {
+        for (int u = portStart(i, true); u < ports[i].length; u++) {
+            budget.check();
+            var v = ports[i][u];
+            var p = v.place;
+            if (p.out <= p.last || p.suppliers <= 1) continue;
+            long after = p.last - v.out;
+            if (p.reverse.maximum <= p.last && p.reverse.minimum > after) return true;
+            for (var w = p.reverse; w != null && w.maximum > after && w.minimum <= p.last; w = w.next) {
+                budget.check();
+                if (left[w.index] > (w.index == i ? 1 : 0) && w.need <= p.last && w.need > after) return true;
+            }
+        }
+        return false;
     }
 
     private boolean protectsReturns(Side side, int i) {
@@ -393,10 +564,23 @@ final class CountPeriodWindow<K> implements AutoCloseable {
     }
 
     private boolean nextDirection() {
-        if (layers.seen > 0 && layers.last == layers.seen) relaxedOpenings++;
+        boolean reachable = layers.seen > 0 && layers.done == layers.seen;
+        // If reversing direction left more recipes unfinished despite
+        // reaching every layer, try spacing starts across the period.
+        // Reuse the reverse levels for ties. This is still a forward
+        // simulation with the original debits, stock and request accounting.
+        if (order == Order.EARLY && reachable && !layers.byCompletion &&
+                unfinished > layers.lateUnfinished && !repetitions.equals(BigInteger.ONE)) {
+            layers.byCompletion = true;
+            return restart(1);
+        }
+        if (reachable) relaxedOpenings++;
         if (order == Order.LATE) {
+            layers.lateUnfinished = unfinished;
             order = Order.EARLY;
-            layers.seen = layers.index = layers.first = layers.last = 0;
+            layers.wave = layers.endOfWave = 0;
+            layers.selection = null;
+            layers.done = layers.seen = layers.index = layers.first = layers.last = 0;
         } else releaseLayers();
         return restart(1);
     }
@@ -475,7 +659,8 @@ final class CountPeriodWindow<K> implements AutoCloseable {
         final int[] path, runs, alternatives;
         int depth, branches, removed, furthest, pivot, previousDepth;
         OpeningClosure openingTrial;
-        boolean undoing, direct;
+        boolean undoing;
+        int directFrontier;
 
         Journal(int size, long bytes) {
             this.bytes = bytes;
@@ -557,10 +742,12 @@ final class CountPeriodWindow<K> implements AutoCloseable {
             }
             openingTrial = null;
             int next = competitor(side, i, other);
-            if (next >= 0) direct = true;
-            // Without a larger block to try, a previously enabled
-            // independent step can unlock an indirect competitor.
-            else if (maxSpan == 1 && !direct && !adjacentSwap(side, i, other)) next = other;
+            // Prefer a competing debit. A different ready firing can
+            // enable one indirectly, even when a wider block is possible.
+            // After a direct retry require progress past its failed suffix
+            // before spending more of this journal on indirect alternatives.
+            if (next >= 0) directFrontier = previousDepth;
+            else if (depth >= directFrontier && !followedBy(side, other)) next = other;
             else if (branches > 0) return false;
             else {
                 undoing = false;
@@ -572,24 +759,10 @@ final class CountPeriodWindow<K> implements AutoCloseable {
             return false;
         }
 
-        // Two adjacent last firings on the same end with disjoint
-        // ports commute. Swapping them alone revisits the same marking
-        // and outstanding counts. Prefer an earlier branch over that
-        // indirect retry. This does not rule out other interleavings.
-        private boolean adjacentSwap(Side side, int i, int other) {
-            if (left[i] != 1 || left[other] != 1 || depth + 1 >= previousDepth ||
-                    path[depth + 1] != (side.reverse ? -other - 1 : other + 1)) return false;
-            var a = model.recipes.get(i);
-            var b = model.recipes.get(other);
-            for (var key : a.inputs().keySet()) {
-                budget.check();
-                if (b.inputs().containsKey(key) || b.outputs().containsKey(key)) return false;
-            }
-            for (var key : a.outputs().keySet()) {
-                budget.check();
-                if (b.inputs().containsKey(key) || b.outputs().containsKey(key)) return false;
-            }
-            return true;
+        // Merely changing the order of two adjacent firings often
+        // returns to the same stock. This is a search preference only.
+        private boolean followedBy(Side side, int other) {
+            return depth + 1 < previousDepth && path[depth + 1] == (side.reverse ? -other - 1 : other + 1);
         }
 
         private int competitor(Side side, int i, int other) {
@@ -706,14 +879,11 @@ final class CountPeriodWindow<K> implements AutoCloseable {
             for (int u = portStart(i, stuck.reverse), endPort = portEnd(i, stuck.reverse); u < endPort; u++) {
                 var port = ports[i][u];
                 budget.check();
-                long input = stuck.reverse ? port.out : port.in;
-                long output = stuck.reverse ? port.in : port.out;
-                long available = stock(port.place);
-                long loss = input - output;
-                if (available < input || loss > 0 && (n - 1L) * loss > available - input) {
-                    n = available < input ? 0 : 1 + (int) ((available - input) / loss);
+                int paid = port.payable(stuck.reverse, stock(port.place), n);
+                if (paid < n) {
+                    n = paid;
                     blocked[i] = port.place;
-                    threshold[i] = input + n * loss;
+                    threshold[i] = port.nextDebit(stuck.reverse, n);
                     if (n <= before) return;
                 }
             }
@@ -883,7 +1053,7 @@ final class CountPeriodWindow<K> implements AutoCloseable {
             p.out *= k;
             if (p.hold != null) p.hold.peak = p.low + k * (p.hold.peak - p.low);
         }
-        budget.charge((side.reverse ? 2 : 1) * side.steps.size());
+        budget.charge((side.reverse ? 2L : 1L) * side.steps.size());
         if (side.reverse) Collections.reverse(side.steps);
         var body = new PlanStep.Sequence(side.steps);
         reset(front);
@@ -1032,6 +1202,15 @@ final class CountPeriodWindow<K> implements AutoCloseable {
     }
 
     private boolean restart(int size) {
+        // A non-divisor k also requires a last word of k + (n mod k)
+        // turns. If that word tiles the entire run it alone suffices.
+        // Probe it at the same conservative endpoint inventory.
+        if (span == 1 && size > 1 && size < maxSpan && bulk == null) {
+            budget.operation(PlanningBudget.Operation.INTEGER, repetitions.bitLength());
+            long tail = size + repetitions.remainder(BigInteger.valueOf(size)).longValueExact();
+            if (tail > size && tail <= maxSpan && repetitions.remainder(BigInteger.valueOf(tail)).signum() == 0)
+                size = (int) tail;
+        }
         if (size > maxSpan) return true;
         if (journal != null) {
             budget.release(journal.bytes);
@@ -1066,6 +1245,7 @@ final class CountPeriodWindow<K> implements AutoCloseable {
 
     private boolean index(int i) {
         var recipe = model.recipes.get(i);
+        batchSensitive |= recipe.batchSensitiveInputs();
         int n = total[i] = left[i] = counts[i].divide(repetitions).intValueExact();
         unfinished++;
         front.dirty.set(i);
@@ -1082,6 +1262,7 @@ final class CountPeriodWindow<K> implements AutoCloseable {
                     !add(list, i, n, e.getKey(), 0, e.getValue())) return false;
         }
         ports[i] = list.toArray(Port[]::new);
+        if (directTransfer(ports[i])) ports[i][0].place.transfers++;
         return true;
     }
 
@@ -1169,7 +1350,9 @@ final class CountPeriodWindow<K> implements AutoCloseable {
             long stock = side.reverse ? p.last : p.first;
             if (stock < need) {
                 budget.charge(j - first + 1);
+                side.waiting[i] = p;
                 side.ready.clear(i);
+                if (layers != null && side == layers.selection) layers.leaders.clear(i);
                 return true;
             }
             if (need <= gain) continue;
@@ -1182,9 +1365,13 @@ final class CountPeriodWindow<K> implements AutoCloseable {
                 conflicts++;
         }
         if (stop > first) budget.charge(stop - first);
+        side.waiting[i] = null;
         if (conflicts == 0) fire(side, i, amount);
         else {
             side.ready.set(i);
+            // When the last leader leaves, rebuild on demand. A new
+            // arrival alone may be below the best surviving level.
+            if (layers != null && side == layers.selection && !layers.leaders.isEmpty()) layers.offer(i);
             side.conflicts[i] = conflicts;
             side.sensitive[i] = sensitive;
         }
@@ -1199,6 +1386,7 @@ final class CountPeriodWindow<K> implements AutoCloseable {
         left[i] -= n;
         if (left[i] == 0) {
             front.ready.clear(i);
+            if (layers != null) layers.leaders.clear(i);
             back.ready.clear(i);
             front.dirty.clear(i);
             back.dirty.clear(i);
@@ -1236,10 +1424,14 @@ final class CountPeriodWindow<K> implements AutoCloseable {
                 p.spare = Math.min(p.spare, side.reverse ? Math.min(last - port.out, p.last - port.in)
                         : Math.min(first - port.in, p.first - port.out));
             if (restore != null && restore.stuck == side) restore.restore(p, -runs * loss);
-            front.changed(p.forward, first, p.first, forward != (p.consumers > 1 && p.in > p.first), left, budget);
-            back.changed(p.reverse, last, p.last, reverse != (p.suppliers > 1 && p.out > p.last), left, budget);
+            if (p.consumers > 0)
+                front.changed(p, p.forward, first, p.first, forward != (p.consumers > 1 && p.in > p.first), left, budget);
+            if (p.suppliers > 0)
+                back.changed(p, p.reverse, last, p.last, reverse != (p.suppliers > 1 && p.out > p.last), left, budget);
         }
     }
+
+    boolean blockedEndpoint() { return blockedEndpoint; }
 
     PlanStep result() { return result; }
 

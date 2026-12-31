@@ -12,7 +12,7 @@ final class CountCutset {
     private final BitSet[] graph;
     private final BitSet live;
     private final Runnable charge;
-    private final int[] discovered, low, size, detached, largest, component, componentSize;
+    private final int[] discovered, low, size, detached, largest, component, componentSize, parent, cursor;
     private int clock;
 
     private CountCutset(BitSet[] graph, BitSet live, Runnable charge) {
@@ -27,6 +27,8 @@ final class CountCutset {
         largest = new int[n];
         component = new int[n];
         componentSize = new int[n];
+        parent = new int[n];
+        cursor = new int[n];
     }
 
     /** Caller owns the bounded O(vertices) workspace as well as the adjacency. */
@@ -39,7 +41,7 @@ final class CountCutset {
         for (int id = live.nextSetBit(0); id >= 0; id = live.nextSetBit(id + 1)) {
             charge.run();
             if (discovered[id] != 0) continue;
-            visit(id, -1, id);
+            visit(id);
             componentSize[id] = size[id];
             if (size[id] > biggest) {
                 second = biggest;
@@ -58,23 +60,36 @@ final class CountCutset {
         return result;
     }
 
-    private void visit(int id, int parent, int root) {
-        charge.run();
-        discovered[id] = low[id] = ++clock;
-        component[id] = root;
-        size[id] = 1;
-        for (int next = graph[id].nextSetBit(0); next >= 0; next = graph[id].nextSetBit(next + 1)) {
-            charge.run();
-            if (!live.get(next) || next == parent) continue;
-            if (discovered[next] == 0) {
-                visit(next, id, root);
-                size[id] += size[next];
-                low[id] = Math.min(low[id], low[next]);
-                if (low[next] >= discovered[id]) {
-                    detached[id] += size[next];
-                    largest[id] = Math.max(largest[id], size[next]);
-                }
-            } else low[id] = Math.min(low[id], discovered[next]);
+    private void visit(int root) {
+        int node = root;
+        parent[root] = -1;
+        while (true) {
+            if (discovered[node] == 0) {
+                charge.run();
+                discovered[node] = low[node] = ++clock;
+                component[node] = root;
+                size[node] = 1;
+            }
+            int next = graph[node].nextSetBit(cursor[node]);
+            if (next >= 0) {
+                charge.run();
+                cursor[node] = next + 1;
+                if (!live.get(next) || next == parent[node]) continue;
+                if (discovered[next] == 0) {
+                    parent[next] = node;
+                    node = next;
+                } else low[node] = Math.min(low[node], discovered[next]);
+                continue;
+            }
+            int up = parent[node];
+            if (up < 0) return;
+            size[up] += size[node];
+            low[up] = Math.min(low[up], low[node]);
+            if (low[node] >= discovered[up]) {
+                detached[up] += size[node];
+                largest[up] = Math.max(largest[up], size[node]);
+            }
+            node = up;
         }
     }
 }

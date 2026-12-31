@@ -20,6 +20,7 @@ import java.util.function.ToLongFunction;
  */
 final class JitWideAnalysis<K> {
     private static final int SLICE = 2048;
+    private static final long MAX_GROWTH = 416L << 10;
     // Keep the least certain inequalities dynamic. The rest constrain the
     // certified width offline, regardless of how many ports a loop has.
     private static final int LIVE_LOOKUPS = 128;
@@ -85,9 +86,14 @@ final class JitWideAnalysis<K> {
     Proof<K> result() { return result; }
 
     boolean advance(long deadlineNanos, BooleanSupplier cancelled) {
+        return advance(deadlineNanos, cancelled, MAX_GROWTH);
+    }
+
+    boolean advance(long deadlineNanos, BooleanSupplier cancelled, long growth) {
         if (done) return true;
+        growth = Math.min(growth, MAX_GROWTH);
         long start = retained;
-        for (int work = 0; work < SLICE && retained - start < (416L << 10); work++) {
+        for (int work = 0; work < SLICE && retained - start < growth; work++) {
             if ((work & 31) == 0 && cancelled.getAsBoolean()) return reject();
             if (work != 0 && (work & 255) == 0 && System.nanoTime() - deadlineNanos >= 0) return false;
             if (inputs != null && inputs.hasNext()) {

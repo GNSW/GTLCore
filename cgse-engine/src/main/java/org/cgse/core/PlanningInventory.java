@@ -11,6 +11,22 @@ public final class PlanningInventory {
 
     private PlanningInventory() {}
 
+    // Dominance and per-key proof attempts short-circuit and charge
+    // visited terms. Preserve encounter order across a freeze, including
+    // seed handoffs from region scheduling. Do not normalize proof inputs.
+    static <K, V> Map<K, V> orderedCopy(Map<K, V> source) {
+        var entries = source.entrySet().iterator();
+        if (!entries.hasNext()) return Map.of();
+        var entry = entries.next();
+        if (!entries.hasNext()) return Map.of(entry.getKey(), entry.getValue());
+        var copy = new LinkedHashMap<K, V>();
+        while (true) {
+            copy.put(Objects.requireNonNull(entry.getKey()), Objects.requireNonNull(entry.getValue()));
+            if (!entries.hasNext()) return Collections.unmodifiableMap(copy);
+            entry = entries.next();
+        }
+    }
+
     /**
      * Immutable planning input. Map access is the bounded one-transfer view;
      * material balances use exactAmount/exactAmounts. Preserve this snapshot
@@ -41,7 +57,15 @@ public final class PlanningInventory {
 
     public static <K> Map<K, BigInteger> exactAmounts(Map<K, Long> stock) {
         Map<K, BigInteger> result = new LinkedHashMap<>();
-        stock.forEach((key, value) -> result.put(key, exactAmount(stock, key)));
+        // Validate each ownership source before merging or excluding a key.
+        // A negative forecast cannot be hidden by stock in the wide path.
+        var wide = stock instanceof FrozenAmounts<?> frozen ? frozen.wide : null;
+        stock.forEach((key, value) -> {
+            Objects.requireNonNull(key);
+            CheckedAmounts.nonNegative(value);
+            var exact = wide == null ? null : wide.get(key);
+            result.put(key, exact == null ? BigInteger.valueOf(value) : exact);
+        });
         return Collections.unmodifiableMap(result);
     }
 
@@ -55,9 +79,9 @@ public final class PlanningInventory {
     }
 
     static <K> Map<K, Long> withAmount(Map<K, Long> source, K key, BigInteger amount) {
-        var values = new LinkedHashMap<>(exactAmounts(source));
-        values.put(key, amount);
-        return exactSnapshot(values);
+        var changes = new Changes<>(source);
+        changes.set(key, amount);
+        return changes.finish();
     }
 
     public static <K> Map<K, Long> availability(Map<K, Long> network, Map<K, Long> forecast) {
@@ -70,9 +94,25 @@ public final class PlanningInventory {
         return new FrozenAmounts<>(GraphRecipe.amounts(source), Map.of());
     }
 
+    // A purely emitted target may first acquire its proof ID in this set.
+    // Keep the caller's order so two such targets remain distinguishable.
+    static <K> Set<K> externalSnapshot(Set<K> source, K target) {
+        if (source.size() < 2 || !source.contains(target)) return Set.copyOf(source);
+        var ordered = new LinkedHashSet<K>();
+        for (K key : source) ordered.add(Objects.requireNonNull(key));
+        return Collections.unmodifiableSet(ordered);
+    }
+
+    // Retained seeds must coexist in one physical ledger. Unlike stock,
+    // they cannot be paid in installments by the execution adapter.
+    static <K> Map<K, Long> seeds(Map<K, Long> source) {
+        if (hasWideAmounts(source)) throw new IllegalArgumentException("Seed exceeds runtime inventory range");
+        return snapshot(source);
+    }
+
     static <K> Map<K, Long> availability(Map<K, Long> network, Map<K, Long> forecast, K excluded) {
-        if (hasWideAmounts(network) || hasWideAmounts(forecast) || forecast.entrySet().stream().anyMatch(
-                entry -> entry.getValue() > Long.MAX_VALUE - network.getOrDefault(entry.getKey(), 0L))) {
+        if (excluded == null && network instanceof FrozenAmounts<?> && forecast.isEmpty()) return network;
+        if (hasWideAmounts(network) || hasWideAmounts(forecast)) {
             Map<K, BigInteger> exact = new LinkedHashMap<>(exactAmounts(network));
             exactAmounts(forecast).forEach((key, count) -> exact.merge(key, count, BigInteger::add));
             if (excluded != null) exact.remove(excluded);
@@ -84,19 +124,96 @@ public final class PlanningInventory {
             CheckedAmounts.nonNegative(count);
             if (count != 0) result.put(key, count);
         });
+        // Decide overflow from the two captured values in this merge.
+        // A preliminary lookup can observe a different inventory revision.
+        Map<K, BigInteger> wide = new LinkedHashMap<>();
         forecast.forEach((key, count) -> {
             Objects.requireNonNull(key);
             CheckedAmounts.nonNegative(count);
             if (count == 0) return;
-            result.merge(key, count, (stored, owned) -> {
-            // Availability is a lower bound for a long-sized request, not an
-            // ownership ledger. Physical inputs, expected outputs and settlement
-            // continue to use exact arithmetic.
-            return stored + Math.min(owned, Long.MAX_VALUE - stored);
-            });
+            long stored = result.getOrDefault(key, 0L);
+            if (count > Long.MAX_VALUE - stored) {
+                wide.put(key, BigInteger.valueOf(stored).add(BigInteger.valueOf(count)));
+                result.put(key, Long.MAX_VALUE);
+            } else result.put(key, stored + count);
         });
-        if (excluded != null) result.remove(excluded);
-        return new FrozenAmounts<>(Collections.unmodifiableMap(result), Map.of());
+        if (excluded != null) {
+            result.remove(excluded);
+            wide.remove(excluded);
+        }
+        return new FrozenAmounts<>(Collections.unmodifiableMap(result), wide.isEmpty() ? Map.of() : Collections.unmodifiableMap(wide));
+    }
+
+    /**
+     * Sparse changes to one stable planning snapshot. Readers never observe
+     * intermediate balances. Unchanged keys (including wide counts) retain
+     * their original order and storage. The source lives at least as long
+     * as the projection and must not be mutated while it is borrowed.
+     */
+    static final class Changes<K> {
+        private final Overlay<K, Long> values;
+        private final Overlay<K, BigInteger> wide;
+        private boolean closed;
+
+        Changes(Map<K, Long> stock) {
+            values = new Overlay<>(stock);
+            wide = new Overlay<>(stock instanceof FrozenAmounts<K> snapshot ? snapshot.wide : Map.of());
+        }
+
+        void add(K key, BigInteger amount) {
+            if (amount.signum() <= 0) throw new IllegalArgumentException("Invalid credit");
+            var initial = wide.get(key);
+            if (initial == null) initial = BigInteger.valueOf(values.getOrDefault(key, 0L));
+            set(key, initial.add(amount));
+        }
+
+        void set(K key, BigInteger amount) {
+            if (closed) throw new IllegalStateException("Closed inventory projection");
+            Objects.requireNonNull(key);
+            if (amount.signum() < 0) throw new IllegalArgumentException("Negative quantity");
+            values.write(key, amount.signum() == 0 ? null : ExactAmounts.capped(amount));
+            if (amount.bitLength() > 63) wide.write(key, amount);
+            else if (wide.containsKey(key)) wide.write(key, null);
+        }
+
+        Map<K, Long> finish() {
+            if (closed) throw new IllegalStateException("Closed inventory projection");
+            closed = true;
+            return new FrozenAmounts<>(values, wide);
+        }
+    }
+
+    private static final class Overlay<K, V> extends AbstractMap<K, V> {
+        private final Map<K, V> base;
+        // A null replacement shadows a previously positive entry.
+        private final Map<K, V> changes = new LinkedHashMap<>();
+        private int added;
+
+        Overlay(Map<K, V> base) { this.base = base; }
+
+        void write(K key, V value) {
+            added += (value != null ? 1 : 0) - (containsKey(key) ? 1 : 0);
+            changes.put(key, value);
+        }
+
+        @Override public V get(Object key) {
+            return changes.containsKey(key) ? changes.get(key) : base.get(key);
+        }
+
+        @Override public boolean containsKey(Object key) { return get(key) != null; }
+        @Override public int size() { return base.size() + added; }
+
+        @Override public Set<Entry<K, V>> entrySet() {
+            return new AbstractSet<>() {
+                @Override public int size() { return Overlay.this.size(); }
+                @Override public Iterator<Entry<K, V>> iterator() {
+                    var original = base.keySet().stream().filter(Overlay.this::containsKey);
+                    var extra = changes.keySet().stream().filter(k -> !base.containsKey(k) && changes.get(k) != null);
+                    return java.util.stream.Stream.concat(original, extra)
+                            .map(k -> Map.entry(k, get(k))).iterator();
+                }
+            };
+        }
     }
 
     static final class FrozenAmounts<K> extends AbstractMap<K, Long> {
@@ -134,14 +251,28 @@ public final class PlanningInventory {
         }
     }
 
+    /** Subtract prior ownership before converting each new transfer to long. */
     public static <K> Requirements<K> requirements(Map<K, Long> initial, Map<K, Long> forecast, Map<K, Long> external) {
         Map<K, Long> needed = new LinkedHashMap<>(), emitted = new LinkedHashMap<>();
-        initial.forEach((key, count) -> {
-            long extra = Math.max(0, count - forecast.getOrDefault(key, 0L));
-            long supplied = Math.min(extra, external.getOrDefault(key, 0L));
-            if (supplied > 0) emitted.put(key, supplied);
-            if (extra > supplied) needed.put(key, extra - supplied);
-        });
+        // A bounded demand also bounds both contributions, even if the
+        // available stock has a larger exact balance.
+        if (hasWideAmounts(initial)) {
+            initial.forEach((key, count) -> {
+                var extra = exactAmount(initial, key).subtract(ExactAmounts.of(exactAmount(forecast, key)));
+                if (extra.signum() <= 0) return;
+                var supplied = extra.min(ExactAmounts.of(exactAmount(external, key)));
+                if (supplied.signum() > 0) emitted.put(key, supplied.longValueExact());
+                if (extra.compareTo(supplied) > 0) needed.put(key, extra.subtract(supplied).longValueExact());
+            });
+        } else {
+            initial.forEach((key, count) -> {
+                long extra = CheckedAmounts.nonNegative(count) - CheckedAmounts.nonNegative(forecast.getOrDefault(key, 0L));
+                if (extra <= 0) return;
+                long supplied = Math.min(extra, CheckedAmounts.nonNegative(external.getOrDefault(key, 0L)));
+                if (supplied > 0) emitted.put(key, supplied);
+                if (extra > supplied) needed.put(key, extra - supplied);
+            });
+        }
         return new Requirements<>(needed, emitted);
     }
 

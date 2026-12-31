@@ -18,25 +18,52 @@ final class CountImplications implements AutoCloseable {
     private final BigInteger[] lower, upper;
     private final PlanningBudget budget;
     private final List<ExactLinearProgram.Constraint> cuts = new ArrayList<>();
-    private final Set<ExactLinearProgram.Constraint> distinct;
-    private final BitSet[] forward, reverse;
-    private final BitSet binary = new BitSet(), visited = new BitSet();
+    private final Set<ExactLinearProgram.Constraint> distinct = new HashSet<>();
+    private BitSet[] forward, reverse;
+    private final BitSet visited = new BitSet();
     private final List<Integer> order = new ArrayList<>();
     private final Deque<Integer> stack = new ArrayDeque<>();
-    private final int[] next, component, first;
-    private final long allowance;
+    private int[] next, component, first, index, columns;
+    private record Literal(int id, BigInteger cost) {}
+    private final List<Literal> literals = new ArrayList<>();
+    private BigInteger slack;
+    private int left, right;
     private long work, memory;
     private int phase, cursor, scan, group, origin, edges;
-    private boolean complete;
+    private boolean complete, infeasible;
 
     CountImplications(List<ExactLinearProgram.Constraint> rows, BigInteger[] lower, BigInteger[] upper, PlanningBudget budget) {
         this.rows = rows;
         this.lower = lower;
         this.upper = upper;
         this.budget = budget;
-        distinct = new HashSet<>(rows);
-        allowance = Math.min(65_536, budget.remainingWork() / 32);
-        int size = lower.length * 2;
+        int count = 0;
+        for (int i = 0; i < lower.length; i++) {
+            budget.operation(PlanningBudget.Operation.SCAN, 0);
+            if (lower[i].signum() == 0 && BigInteger.ONE.equals(upper[i])) count++;
+        }
+        if (count < 2 || count > Integer.MAX_VALUE / 2) {
+            complete = true;
+            return;
+        }
+        // Compress to free Boolean columns. In addition to the graph each
+        // variable can produce one equality pair and two forbidden literals.
+        int size = 2 * count;
+        long bytes = 2048L + 4L * lower.length + 192L * rows.size() +
+                960L * size + 16L * size * ((size + 63L) / 64);
+        if (!budget.tryReserve(bytes)) {
+            complete = true;
+            return;
+        }
+        memory = bytes;
+        index = new int[lower.length];
+        Arrays.fill(index, -1);
+        columns = new int[count];
+        for (int i = 0, k = 0; i < lower.length; i++)
+            if (lower[i].signum() == 0 && BigInteger.ONE.equals(upper[i])) {
+                index[i] = k;
+                columns[k++] = i;
+            }
         forward = new BitSet[size];
         reverse = new BitSet[size];
         next = new int[size];
@@ -44,25 +71,23 @@ final class CountImplications implements AutoCloseable {
         first = new int[size];
         Arrays.fill(component, -1);
         Arrays.fill(first, -1);
-        for (int i = 0; i < lower.length; i++) if (lower[i].signum() == 0 && BigInteger.ONE.equals(upper[i])) binary.set(i);
-        long bytes = 2048 + 96L * size + 16L * size * ((size + 63L) / 64) + 192L * rows.size();
-        if (lower.length > 512 || rows.size() > 2048 || binary.cardinality() < 2 || allowance < 1024 || !budget.tryReserve(bytes)) {
-            complete = true;
-            return;
-        }
-        memory = bytes;
         for (int i = 0; i < size; i++) {
             forward[i] = new BitSet(size);
             reverse[i] = new BitSet(size);
         }
     }
 
+    boolean infeasible() { return infeasible; }
+
     boolean step() {
         if (complete) return true;
+        if (slack != null) {
+            connectPairs();
+            return false;
+        }
         charge();
-        if (work >= allowance) return finish("work_limit");
         if (phase == 0) {
-            if (cursor < rows.size() && work < allowance / 2) {
+            if (cursor < rows.size()) {
                 extract(rows.get(cursor++));
                 return false;
             }
@@ -117,30 +142,33 @@ final class CountImplications implements AutoCloseable {
             return false;
         }
         if (phase == 3) {
-            if (cursor == lower.length) {
+            if (cursor == columns.length) {
                 visited.clear();
                 phase = 4;
                 return false;
             }
-            int id = cursor++;
-            if (!binary.get(id)) return false;
-            int literal = 2 * id + 1;
+            int literal = 2 * cursor + 1;
+            int id = columns[cursor++];
             if (component[literal] == component[literal ^ 1]) {
+                // Both truth assignments are impossible in this exact domain.
+                infeasible = true;
                 forbid(literal);
                 forbid(literal ^ 1);
                 return finish("contradictory_literals");
             }
             int representative = first[component[literal]];
-            if (representative / 2 != id) {
+            int other = columns[representative / 2];
+            if (other != id) {
                 BigInteger direction = (representative & 1) == 1 ? BigInteger.ONE.negate() : BigInteger.ONE;
                 BigInteger rhs = (representative & 1) == 1 ? BigInteger.ZERO : BigInteger.ONE;
-                add(new ExactLinearProgram.Constraint(Map.of(id, BigInteger.ONE, representative / 2, direction), rhs));
-                add(new ExactLinearProgram.Constraint(Map.of(id, BigInteger.ONE.negate(), representative / 2, direction.negate()), rhs.negate()));
+                add(new ExactLinearProgram.Constraint(Map.of(id, BigInteger.ONE, other, direction), rhs));
+                add(new ExactLinearProgram.Constraint(Map.of(id, BigInteger.ONE.negate(), other, direction.negate()), rhs.negate()));
             }
             return false;
         }
         if (stack.isEmpty()) {
-            while (scan < forward.length && (!binary.get(scan / 2) || forward[scan].isEmpty())) scan++;
+            // Kosaraju numbered the condensation graph in topological order.
+            while (scan < forward.length && (component[scan] > component[scan ^ 1] || forward[scan].isEmpty())) scan++;
             if (scan == forward.length) return finish("complete");
             origin = scan++;
             visited.clear();
@@ -150,7 +178,8 @@ final class CountImplications implements AutoCloseable {
         int v = stack.pop();
         for (int u = forward[v].nextSetBit(0); u >= 0; u = forward[v].nextSetBit(u + 1)) {
             charge();
-            if (u == (origin ^ 1)) {
+            if (component[u] > component[origin ^ 1]) continue;
+            if (component[u] == component[origin ^ 1]) {
                 forbid(origin);
                 stack.clear();
                 return false;
@@ -164,40 +193,61 @@ final class CountImplications implements AutoCloseable {
     }
 
     private void extract(ExactLinearProgram.Constraint row) {
-        if (row.terms().size() > 128) return;
+        if (!distinct.add(row)) return;
         BigInteger minimum = BigInteger.ZERO;
-        List<Integer> literals = new ArrayList<>();
-        List<BigInteger> costs = new ArrayList<>();
+        BigInteger largest = BigInteger.ZERO, second = BigInteger.ZERO;
+        literals.clear();
         for (var term : row.terms().entrySet()) {
             charge();
             int id = term.getKey();
             BigInteger bound = term.getValue().signum() < 0 ? upper[id] : lower[id];
             if (bound == null) return;
             minimum = minimum.add(term.getValue().multiply(bound));
-            if (binary.get(id) && term.getValue().signum() != 0) {
-                literals.add(2 * id + (term.getValue().signum() > 0 ? 1 : 0));
-                costs.add(term.getValue().abs());
-            }
-        }
-        BigInteger slack = row.upper().subtract(minimum);
-        BigInteger largest = BigInteger.ZERO, second = BigInteger.ZERO;
-        for (BigInteger cost : costs) {
+            if (index[id] < 0 || term.getValue().signum() == 0) continue;
+            var cost = term.getValue().abs();
+            literals.add(new Literal(2 * index[id] + (term.getValue().signum() > 0 ? 1 : 0), cost));
             if (cost.compareTo(largest) > 0) {
                 second = largest;
                 largest = cost;
             } else second = second.max(cost);
         }
-        if (largest.compareTo(slack) <= 0 && largest.add(second).compareTo(slack) <= 0) return;
-        for (int i = 0; i < literals.size(); i++) {
-            if (costs.get(i).compareTo(slack) > 0) edge(literals.get(i), literals.get(i) ^ 1);
-            for (int j = i + 1; j < literals.size() && work < allowance / 2; j++) {
-                charge();
-                if (costs.get(i).add(costs.get(j)).compareTo(slack) > 0) {
-                    edge(literals.get(i), literals.get(j) ^ 1);
-                    edge(literals.get(j), literals.get(i) ^ 1);
+        var room = row.upper().subtract(minimum);
+        if (literals.isEmpty() || largest.add(second).compareTo(room) <= 0) return;
+        // Skip the compatible suffix instead of testing every remaining pair.
+        literals.sort((a, b) -> {
+            budget.operation(PlanningBudget.Operation.SCAN, 0);
+            return b.cost().compareTo(a.cost());
+        });
+        slack = room;
+        left = 0;
+        right = 1;
+    }
+
+    private void connectPairs() {
+        do {
+            charge();
+            Literal a = literals.get(left);
+            if (right == left + 1 && a.cost().compareTo(slack) > 0) edge(a.id(), a.id() ^ 1);
+            if (right < literals.size()) {
+                Literal b = literals.get(right++);
+                if (a.cost().add(b.cost()).compareTo(slack) > 0) {
+                    edge(a.id(), b.id() ^ 1);
+                    edge(b.id(), a.id() ^ 1);
+                    continue;
+                }
+                // All later costs are <= b, so no new pair can start
+                // here if even the next largest partner was compatible.
+                if (right == left + 2) {
+                    slack = null;
+                    return;
                 }
             }
-        }
+            if (++left == literals.size()) {
+                slack = null;
+                return;
+            }
+            right = left + 1;
+        } while (budget.continueTurn());
     }
 
     private void edge(int from, int to) {
@@ -209,12 +259,12 @@ final class CountImplications implements AutoCloseable {
     }
 
     private void forbid(int literal) {
-        add(new ExactLinearProgram.Constraint(Map.of(literal / 2, (literal & 1) == 1 ? BigInteger.ONE : BigInteger.ONE.negate()),
+        add(new ExactLinearProgram.Constraint(Map.of(columns[literal / 2], (literal & 1) == 1 ? BigInteger.ONE : BigInteger.ONE.negate()),
                 (literal & 1) == 1 ? BigInteger.ZERO : BigInteger.ONE.negate()));
     }
 
     private void add(ExactLinearProgram.Constraint row) {
-        if (cuts.size() >= 128 || !distinct.add(row)) return;
+        if (!distinct.add(row)) return;
         cuts.add(row);
     }
 
@@ -226,20 +276,7 @@ final class CountImplications implements AutoCloseable {
     private boolean finish(String detail) {
         complete = true;
         if (!cuts.isEmpty()) {
-            if (budget.proofJournal() != null) {
-                var scope = new ArrayList<>(rows);
-                for (int i = 0; i < lower.length; i++) {
-                    scope.add(new ExactLinearProgram.Constraint(Map.of(i, BigInteger.ONE.negate()), lower[i].negate()));
-                    if (upper[i] != null) scope.add(new ExactLinearProgram.Constraint(Map.of(i, BigInteger.ONE), upper[i]));
-                }
-                List<CountConflict> forbidden = new ArrayList<>();
-                for (var row : cuts) {
-                    Map<Integer, BigInteger> terms = new LinkedHashMap<>();
-                    row.terms().forEach((id, value) -> terms.put(id, value.negate()));
-                    forbidden.add(new CountConflict(List.of(new ExactLinearProgram.Constraint(terms, row.upper().negate().subtract(BigInteger.ONE)))));
-                }
-                budget.proofJournal().add(CountProof.certificate("binary_implications", lower.length, scope, forbidden, null, false));
-            }
+            CountProof.exportCuts(budget, "binary_implications", rows, lower, upper, cuts, java.util.Set.of());
             budget.note("count_implications", detail + "; edges=" + edges + "; necessary_rows=" + cuts.size() + "; work=" + work);
         }
         return true;

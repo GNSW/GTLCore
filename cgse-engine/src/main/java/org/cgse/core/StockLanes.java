@@ -25,13 +25,61 @@ final class StockLanes<K> {
     private final Map<K, Long> stock;
     private final PlanningBudget budget;
     private Lane deliver;
-    long high, initial, goal, credit;
+    long high, initial, goal, credit, meter;
 
     StockLanes(Map<K, Long> stock, Set<K> external, Set<K> produced, PlanningBudget budget) {
         this.stock = stock;
         this.external = external;
         this.produced = produced;
         this.budget = budget;
+    }
+
+    static final class Demand {
+        long unit, largest;
+        long minDebit = Long.MAX_VALUE, maxGain;
+        int payments;
+        boolean produced;
+
+        void observe(long amount, boolean input) {
+            unit = CheckedAmounts.commonUnit(unit, amount);
+            largest = Math.max(largest, amount);
+            if (input) payments++; else produced = true;
+        }
+    }
+
+    // Fit the opening, goal and largest single payment or receipt.
+    // A later carry drops that candidate only and cannot prove a deficit.
+    // Residue below the gcd of all ports is invariant. The target starts
+    // empty, so its required number of units rounds up.
+    boolean encodeStock(Map<K, Demand> keys, K target, long amount, int size, BigInteger limit) {
+        int shift = 0;
+        for (var entry : keys.entrySet()) {
+            budget.compilationCheck();
+            var key = entry.getKey();
+            var span = entry.getValue();
+            var have = PlanningInventory.exactAmount(stock, key).divide(BigInteger.valueOf(span.unit));
+            long need = key.equals(target) ? 1 + (amount - 1) / span.unit : 0;
+            int width = Math.max(have.bitLength(), Long.SIZE - Long.numberOfLeadingZeros(
+                    Math.max(need, span.largest / span.unit)));
+            if (limit != null && span.maxGain > 0) {
+                // At most limit further firings. Every change is divisible
+                // by this lane's gcd, even when a key is returned.
+                budget.compilationCheck();
+                var gain = BigInteger.valueOf(span.maxGain / span.unit);
+                width = Math.max(width, have.add(limit.multiply(gain)).bitLength());
+            }
+            if (have.signum() < 0 || width > 31 || shift + width > 63) return false;
+            long flag = 1L << (shift + width - 1);
+            lanes.put(key, new Lane(shift, span.unit, (1L << width) - 1));
+            high |= flag;
+            initial |= have.longValue() << shift;
+            goal |= need << shift;
+            if (span.payments == size && !span.produced && have.signum() > 0)
+                meter = flag;
+            shift += width;
+        }
+        deliver = lanes.get(target);
+        return meter != 0 && deliver != null;
     }
 
     boolean encode(Set<K> keys, ToLongFunction<K> units, K target, long amount, boolean force,
@@ -168,6 +216,62 @@ final class StockLanes<K> {
         return (x & choose) | (y & ~choose);
     }
 
+    // A negative word means that this bound cannot be represented.
+    long scale(long unit, long n) {
+        long total = 0;
+        for (; n > 0; n >>>= 1) {
+            budget.operation(PlanningBudget.Operation.SCAN, 0);
+            if ((n & 1) != 0 && (total = sum(total, unit, high)) < 0) return -1;
+            if (n > 1 && (unit = sum(unit, unit, high)) < 0) return -1;
+        }
+        return total;
+    }
+
+    long read(long word, long end) {
+        return (word & ((end << 1) - 1)) >>> shift(end);
+    }
+
+    private int shift(long end) {
+        return Long.SIZE - Long.numberOfLeadingZeros(high & (end - 1));
+    }
+
+    /** Count useful, fully paid units for scheduling only. */
+    long covered(long stock, long demand) {
+        return units(minimum(spendable(stock), demand));
+    }
+
+    long units(long word) {
+        long total = 0;
+        for (long active = high ^ atLeast(0, word, high); active != 0; active &= active - 1) {
+            budget.operation(PlanningBudget.Operation.SCAN, 0);
+            long end = Long.lowestOneBit(active);
+            total += read(word, end);
+        }
+        return total;
+    }
+
+    /** Stop a repeat at the first useful threshold or full field. Each
+     *  field at the next period boundary must fit without carrying. */
+    long extraCopies(long stock, long gain, long demand) {
+        long copies = Long.MAX_VALUE;
+        boolean useful = false;
+        for (long active = high ^ atLeast(0, gain, high); active != 0; active &= active - 1) {
+            budget.operation(PlanningBudget.Operation.SCAN, 0);
+            long end = Long.lowestOneBit(active);
+            int shift = shift(end);
+            long mask = ((end << 1) - 1) >>> shift;
+            long step = (gain >>> shift) & mask;
+            long have = (stock >>> shift) & mask;
+            long need = (demand >>> shift) & mask;
+            if (have < need) {
+                useful = true;
+                copies = Math.min(copies, 1 + (need - have - 1) / step);
+            }
+            copies = Math.min(copies, (mask - have) / step);
+        }
+        return useful ? copies : 0;
+    }
+
     long spendable(long balance) {
         if (credit == 0) return balance;
         long enough = atLeast(balance, credit, high);
@@ -184,8 +288,7 @@ final class StockLanes<K> {
         for (; low != 0; low &= low - 1) {
             budget.operation(PlanningBudget.Operation.SCAN, 0);
             long end = Long.lowestOneBit(low);
-            long starts = high & (end - 1);
-            int k = Long.SIZE - Long.numberOfLeadingZeros(starts);
+            int k = shift(end);
             long field = (end << 1) - (1L << k);
             result += ((credit & field) - (stock & field)) >>> k;
         }

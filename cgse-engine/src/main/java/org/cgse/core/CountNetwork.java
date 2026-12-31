@@ -11,14 +11,8 @@ import java.util.*;
  * bipartite allocation/Hall constraints. A multi-resource hyperedge is refused.
  * Infeasible cuts are translated back into independently checked Farkas weights.
  */
-final class CountNetwork implements CountContinuation {
-
-    private static final class Stop extends RuntimeException {
-
-        Stop() {
-            super(null, null, false, false);
-        }
-    }
+final class CountNetwork implements CountContinuation.WithProof {
+    private final PlanningBudget.Charges charges = new PlanningBudget.Charges();
 
     private static final class Edge {
 
@@ -37,6 +31,7 @@ final class CountNetwork implements CountContinuation {
     private final List<ExactLinearProgram.Constraint> original, rows = new ArrayList<>();
     private final BitSet equalities = new BitSet();
     private final BigInteger[] lower, upper;
+    private final int columns;
     private final PlanningBudget budget;
     private final List<List<Edge>> graph = new ArrayList<>();
     private Edge[] variables;
@@ -46,57 +41,79 @@ final class CountNetwork implements CountContinuation {
     private BigInteger required, delivered = BigInteger.ZERO;
     private BigInteger[] counts;
     private long memory, work;
-    private final long allowance;
+    private final Shipment seed;
     private final ExactLinearProgram.Constraint resource;
     private Pricing pricing;
     private BigInteger[] certifiedLow, certifiedHigh;
     private CountLcg repair;
-    private long until, augmentations;
-    private boolean paused;
-    private boolean initialized, complete, infeasible;
+    private long augmentations;
+    private boolean initialized, pushing, complete, infeasible;
     private BigInteger[] costs;
-    private boolean optimized;
-    private int cancelledCycles;
-    private long optimizationStart;
+    private final long pricingBytes;
 
     /** Costs are a caller-defined objective in this model, never a sum of unlike material units. */
     CountNetwork minimize(BigInteger[] value) {
-        if (value.length != lower.length) throw new IllegalArgumentException("Network objective dimension");
-        // The feasibility construction caps redundant circulation at the total
-        // demand. With nonnegative costs a minimum has a cycle-free witness.
-        if (Arrays.stream(value).allMatch(v -> v.signum() >= 0)) costs = value.clone();
+        if (value.length != columns) throw new IllegalArgumentException("Network objective dimension");
+        // A nonnegative objective needs no redundant circulations. Reuse
+        // the shortest augmenting paths of resource pricing. If that
+        // extra workspace is unavailable, keep the original feasible flow.
+        if (!complete && resource == null && costs == null &&
+                Arrays.stream(value).allMatch(v -> v.signum() >= 0) &&
+                Arrays.stream(value).anyMatch(v -> v.signum() > 0) && budget.tryReserveSpare(pricingBytes)) {
+            memory += pricingBytes;
+            costs = value.clone();
+        }
         return this;
     }
 
     CountNetwork(List<ExactLinearProgram.Constraint> rows, BigInteger[] lower, BigInteger[] upper, PlanningBudget budget) {
-        this(rows, lower, upper, budget, -1, 0);
+        this(rows, lower, upper, budget, -1);
     }
 
     CountNetwork(List<ExactLinearProgram.Constraint> rows, BigInteger[] lower, BigInteger[] upper,
-                 PlanningBudget budget, int pricedRow, long quantum) {
+                 PlanningBudget budget, int pricedRow) {
+        this(rows, lower, upper, budget, pricedRow, null, null);
+    }
+
+    /** A chosen two-sided incidence cover, with no authority to export a
+     * proof. CountTransit owns all original-row checks. */
+    static CountNetwork seed(List<ExactLinearProgram.Constraint> rows, BigInteger[] lower, BigInteger[] upper,
+                             PlanningBudget budget, int[] from, int[] to) {
+        return new CountNetwork(rows, lower, upper, budget, -1, from, to);
+    }
+
+    private CountNetwork(List<ExactLinearProgram.Constraint> rows, BigInteger[] lower, BigInteger[] upper,
+                         PlanningBudget budget, int pricedRow, int[] from, int[] to) {
         original = rows;
-        this.lower = lower.clone();
-        this.upper = upper.clone();
+        // Failed admission uses empty workspace arrays, not an empty model.
+        columns = lower.length;
         this.budget = budget;
         resource = pricedRow < 0 ? null : rows.get(pricedRow);
-        // An ordinary network remains a one-shot call. Resource pricing is
-        // an owned portfolio search with the same quanta as the other arms.
-        allowance = resource == null ? Math.min(131072, budget.remainingWork() / 16) : budget.remainingWork();
         long terms = rows.stream().mapToLong(row -> row.terms().size()).sum();
-        long bytes = 4096 + 768L * lower.length + 512L * rows.size() + 256L * terms;
-        if (resource != null) {
-            bytes += 1024L + 256L * lower.length + 512L * rows.size() + 192L * terms;
-            resume(quantum);
+        boolean fits = CountModelViews.representable(lower.length, rows.size(), terms) &&
+                terms <= (Long.MAX_VALUE - 5120L - 1024L * (lower.length + (long) rows.size())) / 448L;
+        pricingBytes = fits ? 1024L + 256L * lower.length + 512L * rows.size() + 192L * terms : 0;
+        long bytes = fits ? 4096L + 768L * lower.length + 512L * rows.size() + 256L * terms +
+                (resource == null ? 0 : pricingBytes) : 0;
+        if (!fits || !budget.tryReserve(bytes)) {
+            this.lower = this.upper = new BigInteger[0];
+            seed = null;
+            complete = true;
+            return;
         }
-        boolean fits = resource == null ? lower.length <= 1024 && rows.size() <= 2048 :
-                CountModelViews.admissible(lower.length, rows.size(), terms, budget);
-        if (!fits || allowance < 2048 || !budget.tryReserve(bytes)) complete = true;
-        else memory = bytes;
+        memory = bytes;
+        try {
+            this.lower = lower.clone();
+            this.upper = upper.clone();
+            seed = from == null ? null : new Shipment(from, to);
+        } catch (RuntimeException | Error failure) {
+            budget.release(memory);
+            throw failure;
+        }
     }
 
     @Override public long work() { return work; }
     @Override public long progress() { return augmentations; }
-    @Override public boolean paused() { return paused; }
 
     @Override
     public boolean matches(List<ExactLinearProgram.Constraint> model, BigInteger[] low, BigInteger[] high) {
@@ -104,72 +121,55 @@ final class CountNetwork implements CountContinuation {
     }
 
     @Override
-    public void resume(long quantum) {
-        if (resource == null) throw new IllegalStateException("One-shot network");
-        until = CountContinuation.deadline(work, quantum, budget);
-        paused = false;
-    }
-
-    @Override
     public boolean step() {
         if (complete) return true;
         if (repair != null) {
-            long started = budget.threadWork();
+            long started = budget.threadTicks();
             try {
                 if (!repair.step()) return false;
             } finally {
-                work += budget.threadWork() - started;
+                work += charges.add(budget, started);
             }
             // These domains may be a strict subset. Only export a witness.
             counts = repair.counts();
             return finish(counts == null ? "other_constraints" : "verified_resource_repair");
         }
-        if (resource != null && work >= until) {
-            paused = true;
-            return true;
+        budget.checkpoint();
+        if (seed != null) return seed.advance();
+        charge();
+        if (!initialized) {
+            initialized = true;
+            prepare();
+            return complete;
         }
-        try {
-            charge();
-            if (!initialized) {
-                initialized = true;
-                prepare();
-                return complete;
-            }
-            if (resource != null) {
-                if (!delivered.equals(required)) return pricing.augment();
-                capture();
-                if (counts != null) return finish("verified_resource_flow");
-                certifyCut(true);
-                if (repair != null) return false;
-                return finish(infeasible ? "certified_resource_bound" : "other_constraints");
-            }
-            if (delivered.equals(required)) {
-                if (costs != null && !optimized) {
-                    if (optimizationStart == 0) optimizationStart = work;
-                    if (cancelledCycles < 32 && work - optimizationStart < Math.min(16384, allowance / 4)) {
-                        if (cancelNegativeCycle()) {
-                            cancelledCycles++;
-                            return false;
-                        }
-                    }
-                    optimized = true;
-                }
-                capture();
-                return finish("verified_witness; cost_cycles=" + cancelledCycles);
-            }
+        if (resource != null) {
+            if (!delivered.equals(required)) return pricing.augment();
+            capture();
+            if (counts != null) return finish("verified_resource_flow");
+            certifyCut(true);
+            if (repair != null) return false;
+            return finish(infeasible ? "certified_resource_bound" : "other_constraints");
+        }
+        if (delivered.equals(required)) {
+            capture();
+            return finish("verified_witness");
+        }
+        if (pricing != null) return pricing.augment();
+        if (!pushing) {
             if (!breadth()) {
                 certifyCut();
                 return finish(infeasible ? "certified_min_cut" : "uncertified_cut");
             }
             Arrays.fill(next, 0);
-            BigInteger sent;
-            while ((sent = send(source, required.subtract(delivered))).signum() > 0) delivered = delivered.add(sent);
-            return false;
-        } catch (Stop stopped) {
-            // The current flow is still feasible after every cycle update.
-            // Keep the last exactly validated witness on an optimization cutoff.
-            return finish(counts == null ? "work_limit" : "verified_witness; optimization_limit");
+            pushing = true;
         }
+        BigInteger sent = send(source, required.subtract(delivered));
+        if (sent.signum() == 0) pushing = false;
+        else {
+            delivered = delivered.add(sent);
+            augmentations++;
+        }
+        return false;
     }
 
     private void capture() {
@@ -178,12 +178,7 @@ final class CountNetwork implements CountContinuation {
             candidate[i] = candidate[i].add(variables[i].initial.subtract(variables[i].residual));
         for (var row : original) {
             if (resource != null) charge();
-            BigInteger sum = BigInteger.ZERO;
-            for (var term : row.terms().entrySet()) {
-                charge();
-                sum = sum.add(term.getValue().multiply(candidate[term.getKey()]));
-            }
-            if (sum.compareTo(row.upper()) > 0) {
+            if (!satisfied(row, candidate)) {
                 // The priced graph may omit other, non-network rows.
                 if (resource != null) return;
                 throw new IllegalStateException("Network witness violates original constraints");
@@ -192,55 +187,13 @@ final class CountNetwork implements CountContinuation {
         counts = candidate;
     }
 
-    /** Bellman-Ford cycle cancellation augments an exact bottleneck, never one unit at a time. */
-    private boolean cancelNegativeCycle() {
-        if (counts == null) capture();
-        int n = ground + 1, changed = -1;
-        BigInteger[] distance = new BigInteger[n];
-        Arrays.fill(distance, BigInteger.ZERO);
-        int[] parent = new int[n];
-        Edge[] edgeTo = new Edge[n];
-        for (int round = 0; round < n; round++) {
-            changed = -1;
-            for (int from = 0; from < n; from++) for (var edge : graph.get(from)) {
-                charge();
-                if (edge.to >= n || edge.residual.signum() == 0) continue;
-                BigInteger candidate = distance[from].add(edge.cost);
-                if (candidate.compareTo(distance[edge.to]) < 0) {
-                    distance[edge.to] = candidate;
-                    parent[edge.to] = from;
-                    edgeTo[edge.to] = edge;
-                    changed = edge.to;
-                }
-            }
-            if (changed < 0) return false;
-        }
-        int start = changed;
-        for (int i = 0; i < n; i++) {
+    private boolean satisfied(ExactLinearProgram.Constraint row, BigInteger[] candidate) {
+        BigInteger sum = BigInteger.ZERO;
+        for (var term : row.terms().entrySet()) {
             charge();
-            start = parent[start];
+            sum = sum.add(term.getValue().multiply(candidate[term.getKey()]));
         }
-        List<Edge> cycle = new ArrayList<>();
-        BigInteger delta = null, cost = BigInteger.ZERO;
-        int at = start;
-        do {
-            charge();
-            Edge edge = edgeTo[at];
-            if (edge == null || cycle.size() > n) return false;
-            cycle.add(edge);
-            cost = cost.add(edge.cost);
-            delta = delta == null ? edge.residual : delta.min(edge.residual);
-            at = parent[at];
-        } while (at != start);
-        if (cost.signum() >= 0 || delta.signum() <= 0) return false;
-        // No yields or local-limit checks during this atomic circulation update.
-        for (var edge : cycle) {
-            edge.residual = edge.residual.subtract(delta);
-            var reverse = graph.get(edge.to).get(edge.reverse);
-            reverse.residual = reverse.residual.add(delta);
-        }
-        capture();
-        return true;
+        return sum.compareTo(row.upper()) <= 0;
     }
 
     private void prepare() {
@@ -276,33 +229,37 @@ final class CountNetwork implements CountContinuation {
             return;
         }
         // Identical rows are the same constraint, not parallel incidences.
-        Map<Map<Integer, BigInteger>, BigInteger> distinct = new LinkedHashMap<>();
-        for (var row : rows) distinct.merge(row.terms(), row.upper(), BigInteger::min);
+        Map<ExactLinearProgram.RowKey, BigInteger> distinct = new LinkedHashMap<>();
+        for (var row : rows) distinct.merge(row.key(), row.upper(), BigInteger::min);
         rows.clear();
-        Set<Map<Integer, BigInteger>> used = new HashSet<>();
+        Set<ExactLinearProgram.RowKey> used = new HashSet<>();
         for (var entry : distinct.entrySet()) {
             charge();
             if (!used.add(entry.getKey())) continue;
             Map<Integer, BigInteger> opposite = new LinkedHashMap<>();
-            for (var term : entry.getKey().entrySet()) {
+            for (var term : entry.getKey().terms().entrySet()) {
                 charge();
                 opposite.put(term.getKey(), term.getValue().negate());
             }
-            if (entry.getValue().negate().equals(distinct.get(opposite))) {
+            var reverse = new ExactLinearProgram.RowKey(opposite);
+            if (entry.getValue().negate().equals(distinct.get(reverse))) {
                 equalities.set(rows.size());
-                used.add(opposite);
+                used.add(reverse);
             }
-            rows.add(new ExactLinearProgram.Constraint(entry.getKey(), entry.getValue()));
+            rows.add(new ExactLinearProgram.Constraint(entry.getKey().terms(), entry.getValue()));
         }
         List<List<Integer>> incidence = new ArrayList<>();
         for (int i = 0; i < lower.length; i++) incidence.add(new ArrayList<>());
         for (int r = 0; r < rows.size(); r++) for (var term : rows.get(r).terms().entrySet()) {
             charge();
+            // Fixed columns contribute only to the balance offsets below.
+            // Their coefficients are not part of the incidence matrix.
+            if (lower[term.getKey()].equals(upper[term.getKey()])) continue;
             if (!term.getValue().abs().equals(BigInteger.ONE)) {
                 finish("non_network_coefficients");
                 return;
             }
-            if (!lower[term.getKey()].equals(upper[term.getKey()])) incidence.get(term.getKey()).add(r);
+            incidence.get(term.getKey()).add(r);
         }
         for (var list : incidence) if (list.size() > 2) {
             if (resource != null) {
@@ -335,15 +292,7 @@ final class CountNetwork implements CountContinuation {
                 }
             }
         }
-        ground = rows.size();
-        source = ground + 1;
-        sink = source + 1;
-        for (int i = 0; i <= sink; i++) graph.add(new ArrayList<>());
-        level = new int[graph.size()];
-        next = new int[graph.size()];
-        path = new int[graph.size()];
-        pathFlow = new BigInteger[graph.size()];
-        variables = new Edge[lower.length];
+        allocateGraph(rows.size());
         BigInteger[] demands = new BigInteger[ground + 1];
         Arrays.fill(demands, BigInteger.ZERO);
         for (int r = 0; r < rows.size(); r++) {
@@ -379,11 +328,8 @@ final class CountNetwork implements CountContinuation {
         }
         for (int r = 0; r < rows.size(); r++)
             if (!equalities.get(r)) add(orientation[r] > 0 ? ground : r, orientation[r] > 0 ? r : ground, bound);
-        for (int r = 0; r < demands.length; r++) {
-            if (demands[r].signum() > 0) add(r, sink, demands[r]);
-            else if (demands[r].signum() < 0) add(source, r, demands[r].negate());
-        }
-        if (resource != null) pricing = new Pricing(demands);
+        attach(demands);
+        if (costs != null) pricing = new Pricing(demands);
     }
 
     /**
@@ -603,21 +549,134 @@ final class CountNetwork implements CountContinuation {
         return forward;
     }
 
+    private void allocateGraph(int size) {
+        ground = size;
+        source = ground + 1;
+        sink = source + 1;
+        for (int i = 0; i <= sink; i++) graph.add(new ArrayList<>());
+        level = new int[graph.size()];
+        next = new int[graph.size()];
+        path = new int[graph.size()];
+        pathFlow = new BigInteger[graph.size()];
+        variables = new Edge[lower.length];
+    }
+
+    private void attach(BigInteger[] demands) {
+        for (int r = 0; r < demands.length; r++) {
+            if (demands[r].signum() > 0) add(r, sink, demands[r]);
+            else if (demands[r].signum() < 0) add(source, r, demands[r].negate());
+        }
+    }
+
+    private boolean visit(int node, Deque<Integer> queue) {
+        for (var edge : graph.get(node)) {
+            charge();
+            if (edge.residual.signum() > 0 && level[edge.to] < 0) {
+                level[edge.to] = level[node] + 1;
+                if (edge.to == sink) return true;
+                queue.addLast(edge.to);
+            }
+        }
+        return false;
+    }
+
+    /**
+     * The caller already selected one negative and one positive unit
+     * endpoint per free column. No normalization, pair elimination or
+     * orientation search is needed. Yield between level visits, augmenting
+     * paths and verification rows. A failed projection releases no proof.
+     */
+    private final class Shipment {
+        private final int[] from, to;
+        private BigInteger[] demands, candidate;
+        private Deque<Integer> queue;
+        private boolean linked, pushing;
+        private int checked;
+
+        Shipment(int[] from, int[] to) {
+            this.from = from;
+            this.to = to;
+        }
+
+        boolean advance() {
+            if (demands == null) {
+                allocateGraph(original.size());
+                demands = new BigInteger[ground + 1];
+                demands[ground] = BigInteger.ZERO;
+                for (int r = 0; r < ground; r++) {
+                    charge();
+                    demands[r] = original.get(r).upper();
+                    demands[ground] = demands[ground].subtract(demands[r]);
+                }
+                return false;
+            }
+            if (required == null) {
+                for (int j = 0; j < lower.length; j++) {
+                    charge();
+                    demands[from[j]] = demands[from[j]].add(lower[j]);
+                    demands[to[j]] = demands[to[j]].subtract(lower[j]);
+                    variables[j] = add(from[j], to[j], upper[j].subtract(lower[j]));
+                }
+                required = BigInteger.ZERO;
+                return false;
+            }
+            if (!linked) {
+                for (var value : demands) {
+                    charge();
+                    if (value.signum() > 0) required = required.add(value);
+                }
+                for (int r = 0; r < ground; r++) add(ground, r, required);
+                attach(demands);
+                linked = true;
+                return false;
+            }
+            if (delivered.equals(required)) {
+                if (candidate == null) {
+                    candidate = lower.clone();
+                    for (int j = 0; j < lower.length; j++) {
+                        charge();
+                        candidate[j] = candidate[j].add(variables[j].initial.subtract(variables[j].residual));
+                    }
+                    return false;
+                }
+                if (checked < original.size()) {
+                    if (!satisfied(original.get(checked++), candidate)) return finish("invalid_transport_seed");
+                    return false;
+                }
+                counts = candidate;
+                return finish("transport_seed");
+            }
+            if (!pushing) {
+                if (queue == null) {
+                    Arrays.fill(level, -1);
+                    level[source] = 0;
+                    queue = new ArrayDeque<>();
+                    queue.add(source);
+                }
+                if (visit(queue.removeFirst(), queue)) {
+                    pushing = true;
+                    queue = null;
+                    Arrays.fill(next, 0);
+                } else if (queue.isEmpty()) return finish("no_transport_seed");
+                return false;
+            }
+            var sent = send(source, required.subtract(delivered));
+            if (sent.signum() == 0) pushing = false;
+            else {
+                delivered = delivered.add(sent);
+                augmentations++;
+            }
+            return false;
+        }
+    }
+
     private boolean breadth() {
         Arrays.fill(level, -1);
         level[source] = 0;
         Deque<Integer> queue = new ArrayDeque<>();
         queue.add(source);
         while (!queue.isEmpty()) {
-            int node = queue.removeFirst();
-            for (var edge : graph.get(node)) {
-                charge();
-                if (edge.residual.signum() > 0 && level[edge.to] < 0) {
-                    level[edge.to] = level[node] + 1;
-                    if (edge.to == sink) return true;
-                    queue.addLast(edge.to);
-                }
-            }
+            if (visit(queue.removeFirst(), queue)) return true;
         }
         return level[sink] >= 0;
     }
@@ -718,14 +777,16 @@ final class CountNetwork implements CountContinuation {
         }
         var proof = CountProof.certificate(priced ? "network_resource" : "network_min_cut", lower.length,
                 axioms, List.of(), weights.toArray(ExactRational[]::new), true);
-        var verdict = resource == null ? CountProof.verify(proof, 1_000_000) :
-                CountProof.verify(proof, Math.min(1_000_000, budget.remainingWork()), units -> {
-                    budget.charge(units);
-                    work += units;
-                });
+        long before = budget.threadTicks();
+        CountProof.Verdict verdict;
+        try {
+            verdict = CountProof.replay(proof, budget, CountProof::verify);
+        } finally {
+            work += charges.add(budget, before);
+        }
         if (verdict != CountProof.Verdict.VERIFIED) return;
         infeasible = true;
-        if (budget.proofJournal() != null) budget.proofJournal().add(proof);
+        budget.exportProof(sink -> sink.add(proof));
     }
 
     /**
@@ -776,41 +837,41 @@ final class CountNetwork implements CountContinuation {
         // those outside the flow graph. Tighten only this private search
         // by complementary slackness. An affordable solution can lie on a
         // more expensive face when slack is positive.
-        if (work < until && budget.proofJournal() == null) {
-            var restricted = new ArrayList<>(original);
-            for (int r = 0; r < rows.size(); r++) {
+        var restricted = new ArrayList<>(original);
+        for (int r = 0; r < rows.size(); r++) {
+            charge();
+            if (equalities.get(r) ||
+                    orientation[r] * pricing.potential[ground].compareTo(pricing.potential[r]) <= 0) continue;
+            var row = rows.get(r);
+            var opposite = new LinkedHashMap<Integer, BigInteger>();
+            for (var entry : row.terms().entrySet()) {
                 charge();
-                if (equalities.get(r) ||
-                        orientation[r] * pricing.potential[ground].compareTo(pricing.potential[r]) <= 0) continue;
-                var row = rows.get(r);
-                var opposite = new LinkedHashMap<Integer, BigInteger>();
-                for (var entry : row.terms().entrySet()) {
-                    charge();
-                    opposite.put(entry.getKey(), entry.getValue().negate());
-                }
-                restricted.add(new ExactLinearProgram.Constraint(opposite, row.upper().negate()));
+                opposite.put(entry.getKey(), entry.getValue().negate());
             }
-            if (until - work >= 1024)
-                repair = new CountLcg(restricted, faceLow, faceHigh, budget, until - work);
+            restricted.add(new ExactLinearProgram.Constraint(opposite, row.upper().negate()));
         }
+        repair = CountLcg.proposal(restricted, faceLow, faceHigh, budget, false);
         return false;
     }
 
     void publishBounds(CountModelViews models, CountModelViews.View view) {
-        if (certifiedLow != null && original == view.rows()) {
-            models.publishBounds(view, certifiedLow, certifiedHigh);
-            certifiedLow = certifiedHigh = null;
+        if (certifiedLow == null || view == null || original != view.rows() || !models.sharesBounds(view)) return;
+        // The same rows on a narrower branch only prove branch-local bounds.
+        if (!matches(view.rows(), view.lower(), view.upper())) {
+            var known = models.domains(view);
+            if (!matches(view.rows(), known.lower(), known.upper())) return;
         }
+        if (models.publishBounds(view, certifiedLow, certifiedHigh)) certifiedLow = certifiedHigh = null;
     }
 
     private void charge() {
         budget.check();
-        if (++work > allowance) throw new Stop();
+        work++;
     }
 
     private boolean finish(String reason) {
         complete = true;
-        budget.note("count_network", reason + "; rows=" + rows.size() + "; work=" + work);
+        budget.note("count_network", reason + "; rows=" + (seed == null ? rows.size() : original.size()) + "; work=" + work);
         return true;
     }
 
@@ -819,7 +880,8 @@ final class CountNetwork implements CountContinuation {
         return counts == null ? null : counts.clone();
     }
 
-    boolean infeasible() {
+    @Override
+    public boolean infeasible() {
         return infeasible;
     }
 

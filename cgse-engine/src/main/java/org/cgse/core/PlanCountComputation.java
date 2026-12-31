@@ -16,6 +16,7 @@ public final class PlanCountComputation {
     private final PlanStep root;
     private boolean indexed, complete;
     private int cursor, child;
+    private RepeatedBatch.Product product;
 
     public PlanCountComputation(PlanStep step) {
         root = step;
@@ -23,20 +24,52 @@ public final class PlanCountComputation {
         weights.put(step, BigInteger.ZERO);
     }
 
+    /**
+     * Stop at the index barrier when only active bindings are needed. Every
+     * traversed edge has positive multiplicity, including a compact wide
+     * repeat. Do not form large run products just to test positivity.
+     */
+    Set<String> stepSupport(PlanningBudget budget) {
+        if (!indexed) advance(budget, true);
+        return indexed ? Collections.unmodifiableSet(counts.keySet()) : null;
+    }
+
+    private static final long ENTRY_BYTES = 144L;
+
+    /** Temporary index until the caller takes ownership of the result. */
+    long indexBytes() {
+        return weights == null ? 0 : 640L + ENTRY_BYTES * (counts.size() + (long) weights.size());
+    }
+
+    long nextIndexBytes() {
+        return indexBytes() + (indexed ? 0 : ENTRY_BYTES);
+    }
+
     public boolean step(PlanningBudget budget) {
-        for (int operation = 0; operation < 32 && !complete; operation++) {
+        return advance(budget, false);
+    }
+
+    private boolean advance(PlanningBudget budget, boolean indexOnly) {
+        if (complete) return true;
+        do {
             if (budget != null) budget.check();
             if (!indexed) {
                 if (stack.isEmpty()) {
                     indexed = true;
                     weights.put(root, BigInteger.ONE);
                     cursor = order.size() - 1;
+                    if (indexOnly) return false;
                     continue;
                 }
                 Frame frame = stack.peek();
                 PlanStep next = null;
                 if (frame.step instanceof PlanStep.Repeat repeat && repeat.times() > 0 && frame.child++ == 0) next = repeat.body();
-                else if (frame.step instanceof PlanStep.Sequence sequence && frame.child < sequence.children().size()) next = sequence.children().get(frame.child++);
+                else if (frame.step instanceof PlanStep.Sequence sequence) {
+                    var children = sequence.children();
+                    if (children instanceof WideRepeat wide) {
+                        if (frame.child++ == 0) next = wide.body;
+                    } else if (frame.child < children.size()) next = children.get(frame.child++);
+                }
                 if (next == null) {
                     if (frame.step instanceof PlanStep.Batch batch && batch.runs() > 0) counts.putIfAbsent(batch.recipe(), BigInteger.ZERO);
                     order.add(frame.step);
@@ -55,7 +88,9 @@ public final class PlanCountComputation {
                         stack.push(new Frame(next));
                     }
                 }
-                continue;
+                // The index owner checks memory at each structural step.
+                // One edge can introduce at most one recipe or one node.
+                return false;
             }
             if (cursor < 0) {
                 complete = true;
@@ -68,22 +103,43 @@ public final class PlanCountComputation {
                 continue;
             }
             PlanStep node = order.get(cursor);
-            BigInteger copies = weights.get(node);
+            // In reverse postorder every parent has finished contributing.
+            // Do not retain increasingly wide counts along nested repeats.
+            BigInteger copies = node instanceof PlanStep.Sequence ? weights.get(node) : weights.remove(node);
             if (node instanceof PlanStep.Batch) {
                 credit(node, copies);
             } else if (node instanceof PlanStep.Repeat repeat) {
-                if (repeat.times() > 0) credit(repeat.body(), copies.multiply(BigInteger.valueOf(repeat.times())));
+                if (repeat.times() > 0) creditRepeat(repeat, copies);
             } else {
                 var children = ((PlanStep.Sequence) node).children();
-                if (child < children.size()) {
+                if (children instanceof WideRepeat wide) {
+                    credit(wide.body, copies.equals(BigInteger.ONE) ? wide.count : wide.count.multiply(copies));
+                } else if (child < children.size()) {
                     credit(children.get(child++), copies);
                     continue;
                 }
+                weights.remove(node);
             }
             cursor--;
             child = 0;
-        }
+        } while (!complete && budget != null && budget.continueTurn());
         return complete;
+    }
+
+    private void creditRepeat(PlanStep.Repeat repeat, BigInteger copies) {
+        // Only carry across adjacent nodes in reverse postorder. No
+        // other edge can still reach that child. A nonzero weight means
+        // another parent has already paid it, so flush before the merge.
+        var factor = BigInteger.valueOf(repeat.times());
+        if (repeat.body() instanceof PlanStep.Repeat inner && inner.times() > 0 &&
+                cursor > 0 && order.get(cursor - 1) == inner && weights.get(inner).signum() == 0) {
+            if (product == null) product = new RepeatedBatch.Product();
+            product.add(factor);
+            weights.put(inner, copies);
+        } else {
+            if (product != null) factor = product.finish(factor);
+            credit(repeat.body(), copies.equals(BigInteger.ONE) ? factor : copies.multiply(factor));
+        }
     }
 
     private void credit(PlanStep step, BigInteger copies) {
@@ -103,9 +159,24 @@ public final class PlanCountComputation {
         }
     }
 
+    boolean counts(PlanStep word) { return complete && root == word; }
+
     public Map<String, BigInteger> result() {
         if (!complete) throw new IllegalStateException("Counts incomplete");
         return Collections.unmodifiableMap(counts);
+    }
+
+    // Tick-side admission is a bound on distinct program edges. Finishing
+    // a frame or propagating its weight does not encounter another edge.
+    static Map<String, BigInteger> bounded(PlanStep step, int edges) {
+        var computation = new PlanCountComputation(step);
+        while (!computation.stack.isEmpty()) {
+            int nodes = computation.order.size();
+            computation.advance(null, true);
+            if (nodes == computation.order.size() && --edges < 0) return Map.of();
+        }
+        while (!computation.step(null)) { /* each indexed edge at most once */ }
+        return computation.result();
     }
 
     public static Map<String, BigInteger> of(PlanStep step) {

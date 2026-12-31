@@ -23,6 +23,7 @@ import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 import java.util.Collections;
+import java.util.List;
 import java.util.Map;
 
 @Mixin(NetworkCraftingProviders.class)
@@ -47,6 +48,9 @@ public abstract class NetworkCraftingProvidersMixin implements GraphProviderVers
 
     @Unique
     private GraphProviderSnapshot gtlcore$removedState;
+
+    @Unique
+    private List<AEKey> gtlcore$removedKeys;
 
     @Unique
     private final RegisteredPatternIndex gtlcore$outputIndex = new RegisteredPatternIndex();
@@ -89,10 +93,11 @@ public abstract class NetworkCraftingProvidersMixin implements GraphProviderVers
 
     @Unique
     private void gtlcore$finishRemoval() {
-        if (gtlcore$removedState != null) {
-            gtlcore$planningGeneration++;
+        if (gtlcore$removedNode != null) {
+            gtlcore$outputIndex.planningChanged(++gtlcore$planningGeneration, gtlcore$removedKeys, List.of());
             gtlcore$removedNode = null;
             gtlcore$removedState = null;
+            gtlcore$removedKeys = null;
         }
     }
 
@@ -103,9 +108,10 @@ public abstract class NetworkCraftingProvidersMixin implements GraphProviderVers
         // a real removal observable. No grid scan or retained removal history.
         gtlcore$finishRemoval();
         Object old = craftingProviders.get(node);
-        if (old instanceof GraphProviderSnapshot snapshot) {
+        if (old != null) {
             gtlcore$removedNode = node;
-            gtlcore$removedState = snapshot;
+            gtlcore$removedState = old instanceof GraphProviderSnapshot snapshot ? snapshot : null;
+            gtlcore$removedKeys = gtlcore$outputIndex.planningKeys(gtlcore$removedState);
         }
     }
 
@@ -113,12 +119,18 @@ public abstract class NetworkCraftingProvidersMixin implements GraphProviderVers
     private void gtlcore$recordRegistration(IGridNode node, CallbackInfo ci) {
         Object current = craftingProviders.get(node);
         if (gtlcore$removedNode == node && current instanceof GraphProviderSnapshot snapshot) {
-            if (!snapshot.gtlcore$samePlanningState(gtlcore$removedState)) gtlcore$planningGeneration++;
+            if (!snapshot.gtlcore$samePlanningState(gtlcore$removedState)) {
+                gtlcore$outputIndex.planningChanged(++gtlcore$planningGeneration, gtlcore$removedKeys, gtlcore$outputIndex.planningKeys(snapshot));
+            }
             gtlcore$removedNode = null;
             gtlcore$removedState = null;
+            gtlcore$removedKeys = null;
         } else {
             gtlcore$finishRemoval();
-            if (current != null) gtlcore$planningGeneration++;
+            if (current != null) {
+                var registration = current instanceof GraphProviderSnapshot snapshot ? snapshot : null;
+                gtlcore$outputIndex.planningChanged(++gtlcore$planningGeneration, List.of(), gtlcore$outputIndex.planningKeys(registration));
+            }
         }
     }
 

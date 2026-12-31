@@ -8,39 +8,38 @@ import java.util.*;
 
 /** Restricted master LP with exact reduced-cost and Farkas pricing over the complete catalog. */
 final class ExactColumnProgram implements AutoCloseable {
+    private final PlanningBudget.Charges charges = new PlanningBudget.Charges();
 
     private final List<ExactLinearProgram.Constraint> rows;
     private final BigInteger[] objective;
     private final PlanningBudget budget;
     private final BitSet selected = new BitSet();
-    private final long allowance;
     private ExactLinearProgram master;
     private int[] columns, rowIds;
     private ExactRational[] point, dual, certificate;
     private ExactLinearProgram.Result result;
     private long memory, work;
-    private int rounds, added;
+    private long rounds;
 
-    ExactColumnProgram(int variables, List<ExactLinearProgram.Constraint> rows, BigInteger[] objective, PlanningBudget budget) {
+    ExactColumnProgram(List<ExactLinearProgram.Constraint> rows, BigInteger[] objective, long entries, PlanningBudget budget) {
         this.rows = rows;
-        this.objective = objective.clone();
+        this.objective = objective;
         this.budget = budget;
-        allowance = Math.min(262144, budget.remainingWork() / 16);
-        long terms = rows.stream().mapToLong(r -> r.terms().size()).sum();
-        long bytes = 4096L + 192L * variables + 128L * rows.size() + 192L * terms;
-        if (variables > 4096 || rows.size() > 4096 || terms > 65536 || allowance < 4096 || !budget.tryReserve(bytes)) {
+        long base = 4096L + 192L * objective.length + 128L * rows.size();
+        if (entries < 0 || entries > (Long.MAX_VALUE - base) / 192L ||
+                !budget.tryReserve(base + 192L * entries)) {
             result = ExactLinearProgram.Result.UNKNOWN;
             return;
         }
+        long bytes = base + 192L * entries;
         memory = bytes;
     }
 
     boolean step() {
         if (result != null) return true;
-        long before = budget.threadWork();
+        long before = budget.threadTicks();
         try {
             budget.check();
-            if (work >= allowance || rounds >= 24 || selected.cardinality() > 192) return finish(ExactLinearProgram.Result.UNKNOWN);
             if (master == null) {
                 columns = selected.stream().toArray();
                 int[] inverse = new int[objective.length];
@@ -49,6 +48,7 @@ final class ExactColumnProgram implements AutoCloseable {
                 List<ExactLinearProgram.Constraint> projected = new ArrayList<>();
                 List<Integer> ids = new ArrayList<>();
                 for (int r = 0; r < rows.size(); r++) {
+                    budget.operation(PlanningBudget.Operation.SCAN, 0);
                     var row = rows.get(r);
                     Map<Integer, BigInteger> terms = new LinkedHashMap<>();
                     for (var e : row.terms().entrySet()) {
@@ -90,19 +90,32 @@ final class ExactColumnProgram implements AutoCloseable {
                     sums[e.getKey()] = sums[e.getKey()].add(weights[r].multiply(ExactRational.of(e.getValue())));
                 }
             }
-            var improving = new ArrayList<Integer>();
+            // Add the steepest improving column and up to one per other
+            // basis position. Each retry strictly enlarges the restricted
+            // model. Missing storage or an incomplete master proves nothing.
+            int best = -1, companions = 0;
+            ExactRational bestCost = ExactRational.ZERO;
             for (int j = 0; j < sums.length; j++) {
                 budget.check();
-                if (sums[j].compareTo(farkas ? ExactRational.ZERO : ExactRational.of(objective[j])) < 0) {
-                    if (selected.get(j)) return finish(ExactLinearProgram.Result.UNKNOWN);
-                    improving.add(j);
+                ExactRational cost = farkas ? sums[j] : sums[j].subtract(ExactRational.of(objective[j]));
+                if (cost.signum() >= 0) continue;
+                if (selected.get(j)) return finish(ExactLinearProgram.Result.UNKNOWN);
+                int next = j;
+                if (cost.compareTo(bestCost) < 0) {
+                    next = best;
+                    best = j;
+                    bestCost = cost;
+                }
+                if (next >= 0 && companions < rowIds.length - 1) {
+                    selected.set(next);
+                    companions++;
                 }
             }
-            if (improving.isEmpty()) {
+            if (best < 0) {
                 if (farkas) {
                     if (bound.signum() >= 0) return finish(ExactLinearProgram.Result.UNKNOWN);
                     certificate = weights;
-                    if (budget.proofJournal() != null) budget.proofJournal().add(CountProof.certificate(
+                    budget.exportProof(sink -> sink.addCertificate(
                             "complete_column_farkas", objective.length, rows, List.of(), weights, true));
                     return finish(ExactLinearProgram.Result.INFEASIBLE);
                 }
@@ -129,25 +142,20 @@ final class ExactColumnProgram implements AutoCloseable {
                 dual = weights;
                 return finish(ExactLinearProgram.Result.OPTIMAL);
             }
-            improving.sort(Comparator.<Integer, ExactRational>comparing(j -> sums[j].subtract(
-                    farkas ? ExactRational.ZERO : ExactRational.of(objective[j]))).thenComparingInt(j -> j));
-            for (int j : improving.subList(0, Math.min(16, improving.size()))) {
-                selected.set(j);
-                added++;
-            }
+            selected.set(best);
             master.close();
             master = null;
             return false;
         } catch (ExactRational.PrecisionLimit limit) {
             return finish(ExactLinearProgram.Result.UNKNOWN);
         } finally {
-            work += budget.threadWork() - before;
+            work += charges.add(budget, before);
         }
     }
 
     private boolean finish(ExactLinearProgram.Result value) {
         result = value;
-        budget.note("column_pricing", "result=" + value + "; variables=" + objective.length + "; selected=" + selected.cardinality() + "; rounds=" + rounds + "; priced=" + added + "; work=" + work);
+        budget.note("column_pricing", "result=" + value + "; variables=" + objective.length + "; selected=" + selected.cardinality() + "; rounds=" + rounds + "; work=" + work);
         return true;
     }
 

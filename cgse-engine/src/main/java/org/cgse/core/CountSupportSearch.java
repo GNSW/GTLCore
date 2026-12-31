@@ -6,9 +6,9 @@ package org.cgse.core;
 import java.math.BigInteger;
 import java.util.*;
 
-/** Small support reachability aid; only an independently checked closed set is a cut. */
+/** Reachability in the support of a physically blocked vector. A cut needs the original arcs. */
 final class CountSupportSearch<K> implements AutoCloseable {
-
+    private final PlanningBudget.Charges charges = new PlanningBudget.Charges();
     enum Result {
         WITNESS,
         CLOSED,
@@ -19,182 +19,271 @@ final class CountSupportSearch<K> implements AutoCloseable {
 
     private final RecipeCountModel<K> model;
     private final PlanningBudget budget;
-    private final List<Integer> support = new ArrayList<>();
-    private final Map<List<BigInteger>, Node> reached = new LinkedHashMap<>();
-    private Queue<Node> pending = new ArrayDeque<>();
+    private final BitSet support = new BitSet();
+    private Map<List<BigInteger>, Node> reached = new LinkedHashMap<>();
+    private Queue<Node> pending;
     private final BitSet exits = new BitSet();
-    private final long allowance;
-    private final int stateLimit;
-    private final List<K> productionKeys;
-    private BigInteger[][] inputs, changes;
+    private boolean repairing;
+    private List<K> productionKeys;
     private BigInteger[] goals;
     private BigInteger[] gains;
     private List<BigInteger> initial;
     private Node active;
     private int cursor;
-    private Iterator<Node> validating;
+    private Iterator<Node> validating, projecting;
+    private Map<List<BigInteger>, Node> projected;
     private long memory, work;
     private Result result;
     private PlanStep witness;
     private BigInteger[] counts;
     private ExactLinearProgram.Constraint cut;
-    private boolean repairing;
     private int certifiedStates;
-    private long distanceWork;
+    private Node tracing;
+    private BigInteger repetitions;
+    private ArrayList<PlanStep> path;
+    private int checkedRows;
 
     CountSupportSearch(RecipeCountModel<K> model, BigInteger[] candidate, PlanningBudget budget) {
         this(model, candidate, budget, false);
     }
 
     static <K> CountSupportSearch<K> allSources(RecipeCountModel<K> model, PlanningBudget budget) {
-        BigInteger[] counts = new BigInteger[model.recipes.size()];
-        Arrays.fill(counts, BigInteger.ONE);
-        return new CountSupportSearch<>(model, counts, budget, true);
+        return new CountSupportSearch<>(model, null, budget, true);
+    }
+
+    boolean allSources() {
+        return support.cardinality() == model.recipes.size();
+    }
+
+    private boolean retain(long bytes) {
+        // This auxiliary visit must not evict another search to grow its marking cache.
+        if (!budget.tryReserveSpare(bytes)) return false;
+        memory += bytes;
+        return true;
     }
 
     private CountSupportSearch(RecipeCountModel<K> model, BigInteger[] candidate, PlanningBudget budget, boolean full) {
         this.model = model;
         this.budget = budget;
-        // Support repair must satisfy physical production as well as final
-        // stock. Otherwise a stocked target returns an empty "witness" and
-        // permanently finishes this arm before it explores any firing.
-        productionKeys = List.copyOf(model.productionGoals.keySet());
-        allowance = Math.min(full ? 65_536 : 16_384, budget.remainingWork() / 16);
-        stateLimit = full ? 4096 : 1024;
-        for (int i = 0; i < candidate.length; i++) if (candidate[i].signum() > 0) support.add(i);
-        if (model.keys.size() > 16 || support.size() > (full ? 32 : 16) || allowance < 512 ||
-                model.recipes.stream().anyMatch(GraphRecipe::batchSensitiveInputs)) {
+        int recipes = model.recipes.size();
+        if (!full && candidate.length != recipes) throw new IllegalArgumentException("Incomplete support");
+        long size = (long) model.keys.size() + model.productionGoals.size();
+        // One initial state, a transient successor, goal vectors, support and exit bits.
+        // All other retained states are acquired as discovered, never as a hypothetical graph.
+        if (size > Integer.MAX_VALUE - 8 || !retain(1536 + 256 * size + 48L * recipes)) {
             result = Result.UNKNOWN;
             return;
         }
-        int dimensions = model.keys.size() + productionKeys.size();
-        long bytes = (long) stateLimit * (256 + 96L * dimensions);
-        if (!budget.tryReserve(bytes)) {
-            result = Result.UNKNOWN;
-            return;
-        }
-        memory = bytes;
-        long preparationStarted = budget.threadWork();
+        long preparationStarted = budget.threadTicks();
         try {
-            inputs = new BigInteger[support.size()][dimensions];
-            changes = new BigInteger[support.size()][dimensions];
-            goals = new BigInteger[dimensions];
-            var stock = new ArrayList<BigInteger>();
+            for (int i = 0; i < recipes; ++i) {
+                budget.check();
+                // Unit firings cannot certify closure when configurations are consumed per push.
+                if (model.recipes.get(i).batchSensitiveInputs()) {
+                    close();
+                    result = Result.UNKNOWN;
+                    return;
+                }
+                if (full || candidate[i].signum() > 0) support.set(i);
+            }
+            // Production progress must be tracked separately from initial target credit.
+            productionKeys = List.copyOf(model.productionGoals.keySet());
+            goals = new BigInteger[(int) size];
+            var stock = new ArrayList<BigInteger>((int) size);
             for (int k = 0; k < model.keys.size(); k++) {
+                budget.check();
                 K key = model.keys.get(k);
                 boolean supplied = model.external.contains(key);
                 stock.add(supplied ? BigInteger.ZERO : PlanningInventory.exactAmount(model.stock, key));
                 goals[k] = supplied ? BigInteger.ZERO : model.goal(key);
-                for (int i = 0; i < support.size(); i++) {
-                    budget.check();
-                    var recipe = model.recipes.get(support.get(i));
-                    inputs[i][k] = supplied ? BigInteger.ZERO : BigInteger.valueOf(recipe.inputs().getOrDefault(key, 0L));
-                    changes[i][k] = supplied ? BigInteger.ZERO : RecipeCountModel.delta(recipe, key);
-                }
             }
             for (K key : productionKeys) {
                 int k = stock.size();
+                budget.check();
                 goals[k] = model.productionGoals.get(key);
-                for (int i = 0; i < support.size(); i++) {
-                    budget.check();
-                    inputs[i][k] = BigInteger.ZERO;
-                    changes[i][k] = BigInteger.valueOf(model.recipes.get(support.get(i)).executionOutputs().getOrDefault(key, 0L));
-                }
                 stock.add(BigInteger.ZERO);
             }
             initial = List.copyOf(stock);
+            repairing = allSources();
+            pending = repairing ? new PriorityQueue<>(Comparator.<Node, BigInteger>comparing(Node::gap)
+                    .thenComparingInt(Node::depth)) : new ArrayDeque<>();
+            if (repairing) indexGains();
             Node root = new Node(initial, null, -1, BigInteger.ZERO, 0);
             reached.put(initial, root);
             pending.add(root);
-            if (full) startRepair();
         } catch (RuntimeException | Error failure) {
             close();
             throw failure;
         } finally {
-            work += budget.threadWork() - preparationStarted;
+            work += charges.add(budget, preparationStarted);
         }
     }
 
     boolean step() {
         if (result != null) return true;
-        long before = budget.threadWork();
+        long before = budget.threadTicks();
         try {
             budget.check();
-            if (work >= allowance) return finish(cut == null ? Result.UNKNOWN : Result.CLOSED);
+            if (tracing != null) return trace();
+            if (projecting != null) return projectMaterial();
             if (active == null) {
                 if (validating != null) {
-                    if (!validating.hasNext()) {
-                        Map<Integer, BigInteger> outside = new LinkedHashMap<>();
-                        for (int i = exits.nextSetBit(0); i >= 0; i = exits.nextSetBit(i + 1)) outside.put(i, BigInteger.ONE.negate());
-                        cut = new ExactLinearProgram.Constraint(outside, BigInteger.ONE.negate());
-                        certifiedStates = reached.size();
-                        return finish(Result.CLOSED);
-                    }
                     active = validating.next();
-                    if (materialGoal(active.marking())) throw new IllegalStateException("Invalid support certificate goal");
+                    cursor = -1;
                 } else {
                     if (pending.isEmpty()) {
                         // Capped production progress is not a material arc.
                         // Only project it away when the resulting material set
                         // still excludes every goal; then independently check
                         // closure using the original recipe inputs/outputs.
-                        if (!productionKeys.isEmpty() && !projectMaterials()) return finish(Result.UNKNOWN);
-                        // A second pass checks the certificate independently of
-                        // discovery order and the candidate recipe counts.
-                        if (!reached.containsKey(initial)) throw new IllegalStateException("Invalid support certificate initial");
-                        validating = reached.values().iterator();
+                        if (!productionKeys.isEmpty()) {
+                            projected = new LinkedHashMap<>();
+                            projecting = reached.values().iterator();
+                        } else startValidation();
                         return false;
                     }
                     active = pending.remove();
-                    if (goal(active.marking())) {
-                        var path = new ArrayList<PlanStep>();
-                        counts = new BigInteger[model.recipes.size()];
-                        Arrays.fill(counts, BigInteger.ZERO);
-                        for (Node n = active; n.parent() != null; n = n.parent()) {
-                            int recipe = support.get(n.recipe());
-                            path.add(PlanStep.batch(model.recipes.get(recipe).id(), BigInteger.ONE));
-                            counts[recipe] = counts[recipe].add(BigInteger.ONE);
-                        }
-                        Collections.reverse(path);
-                        witness = new PlanStep.Sequence(path);
-                        return finish(Result.WITNESS);
-                    }
+                    cursor = support.nextSetBit(0);
+                    if (active.parent() == null && goal(initial)) return beginPath(active, BigInteger.ONE);
                 }
-                cursor = 0;
             }
-            if (cursor == (validating == null ? support.size() : model.recipes.size())) {
+            if (validating != null) return validateArc();
+            if (cursor < 0) {
                 active = null;
                 return false;
             }
-            int recipe = cursor++;
-            List<BigInteger> next = validating == null ? successor(active.marking(), recipe) : checkedSuccessor(active.marking(), recipe);
-            if (next == null) return false;
-            if (validating != null) {
-                if (!reached.containsKey(next)) {
-                    if (support.contains(recipe)) throw new IllegalStateException("Invalid support certificate boundary");
-                    exits.set(recipe);
-                }
-            } else if (!reached.containsKey(next)) {
-                if (reached.size() == stateLimit) return finish(cut == null ? Result.UNKNOWN : Result.CLOSED);
-                Node node = new Node(next, active, recipe, repairing ? distance(next) : BigInteger.ZERO, active.depth() + 1);
+            List<BigInteger> next = successor(active.marking(), cursor);
+            if (next != null && !reached.containsKey(next)) {
+                var recipe = model.recipes.get(cursor);
+                long ports = (long) recipe.inputs().size() + recipe.outputs().size() + productionKeys.size();
+                // Each immutable coordinate vector stores one reference per key;
+                // no other copy survives this step. Reserve numeric storage only
+                // for touched coordinates and retain the map and witness links.
+                long bytes = 384L + 8L * next.size() + 96L * Math.min(next.size(), ports);
+                if (active.depth() == Integer.MAX_VALUE || reached.size() == Integer.MAX_VALUE ||
+                        !retain(bytes)) return finish(Result.UNKNOWN);
+                var node = new Node(next, active, cursor, repairing ? distance(next) : BigInteger.ZERO,
+                        active.depth() + 1);
+                if (goal(next)) return beginPath(node, BigInteger.ONE);
+                BigInteger repetitions = repeatCount(next);
+                if (repetitions != null) return beginPath(node, repetitions);
                 reached.put(next, node);
                 pending.add(node);
             }
+            cursor = support.nextSetBit(cursor + 1);
             return false;
         } finally {
-            work += budget.threadWork() - before;
+            work += charges.add(budget, before);
         }
     }
 
-    private List<BigInteger> successor(List<BigInteger> marking, int recipe) {
-        var next = new ArrayList<BigInteger>();
-        for (int k = 0; k < goals.length; k++) {
+    private void startValidation() {
+        if (!reached.containsKey(initial)) throw new IllegalStateException("Invalid support certificate initial");
+        validating = reached.values().iterator();
+    }
+
+    // A path that leaves every initial stock nondecreasing can be fired again.
+    // Capped production progress underestimates actual returns. Only a proposal:
+    // assembly and replay still validate the original recipe and inventory.
+    private BigInteger repeatCount(List<BigInteger> next) {
+        BigInteger copies = BigInteger.ONE;
+        for (int k = 0; k < goals.length; ++k) {
             budget.check();
-            if (marking.get(k).compareTo(inputs[recipe][k]) < 0) return null;
-            BigInteger value = marking.get(k).add(changes[recipe][k]);
-            next.add(k < model.keys.size() ? value : value.min(goals[k]));
+            BigInteger delta = next.get(k).subtract(initial.get(k));
+            if (delta.signum() < 0) return null;
+            BigInteger gap = goals[k].subtract(initial.get(k));
+            if (gap.signum() <= 0) continue;
+            if (delta.signum() == 0) return null;
+            copies = copies.max(CheckedAmounts.ceilDiv(gap, delta));
+        }
+        return copies;
+    }
+
+    private boolean beginPath(Node terminal, BigInteger copies) {
+        budget.charge(model.recipes.size());
+        tracing = terminal;
+        repetitions = copies;
+        path = new ArrayList<>(terminal.depth());
+        counts = new BigInteger[model.recipes.size()];
+        Arrays.fill(counts, BigInteger.ZERO);
+        return false;
+    }
+
+    private boolean trace() {
+        if (tracing.parent() != null) {
+            int recipe = tracing.recipe();
+            path.add(new PlanStep.Batch(model.recipes.get(recipe).id(), 1));
+            counts[recipe] = counts[recipe].add(repetitions);
+            tracing = tracing.parent();
+            return false;
+        }
+        // A forced target can require positive net gain in addition to
+        // production. Recheck all original rows, without any child guard.
+        if (checkedRows < model.constraints.size()) {
+            if (!CountBounds.holds(model.constraints.get(checkedRows), counts, budget))
+                return finish(Result.UNKNOWN);
+            checkedRows++;
+            return false;
+        }
+        Collections.reverse(path);
+        // Keep the sequence even for a single firing, so repeated reuse of one
+        // input token cannot turn into a batch needing every copy up front.
+        var sequence = new PlanStep.Sequence(path);
+        witness = repetitions.equals(BigInteger.ONE) ? sequence : PlanStep.repeat(sequence, repetitions);
+        return finish(Result.WITNESS);
+    }
+
+    private boolean validateArc() {
+        if (cursor < 0) {
+            if (materialGoal(active.marking())) throw new IllegalStateException("Invalid support certificate goal");
+            cursor = 0;
+        }
+        if (cursor < model.recipes.size()) {
+            var next = checkedSuccessor(active.marking(), cursor);
+            if (next != null && !reached.containsKey(next)) {
+                if (support.get(cursor)) throw new IllegalStateException("Invalid support certificate boundary");
+                exits.set(cursor);
+            }
+            // Advance only after the original-arc check has been paid.
+            if (++cursor < model.recipes.size()) return false;
+        }
+        active = null;
+        if (validating.hasNext()) return false;
+        // Seal on the last checked arc. An exit is a local cut only.
+        Map<Integer, BigInteger> outside = new LinkedHashMap<>();
+        for (int i = exits.nextSetBit(0); i >= 0; i = exits.nextSetBit(i + 1)) outside.put(i, BigInteger.ONE.negate());
+        cut = new ExactLinearProgram.Constraint(outside, BigInteger.ONE.negate());
+        certifiedStates = reached.size();
+        return finish(Result.CLOSED);
+    }
+
+    private List<BigInteger> successor(List<BigInteger> marking, int recipe) {
+        var arc = model.recipes.get(recipe);
+        for (var input : arc.inputs().entrySet()) {
+            budget.check();
+            if (!model.external.contains(input.getKey()) &&
+                    marking.get(model.ids.get(input.getKey())).compareTo(BigInteger.valueOf(input.getValue())) < 0)
+                return null;
+        }
+        // Use the model's net change for discovery. The certificate validator
+        // independently debits inputs before adding all original outputs.
+        budget.charge(marking.size());
+        var next = new ArrayList<>(marking);
+        for (K key : arc.inputs().keySet()) apply(arc, key, next);
+        for (K key : arc.outputs().keySet()) if (!arc.inputs().containsKey(key)) apply(arc, key, next);
+        for (int p = 0; p < productionKeys.size(); ++p) {
+            int k = model.keys.size() + p;
+            long gain = arc.executionOutputs().getOrDefault(productionKeys.get(p), 0L);
+            if (gain != 0) next.set(k, marking.get(k).add(BigInteger.valueOf(gain)).min(goals[k]));
         }
         return List.copyOf(next);
+    }
+
+    private void apply(GraphRecipe<K> recipe, K key, List<BigInteger> next) {
+        budget.check();
+        Integer index = model.ids.get(key);
+        if (index == null || model.external.contains(key)) return;
+        next.set(index, next.get(index).add(RecipeCountModel.delta(recipe, key)));
     }
 
     private List<BigInteger> checkedSuccessor(List<BigInteger> marking, int recipeId) {
@@ -207,6 +296,7 @@ final class CountSupportSearch<K> implements AutoCloseable {
             budget.check();
             if (marking.get(model.ids.get(input.getKey())).compareTo(BigInteger.valueOf(input.getValue())) < 0) return null;
         }
+        budget.charge(marking.size());
         var next = new ArrayList<>(marking);
         for (var input : recipe.inputs().entrySet()) if (!model.external.contains(input.getKey())) {
             budget.check();
@@ -221,101 +311,34 @@ final class CountSupportSearch<K> implements AutoCloseable {
         return List.copyOf(next);
     }
 
-    private void startRepair() {
-        // Owned by one request-level continuation, not restarted for each dead
-        // count vector. Its marking cache and unused allowance survive slices.
-        repairing = true;
-        support.clear();
-        for (int i = 0; i < model.recipes.size(); i++) support.add(i);
-        inputs = new BigInteger[support.size()][goals.length];
-        changes = new BigInteger[support.size()][goals.length];
+    private void indexGains() {
         gains = new BigInteger[goals.length];
         Arrays.fill(gains, BigInteger.ONE);
-        for (int i = 0; i < support.size(); i++) for (int k = 0; k < model.keys.size(); k++) {
-            budget.check();
-            K key = model.keys.get(k);
-            inputs[i][k] = model.external.contains(key) ? BigInteger.ZERO : BigInteger.valueOf(model.recipes.get(i).inputs().getOrDefault(key, 0L));
-            changes[i][k] = model.external.contains(key) ? BigInteger.ZERO : RecipeCountModel.delta(model.recipes.get(i), key);
-            gains[k] = gains[k].max(changes[i][k]);
-        }
-        for (int i = 0; i < support.size(); i++) for (int p = 0; p < productionKeys.size(); p++) {
-            budget.check();
-            int k = model.keys.size() + p;
-            inputs[i][k] = BigInteger.ZERO;
-            changes[i][k] = BigInteger.valueOf(model.recipes.get(i).executionOutputs().getOrDefault(productionKeys.get(p), 0L));
-            gains[k] = gains[k].max(changes[i][k]);
-        }
-        for (int p = 0; p < productionKeys.size(); p++) {
-            int k = model.keys.size() + p;
-            budget.check();
-            // This aid explores individual firings, with at most stateLimit-1
-            // edges in a simple witness path. Huge repeated orders belong to
-            // the batched solvers, not an inevitably exhausted marking search.
-            if (goals[k].compareTo(gains[k].multiply(BigInteger.valueOf(stateLimit - 1L))) > 0) {
-                result = Result.UNKNOWN;
-                return;
+        for (var recipe : model.recipes) {
+            for (K key : recipe.outputs().keySet()) {
+                budget.check();
+                Integer id = model.ids.get(key);
+                if (id != null && !model.external.contains(key))
+                    gains[id] = gains[id].max(RecipeCountModel.delta(recipe, key));
+            }
+            for (int p = 0; p < productionKeys.size(); ++p) {
+                budget.check();
+                int k = model.keys.size() + p;
+                long amount = recipe.executionOutputs().getOrDefault(productionKeys.get(p), 0L);
+                gains[k] = gains[k].max(BigInteger.valueOf(amount));
             }
         }
-        reached.clear();
-        pending = new PriorityQueue<>(Comparator.<Node, BigInteger>comparing(Node::gap).thenComparingInt(Node::depth));
-        active = null;
-        validating = null;
-        Node root = new Node(initial, null, -1, distance(initial), 0);
-        reached.put(initial, root);
-        pending.add(root);
     }
 
+    // Ranking only. No inability to make progress or coordinate estimate is a proof.
     private BigInteger distance(List<BigInteger> marking) {
-        // Search order only: ignoring competition and startup, how many firings
-        // would the largest single-resource gain need? Keep exact magnitudes,
-        // including differences of one above the double/long precision range.
         BigInteger result = BigInteger.ZERO;
         for (int k = 0; k < goals.length; k++) {
             budget.check();
-            BigInteger gap = goals[k].subtract(marking.get(k)).max(BigInteger.ZERO);
-            result = result.max(CheckedAmounts.ceilDiv(gap, gains[k]));
+            BigInteger gap = goals[k].subtract(marking.get(k));
+            if (gap.signum() > 0) result = result.max(CheckedAmounts.ceilDiv(gap, gains[k]));
         }
-        if (!repairing || distanceWork >= allowance / 8) return result;
-        // A relaxed AND/OR graph: all inputs of a producer must be reachable,
-        // while any producer may supply a resource. Ignore consumption and
-        // competition. These distances rank states only; an unreachable hint
-        // neither prunes a state nor contributes to a closed-set certificate.
-        long before = budget.threadWork();
-        BigInteger[] depths = new BigInteger[goals.length];
-        try {
-            boolean changed = true;
-            for (int round = 0; changed && round < goals.length; round++) {
-                changed = false;
-                for (int i = 0; i < support.size(); i++) {
-                    BigInteger depth = BigInteger.ZERO;
-                    for (int k = 0; k < goals.length; k++) {
-                        budget.check();
-                        BigInteger deficit = inputs[i][k].subtract(marking.get(k));
-                        if (deficit.signum() <= 0) continue;
-                        if (depths[k] == null) {
-                            depth = null;
-                            break;
-                        }
-                        depth = depth.max(depths[k].add(CheckedAmounts.ceilDiv(deficit, gains[k])));
-                    }
-                    if (depth != null) for (int k = 0; k < goals.length; k++) {
-                        budget.check();
-                        if (changes[i][k].signum() > 0 && (depths[k] == null || depth.compareTo(depths[k]) < 0)) {
-                            depths[k] = depth;
-                            changed = true;
-                        }
-                    }
-                    if (distanceWork + budget.threadWork() - before >= allowance / 8) return result;
-                }
-            }
-            for (int k = 0; k < goals.length; k++) {
-                BigInteger gap = goals[k].subtract(marking.get(k));
-                if (gap.signum() > 0 && depths[k] != null) result = result.max(depths[k].add(CheckedAmounts.ceilDiv(gap, gains[k])));
-            }
-            return result;
-        } finally {
-            distanceWork += budget.threadWork() - before;
-        }
+        return result;
     }
 
     private boolean goal(List<BigInteger> marking) {
@@ -334,32 +357,42 @@ final class CountSupportSearch<K> implements AutoCloseable {
         return true;
     }
 
-    private boolean projectMaterials() {
-        for (Node node : reached.values()) if (materialGoal(node.marking())) return false;
-        var projected = new LinkedHashMap<List<BigInteger>, Node>();
-        for (Node node : reached.values()) {
-            budget.charge(1 + model.keys.size());
-            var marking = List.copyOf(node.marking().subList(0, model.keys.size()));
-            projected.putIfAbsent(marking, new Node(marking, null, -1, BigInteger.ZERO, 0));
+    private boolean projectMaterial() {
+        var node = projecting.next();
+        if (materialGoal(node.marking())) return finish(Result.UNKNOWN);
+        budget.charge(1 + model.keys.size());
+        // The discovery snapshots are immutable. A projected key can share
+        // its backing vector and numeric entries until validation completes.
+        var marking = node.marking().subList(0, model.keys.size());
+        if (!projected.containsKey(marking)) {
+            if (!retain(192L)) return finish(Result.UNKNOWN);
+            projected.put(marking, new Node(marking, null, -1, BigInteger.ZERO, 0));
         }
-        reached.clear();
-        reached.putAll(projected);
-        initial = List.copyOf(initial.subList(0, model.keys.size()));
-        return true;
+        if (!projecting.hasNext()) {
+            projecting = null;
+            reached = projected;
+            projected = null;
+            initial = initial.subList(0, model.keys.size());
+            startValidation();
+        }
+        return false;
     }
 
     private boolean finish(Result value) {
-        if (value == Result.CLOSED && budget.proofJournal() != null) {
+        result = value;
+        if (value == Result.CLOSED) budget.exportProof(journal -> {
+            long cells = (long) model.keys.size() * (2L * model.recipes.size() + 2 + reached.size());
+            if (cells > Long.MAX_VALUE / 96 ||
+                    !journal.prepare(cells + model.recipes.size() + reached.size(), 96L * cells)) return;
             List<List<BigInteger>> originalInputs = new ArrayList<>(), originalOutputs = new ArrayList<>();
             for (var recipe : model.recipes) {
                 originalInputs.add(model.keys.stream().map(key -> model.external.contains(key) ? BigInteger.ZERO : BigInteger.valueOf(recipe.inputs().getOrDefault(key, 0L))).toList());
                 originalOutputs.add(model.keys.stream().map(key -> model.external.contains(key) ? BigInteger.ZERO : BigInteger.valueOf(recipe.outputs().getOrDefault(key, 0L))).toList());
             }
-            budget.proofJournal().add(new ExecutionProof.Certificate("execution_support:requires_boundary_recipe", ExecutionProof.Kind.FORWARD_BOUNDARY,
+            journal.add(new ExecutionProof.Certificate("execution_support:requires_boundary_recipe", ExecutionProof.Kind.FORWARD_BOUNDARY,
                     initial, List.of(Arrays.copyOf(goals, model.keys.size())), originalInputs, originalOutputs, reached.keySet().stream().toList(), exits.stream().boxed().collect(java.util.stream.Collectors.toSet())));
-        }
-        result = value;
-        budget.note("count_support", "result=" + value + "; recipes=" + support.size() + "; states=" + reached.size() +
+        });
+        budget.note("count_support", "result=" + value + "; recipes=" + support.cardinality() + "; states=" + reached.size() +
                 "; certified_states=" + certifiedStates + "; exits=" + exits.cardinality() + "; repair=" + repairing + "; work=" + work);
         close();
         return true;
@@ -374,7 +407,7 @@ final class CountSupportSearch<K> implements AutoCloseable {
     }
 
     BigInteger[] counts() {
-        return counts;
+        return result == Result.WITNESS ? counts : null;
     }
 
     ExactLinearProgram.Constraint cut() {
@@ -383,10 +416,16 @@ final class CountSupportSearch<K> implements AutoCloseable {
 
     @Override
     public void close() {
-        pending.clear();
-        reached.clear();
-        active = null;
-        validating = null;
+        pending = null;
+        reached = null;
+        active = tracing = null;
+        if (result != Result.WITNESS) counts = null;
+        path = null;
+        validating = projecting = null;
+        projected = null;
+        gains = goals = null;
+        initial = null;
+        productionKeys = null;
         budget.release(memory);
         memory = 0;
     }

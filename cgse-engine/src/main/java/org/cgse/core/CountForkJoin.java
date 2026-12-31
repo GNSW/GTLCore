@@ -7,7 +7,7 @@ import java.math.BigInteger;
 import java.util.*;
 
 /**
- * Optional constructive probe for a small peeled suffix. Index shortest arms from
+ * Optional constructive probe for a peeled suffix. Index shortest arms from
  * initially fundable binary forks. A join must trace to opposite arms of one fork
  * and return a resource it used. A missed path or unfunded word has no proof value.
  */
@@ -32,11 +32,11 @@ final class CountForkJoin<K> implements CountShellCompilation.Proposal {
     private int cursor, nextJoin;
     private Iterator<Integer> adjacent = Collections.emptyIterator();
     private K from;
-    private long memory, started, allowance;
+    private long memory;
 
     static <K> CountForkJoin<K> create(RecipeCountModel<K> model, CountShellCompilation<K> shell) {
         if (!shell.possibleForkJoin() || !shell.targetPeeled() || model.graphMode != GraphMode.FULL ||
-                !model.budget.nextEnabled() || model.budget.proofJournal() != null) return null;
+                model.budget.proofJournal() != null) return null;
         // One predecessor per key, one edge per unary arm recipe. Accepted
         // words use disjoint recipes, including their compressed repetitions.
         long bytes = 4096L + 1536L * model.recipes.size() + 2048L * model.keys.size();
@@ -58,9 +58,7 @@ final class CountForkJoin<K> implements CountShellCompilation.Proposal {
     }
 
     @Override
-    public boolean step(long remainingWork) {
-        started = budget.threadWork();
-        allowance = remainingWork;
+    public boolean step() {
         try {
             return advance();
         } catch (Stop stop) {
@@ -69,7 +67,6 @@ final class CountForkJoin<K> implements CountShellCompilation.Proposal {
     }
 
     private void charge(int bits) {
-        if (budget.threadWork() - started >= allowance) throw new Stop();
         budget.operation(PlanningBudget.Operation.INTEGER, bits);
     }
 
@@ -134,11 +131,19 @@ final class CountForkJoin<K> implements CountShellCompilation.Proposal {
             edges.computeIfAbsent(missing, ignored -> new ArrayList<>()).add(id);
     }
 
+    // Per-action and per-key storage includes the first 128 bytes. Wider
+    // retained numbers draw on the request account, never a local work cap.
+    private void account(BigInteger value) {
+        long extra = (value.bitLength() + 7L) / 8 - 128;
+        if (extra <= 0) return;
+        if (!budget.tryReserve(extra)) throw new Stop();
+        memory += extra;
+    }
+
     private BigInteger available(K key) {
         BigInteger value = held.get(key);
         if (value != null) return value;
         value = PlanningInventory.exactAmount(model.stock, key);
-        if (value.bitLength() > CountShellCompilation.MAX_BITS) throw new Stop();
         return value;
     }
 
@@ -192,7 +197,7 @@ final class CountForkJoin<K> implements CountShellCompilation.Proposal {
             word.addFirst(new Action(path.via(), runs));
             key = path.predecessor();
             need = runs.multiply(BigInteger.valueOf(recipe.inputs().get(key)));
-            if (need.bitLength() > CountShellCompilation.MAX_BITS) return null;
+            account(need);
         }
     }
 
@@ -221,12 +226,15 @@ final class CountForkJoin<K> implements CountShellCompilation.Proposal {
         }
         for (var entry : delta.entrySet()) {
             charge(copies.bitLength() + entry.getValue().bitLength());
-            held.put(entry.getKey(), available(entry.getKey()).add(entry.getValue().multiply(copies)));
+            var next = available(entry.getKey()).add(entry.getValue().multiply(copies));
+            account(next);
+            held.put(entry.getKey(), next);
         }
         var body = new ArrayList<PlanStep>();
         for (Action action : word) {
             charge(action.runs().bitLength() + copies.bitLength());
             counts[action.id()] = action.runs().multiply(copies);
+            account(counts[action.id()]);
             body.add(PlanStep.batch(model.recipes.get(action.id()).id(), action.runs()));
         }
         PlanStep block = new PlanStep.Sequence(body);

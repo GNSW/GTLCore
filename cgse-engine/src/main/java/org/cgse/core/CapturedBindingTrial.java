@@ -20,12 +20,14 @@ final class CapturedBindingTrial<K> implements AutoCloseable {
     private final List<GraphRecipe<K>> recipes = new ArrayList<>();
     private final Map<String, BigInteger> counts = new LinkedHashMap<>();
     private final Map<Integer, List<BigInteger>> ordinals = new LinkedHashMap<>();
-    private List<PlanStep> ordered;
+    private List<PlanStep> ordered, period;
+    private int width;
+    private BigInteger copies;
     private CatalogIndex<K> indexing;
     private GraphDomainCompilation<K> domain;
     private boolean checked;
     private long bytes;
-    private long fingerprint;
+    private long fingerprint, bindings;
 
     CapturedBindingTrial(PlanningBudget budget) {
         this.budget = budget;
@@ -37,6 +39,13 @@ final class CapturedBindingTrial<K> implements AutoCloseable {
         bytes += amount;
     }
 
+    static final class BindingOverflow extends ArithmeticException {
+        BindingOverflow(ArithmeticException cause) {
+            super("Per-firing raw amount is not representable");
+            initCause(cause);
+        }
+    }
+
     int size() { return recipes.size(); }
     long fingerprint() { return fingerprint; }
     long bytes() { return bytes; }
@@ -44,7 +53,18 @@ final class CapturedBindingTrial<K> implements AutoCloseable {
     List<GraphRecipe<K>> recipes() { return recipes; }
     Map<String, BigInteger> counts() { return counts; }
     void retainOrder() { ordered = new ArrayList<>(); }
-    PlanStep order() { return ordered == null ? null : new PlanStep.Sequence(ordered); }
+    PlanStep order() {
+        if (period != null) throw new IllegalStateException("Incomplete stock period");
+        return ordered == null ? null : new PlanStep.Sequence(ordered);
+    }
+
+    void beginPeriod(int width, BigInteger copies) {
+        if (period != null || ordered == null || width < 1) throw new IllegalStateException("Bad period");
+        reserve(224L + 16L * width);
+        this.width = width;
+        this.copies = copies;
+        period = new ArrayList<>(width);
+    }
 
     // A null count is a structural candidate for the ordinary physical
     // planner. Counted witnesses always contain strictly positive runs.
@@ -56,7 +76,15 @@ final class CapturedBindingTrial<K> implements AutoCloseable {
         String id = source.id() + "#" + ordinal;
         if (ordered != null) {
             reserve(128);
-            ordered.add(PlanStep.batch(id, runs));
+            if (period == null) ordered.add(PlanStep.batch(id, runs));
+            else {
+                if (!copies.equals(runs)) throw new IllegalStateException("Mismatched stock period");
+                period.add(new PlanStep.Batch(id, 1));
+                if (period.size() == width) {
+                    ordered.add(PlanStep.repeat(new PlanStep.Sequence(period), copies));
+                    period = null;
+                }
+            }
         }
         var existing = counts.putIfAbsent(id, runs == null ? BigInteger.ZERO : runs);
         if (existing != null) {
@@ -66,15 +94,18 @@ final class CapturedBindingTrial<K> implements AutoCloseable {
         GraphRecipe<K> recipe = fixed;
         if (recipe == null) {
             long before = choices.markResolved();
-            CapturedRecipe.Resolved<K> value;
             try {
-                value = choices.resolve(ordinal);
+                recipe = choices.bind(ordinal, id, source.binding());
+            } catch (ArithmeticException amount) {
+                counts.remove(id);
+                throw new BindingOverflow(amount);
             } finally {
                 // Return the domain to its pre-trial state, transferring
                 // the binding reservation to this workspace until close.
-                bytes += choices.transferResolved(before);
+                long charged = choices.transferResolved(before);
+                bytes += charged;
+                bindings += charged;
             }
-            recipe = new GraphRecipe<>(id, source.binding(), value.slots(), value.outputs());
             ordinals.computeIfAbsent(index, unused -> new ArrayList<>()).add(ordinal);
         } else if (!recipe.id().equals(id)) throw new IllegalArgumentException("Mismatched singleton");
         // For telemetry only. No branch or physical check is ever pruned
@@ -134,7 +165,7 @@ final class CapturedBindingTrial<K> implements AutoCloseable {
 
     /** Recompute deficits against the original inventory after physical replay. */
     GraphPlan<K> bill(GraphPlan<K> plan, Map<K, Long> stock, Set<K> external, Map<K, BigInteger> loans) {
-        var gaps = new LinkedHashMap<K, BigInteger>();
+        var gaps = new ReceiptAmounts<K, BigInteger>();
         for (var use : plan.initialExact().entrySet()) {
             budget.check();
             var key = use.getKey();
@@ -149,12 +180,22 @@ final class CapturedBindingTrial<K> implements AutoCloseable {
                 GraphPlan.Result.INCOMPLETE_MODEL, budget.nodes());
     }
 
+    /** Transfer only the immutable receipt. Funded inventory was charged
+     * at 320 bytes per key and ordered bindings at least 512 per firing.
+     * The retained exact maps and batch list share keys and values. */
+    long retainReceipt(GraphPlan<K> plan) {
+        long retained = Math.min(bytes, bindings + 1024L + 320L * recipes.size() +
+                192L * (plan.initialExact().size() + plan.missingExact().size() + plan.seeds().size()));
+        bytes -= retained;
+        return retained;
+    }
+
     @Override public void close() {
         if (domain != null) domain.close();
         domain = null;
         indexing = null;
         recipes.clear();
-        ordered = null;
+        ordered = period = null;
         counts.clear();
         ordinals.clear();
         budget.release(bytes);

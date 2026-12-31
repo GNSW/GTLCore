@@ -45,7 +45,7 @@ final class CountCoverSearch implements AutoCloseable {
 
     static CountCoverSearch create(List<ExactLinearProgram.Constraint> original, BigInteger[] low,
                                    BigInteger[] high, PlanningBudget budget) {
-        if (!budget.nextEnabled() || budget.proofJournal() != null || original.size() < 3) return null;
+        if (budget.proofJournal() != null || original.size() < 3) return null;
         int n = low.length;
         for (int i = 0; i < n; i++) {
             budget.operation(PlanningBudget.Operation.SCAN, 1);

@@ -18,21 +18,21 @@ final class CountPackingProjection implements AutoCloseable {
     private long memory;
 
     static CountPackingProjection create(CountPackingValues values, int points, int dimensions,
-                                         int axis, boolean compact, PlanningBudget budget) {
-        if (points < 1 || points > 4096 || dimensions < 1 || dimensions > 35 || axis < 0 || axis >= dimensions)
+                                         int axis, PlanningBudget budget) {
+        if (points < 1 || dimensions < 1 || points > values.length() / dimensions || axis < 0 || axis >= dimensions)
             throw new IllegalArgumentException("Packing projection shape");
-        long bytes = 512L + 8L * dimensions + 8L * points + ((points + BLOCK - 1L) / BLOCK) * (compact ? 4L : 8L) * dimensions;
-        if (!budget.tryReserve(bytes)) return null;
-        try { return new CountPackingProjection(values, points, dimensions, axis, compact, budget, bytes); }
+        long bytes = 512L + 8L * dimensions + 8L * points + ((points + BLOCK - 1L) / BLOCK) * values.width.bytes * dimensions;
+        if (!budget.tryReserveSpare(bytes)) return null;
+        try { return new CountPackingProjection(values, points, dimensions, axis, budget, bytes); }
         catch (RuntimeException failure) { budget.release(bytes); throw failure; }
     }
 
     private CountPackingProjection(CountPackingValues values, int points, int dimensions, int axis,
-                                   boolean compact, PlanningBudget budget, long memory) {
+                                   PlanningBudget budget, long memory) {
         this.values = values; this.points = points; this.dimensions = dimensions; this.axis = axis;
         this.budget = budget; this.memory = memory; preferred = axis;
         order = new int[points]; scratch = new int[points];
-        minimum = new CountPackingValues(((points + BLOCK - 1) / BLOCK) * dimensions, compact);
+        minimum = new CountPackingValues(((points - 1) / BLOCK + 1) * dimensions, values.width);
         activity = new long[dimensions];
         budget.operations(PlanningBudget.Operation.SCAN, 0, points);
         for (int i = 0; i < points; i++) order[i] = i;
@@ -45,8 +45,8 @@ final class CountPackingProjection implements AutoCloseable {
         if (!sorted) {
             if (width >= points) { sorted = true; return false; }
             if (!merging) {
-                a = start; b = middle = Math.min(points, start + width);
-                end = Math.min(points, middle + width); cursor = start; merging = true;
+                a = start; b = middle = start + Math.min(width, points - start);
+                end = middle + Math.min(width, points - middle); cursor = start; merging = true;
             }
             int moves = Math.min(128, end - cursor), comparisons = 0;
             for (int i = 0; i < moves; i++) {
@@ -64,7 +64,7 @@ final class CountPackingProjection implements AutoCloseable {
                 merging = false; start = end;
                 if (start == points) {
                     var swap = order; order = scratch; scratch = swap;
-                    width *= 2; start = 0;
+                    width += Math.min(width, points - width); start = 0;
                 }
             }
             return false;

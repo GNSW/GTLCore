@@ -13,13 +13,14 @@ final class RefillBatchMixture<K> extends RefillCover<K> {
     private final Map<String, GraphRecipe<K>> bound;
     private final PlanningBudget budget;
     private final int size;
-    private final K raw;
-    private final long started, allowance, available;
+    private final InputLotCover<K> cover;
+    private final CountSplitTrail splits;
+    private BigInteger uncovered;
+    private final boolean mixed;
     private final Set<String> ids = new HashSet<>();
     private final List<GraphRecipe<K>> used = new ArrayList<>();
     private final List<PlanStep> steps = new ArrayList<>();
     private final Map<String, GraphRecipe<K>> recipes = new LinkedHashMap<>();
-    private final BatchCoverSearch cover;
     private BigInteger firstCount;
     private int at;
     private boolean done;
@@ -30,38 +31,45 @@ final class RefillBatchMixture<K> extends RefillCover<K> {
 
     static <K> RefillBatchMixture<K> create(RefillProducerOrder<K>.Node node, Map<String, GraphRecipe<K>> bound,
                                             BigInteger need, PlanningBudget budget) {
-        return create(node, node.sources, bound, need, budget);
+        if (node.sources.isEmpty() || need.signum() <= 0) return null;
+        return new RefillBatchMixture<>(node, bound, need, null, key -> BigInteger.ZERO, budget);
     }
 
-    static <K> RefillBatchMixture<K> create(RefillProducerOrder<K>.Node node, List<RefillProducerOrder<K>.Source> sources,
-                                            Map<String, GraphRecipe<K>> bound, BigInteger need, PlanningBudget budget) {
-        // Leave room for ordinary proposals, even if the graph cannot finish.
-        int size = sources.size();
-        if (size < 3 || budget.remainingWork() < 512 || budget.remainingWork() / 8 < 3L * size ||
-                need.compareTo(BigInteger.ONE) <= 0 ||
-                !RefillBatchCounts.ordinary(sources.get(0).recipe, node.key)) return null;
-        return new RefillBatchMixture<>(node, sources, bound, need, budget);
+    RefillBatchMixture(RefillProducerOrder<K>.Node node, Map<String, GraphRecipe<K>> bound,
+                       BigInteger need, K purchase, java.util.function.Function<K, BigInteger> available,
+                       PlanningBudget budget) {
+        this(node, bound, need, purchase, available, null, budget);
     }
 
-    private RefillBatchMixture(RefillProducerOrder<K>.Node node, List<RefillProducerOrder<K>.Source> sources,
-                               Map<String, GraphRecipe<K>> bound,
-                               BigInteger need, PlanningBudget budget) {
+    RefillBatchMixture(RefillProducerOrder<K>.Node node, Map<String, GraphRecipe<K>> bound,
+                       BigInteger need, CountSplitTrail splits, PlanningBudget budget) {
+        this(node, bound, need, null, null, splits, budget);
+    }
+
+    private RefillBatchMixture(RefillProducerOrder<K>.Node node, Map<String, GraphRecipe<K>> bound,
+                       BigInteger need, K purchase, java.util.function.Function<K, BigInteger> available,
+                       CountSplitTrail splits, PlanningBudget budget) {
         this.node = node; this.bound = bound; this.budget = budget;
-        this.sources = sources; size = sources.size();
-        raw = sources.get(0).recipe.inputs().keySet().iterator().next();
-        started = budget.nodes(); allowance = budget.remainingWork() / 8; available = budget.availableBytes() / 4;
-        cover = new BatchCoverSearch(need, budget, Math.max(0, available - (4096L + 1024L * size)));
+        this.sources = node.sources; size = sources.size();
+        mixed = purchase != null;
+        this.splits = splits;
+        uncovered = need;
+        cover = splits == null ? new InputLotCover<>(need, purchase, available, budget) : null;
     }
 
     private boolean scan(int i) {
         var recipe = sources.get(i).recipe;
         var existing = bound.get(recipe.id());
-        if (!RefillBatchCounts.ordinary(recipe, node.key) || !recipe.inputs().containsKey(raw) ||
-                !ids.add(recipe.id()) || existing != null && !existing.equals(recipe)) return false;
-        var c = BigInteger.valueOf(recipe.inputs().get(raw));
-        var a = BigInteger.valueOf(recipe.outputs().get(node.key));
-        cover.add(a, c);
-        return true;
+        if (!ids.add(recipe.id()) || existing != null && !existing.equals(recipe)) return false;
+        // A count split needs a positive lot and distinct bindings. Unlike
+        // one-input price propagation it keeps every input and coproduct in
+        // the physical summary, including reusable stock.
+        if (splits != null) return !recipe.batchSensitiveInputs()
+                && recipe.outputs().getOrDefault(node.key, 0L) > recipe.inputs().getOrDefault(node.key, 0L);
+        if (!RefillBatchCounts.ordinary(recipe, node.key)) return false;
+        var port = recipe.inputs().entrySet().iterator().next();
+        return cover.add(port.getKey(), BigInteger.valueOf(recipe.outputs().get(node.key)),
+                BigInteger.valueOf(port.getValue())) && (mixed || !cover.multiple());
     }
 
     boolean step() {
@@ -69,22 +77,24 @@ final class RefillBatchMixture<K> extends RefillCover<K> {
         if (done) return true;
         if (phase == Phase.SUMMARY) return done = computation.step();
         if (memory == 0 && !reserve(4096L + 1024L * size)) return done = true;
-        for (int i = 0; i < 32; i++) {
-            if (budget.nodes() - started >= allowance) return done = true;
-            budget.check();
+        do {
+            if (phase != Phase.SEARCH) budget.check();
             switch (phase) {
                 case SCAN -> {
                     if (!scan(at++)) return done = true;
-                    if (at == size) phase = Phase.SEARCH;
+                    if (at == size) {
+                        at = 0;
+                        phase = splits == null ? Phase.SEARCH : Phase.BUILD;
+                    }
                 }
                 case SEARCH -> {
-                    if (!cover.step()) break;
-                    if (!cover.improved()) return done = true;
+                    if (!cover.step()) return false;
+                    if (!cover.complete() || !mixed && !cover.improved()) return done = true;
                     phase = Phase.BUILD;
                     at = 0;
                 }
                 case BUILD -> {
-                    var runs = cover.count(at);
+                    var runs = splits == null ? cover.count(at) : nextCount();
                     if (runs.signum() > 0) {
                         var recipe = sources.get(at).recipe;
                         if (used.isEmpty()) firstCount = runs;
@@ -93,28 +103,40 @@ final class RefillBatchMixture<K> extends RefillCover<K> {
                     }
                     if (++at == size) {
                         word = FrozenPlanSteps.owned(steps);
-                        computation = new SummaryComputation<>(word, recipes, budget);
+                        computation = SummaryComputation.borrowed(word, recipes, budget);
                         phase = Phase.SUMMARY; return false;
                     }
                 }
                 default -> throw new IllegalStateException("Unexpected cover phase " + phase);
             }
-        }
+        } while (budget.continueTurn());
         return false;
     }
 
+    private BigInteger nextCount() {
+        if (uncovered.signum() <= 0) return BigInteger.ZERO;
+        var r = sources.get(at).recipe;
+        var output = BigInteger.valueOf(r.outputs().get(node.key) - r.inputs().getOrDefault(node.key, 0L));
+        var capacity = CheckedAmounts.ceilDiv(uncovered, output);
+        var count = at + 1 == size ? capacity : splits.choose(capacity);
+        uncovered = uncovered.subtract(output.multiply(count));
+        return count;
+    }
+
     private boolean reserve(long bytes) {
-        if (bytes > available - memory || !budget.tryReserve(bytes)) return false;
+        if (splits != null) budget.reserve(bytes);
+        else if (!budget.tryReserveSpare(bytes)) return false;
         memory += bytes;
         return true;
     }
-    boolean exactSameInput() { return true; }
+    boolean exactSameInput() { return cover != null && !cover.multiple(); }
+    boolean completeBatchCover() { return true; }
     List<GraphRecipe<K>> bindings() { return used; }
     BigInteger firstCount() { return firstCount; }
     PlanStep word() { return word; }
     SequenceSummary<K> summary() { return computation == null || !done ? null : computation.result(); }
     @Override public void close() {
-        cover.close();
+        if (cover != null) cover.close();
         if (computation != null) { computation.close(); computation = null; }
         budget.release(memory); memory = 0;
     }

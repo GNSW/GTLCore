@@ -148,21 +148,16 @@ final class CapturedPairTree<K> {
     private final Map<K, Stock> stocks = new LinkedHashMap<>();
     private final List<Stock> exclusive = new ArrayList<>();
     private final boolean commonUnit;
-    private final long end;
     private BigInteger cheapest;
 
     CapturedPairTree(List<CapturedEdgeCounts.Group<K>> groups, PlanningBudget budget,
-                     long end, boolean commonUnit) {
-        this.end = end;
+                     boolean commonUnit) {
         this.commonUnit = commonUnit;
         this.budget = budget;
         this.groups = groups;
     }
 
     BigInteger[] tryPoint(int edges, Map<K, BigInteger> available) {
-        // One scan per option, one modular inverse per distinct link,
-        // two orientations per link, one stock scan and final decoding.
-        if (!room(edges + 26L * (groups.size() - 1) + 2L * available.size())) return null;
         var byEnds = new HashMap<Long, Link>();
         for (int k = 0; k < groups.size(); k++) {
             var g = groups.get(k);
@@ -211,7 +206,6 @@ final class CapturedPairTree<K> {
             if (commonUnit && (cheapest == null || s.price.compareTo(cheapest) < 0)) cheapest = s.price;
         }
         if (!balance(false) && !replenish()) return null;
-        if (!room(stocks.size())) return null;
         var point = new BigInteger[edges];
         for (var s : stocks.values()) {
             budget.check();
@@ -225,10 +219,6 @@ final class CapturedPairTree<K> {
             }
         }
         return point;
-    }
-
-    private boolean room(long work) {
-        return end - budget.nodes() >= work;
     }
 
     private boolean orient() {
@@ -254,7 +244,6 @@ final class CapturedPairTree<K> {
         // at least one purchase exceeds funded weighted capacity. One
         // cheapest purchase then certifies the whole component. With mixed
         // units we only distinguish zero from a positive shortage.
-        if (!room(stocks.size())) return false;
         for (var s : stocks.values()) {
             budget.check();
             if (s.price.compareTo(s.grain) < 0) s.buy();
@@ -264,9 +253,7 @@ final class CapturedPairTree<K> {
 
     // Repair needs all inward messages from a completed collection.
     private boolean balance(boolean extend) {
-        long scan = exclusive.size() + (long) order.size() - 1;
-        if (!room(scan + (extend ? stocks.size() : 0))) return false;
-        return collect(extend) || repair() && room(scan) && collect(false);
+        return collect(extend) || repair() && collect(false);
     }
 
     private boolean collect(boolean extend) {
@@ -315,7 +302,6 @@ final class CapturedPairTree<K> {
     // root price extends down the tree. Summed across stocks, the supporting
     // linear terms cancel because every slot total is fixed.
     private boolean certified() {
-        if (!room(stocks.size() + (long) order.size() - 1)) return false;
         for (var s : stocks.values()) {
             budget.check();
             boolean buy = s.bought;
@@ -336,14 +322,13 @@ final class CapturedPairTree<K> {
             var den = child == link.left ? link.dy : link.dx;
             var num = child == link.left ? link.dx : link.dy;
             // Inward rounding may reject a fractional price, never add one.
-            link.other(child).bounds(CountDiophantine.ceil(child.low.multiply(num), den),
+            link.other(child).bounds(IntegerBounds.ceil(child.low.multiply(num), den),
                     child.high.multiply(num).divide(den));
         }
         return order.get(0).low.compareTo(order.get(0).high) <= 0;
     }
 
     private boolean repair() {
-        if (!room(stocks.size() + (long) order.size() - 1)) return false;
         for (int i = 1; i < order.size(); i++) {
             budget.check();
             var child = order.get(i);

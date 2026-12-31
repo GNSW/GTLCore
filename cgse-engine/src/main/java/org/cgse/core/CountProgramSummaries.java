@@ -19,12 +19,13 @@ final class CountProgramSummaries<K> implements AutoCloseable {
         this.budget = budget;
     }
 
-    private long size(PlanStep program) {
+    private long size(PlanStep program, boolean retaining) {
         Deque<Visit> pending = new ArrayDeque<>();
         pending.add(new Visit(program, 0));
         int nodes = 0;
         while (!pending.isEmpty()) {
-            budget.check();
+            if (!retaining) budget.check();
+            else if (!budget.tryCacheCharge(1)) return 0;
             Visit visit = pending.removeLast();
             if (++nodes > 2048 || visit.depth > 64) return 0;
             if (visit.step instanceof PlanStep.Sequence s) {
@@ -36,23 +37,27 @@ final class CountProgramSummaries<K> implements AutoCloseable {
     }
 
     synchronized SequenceSummary<K> get(PlanStep program) {
-        if (entries.isEmpty() || size(program) == 0) return null;
+        if (entries.isEmpty() || size(program, false) == 0) return null;
         var entry = entries.get(program);
         if (entry != null) budget.note("count_program_reuse", "exact_order_and_batch_boundaries; same_request_recipes");
         return entry == null ? null : entry.summary;
     }
 
     synchronized void put(PlanStep program, SequenceSummary<K> summary) {
-        if (budget.availableBytes() < budget.reservedBytes()) return;
-        long bytes = size(program);
+        budget.prepareCache("count_program_reuse", () -> retain(program, summary));
+    }
+
+    private void retain(PlanStep program, SequenceSummary<K> summary) {
+        long bytes = size(program, true);
         if (bytes == 0 || entries.containsKey(program)) return;
-        bytes += 384L * (summary.required().size() + summary.delta().size() + summary.peak().size());
+        long values = summary.required().size() + (long) summary.delta().size() + summary.peak().size();
+        if (!budget.tryCacheCharge(values)) return;
+        bytes += 384L * values;
         for (var amounts : List.of(summary.required(), summary.delta(), summary.peak()))
             for (var amount : amounts.values()) {
-                budget.check();
                 bytes += (amount.bitLength() + 7L) / 8;
             }
-        if (bytes > budget.availableBytes() / 16 || !budget.tryReserve(bytes)) return;
+        if (bytes > budget.availableBytes() / 16 || !budget.tryReserveSpare(bytes)) return;
         if (entries.size() == 16) {
             var iterator = entries.values().iterator();
             budget.release(iterator.next().bytes);
@@ -61,8 +66,12 @@ final class CountProgramSummaries<K> implements AutoCloseable {
         entries.put(program, new Entry<>(summary, bytes));
     }
 
-    synchronized void trim() {
-        if (budget.availableBytes() < budget.reservedBytes()) close();
+    synchronized void trim(long request) {
+        var it = entries.values().iterator();
+        while (it.hasNext() && budget.shortage(request) > 0) {
+            budget.release(it.next().bytes);
+            it.remove();
+        }
     }
 
     @Override

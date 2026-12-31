@@ -13,45 +13,61 @@ final class CountObbt implements AutoCloseable {
     private final BigInteger[] lower, upper;
     private final PlanningBudget budget;
     private final List<Integer> variables = new ArrayList<>();
-    private final long allowance;
     private ExactLinearProgram linear;
     private BigInteger[] counts;
     private int cursor, side;
-    private long work, memory;
+    private final PlanningBudget.Meter service = new PlanningBudget.Meter();
+    private long memory;
     private boolean complete, infeasible;
 
     CountObbt(List<ExactLinearProgram.Constraint> rows, BigInteger[] lower, BigInteger[] upper, ExactRational[] point, PlanningBudget budget) {
         this.lower = lower;
         this.upper = upper;
         this.budget = budget;
-        allowance = Math.min(65536, budget.remainingWork() / 32);
-        if (lower.length > 64 || rows.size() > 256 || allowance < 4096) {
+        budget.wordOperations(0, lower.length);
+        if (!CountBounds.supports(lower) || rows.size() + 3L * lower.length > Integer.MAX_VALUE - 8L) {
             complete = true;
             return;
         }
-        long bytes = 2048L + 512L * lower.length + 32L * rows.size();
+        // The retained rows include both interval endpoints. A certificate
+        // can add the nonnegativity axiom and one multiplier per column.
+        budget.wordOperations(0, rows.size());
+        long bytes = 2048L + 1536L * lower.length + 320L * rows.size();
         if (!budget.tryReserve(bytes)) {
             complete = true;
             return;
         }
         memory = bytes;
-        this.rows.addAll(rows);
-        for (int i = 0; i < lower.length; i++) {
-            this.rows.add(bound(i, lower[i], true));
-            if (upper[i] != null) this.rows.add(bound(i, upper[i], false));
-            if (!lower[i].equals(upper[i])) variables.add(i);
+        try {
+            this.rows.addAll(rows);
+            var integral = new ArrayList<Integer>();
+            for (int i = 0; i < lower.length; i++) {
+                budget.operation(PlanningBudget.Operation.SCAN, 0);
+                this.rows.add(bound(i, lower[i], true));
+                if (upper[i] != null) this.rows.add(bound(i, upper[i], false));
+                if (!lower[i].equals(upper[i])) {
+                    if (point != null && point[i].integral()) integral.add(i);
+                    else variables.add(i);
+                }
+            }
+            variables.addAll(integral);
+        } catch (RuntimeException | Error failed) {
+            close();
+            throw failed;
         }
-        if (point != null) variables.sort(Comparator.<Integer>comparingInt(i -> point[i].integral() ? 1 : 0).thenComparingInt(i -> i));
     }
 
     boolean step() {
         if (complete) return true;
-        long started = budget.threadWork();
-        try {
+        try (var ignored = service.enter(budget)) {
+            if (cursor >= variables.size()) {
+                budget.checkpoint();
+                return finish();
+            }
             budget.check();
-            if (work >= allowance || cursor >= Math.min(6, variables.size())) return finish();
             int id = variables.get(cursor);
             if (linear == null) {
+                budget.wordOperations(0, lower.length);
                 BigInteger[] objective = new BigInteger[lower.length];
                 Arrays.fill(objective, BigInteger.ZERO);
                 objective[id] = side == 0 ? BigInteger.ONE.negate() : BigInteger.ONE;
@@ -64,27 +80,33 @@ final class CountObbt implements AutoCloseable {
             }
             if (linear.result() == ExactLinearProgram.Result.OPTIMAL) {
                 var point = linear.point();
+                // An integral LP point takes precedence over optional cuts.
+                // The caller restores and physically checks this vector.
+                counts = ExactLinearProgram.integralPoint(point);
+                if (counts != null) return finish();
                 BigInteger endpoint = side == 0 ? point[id].ceil() : point[id].floor();
                 if (side == 0 ? endpoint.compareTo(lower[id]) > 0 : upper[id] == null || endpoint.compareTo(upper[id]) < 0) {
+                    var dual = linear.optimumDual();
+                    if (dual == null) return finish();
                     var cut = bound(id, endpoint, side == 0);
-                    var proof = certificate(id, side == 0, linear.optimumDual(), cut);
-                    if (proof != null && CountProof.verify(proof, 200000) == CountProof.Verdict.VERIFIED) {
+                    var proof = certificate(id, side == 0, dual, cut);
+                    if (proof != null &&
+                            CountProof.replay(proof, budget, CountProof::verify) == CountProof.Verdict.VERIFIED) {
                         cuts.add(cut);
-                        if (budget.proofJournal() != null) budget.proofJournal().add(proof);
+                        budget.exportProof(sink -> sink.add(proof));
                     }
                 }
-                if (Arrays.stream(point).allMatch(ExactRational::integral)) counts = Arrays.stream(point).map(ExactRational::numerator).toArray(BigInteger[]::new);
             }
             linear.close();
             linear = null;
             if (++side == 2) {
                 side = 0;
                 cursor++;
+                // The next LP should see both bounds just proved. Return
+                // them before probing another axis on the stale domain.
+                if (!cuts.isEmpty() || cursor == variables.size()) return finish();
             }
-            if (counts != null) return finish();
             return false;
-        } finally {
-            work += budget.threadWork() - started;
         }
     }
 
@@ -127,7 +149,7 @@ final class CountObbt implements AutoCloseable {
 
     private boolean finish() {
         complete = true;
-        budget.note("count_obbt", "bounds=" + cuts.size() + "; witness=" + (counts != null) + "; infeasible=" + infeasible + "; work=" + work);
+        budget.note("count_obbt", "bounds=" + cuts.size() + "; witness=" + (counts != null) + "; infeasible=" + infeasible + "; work=" + service.search());
         return true;
     }
 

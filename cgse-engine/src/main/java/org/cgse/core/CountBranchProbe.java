@@ -7,24 +7,25 @@ import java.math.BigInteger;
 import java.util.*;
 
 /**
- * Bounded inference branching: probe both sides of fractional candidates and
+ * Inference branching probes both sides of fractional candidates to
  * prefer balanced propagation gains, as in SCIP's inference/strong branching.
- * A score changes the branching order only. Both complementary children remain
- * present even when a probe times out or reports a contradiction.
+ * Scores only order children. Only exact contradictions on the same
+ * coordinate's complementary integer halves can close the branch. An
+ * integral point still needs scheduling and a physical replay.
  */
 final class CountBranchProbe implements AutoCloseable {
+    private final PlanningBudget.Charges charges = new PlanningBudget.Charges();
 
     private final PlanningBudget budget;
     private final List<ExactLinearProgram.Constraint> rows;
     private final BigInteger[] lower, upper;
     private final ExactRational[] point;
     private final List<Integer> candidates = new ArrayList<>();
-    private final long allowance;
     private CountBounds propagating;
     private CountBounds.Seed seed;
     private int cursor, side, chosen;
     private double firstGain, bestScore = -1;
-    private long memory, work, probeStart;
+    private long memory, work;
     private boolean initialized, complete;
     private CountBranchHistory history;
     private int[] representatives;
@@ -33,14 +34,24 @@ final class CountBranchProbe implements AutoCloseable {
     private ExactRational parentObjective;
     private ExactLinearProgram strong;
     private double pendingGain;
-    private long strongStart;
     private int lpProbes;
+    private int rejectedDown = -1;
+    private boolean infeasible;
+    private BigInteger[] counts;
 
     CountBranchProbe objective(BigInteger[] value) {
         objective = value.clone();
         parentObjective = ExactRational.ZERO;
-        for (int i = 0; i < point.length; i++) parentObjective = parentObjective.add(point[i].multiply(ExactRational.of(value[i])));
-        return this;
+        try {
+            for (int i = 0; i < point.length; i++) {
+                budget.check();
+                parentObjective = parentObjective.add(point[i].multiply(ExactRational.of(value[i])));
+            }
+            return this;
+        } catch (RuntimeException | Error failure) {
+            close();
+            throw failure;
+        }
     }
 
     CountBranchProbe history(CountBranchHistory value, int[] ids) {
@@ -57,56 +68,49 @@ final class CountBranchProbe implements AutoCloseable {
     CountBranchProbe(List<ExactLinearProgram.Constraint> rows, BigInteger[] lower, BigInteger[] upper,
                      ExactRational[] point, int fallback, PlanningBudget budget, boolean feedback) {
         this.rows = new ArrayList<>(rows);
-        this.lower = lower;
-        this.upper = upper;
-        this.point = point;
+        this.lower = lower.clone();
+        this.upper = upper.clone();
+        this.point = point.clone();
         this.budget = budget;
         chosen = fallback;
-        allowance = Math.min(32768, budget.remainingWork() / 32);
-        if (lower.length > 128 || rows.size() > 512 || allowance < 4096) {
+        if (!CountBounds.supports(lower)) {
             complete = true;
             return;
         }
-        // On acyclic, wide allocation domains, counting bound updates alone is
-        // a poor substitute for the existing cost/activity order. In feedback
-        // regions, propagation also exposes coupled recycle/startup decisions.
-        for (int i = 0; !feedback && i < point.length; i++) if (!point[i].integral() &&
-                (upper[i] == null || upper[i].subtract(lower[i]).compareTo(BigInteger.ONE) > 0)) {
-                    complete = true;
-                    return;
-                }
-        long bytes = 1024 + 512L * lower.length + 32L * rows.size();
+        long bytes = 1024L + 832L * lower.length + 32L * rows.size();
         if (!budget.tryReserve(bytes)) {
             complete = true;
             return;
         }
         memory = bytes;
-        for (int i = 0; i < lower.length; i++) {
-            this.rows.add(bound(i, lower[i], true));
-            if (upper[i] != null) this.rows.add(bound(i, upper[i], false));
-            if (!point[i].integral()) candidates.add(i);
+        try {
+            CountProbing.prepare(this.rows, candidates, lower, upper, point, fallback, feedback, budget);
+            complete = candidates.isEmpty();
+        } catch (RuntimeException | Error failure) {
+            close();
+            throw failure;
         }
-        int[] degree = new int[lower.length];
-        for (var row : rows) for (int id : row.terms().keySet()) degree[id]++;
-        candidates.sort(Comparator.<Integer>comparingInt(i -> i == fallback ? Integer.MIN_VALUE : -degree[i]).thenComparingInt(i -> i));
-        if (candidates.size() < 2) complete = true;
     }
 
     boolean step() {
         if (complete) return true;
-        long before = budget.threadWork();
+        if (cursor == candidates.size()) return finish();
+        long before = budget.threadTicks();
         try {
             budget.check();
-            if (work >= allowance || cursor >= Math.min(4, candidates.size())) return finish();
             int id = candidates.get(cursor);
             if (strong != null) {
-                boolean done = strong.step();
-                if (!done && work - strongStart < 4096) return false;
+                if (!strong.step()) return false;
                 double gain = pendingGain;
-                if (done && strong.result() == ExactLinearProgram.Result.INFEASIBLE) gain += 4L * lower.length;
-                else if (done && strong.result() == ExactLinearProgram.Result.OPTIMAL) {
-                    ExactRational value = ExactRational.ZERO;
+                lpProbes++;
+                if (strong.result() == ExactLinearProgram.Result.INFEASIBLE) {
+                    if (rejectSide(id)) return finish();
+                    gain += 4L * lower.length;
+                } else if (strong.result() == ExactLinearProgram.Result.OPTIMAL) {
                     var candidate = strong.point();
+                    counts = ExactLinearProgram.integralPoint(candidate);
+                    if (counts != null) return finish();
+                    ExactRational value = ExactRational.ZERO;
                     for (int i = 0; i < candidate.length; i++) {
                         budget.check();
                         value = value.add(candidate[i].multiply(ExactRational.of(objective[i])));
@@ -120,7 +124,6 @@ final class CountBranchProbe implements AutoCloseable {
                 }
                 strong.close();
                 strong = null;
-                lpProbes++;
                 acceptGain(id, gain);
                 return false;
             }
@@ -137,7 +140,11 @@ final class CountBranchProbe implements AutoCloseable {
             if (!initialized) {
                 if (propagating == null) propagating = new CountBounds(lower.length, rows, budget, rows.size());
                 if (!propagating.step()) return false;
-                if (!propagating.blocked()) seed = propagating.snapshot();
+                if (propagating.blocked()) {
+                    infeasible = true;
+                    return finish();
+                }
+                seed = propagating.snapshot();
                 propagating.close();
                 propagating = null;
                 initialized = true;
@@ -145,11 +152,12 @@ final class CountBranchProbe implements AutoCloseable {
             }
             if (propagating == null) {
                 var input = new ArrayList<>(rows);
-                input.add(bound(id, side == 0 ? point[id].floor() : point[id].ceil(), side != 0));
-                probeStart = work;
+                input.add(split(id));
                 propagating = new CountBounds(lower.length, input, budget, rows.size(), seed);
             }
-            if (work - probeStart < 4096 && !propagating.step()) return false;
+            if (!propagating.step()) return false;
+            boolean blocked = propagating.blocked();
+            if (blocked && rejectSide(id)) return finish();
             double gain = 0;
             BigInteger[] low = propagating.lowerBounds(), high = propagating.upperBounds();
             for (int i = 0; i < lower.length; i++) {
@@ -158,24 +166,33 @@ final class CountBranchProbe implements AutoCloseable {
                 if (high[i] != null && (upper[i] == null || high[i].compareTo(upper[i]) < 0)) gain++;
                 if (!lower[i].equals(upper[i]) && low[i].equals(high[i])) gain += 2;
             }
-            if (propagating.blocked()) gain += 4L * lower.length;
-            boolean blocked = propagating.blocked();
+            if (blocked) gain += 4L * lower.length;
             propagating.close();
             propagating = null;
-            if (!blocked && objective != null && lower.length <= 48 && work + 4096 < allowance) {
+            if (!blocked && objective != null) {
                 var input = new ArrayList<>(rows);
-                input.add(bound(id, side == 0 ? point[id].floor() : point[id].ceil(), side != 0));
+                input.add(split(id));
                 pendingGain = gain;
-                strongStart = work;
                 strong = new ExactLinearProgram(lower.length, input, objective, budget);
                 return false;
             }
             acceptGain(id, gain);
             return false;
         } finally {
-            work += budget.threadWork() - before;
+            work += charges.add(budget, before);
         }
     }
+
+    private boolean rejectSide(int id) {
+        // Each fractional coordinate is visited at most once. A skipped,
+        // timed-out or history-only probe never calls this method.
+        if (side == 0) rejectedDown = id;
+        else if (rejectedDown == id) infeasible = true;
+        return infeasible;
+    }
+
+    boolean infeasible() { return infeasible; }
+    BigInteger[] counts() { return counts == null ? null : counts.clone(); }
 
     private void acceptGain(int id, double gain) {
         if (!Double.isFinite(gain)) gain = pendingGain;
@@ -194,13 +211,14 @@ final class CountBranchProbe implements AutoCloseable {
         }
     }
 
-    private static ExactLinearProgram.Constraint bound(int id, BigInteger value, boolean minimum) {
-        return new ExactLinearProgram.Constraint(Map.of(id, minimum ? BigInteger.ONE.negate() : BigInteger.ONE), minimum ? value.negate() : value);
+    private ExactLinearProgram.Constraint split(int id) {
+        return CountProbing.bound(id, side == 0 ? point[id].floor() : point[id].ceil(), side != 0);
     }
 
     private boolean finish() {
         complete = true;
-        budget.note("count_branch_probe", "candidates=" + cursor + "; selected=" + chosen + "; reused=" + reused + "; lp_probes=" + lpProbes + "; work=" + work + "; both_children_retained");
+        budget.note("count_branch_probe", "candidates=" + cursor + "; selected=" + chosen + "; reused=" + reused + "; lp_probes=" + lpProbes + "; work=" + work +
+                (infeasible ? "; infeasible" : counts != null ? "; integral_candidate" : "; both_children_retained"));
         return true;
     }
 
@@ -210,8 +228,9 @@ final class CountBranchProbe implements AutoCloseable {
 
     /** Structural classification for a heuristic only; no feasibility conclusion. */
     static <K> boolean feedback(RecipeCountModel<K> model, PlanningBudget budget) {
-        int resources = model.keys.size(), size = resources + model.recipes.size();
-        if (size > 2048) return false;
+        int resources = model.keys.size();
+        if ((long) resources + model.recipes.size() > Integer.MAX_VALUE - 8L) return false;
+        int size = resources + model.recipes.size();
         long terms = model.recipes.stream().mapToLong(r -> r.inputs().size() + r.outputs().size()).sum();
         long bytes = 256L + 128L * size + 32L * terms;
         if (!budget.tryReserve(bytes)) return false;

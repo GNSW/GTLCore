@@ -39,7 +39,6 @@ final class CapturedFlowSupport<K> implements AutoCloseable {
     private int slot, candidate;
     private boolean complete, declined;
     private long memory;
-
     CapturedFlowSupport(List<CapturedCatalog.Entry<K>> entries, Map<K, List<Integer>> producers,
                         Map<K, Long> stock, Set<K> external, PlanningBudget budget) {
         this(entries, producers, stock, external, budget, false);
@@ -136,8 +135,10 @@ final class CapturedFlowSupport<K> implements AutoCloseable {
         var value = input.candidates().get(candidate++);
         K key = value.stack().what();
         root(key);
+        if (!reserve(128)) return;
+        var list = consumers.get(key);
         hasReturns |= value.remaining() != null;
-        if (reserve(128)) consumers.get(key).addLast(new Edge<>(reading, slot, value.remaining()));
+        list.addLast(new Edge<>(reading, slot, value.remaining()));
     }
 
     private void propagate() {

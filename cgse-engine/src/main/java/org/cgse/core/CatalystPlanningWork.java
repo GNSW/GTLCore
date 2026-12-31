@@ -3,12 +3,24 @@
 
 package org.cgse.core;
 
-import java.util.Map;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.function.Function;
 
 /** Optional acceleration is bounded by stock and materials, never a requirement to fill the cap. */
 public final class CatalystPlanningWork<K> implements PlanningScheduler.Work<GraphPlan<K>> {
+
+    private final PlanChannel<K> outcomes;
+
+    /** Read the last admitted evidence without driving or finishing the search. */
+    public PlanningSnapshot<K> latest() { return outcomes.latest(); }
+
+    /** Observe this channel without retaining the mutable search or its resources. */
+    public PlanningSnapshot.Source<K> updates() { return outcomes; }
+
+    void forward(PlanChannel<K> owner, PlanChannel.Scope scope) {
+        outcomes.forward(owner, scope);
+    }
 
     private final CatalystPolicy policy;
     private final Function<CatalystPolicy, GraphPlanningWork<K>> factory;
@@ -21,40 +33,86 @@ public final class CatalystPlanningWork<K> implements PlanningScheduler.Work<Gra
     private RefillBoundaryDiagnostics.Pending<K> previewView;
     private RefillBoundaryDiagnostics<K> display;
     private int extra, low, high, attempts = 1;
-    private boolean first = true, baseline, minimum, inventoryProof;
+    private boolean first = true, baseline, minimum, configured;
+    private GraphPlan<K> inventoryProof;
+    private boolean comparable = true;
+    private BindingCheck<K> bindingCheck;
+    private boolean closed;
 
+    /** The factory must transfer a fresh graph using this exact budget for each trial. */
     public CatalystPlanningWork(CatalystPolicy policy, PlanningBudget budget, Function<CatalystPolicy, GraphPlanningWork<K>> factory) {
         this.policy = policy;
         this.budget = budget;
         this.factory = factory;
         extra = policy.maxExtraCopies();
         current = trial(policy);
+        outcomes = new PlanChannel<>(current.latest().requestedAmount());
+        attach();
     }
 
     private GraphPlanningWork<K> trial(CatalystPolicy selected) {
         var work = factory.apply(selected);
-        return policy.parallelism() == 1 ? work : work.deferRefillView();
+        // The declared account controls the entire trial, including the
+        // slice and any parallel children. Never mutate or close a graph
+        // returned under a different account: it may already have an owner.
+        if (work.ownerBudget() != budget) throw new IllegalArgumentException("Different catalyst trial budget");
+        configured = false;
+        return work;
     }
+
+    PlanningBudget ownerBudget() { return budget; }
 
     @Override
     public boolean advance(PlanningScheduler.Slice slice) {
-        if (display != null) return stepDisplay();
-        return result != null || (pending != null || current.advance(slice)) && consume();
+        if (result != null && display == null) return true;
+        if (closed) throw new IllegalStateException("Closed catalyst planning work");
+        try {
+            if (!configured) {
+                if (policy.parallelism() != 1) current.deferRefillView();
+                configured = true;
+            }
+            if (display != null) return stepDisplay();
+            return (pending != null || (slice == null ? current.step() : current.advance(slice))) && consume();
+        } catch (RuntimeException failure) {
+            // A failed refinement cannot revoke a completed policy. Preserve
+            // cancellation, fatal errors and mandatory first-trial failures.
+            if (result == null && best == null && preview == null && inventoryProof == null) throw failure;
+            budget.checkCancellation();
+            var limit = PlanRetention.exhaustion(failure);
+            if (limit != null) {
+                limited(limit);
+                return true;
+            }
+            PlanRetention.secondaryFailure(budget, "catalyst_refinement", failure);
+            if (result == null) publishInterrupted(pending);
+            closeDisplay();
+            return true;
+        }
     }
 
     public boolean step() {
-        if (display != null) return stepDisplay();
-        return result != null || (pending != null || current.step()) && consume();
+        return advance(null);
+    }
+
+    private void sendPreview() {
+        outcomes.selectArchive(preview, current.fixedTrial() || policy.parallelism() == 1);
     }
 
     private boolean consume() {
         if (pending == null) {
             pending = current.result();
-            inventoryProof |= current.originalProofComplete();
+            retainProof(pending);
+            if (budget.workRejected()) {
+                budget.checkCancellation();
+                publishInterrupted(pending);
+                return true;
+            }
             budget.note("catalysts", "attempt=" + attempts + "; extra=" + extra + "; minimum=" + minimum + "; result=" + pending.result());
-            if (completedPreview(pending)) {
-                if (preview == null) preview = pending;
-                else previewSelection = new RefillPreviewSelection<>(preview, pending, budget);
+            if (PlanRetention.preview(pending)) {
+                if (preview == null) {
+                    preview = pending;
+                    sendPreview();
+                } else previewSelection = new RefillPreviewSelection<>(preview, pending, budget);
             }
         }
         if (previewSelection != null) {
@@ -62,13 +120,30 @@ public final class CatalystPlanningWork<K> implements PlanningScheduler.Work<Gra
             // These are completed jobs for the same request. The catalyst
             // policy orders incomparable choices but cannot discard an
             // alternative merely because it needs more stock on one key.
-            var first = previewSelection.result();
-            publication = new RefillPublication<>(first, first == preview ? pending : preview, budget);
+            var previous = preview;
+            // Both primary words are fully checked. Commit the per-key
+            // comparison before merging alternatives, which may yield.
+            preview = previewSelection.result();
+            var other = preview == previous ? pending : previous;
+            if (preview != previous) sendPreview();
+            if (comparable) publication = RefillPublication.merge(previous, pending, preview, budget);
+            else bindingCheck = new BindingCheck<>(preview, other);
             previewSelection = null;
         }
+        if (bindingCheck != null) {
+            if (!bindingCheck.step(budget)) return false;
+            if (bindingCheck.compatible)
+                publication = RefillPublication.merge(preview, bindingCheck.other, preview, budget);
+            bindingCheck = null;
+        }
         if (publication != null) {
-            if (!publication.step()) return false;
-            preview = publication.result();
+            boolean complete = publication.step();
+            var merged = publication.result();
+            if (preview != merged) {
+                preview = merged;
+                sendPreview();
+            }
+            if (!complete) return false;
             publication.close();
             publication = null;
         }
@@ -83,28 +158,37 @@ public final class CatalystPlanningWork<K> implements PlanningScheduler.Work<Gra
         if (switch (candidate.result()) {
             case TIMEOUT, SEARCH_LIMIT, MEMORY_LIMIT, GRAPH_LIMIT, QUEUE_LIMIT -> true;
             default -> false;
-        }) return finish(best == null ? withPreview(candidate) : unproven(best));
+        }) {
+            if (best == null) return finish(withPreview(candidate));
+            publish(best, true);
+            return true;
+        }
+        // A hard stop during an optional bill cannot undo a completed
+        // inventory proof. Do not start a new trial on the exhausted account.
+        if (candidate.result() == GraphPlan.Result.INFEASIBLE && current.requestStop() != null &&
+                current.originalProofComplete()) {
+            if (best == null) return finish(withPreview(candidate));
+            publish(best, true);
+            return true;
+        }
         if (minimum) return finish(withPreview(candidate));
         if (first) {
             first = false;
             if (candidate.feasible() || policy.parallelism() == 1) return finish(candidate);
-            if (completedPreview(candidate) && current.independentSupply()) {
+            if (PlanRetention.preview(candidate) && current.independentSupply()) {
                 budget.note("catalysts", "policy_independent_supply");
                 return finish(candidate);
             }
             high = extra - 1;
             if (extra > 0) {
                 baseline = true;
-                next(0);
-            } else minimum();
-            return false;
+                return next(0);
+            }
+            return minimum();
         }
         if (baseline) {
             baseline = false;
-            if (!candidate.feasible()) {
-                minimum();
-                return false;
-            }
+            if (!candidate.feasible()) return minimum();
             best = candidate;
             low = 0;
         } else if (candidate.feasible()) {
@@ -114,42 +198,114 @@ public final class CatalystPlanningWork<K> implements PlanningScheduler.Work<Gra
         if (low >= high) return finish(best);
         // At most 12 bounded refinements. All trials share the original request
         // budget and preserve the last independently verified feasible plan.
-        next(low + (high - low + 1) / 2);
+        return next(low + (high - low + 1) / 2);
+    }
+
+    PlanningBudget.Limit requestStop() { return current.requestStop(); }
+    // A shortage proof and a paid shopping list are independent. A restricted
+    // trial may contribute a witness but cannot close the original model.
+    private void attach() {
+        // Only the request owner fixes inputs across *future* trials. A public
+        // factory can even change the inventory or the meaning of a recipe id.
+        if (current.fixedTrial() || policy.parallelism() == 1)
+            current.forward(outcomes, PlanChannel.Scope.EXACT);
+    }
+
+    private boolean replace(CatalystPolicy next) {
+        current.close();
+        attempts++;
+        var previous = current;
+        current = trial(next);
+        if (!(previous.fixedTrial() && current.fixedTrial())) {
+            // Public factories may switch domains. A different order never
+            // services this request. A new inventory can supply a first word,
+            // but cannot compete with or augment one funded elsewhere.
+            boolean sameStock = previous.sameInventory(current);
+            if (!previous.sameRequest(current) || !sameStock && (best != null || preview != null)) {
+                if (best == null && previewOrProof() == null)
+                    throw new IllegalArgumentException("Catalyst trial changed the request");
+                publishInterrupted(null);
+                return true;
+            }
+            if (!sameStock || !previous.sameCatalog(current)) {
+                comparable = false;
+                inventoryProof = null;
+            }
+        }
+        attach();
         return false;
     }
 
-    boolean originalProofComplete() { return inventoryProof && result != null && !result.feasible(); }
+    // Used only by custom factories offering different catalogs. Compare
+    // overlapping IDs lazily, with a constant cursor and no union index.
+    private static final class BindingCheck<K> {
+        private final GraphPlan<K> chosen, other;
+        private int left = -1, right = -1;
+        private java.util.Iterator<GraphRecipe<K>> entries;
+        private java.util.Map<String, GraphRecipe<K>> index;
+        private boolean compatible = true;
 
-    private static boolean completedPreview(GraphPlan<?> plan) {
-        return !plan.missingExact().isEmpty() && switch (plan.result()) {
-            case MISSING_INPUT, MISSING_SEED, INCOMPLETE_MODEL -> true;
-            default -> false;
-        };
+        BindingCheck(GraphPlan<K> chosen, GraphPlan<K> other) {
+            this.chosen = chosen;
+            this.other = other;
+        }
+
+        boolean step(PlanningBudget budget) {
+            budget.compilationCheck();
+            if (entries == null) {
+                var a = (left < 0 ? chosen : chosen.alternatives().get(left)).recipes();
+                var b = (right < 0 ? other : other.alternatives().get(right)).recipes();
+                entries = (a.size() <= b.size() ? a : b).values().iterator();
+                index = a.size() <= b.size() ? b : a;
+            }
+            if (entries.hasNext()) {
+                var row = entries.next();
+                var match = index.get(row.id());
+                if (match != null && !match.equals(row)) {
+                    compatible = false;
+                    return true;
+                }
+                return false;
+            }
+            entries = null;
+            if (++right < other.alternatives().size()) return false;
+            right = -1;
+            return ++left >= chosen.alternatives().size();
+        }
+    }
+
+    private void retainProof(GraphPlan<K> answer) {
+        if (comparable && current.originalProofComplete() && (answer.result() == GraphPlan.Result.INFEASIBLE ||
+                PlanRetention.preview(answer))) inventoryProof = answer;
+    }
+
+    boolean originalProofComplete() { return inventoryProof != null && result != null && !result.feasible(); }
+
+    private GraphPlan<K> previewOrProof() {
+        return preview == null ? inventoryProof : preview;
     }
 
     private GraphPlan<K> withPreview(GraphPlan<K> plan) {
-        if (plan.feasible() || preview == null) return plan;
+        if (plan.feasible()) return plan;
+        if (preview == null)
+            return inventoryProof != null && !PlanRetention.preview(plan) ? inventoryProof : plan;
         if (plan != preview) budget.note("catalysts", "retained_refill; missing_keys=" + preview.missingExact().size());
         return preview;
     }
 
-    private void next(int limit) {
-        current.close();
+    private boolean next(int limit) {
         extra = limit;
-        attempts++;
-        current = trial(new CatalystPolicy(policy.parallelism(), limit));
+        return replace(new CatalystPolicy(policy.parallelism(), limit));
     }
 
-    private void minimum() {
-        current.close();
+    private boolean minimum() {
         minimum = true;
-        attempts++;
-        current = trial(CatalystPolicy.MINIMAL);
+        return replace(CatalystPolicy.MINIMAL);
     }
 
     private boolean finish(GraphPlan<K> plan) {
-        publish(plan);
-        if (previewView == null || !completedPreview(plan)) return true;
+        publish(plan, false);
+        if (previewView == null || !PlanRetention.preview(plan)) return true;
         display = previewView.select(result);
         return false;
     }
@@ -157,6 +313,7 @@ public final class CatalystPlanningWork<K> implements PlanningScheduler.Work<Gra
     private boolean stepDisplay() {
         if (!display.step()) return false;
         result = display.result();
+        result = outcomes.settle(result);
         closeDisplay();
         return true;
     }
@@ -166,30 +323,51 @@ public final class CatalystPlanningWork<K> implements PlanningScheduler.Work<Gra
         if (previewView != null) { previewView.close(); previewView = null; }
     }
 
-    private void publish(GraphPlan<K> plan) {
-        result = attempts == 1 ? plan : new GraphPlan<>(plan.target(), plan.amount(), plan.preserveSeeds(), plan.steps(),
-                plan.recipes(), plan.initialExact(), plan.seeds(), plan.missingExact(), plan.result(), budget.nodes(), System.nanoTime() - started)
-                .withSeedOptimality(plan.seedOptimality()).withAlternatives(plan.alternatives()).withMissingSourcesFrom(plan);
-    }
-
-    private GraphPlan<K> unproven(GraphPlan<K> plan) {
-        return new GraphPlan<>(plan.target(), plan.amount(), plan.preserveSeeds(), plan.steps(), plan.recipes(), plan.initialExact(),
-                plan.seeds(), Map.of(), GraphPlan.Result.FEASIBLE_NOT_PROVEN_OPTIMAL, budget.nodes(), System.nanoTime() - started);
+    private void publish(GraphPlan<K> plan, boolean interruptedAcceleration) {
+        if (inventoryProof != null && !plan.feasible()) outcomes.proveOriginal();
+        // Only the chosen trial owns these seed bounds. The separate policy
+        // search may still be open even when its physical plan is certified.
+        var reason = interruptedAcceleration ? GraphPlan.Result.FEASIBLE_NOT_PROVEN_OPTIMAL : plan.result();
+        result = attempts == 1 && !interruptedAcceleration ? plan :
+                plan.reportedInDomain(reason, budget.nodes(), System.nanoTime() - started);
+        result = outcomes.settle(result);
     }
 
     @Override
     public GraphPlan<K> limited(PlanningBudget.Exhausted limit) {
+        if (result != null && display == null) return result;
+        if (closed) throw new IllegalStateException("Closed catalyst planning work");
+        if (display != null) {
+            budget.checkCancellation();
+            result = display.result();
+            result = outcomes.settle(result);
+        }
         closeDisplay();
         if (result != null) return result;
-        if (best != null) { publish(unproven(best)); return result; }
-        // A later optional acceleration trial must not erase an earlier
-        // verified refill when it runs out of work, time or memory. Harvest a
-        // completed feasible result first; interrupted comparisons keep the
-        // already published preview unchanged.
+        if (budget.requestCancelled()) throw new CancellationException("Graph planning cancelled");
+        // The previous affordable policy remains available until the current
+        // higher policy independently certifies its own execution word.
         var candidate = pending == null ? current.limited(limit) : pending;
-        inventoryProof |= current.originalProofComplete();
-        publish(withPreview(candidate));
+        retainProof(candidate);
+        if (budget.requestCancelled()) throw new CancellationException("Graph planning cancelled");
+        publishInterrupted(candidate);
         return result;
+    }
+
+    private void publishInterrupted(GraphPlan<K> trial) {
+        if (best != null) {
+            boolean stronger = extra > low && trial != null && trial.feasible() && trial.amount() == best.amount()
+                    && trial.target().equals(best.target()) && trial.preserveSeeds() == best.preserveSeeds();
+            publish(stronger ? trial : best, true);
+        } else if (trial == null) publish(previewOrProof(), false);
+        else if (preview != null && PlanRetention.preview(trial)) {
+            // A factory may have changed the catalogue. Only merge once
+            // common bindings are known, even at the last work unit.
+                var choice = publication != null ? publication.result()
+                        : comparable ? RefillPublication.interrupted(preview, trial, budget)
+                        : PlanRetention.interruptedRefill(preview, trial, budget);
+                publish(choice, false);
+        } else publish(withPreview(trial), false);
     }
 
     @Override
@@ -199,10 +377,13 @@ public final class CatalystPlanningWork<K> implements PlanningScheduler.Work<Gra
 
     @Override
     public void close() {
+        outcomes.retire();
+        closed = true;
         closeDisplay();
         current.close();
         pending = null;
         previewSelection = null;
+        bindingCheck = null;
         if (publication != null) publication.close();
         publication = null;
         preview = null;

@@ -24,13 +24,14 @@ final class CountGroups implements AutoCloseable {
     private BigInteger[] counts;
     private long memory;
     private boolean prepared, complete, infeasible;
-    private final List<CountConflict> learned = new ArrayList<>();
+    private final CountMapping.Archive learned;
 
     CountGroups(List<ExactLinearProgram.Constraint> rows, BigInteger[] lower, BigInteger[] upper, PlanningBudget budget) {
         original = rows;
         this.lower = lower;
         this.upper = upper;
         this.budget = budget;
+        learned = new CountMapping.Archive(budget);
     }
 
     boolean step() {
@@ -46,12 +47,12 @@ final class CountGroups implements AutoCloseable {
         if (!solving.step()) return false;
         var result = solving.counts();
         infeasible = solving.infeasible();
-        var columns = new ArrayList<List<Integer>>();
-        for (int i = 0; i <= Arrays.stream(mapping).max().orElse(-1); i++) columns.add(new ArrayList<>());
-        for (int i = 0; i < mapping.length; i++) columns.get(mapping[i]).add(i);
-        BigInteger[] shifts = new BigInteger[lower.length];
-        Arrays.fill(shifts, BigInteger.ZERO);
-        memory += CountMapping.retain(learned, CountMapping.sums(columns, shifts).conflicts(solving.learnedConflicts(), budget), budget);
+        if (infeasible) {
+            solving.close();
+            solving = null;
+            return complete = true;
+        }
+        if (result == null && !learned.collect(solving, solving::learnedConflicts, this::pullback)) return false;
         solving.close();
         solving = null;
         complete = true;
@@ -86,6 +87,16 @@ final class CountGroups implements AutoCloseable {
         counts = lifted;
         budget.note("count_groups", "lifted_witness; families=" + families.size());
         return true;
+    }
+
+    private CountMapping pullback() {
+        var columns = new ArrayList<List<Integer>>();
+        int last = Arrays.stream(mapping).max().orElse(-1);
+        for (int i = 0; i <= last; i++) columns.add(new ArrayList<>());
+        for (int i = 0; i < mapping.length; i++) columns.get(mapping[i]).add(i);
+        BigInteger[] shifts = new BigInteger[lower.length];
+        Arrays.fill(shifts, BigInteger.ZERO);
+        return CountMapping.sums(columns, shifts);
     }
 
     private boolean prepare() {
@@ -210,12 +221,13 @@ final class CountGroups implements AutoCloseable {
     }
 
     List<CountConflict> learnedConflicts() {
-        return List.copyOf(learned);
+        return learned.snapshot();
     }
 
     @Override
     public void close() {
         if (solving != null) solving.close();
+        learned.close();
         budget.release(memory);
         memory = 0;
     }

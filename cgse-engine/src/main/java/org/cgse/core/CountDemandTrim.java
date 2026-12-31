@@ -19,7 +19,6 @@ final class CountDemandTrim implements AutoCloseable {
     private final List<ExactLinearProgram.Constraint> rows;
     private final PlanningBudget budget;
     private final BigInteger[] original;
-    private final long allowance;
     private final ArrayDeque<Integer> ready = new ArrayDeque<>();
     private final BitSet queued = new BitSet();
     private Edge[] columns;
@@ -30,18 +29,25 @@ final class CountDemandTrim implements AutoCloseable {
     private Supplier wake;
     private int row, variable = -1;
     private BigInteger reduction, available;
-    private boolean changed, applying, done;
-    private long memory, work;
+    private boolean changed, applying, done, tried;
+    private CountTailOrder tail;
+    private int reductions, backlog;
 
-    CountDemandTrim(List<ExactLinearProgram.Constraint> rows, BigInteger[] original, PlanningBudget budget, long allowance) {
+    private int supplier(int r) {
+        var source = producers[r];
+        if (source == null) return CountTailOrder.TERMINAL;
+        return source.next() == null ? source.variable() : CountTailOrder.SHARED;
+    }
+    private long memory;
+
+    CountDemandTrim(List<ExactLinearProgram.Constraint> rows, BigInteger[] original, PlanningBudget budget) {
         this.rows = rows;
         this.original = original;
         this.budget = budget;
-        this.allowance = allowance;
         // The owner bounds the incoming counts at 1024 bits and accounts for
         // the returned vector while it schedules and verifies either choice.
         long bytes = 1024L + 448L * rows.size() + 320L * original.length;
-        if (allowance <= 0 || !budget.tryReserve(bytes)) { done = true; return; }
+        if (!budget.tryReserve(bytes)) { done = true; return; }
         memory = bytes;
         counts = original.clone();
         columns = new Edge[counts.length];
@@ -51,19 +57,7 @@ final class CountDemandTrim implements AutoCloseable {
 
     boolean step() {
         if (done) return true;
-        long before = budget.threadWork();
-        try {
-            return advance(before);
-        } finally {
-            work += budget.threadWork() - before;
-        }
-    }
-
-    private boolean advance(long before) {
         for (int scan = 0; scan < 64; scan++) {
-            // The current decrease was checked on the entire column before
-            // updating counts. Its remaining notifications are optional.
-            if (work + (budget.threadWork() - before) >= allowance) return done = true;
             budget.check();
             if (row < rows.size()) {
                 if (!loadRow()) return done = true;
@@ -71,9 +65,31 @@ final class CountDemandTrim implements AutoCloseable {
                 if (available.compareTo(wake.unit()) >= 0) enqueue(wake.variable());
                 wake = wake.next();
             } else if (variable < 0) {
-                if (ready.isEmpty()) return done = true;
-                variable = ready.removeFirst();
-                queued.clear(variable);
+                if (tail != null && tail.preparing()) continue;
+                // Compare the backlog one row pass after the first column
+                // pass. A draining queue does not pay for another index.
+                if (!tried && reductions >= (long) counts.length + rows.size() &&
+                        !ready.isEmpty() && ready.size() + 1 >= backlog) {
+                    tried = true;
+                    long bytes = CountTailOrder.bytes(counts.length, rows.size());
+                    if (budget.tryReserve(bytes)) {
+                        memory += bytes;
+                        tail = new CountTailOrder(counts.length, rows.size(), this::supplier,
+                            i -> rows.get(i).terms().keySet());
+                        continue;
+                    }
+                }
+                if (ready.isEmpty()) {
+                    if (tail == null || !tail.pending()) return done = true;
+                    int v = tail.nextColumn();
+                    if (columns[v] == null || counts[v].signum() == 0) continue;
+                    variable = v;
+                } else {
+                    int v = ready.removeFirst();
+                    queued.clear(v);
+                    if (tail != null && tail.deferred(v)) continue;
+                    variable = v;
+                }
                 reduction = counts[variable];
                 edge = columns[variable];
             } else if (applying) apply();
@@ -96,9 +112,9 @@ final class CountDemandTrim implements AutoCloseable {
             int v = t.getKey();
             if (counts[v].signum() > 0) {
                 columns[v] = new Edge(row, t.getValue(), columns[v]);
-                if (t.getValue().signum() < 0)
-                    producers[row] = new Supplier(v, t.getValue().negate(), producers[row]);
-                slack[row] = slack[row].subtract(t.getValue().multiply(counts[v]));
+                var gain = t.getValue().negate();
+                if (gain.signum() > 0) producers[row] = new Supplier(v, gain, producers[row]);
+                slack[row] = ExactAmounts.addProduct(slack[row], gain, counts[v]);
                 enqueue(v);
             }
         } else {
@@ -110,7 +126,7 @@ final class CountDemandTrim implements AutoCloseable {
     }
 
     private void enqueue(int v) {
-        if (counts[v].signum() > 0 && !queued.get(v)) {
+        if (counts[v].signum() > 0 && !queued.get(v) && (tail == null || !tail.deferred(v))) {
             queued.set(v);
             ready.addLast(v);
         }
@@ -120,6 +136,7 @@ final class CountDemandTrim implements AutoCloseable {
         if (edge == null) {
             counts[variable] = counts[variable].subtract(reduction);
             applying = changed = true;
+            if (++reductions == counts.length) backlog = ready.size();
             edge = columns[variable];
             return;
         }
@@ -127,7 +144,7 @@ final class CountDemandTrim implements AutoCloseable {
             var unit = edge.value().negate();
             var room = slack[edge.row()];
             if (room.compareTo(unit) < 0) variable = -1;
-            else reduction = reduction.min(room.divide(unit));
+            else reduction = reduction.min(CheckedAmounts.quotient(room, unit));
         }
         edge = edge.next();
     }
@@ -139,7 +156,7 @@ final class CountDemandTrim implements AutoCloseable {
             return;
         }
         int i = edge.row();
-        slack[i] = slack[i].add(edge.value().multiply(reduction));
+        slack[i] = ExactAmounts.addProduct(slack[i], edge.value(), reduction);
         if (edge.value().signum() > 0) {
             available = slack[i];
             wake = producers[i];

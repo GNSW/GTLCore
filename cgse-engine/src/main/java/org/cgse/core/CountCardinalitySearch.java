@@ -9,13 +9,6 @@ import java.util.*;
 /** Exact small Boolean cardinality search, with a coloring bound for conflict graphs. */
 final class CountCardinalitySearch implements AutoCloseable {
 
-    private static final class Stop extends RuntimeException {
-
-        Stop() {
-            super(null, null, false, false);
-        }
-    }
-
     private record Row(long positive, long negative, int capacity) {}
 
     private record Weight(long positive, long negative, long amount) {}
@@ -41,7 +34,6 @@ final class CountCardinalitySearch implements AutoCloseable {
     private final List<ExactLinearProgram.Constraint> original;
     private final BigInteger[] lower, upper;
     private final PlanningBudget budget;
-    private long allowance;
     private final List<Row> rows = new ArrayList<>();
     private final List<Weighted> weighted = new ArrayList<>();
     private final Deque<Node> open = new ArrayDeque<>();
@@ -56,48 +48,50 @@ final class CountCardinalitySearch implements AutoCloseable {
     private long all, memory, work, nodes;
     private int goal;
     private boolean complete, infeasible;
-    private boolean retaining, paused;
     private BigInteger[] counts;
 
     CountCardinalitySearch(List<ExactLinearProgram.Constraint> rows, BigInteger[] lower,
-                           BigInteger[] upper, PlanningBudget budget, long maximumWork) {
+                           BigInteger[] upper, PlanningBudget budget) {
         original = rows;
         this.lower = lower;
         this.upper = upper;
         this.budget = budget;
-        allowance = Math.min(maximumWork, budget.remainingWork());
-        if (lower.length > 512 || rows.size() > 2048 || allowance < 1024) {
+        // Validate the bit-mask domain before requesting the matrix. A
+        // declined view must not reclaim parked work for unused storage.
+        long buffers = 128L + 8L * lower.length;
+        if (!budget.tryReserve(buffers)) {
             complete = true;
             return;
         }
-        long bytes = 4096L + 256L * lower.length + 1024L * rows.size() + 64L * 64 * 32;
-        if (!budget.tryReserve(bytes)) {
-            complete = true;
-            return;
-        }
-        memory = bytes;
+        memory = buffers;
         try {
-            int[] indices = new int[lower.length];
+            int[] indices = new int[lower.length], free = new int[lower.length];
+            int size = 0;
             Arrays.fill(indices, -1);
-            var free = new ArrayList<Integer>();
             for (int i = 0; i < lower.length; i++) {
                 charge();
-                if (upper[i] == null || upper[i].subtract(lower[i]).signum() < 0 ||
+                if (upper[i] == null || upper[i].compareTo(lower[i]) < 0 ||
                         upper[i].subtract(lower[i]).compareTo(BigInteger.ONE) > 0) {
                     finish(false, "unsupported_domain");
                     return;
                 }
                 if (!lower[i].equals(upper[i])) {
-                    indices[i] = free.size();
-                    free.add(i);
+                    indices[i] = size;
+                    free[size++] = i;
                 }
             }
-            if (free.size() > 63 || free.isEmpty()) {
+            if (size > Long.SIZE || size == 0) {
                 finish(false, "unsupported_size");
                 return;
             }
-            variables = free.stream().mapToInt(Integer::intValue).toArray();
-            all = -1L >>> (64 - variables.length);
+            long bytes = 4096L + 256L * lower.length + 1024L * rows.size() + 64L * 64 * 32;
+            if (!budget.tryReserve(bytes - memory)) {
+                complete = true;
+                return;
+            }
+            memory = bytes;
+            variables = Arrays.copyOf(free, size);
+            all = -1L >>> (Long.SIZE - variables.length);
             for (var source : rows) {
                 BigInteger bound = source.upper(), scale = null, complemented = BigInteger.ZERO;
                 BigInteger gcd = BigInteger.ZERO, total = BigInteger.ZERO;
@@ -151,7 +145,7 @@ final class CountCardinalitySearch implements AutoCloseable {
             this.rows.sort(Comparator.comparingInt(r -> Long.bitCount(r.positive | r.negative)));
             long[] compatible = new long[variables.length];
             for (int i = 0; i < compatible.length; i++) compatible[i] = all & ~(1L << i);
-            int edges = 0;
+            boolean hasEdges = false;
             long goalVariables = 0;
             for (Row row : this.rows) {
                 // Dropping the nonnegative positive literals is a relaxation:
@@ -168,18 +162,16 @@ final class CountCardinalitySearch implements AutoCloseable {
                     charge();
                     int id = Long.numberOfTrailingZeros(rest);
                     compatible[id] &= ~row.positive;
-                    edges++;
+                    hasEdges = true;
                 }
             }
-            if (goal > 0 && edges > 0) cliques.push(new CliqueNode(goalVariables, 0, compatible));
+            if (goal > 0 && hasEdges) cliques.push(new CliqueNode(goalVariables, 0, compatible));
             else {
                 prepareConditionalBound();
-                if (conditionalConflicts != null && budget.nextEnabled()) prepareTripleSearch(compatible);
+                if (conditionalConflicts != null) prepareTripleSearch(compatible);
                 if (cliques.isEmpty()) open.push(new Node(0, 0));
             }
             coloring = !cliques.isEmpty();
-        } catch (Stop stopped) {
-            finish(false, "local_limit");
         } catch (RuntimeException | Error failure) {
             close();
             throw failure;
@@ -187,18 +179,19 @@ final class CountCardinalitySearch implements AutoCloseable {
     }
 
     boolean step() {
-        if (complete || paused) return true;
-        if (retaining && work >= allowance) return paused = true;
-        try {
-            charge();
-            return coloring ? cliqueStep() : cardinalityStep();
-        } catch (Stop stopped) {
-            return finish(false, "local_limit");
-        }
+        if (complete) return true;
+        charge();
+        if (coloring ? cliqueStep() : cardinalityStep()) return true;
+        // A completed prune owns the empty-tree proof. Do not
+        // require a further grant merely to observe it. A rejected
+        // coloring witness may have switched back to literal search.
+        if (!coloring) return open.isEmpty() && finish(true, "exhausted");
+        while (!cliques.isEmpty() && cliques.peek().order != null && cliques.peek().cursor < 0)
+            cliques.pop();
+        return cliques.isEmpty() && finish(true, "coloring_exhausted");
     }
 
     private boolean cardinalityStep() {
-        if (open.isEmpty()) return finish(true, "exhausted");
         Node node = open.peek();
         long one = node.one, zero = node.zero;
         nodes++;
@@ -378,7 +371,6 @@ final class CountCardinalitySearch implements AutoCloseable {
     }
 
     private boolean cliqueStep() {
-        if (cliques.isEmpty()) return finish(true, "coloring_exhausted");
         CliqueNode node = cliques.peek();
         if (node.order == null) {
             nodes++;
@@ -460,7 +452,6 @@ final class CountCardinalitySearch implements AutoCloseable {
     }
 
     private void charge() {
-        if (!retaining && work >= allowance) throw new Stop();
         budget.check();
         work++;
     }
@@ -478,22 +469,6 @@ final class CountCardinalitySearch implements AutoCloseable {
 
     boolean infeasible() {
         return infeasible;
-    }
-
-    CountCardinalitySearch retained() {
-        retaining = true;
-        return this;
-    }
-
-    boolean paused() {
-        return paused;
-    }
-
-    void resume(long quantum) {
-        if (!retaining || complete || quantum <= 0) throw new IllegalStateException("Cardinality search cannot resume");
-        if (budget.remainingWork() == 0) budget.check();
-        allowance = work + Math.min(quantum, budget.remainingWork());
-        paused = false;
     }
 
     @Override

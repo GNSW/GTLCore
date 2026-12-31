@@ -4,9 +4,7 @@
 package org.cgse.core;
 
 import java.math.BigInteger;
-import java.util.LinkedHashMap;
 import java.util.List;
-import java.util.Map;
 
 /** A necessary execution condition: using a recipe implies a material inequality. */
 record CountGuard(int recipe, ExactLinearProgram.Constraint required) {
@@ -16,7 +14,10 @@ record CountGuard(int recipe, ExactLinearProgram.Constraint required) {
     }
 
     boolean violated(ExactRational[] point, PlanningBudget budget) {
-        if (point[recipe].signum() == 0) return false;
+        return point[recipe].signum() != 0 && exceeds(required, point, budget);
+    }
+
+    static boolean exceeds(ExactLinearProgram.Constraint required, ExactRational[] point, PlanningBudget budget) {
         ExactRational value = ExactRational.ZERO;
         for (var term : required.terms().entrySet()) {
             budget.check();
@@ -26,10 +27,7 @@ record CountGuard(int recipe, ExactLinearProgram.Constraint required) {
     }
 
     CountConflict conflict() {
-        Map<Integer, BigInteger> opposite = new LinkedHashMap<>();
-        required.terms().forEach((key, value) -> opposite.put(key, value.negate()));
-        return new CountConflict(List.of(
-                new ExactLinearProgram.Constraint(Map.of(recipe, BigInteger.ONE.negate()), BigInteger.ONE.negate()),
-                new ExactLinearProgram.Constraint(opposite, required.upper().negate().subtract(BigInteger.ONE))));
+        return new CountConflict(List.of(CountConflict.bound(recipe, BigInteger.ONE, true),
+                CountConflict.opposite(required)));
     }
 }

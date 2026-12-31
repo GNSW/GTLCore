@@ -17,18 +17,11 @@ final class QuantityAnalysis<K> {
     private final PlanningBudget budget;
     private final K target;
     private final long amount;
-    private final Map<K, Integer> producers = new HashMap<>();
-    private final Map<K, List<Integer>> consumers = new HashMap<>();
-    private final Set<K> keys = new LinkedHashSet<>();
-    private final Map<K, BigInteger> upper = new HashMap<>(), produced = new HashMap<>();
-    private final ArrayDeque<Integer> ready = new ArrayDeque<>();
-    private final int[] waiting;
-    private int phase = -1, index;
-    private boolean blocked;
-    private boolean binaryChoices;
-    private boolean largeChoices;
-    private boolean recoveryChoices;
-    private long memory;
+    private int phase = -1;
+    private boolean blocked, needsMultipleSources;
+
+    boolean needsMultipleSources() { return needsMultipleSources; }
+    private boolean linearAttempted;
     private RecipeCountModel<K> model;
     private ExactLinearProgram linear;
     private ContinuousCoverability<K> continuous;
@@ -40,22 +33,6 @@ final class QuantityAnalysis<K> {
     private QuantityPotential<K> potential;
     private final boolean forceCraft;
 
-    private static boolean finiteChoices(BigInteger[] lower, BigInteger[] upper) {
-        return finiteChoices(lower, upper, BigInteger.valueOf(4096));
-    }
-
-    private static boolean finiteChoices(BigInteger[] lower, BigInteger[] upper, BigInteger maximumSpan) {
-        int free = 0;
-        for (int i = 0; i < lower.length; i++) {
-            if (upper[i] == null) return false;
-            BigInteger span = upper[i].subtract(lower[i]);
-            if (span.signum() == 0) continue;
-            if (span.signum() < 0 || maximumSpan != null && span.compareTo(maximumSpan) > 0) return false;
-            free++;
-        }
-        return free >= 4 && free <= (maximumSpan == null ? 512 : 128);
-    }
-
     QuantityAnalysis(GraphCompiler<K> compiler, K target, long amount, Map<K, Long> stock, Set<K> external,
                      Map<K, Long> required, Set<String> excluded, PlanningBudget budget) {
         this(compiler, target, amount, stock, external, required, excluded, budget, false);
@@ -64,7 +41,8 @@ final class QuantityAnalysis<K> {
     QuantityAnalysis(GraphCompiler<K> compiler, K target, long amount, Map<K, Long> stock, Set<K> external,
                      Map<K, Long> required, Set<String> excluded, PlanningBudget budget, boolean forceCraft) {
         this.compiler = compiler;
-        recipes = compiler.catalog().stream().filter(r -> !excluded.contains(r.id())).toList();
+        recipes = excluded.isEmpty() ? compiler.catalog() :
+                compiler.catalog().stream().filter(r -> !excluded.contains(r.id())).toList();
         this.stock = stock;
         this.external = external;
         this.excluded = excluded;
@@ -73,84 +51,64 @@ final class QuantityAnalysis<K> {
         this.target = target;
         this.amount = amount;
         this.forceCraft = forceCraft;
-        keys.add(target);
-        keys.addAll(required.keySet());
-        waiting = new int[recipes.size()];
-        reserve(128L + 40L * recipes.size());
     }
 
     boolean step() {
-        budget.check();
+        if (phase == 4) return true;
         if (phase == -1) {
+            budget.checkpoint();
             for (var certificate : compiler.quantityCertificates(excluded)) if (deficit(certificate.weights())) return finish(true);
-            phase = 0;
-        }
-        if (phase == 0) {
-            if (index < recipes.size()) {
-                int id = index++;
-                GraphRecipe<K> recipe = recipes.get(id);
-                for (K key : recipe.outputs().keySet()) {
-                    budget.check();
-                    keys.add(key);
-                    producers.merge(key, 1, Integer::sum);
-                    reserve(96);
-                }
-                for (var input : recipe.inputs().entrySet()) {
-                    budget.check();
-                    keys.add(input.getKey());
-                    if (input.getValue().longValue() == recipe.configurationInputs().getOrDefault(input.getKey(), 0L)) continue;
-                    waiting[id]++;
-                    consumers.computeIfAbsent(input.getKey(), k -> new ArrayList<>()).add(id);
-                    reserve(96);
-                }
-                return false;
-            }
-            for (K key : keys) if (!producers.containsKey(key) && !external.contains(key)) publish(key, PlanningInventory.exactAmount(stock, key));
-            phase = 1;
-            return false;
-        }
-        if (phase == 1) {
-            if (!ready.isEmpty()) {
-                GraphRecipe<K> recipe = recipes.get(ready.removeFirst());
-                BigInteger runs = null;
-                for (var input : recipe.inputs().entrySet()) {
-                    budget.check();
-                    long consumed = input.getValue() - recipe.configurationInputs().getOrDefault(input.getKey(), 0L);
-                    if (consumed == 0) continue;
-                    BigInteger bound = upper.get(input.getKey()).divide(BigInteger.valueOf(consumed));
-                    runs = runs == null ? bound : runs.min(bound);
-                }
-                if (runs == null) return false;
-                for (var output : recipe.outputs().entrySet()) {
-                    budget.check();
-                    K key = output.getKey();
-                    produced.merge(key, runs.multiply(BigInteger.valueOf(output.getValue())), BigInteger::add);
-                    if (producers.merge(key, -1, Integer::sum) == 0 && !external.contains(key))
-                        publish(key, produced.get(key).add(PlanningInventory.exactAmount(stock, key)));
-                }
-                return false;
-            }
-            for (K key : keys) if (upper.containsKey(key) && upper.get(key).compareTo(goal(key)) < 0) return finish(true);
-            // Sparse conservation chains often expose a deficit much sooner
-            // than simplex. Keep that proven fast path ahead of the general LP.
-            conservation = new ConservationAnalysis<>(compiler, target, amount, stock, external, goals, excluded, budget);
+            conservation = new ConservationAnalysis<>(compiler, target, amount, stock, external, goals, excluded, budget, recipes);
             phase = 5;
-            return false;
         }
+        // This stage already charges its own step, including the first scan.
         if (phase == 5) {
-            if (!conservation.step()) return false;
-            if (conservation.blocked()) return finish(true);
-            conservation = null;
-            model = RecipeCountModel.forBounds(compiler, target, amount, stock, goals, external, excluded, budget);
-            if (model == null) return finish(false);
+            if (!conservation.deferForCountBounds()) {
+                if (!conservation.step()) return false;
+                if (conservation.blocked()) return finish(true);
+                needsMultipleSources = conservation.needsMultipleSources(forceCraft);
+                conservation = null;
+            }
+            if (conservation == null) {
+                model = RecipeCountModel.forBounds(compiler, target, amount, stock, goals, external, excluded, budget);
+                if (model == null) return finish(false);
+            }
             startup = new MissingStockAnalysis<>(compiler, target, stock, external, goals.keySet(), excluded, forceCraft, budget);
             phase = 7;
             return false;
         }
+        // Use the existing heavy phase, including the ordinary count scout.
+        // A declined bounds workspace resumes the same conservation proof
+        // directly. Neither case may restart its accumulated work.
+        if (phase == 12) return conservation.step() && finish(conservation.blocked());
+        if (phase == 8 && conservation != null) {
+            if (!conservation.step()) return false;
+            if (conservation.blocked()) return finish(true);
+            conservation = null;
+        }
+        // The retained phases charge their scans, pivots and closure updates.
+        // Resuming one after a ticket ends does not repeat the analysis.
+        budget.checkpoint();
         if (phase == 7) {
-            if (!startup.step()) return false;
+            // The optimistic closure is optional. A partial closure proves
+            // nothing and must not consume the workspace of a live search.
+            // Release it and continue any independent conservation proof.
+            String prior = budget.failureDetail();
+            try {
+                if (!startup.step()) return false;
+            } catch (PlanningBudget.Exhausted failure) {
+                if (failure.limit() != PlanningBudget.Limit.MEMORY_LIMIT) throw failure;
+                budget.failureDetail(prior);
+                return finishBounds();
+            }
             if (startup.blocked()) return finish(true);
-            if (budget.nextEnabled() && compiler.mode() == GraphMode.FULL) returns = new ReturnedStockBounds<>(model);
+            if (model == null) {
+                model = RecipeCountModel.forBounds(compiler, target, amount, stock, goals, external, excluded, budget);
+                // Decline optional reordering if the model would crowd out
+                // the retained proof. No speculative dense allocation.
+                if (model == null || budget.availableBytes() < conservation.workspaceBytes()) return finishBounds();
+            }
+            if (compiler.mode() == GraphMode.FULL) returns = new ReturnedStockBounds<>(model);
             phase = 10;
         }
         if (phase == 10) {
@@ -204,48 +162,34 @@ final class QuantityAnalysis<K> {
                     return finish(true);
                 }
             }
-            BigInteger[] low = lower, high = bounds.upperBounds();
             lower = null;
-            binaryChoices = CountPartition.binaryChoices(low, high, 8) || finiteChoices(low, high);
-            // A single final product can demand enormous intermediate batches.
-            // Scout their finite count domains too; the raw graph may shrink
-            // through recovery macros before the dense solver's size limits.
-            largeChoices = finiteChoices(low, high, null) &&
-                    Arrays.stream(high).anyMatch(value -> value != null && value.bitLength() >= 16);
-            recoveryChoices = !binaryChoices && !largeChoices && CountRecoveryShape.compact(model, low, high, budget);
             bounds.close();
             bounds = null;
             if (returns != null) { returns.close(); returns = null; }
-            if ((model.recipes.size() > 192 || model.keys.size() > 128) && !binaryChoices && !largeChoices && !recoveryChoices &&
-                    !QuantityPotential.applicable(model, target, budget)) return finish(false);
-            // Keep the exact model, but let the caller try cheap executable
-            // witnesses before paying for simplex and continuous coverability.
+            // The parent can run physical and count searches as soon as
+            // propagation stops. Shape hints must not gate those frontiers.
             phase = 8;
             return false;
         }
         if (phase == 8) {
-            if (model.recipes.size() > 192 || model.keys.size() > 128) {
-                if (!QuantityPotential.applicable(model, target, budget)) return finish(false);
-                potential = new QuantityPotential<>(model, target, recipes, budget);
-                phase = 9;
-                return false;
-            }
-            linear = new ExactLinearProgram(model.recipes.size(), model.constraints, model.objective(false), budget);
-            phase = 2;
-            return false;
+            if (QuantityPotential.applicable(model, target) && QuantityPotential.prefer(model))
+                return beginPricing();
+            return beginLinear();
         }
         if (phase == 2) {
             if (!linear.step()) return false;
             if (linear.result() == ExactLinearProgram.Result.INFEASIBLE) {
                 var weights = model.certificate(linear.certificate());
-                if (deficit(weights) && valid(weights)) {
-                    compiler.rememberQuantityCertificate(excluded, weights);
-                    return finish(true);
-                }
+                if (deficit(weights) && valid(weights)) return certified(weights);
+            }
+            var point = linear.result() == ExactLinearProgram.Result.OPTIMAL ? linear.point() : null;
+            linear.close();
+            linear = null;
+            if (point == null) {
+                if (potential == null && QuantityPotential.applicable(model, target)) return beginPricing();
                 return finish(false);
             }
-            if (linear.result() != ExactLinearProgram.Result.OPTIMAL) return finish(false);
-            continuous = new ContinuousCoverability<>(model, budget);
+            continuous = new ContinuousCoverability<>(model, budget, point);
             phase = 3;
             return false;
         }
@@ -256,12 +200,41 @@ final class QuantityAnalysis<K> {
         if (phase == 9) {
             if (!potential.step()) return false;
             var weights = potential.certificate();
-            if (!weights.isEmpty() && deficit(weights)) {
-                compiler.rememberQuantityCertificate(excluded, weights);
-                return finish(true);
-            }
-            return finish(false);
+            // QuantityPotential receives the exact current goals and stock.
+            // It checked the strict deficit and every allowed recipe. Only
+            // cache hits on a later request require a fresh deficit check.
+            if (!weights.isEmpty()) return certified(weights);
+            return linearAttempted ? finish(false) : beginLinear();
         }
+        return true;
+    }
+
+    private boolean beginLinear() {
+        linearAttempted = true;
+        linear = new ExactLinearProgram(model.recipes.size(), model.constraints, model.objective(false), budget);
+        phase = 2;
+        return false;
+    }
+
+    private boolean beginPricing() {
+        potential = new QuantityPotential<>(model, target, recipes, budget);
+        phase = 9;
+        return false;
+    }
+
+    private boolean finishBounds() {
+        if (conservation == null) return finish(false);
+        if (startup != null) { startup.close(); startup = null; }
+        if (model != null) { model.close(); model = null; }
+        phase = 12;
+        return false;
+    }
+
+    private boolean certified(Map<K, BigInteger> weights) {
+        finish(true);
+        PlanRetention.optional(budget, "quantity_cache", () -> {
+            if (budget.tryCacheScan(weights.size())) compiler.rememberQuantityCertificate(excluded, weights);
+        });
         return true;
     }
 
@@ -297,16 +270,6 @@ final class QuantityAnalysis<K> {
         return key.equals(target) ? value.add(BigInteger.valueOf(amount)) : value;
     }
 
-    private void publish(K key, BigInteger value) {
-        upper.put(key, value);
-        for (int consumer : consumers.getOrDefault(key, List.of())) if (--waiting[consumer] == 0) ready.add(consumer);
-    }
-
-    private void reserve(long bytes) {
-        budget.reserve(bytes);
-        memory += bytes;
-    }
-
     private boolean finish(boolean value) {
         blocked = value;
         phase = 4;
@@ -319,8 +282,6 @@ final class QuantityAnalysis<K> {
         if (returns != null) returns.close();
         if (potential != null) potential.close();
         startup = null;
-        budget.release(memory);
-        memory = 0;
         return true;
     }
 
@@ -329,37 +290,20 @@ final class QuantityAnalysis<K> {
         return blocked;
     }
 
+    SupplySchedule<K> takeProposal() {
+        return conservation == null ? null : conservation.takeProposal(forceCraft);
+    }
+
+    boolean readyToShare() {
+        return readyForHeavyAnalysis() || phase == 5 && conservation != null && conservation.readyForElimination();
+    }
+
+    boolean eliminating() {
+        return phase == 5 && conservation != null && conservation.eliminating();
+    }
+
     boolean readyForHeavyAnalysis() {
         return phase == 8;
-    }
-
-    boolean scoutCountsBeforeHeavyAnalysis() {
-        // The sparse resource proof is optional. Its admission must not recruit
-        // an unrelated count scout ahead of an executable stock path.
-        return phase == 8 && (binaryChoices || largeChoices || recoveryChoices || model.recipes.size() <= 192 && model.keys.size() <= 128);
-    }
-
-    long quickSearchAllowance() {
-        // Give inexpensive executable paths the work we would otherwise spend
-        // on this optional proof before beginning its bounded search.
-        return scoutCountsBeforeHeavyAnalysis() ? Math.min(16_384L, budget.remainingWork() / 8) : QuantityPotential.workAllowance(budget);
-    }
-
-    boolean sparsePotential() {
-        return phase == 9 || phase == 8 && !binaryChoices && !largeChoices && !recoveryChoices &&
-                (model.recipes.size() > 192 || model.keys.size() > 128);
-    }
-
-    boolean heavyAnalysisActive() {
-        return phase == 8 || phase == 2 || phase == 3 || phase == 9;
-    }
-
-    boolean hasBinaryChoices() {
-        return phase == 8 && binaryChoices;
-    }
-
-    boolean hasLargeChoices() {
-        return phase == 8 && largeChoices;
     }
 
     void discard() {

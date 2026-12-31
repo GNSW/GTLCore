@@ -26,19 +26,46 @@ record CountMessageSplit(ExactLinearProgram.Constraint quotient,
             if (lower[i].equals(upper[i])) rhs = rhs.subtract(entry.getValue().multiply(lower[i]));
             else magnitudes.add(entry.getValue().abs());
         }
-        if (magnitudes.isEmpty()) return null;
-        var divisors = new TreeSet<BigInteger>(Comparator.reverseOrder());
-        for (var a : magnitudes) for (var b : magnitudes) {
-            if (b.compareTo(a) > 0) continue;
-            budget.operation(PlanningBudget.Operation.INTEGER, a.bitLength());
-            var d = a.gcd(b);
-            if (d.compareTo(BigInteger.ONE) > 0) divisors.add(d);
+        var pending = new TreeSet<BigInteger>(Comparator.reverseOrder());
+        long retained = 0;
+        try {
+            // Once the next magnitude is a, every unseen pair gcd is <= a.
+            // Test larger candidates immediately without building the full
+            // pair product. The first sparse physical batch often suffices.
+            for (var a : magnitudes) {
+                if (a.compareTo(BigInteger.ONE) <= 0) break;
+                while (!pending.isEmpty() && pending.first().compareTo(a) > 0) {
+                    var d = pending.pollFirst();
+                    long bytes = bytes(d);
+                    retained -= bytes;
+                    budget.release(bytes);
+                    var result = split(terms, rhs, lower, upper, d, range, budget);
+                    if (result != null) return result;
+                }
+                var direct = split(terms, rhs, lower, upper, a, range, budget);
+                if (direct != null) return direct;
+                for (var b : magnitudes.headSet(a)) {
+                    budget.operation(PlanningBudget.Operation.INTEGER, b.bitLength());
+                    var d = a.gcd(b);
+                    if (d.equals(BigInteger.ONE) || magnitudes.contains(d) || pending.contains(d)) continue;
+                    long bytes = bytes(d);
+                    if (!budget.tryReserveSpare(bytes)) return null;
+                    retained += bytes;
+                    pending.add(d);
+                }
+            }
+            for (var d : pending) {
+                var result = split(terms, rhs, lower, upper, d, range, budget);
+                if (result != null) return result;
+            }
+            return null;
+        } finally {
+            budget.release(retained);
         }
-        for (var d : divisors) {
-            var result = split(terms, rhs, lower, upper, d, range, budget);
-            if (result != null) return result;
-        }
-        return null;
+    }
+
+    private static long bytes(BigInteger divisor) {
+        return 144L + (divisor.bitLength() + 7L) / 8;
     }
 
     private static CountMessageSplit split(Map<Integer, BigInteger> terms, BigInteger rhs,
@@ -49,6 +76,7 @@ record CountMessageSplit(ExactLinearProgram.Constraint quotient,
         var first = BigInteger.ZERO;
         var span = BigInteger.ZERO;
         var half = d.shiftRight(1);
+        var ambiguous = d.shiftLeft(1).subtract(BigInteger.ONE);
         for (var entry : terms.entrySet()) {
             int i = entry.getKey();
             if (lower[i].equals(upper[i])) continue;
@@ -64,6 +92,9 @@ record CountMessageSplit(ExactLinearProgram.Constraint quotient,
             low.put(i, r);
             first = first.add(r.multiply(r.signum() > 0 ? lower[i] : upper[i]));
             span = span.add(r.abs().multiply(upper[i].subtract(lower[i])));
+            // The first nonnegative representative is at most d-1. An
+            // interval spanning 2d-1 already contains a second one.
+            if (span.compareTo(ambiguous) >= 0) return null;
         }
         if (low.isEmpty() || high.isEmpty()) return null;
         // R must equal rhs modulo d. The first such total in the box must

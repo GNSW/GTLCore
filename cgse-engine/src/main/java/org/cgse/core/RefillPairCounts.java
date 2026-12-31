@@ -14,11 +14,11 @@ import java.util.function.Function;
 final class RefillPairCounts<K> extends RefillCover<K> {
     record Choice<K>(K key, GraphRecipe<K> first, GraphRecipe<K> second) {}
     private record Row(BigInteger a, BigInteger b, BigInteger need) {}
-    private static final int MAX_PORTS = 32, MAX_ROWS = 16, MAX_BITS = 4096;
     private final Choice<K> choice;
     private final Function<K, BigInteger> deficit;
     private final PlanningBudget budget;
-    private final List<Row> rows = new ArrayList<>();
+    private List<Row> rows = new ArrayList<>();
+    private Set<Row> planes = new HashSet<>();
     private Iterator<K> keys;
     private boolean second, done;
     private int i, j = 1, rounding, checking = -1;
@@ -27,25 +27,21 @@ final class RefillPairCounts<K> extends RefillCover<K> {
     private PlanStep word;
     private RefillBatchCounts<K> batches;
     private boolean exactSameInput;
-    private long memory;
+    private long memory, planeBytes;
+    private int liveRows, extraWords;
 
     RefillPairCounts(Choice<K> choice, Function<K, BigInteger> deficit, PlanningBudget budget) {
         this.choice = choice; this.deficit = deficit; this.budget = budget;
         var a = choice.first(); var b = choice.second();
         if (a.id().equals(b.id()) || a.batchSensitiveInputs() || b.batchSensitiveInputs() ||
-                a.inputs().size() + a.outputs().size() > MAX_PORTS ||
-                b.inputs().size() + b.outputs().size() > MAX_PORTS) { done = true; return; }
-        // Includes the bounded rows, exact integer scratch and returned word.
-        long bytes = 8192L + 1024L * (a.inputs().size() + a.outputs().size() + b.inputs().size() + b.outputs().size());
-        if (!budget.tryReserve(bytes)) { done = true; return; }
-        memory = bytes;
+                !reserve(1024)) { done = true; return; }
         keys = a.outputs().keySet().iterator();
     }
 
     static <K> RefillPairCounts<K> sameInput(Choice<K> choice, BigInteger need, PlanningBudget budget) {
         var result = new RefillPairCounts<>(choice, key -> BigInteger.ZERO, budget);
         result.exactSameInput = true;
-        if (!result.done) result.batches = new RefillBatchCounts<>(choice, need, budget);
+        if (!result.done && result.widen(need)) result.batches = new RefillBatchCounts<>(choice, need, budget);
         return result;
     }
 
@@ -64,13 +60,13 @@ final class RefillPairCounts<K> extends RefillCover<K> {
             if (bestX == null) { done = true; return true; }
             beginSummary(); return false;
         }
-        for (int n = 0; n < 32; n++) {
+        do {
             budget.check();
             if (keys != null) {
                 if (!keys.hasNext()) {
                     if (!second) { second = true; keys = choice.second().outputs().keySet().iterator(); continue; }
                     keys = null;
-                    if (rows.size() < 2) { done = true; return true; }
+                    if (liveRows < 2) { done = true; return true; }
                     // Interior mixtures only. Whole-source alternatives already
                     // received their original service before this continuation.
                     rows.add(new Row(BigInteger.ONE, BigInteger.ZERO, BigInteger.ONE));
@@ -85,8 +81,17 @@ final class RefillPairCounts<K> extends RefillCover<K> {
                 if (a.signum() < 0 || b.signum() < 0) { done = true; return true; }
                 BigInteger need = deficit.apply(key);
                 if (a.signum() == 0 && b.signum() == 0 || need.signum() <= 0) continue;
-                if (rows.size() == MAX_ROWS || need.bitLength() > MAX_BITS) { done = true; return true; }
-                rows.add(new Row(a, b, need));
+                liveRows++;
+                // Several products can impose the very same plane. Only
+                // distinct intersections need rounding; the physical fold
+                // still visits every port, including the merged products.
+                var row = new Row(a, b, need);
+                if (planes.contains(row)) continue;
+                long bytes = 320L + ((need.bitLength() + 7L) >>> 3);
+                if (!widen(need) || !reserve(bytes)) return true;
+                planeBytes += bytes;
+                planes.add(row);
+                rows.add(row);
             } else if (checking >= 0) {
                 if (checking == rows.size()) {
                     var size = x.add(y);
@@ -97,6 +102,7 @@ final class RefillPairCounts<K> extends RefillCover<K> {
                     }
                     checking = -1; continue;
                 }
+                if (extraWords != 0) budget.charge(extraWords);
                 var row = rows.get(checking++);
                 if (row.a.multiply(x).add(row.b.multiply(y)).compareTo(row.need) < 0) checking = -1;
             } else if (cornerX != null) {
@@ -115,22 +121,51 @@ final class RefillPairCounts<K> extends RefillCover<K> {
                 var a = rows.get(i); var b = rows.get(j++);
                 BigInteger determinant = a.a.multiply(b.b).subtract(b.a.multiply(a.b));
                 if (determinant.signum() == 0) continue;
+                if (extraWords != 0) budget.charge(2L * extraWords);
                 BigInteger nx = a.need.multiply(b.b).subtract(b.need.multiply(a.b));
                 BigInteger ny = a.a.multiply(b.need).subtract(b.a.multiply(a.need));
                 if (determinant.signum() < 0) { determinant = determinant.negate(); nx = nx.negate(); ny = ny.negate(); }
                 if (nx.signum() < 0 || ny.signum() < 0) continue;
                 cornerX = nx.divide(determinant); cornerY = ny.divide(determinant); rounding = 0;
             }
-        }
+        } while (budget.continueTurn());
         return false;
     }
 
+    private boolean reserve(long bytes) {
+        if (!budget.tryReserveSpare(bytes)) { done = true; return false; }
+        memory += bytes;
+        return true;
+    }
+
+    // Counts, incumbent, intersection numerators and rounding scratch
+    // grow with the widest active row. Gains are bounded by one long.
+    private boolean widen(BigInteger need) {
+        int words = Math.max(0, need.bitLength() - 1) >>> 6;
+        if (words <= extraWords) return true;
+        if (!reserve(16L * Long.BYTES * (words - extraWords))) return false;
+        extraWords = words;
+        return true;
+    }
+
     private void beginSummary() {
+        planes = null;
+        rows = null;
+        memory -= planeBytes;
+        budget.release(planeBytes);
+        // Only a successful pair needs a word and the two batch folds.
+        var a = choice.first(); var b = choice.second();
+        long ports = (long) a.inputs().size() + a.outputs().size() + b.inputs().size() + b.outputs().size();
+        long perPort = 640L + 6L * Long.BYTES * extraWords;
+        if (ports > (Long.MAX_VALUE - 2048) / perPort || !reserve(2048 + ports * perPort)) {
+            done = true;
+            return;
+        }
         var steps = new ArrayList<PlanStep>(2);
         if (bestX.signum() > 0) steps.add(PlanStep.batch(choice.first().id(), bestX));
         if (bestY.signum() > 0) steps.add(PlanStep.batch(choice.second().id(), bestY));
         word = new PlanStep.Sequence(steps);
-        computation = new SummaryComputation<>(word,
+        computation = SummaryComputation.borrowed(word,
                 Map.of(choice.first().id(), choice.first(), choice.second().id(), choice.second()), budget);
     }
 

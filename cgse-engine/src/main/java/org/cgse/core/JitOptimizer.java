@@ -28,6 +28,7 @@ final class JitOptimizer<K> {
         final long turns;
         private Work<K> work;
         private boolean live = true;
+        private long waitingBytes;
         JitTemplateProgram<K> program;
         JitWideAnalysis.Proof<K> proof;
         PlanStep.Sequence unit;
@@ -36,6 +37,13 @@ final class JitOptimizer<K> {
             this.body = body;
             this.turns = turns;
             this.wide = turns > 0;
+        }
+
+        private boolean funded() {
+            if (waitingBytes == 0) return true;
+            if (!Budget.available(waitingBytes)) return false;
+            waitingBytes = 0;
+            return true;
         }
     }
 
@@ -49,13 +57,16 @@ final class JitOptimizer<K> {
 
         static boolean available(long n) { return n <= LIMIT - TOTAL.get(); }
 
-        boolean reserve(long n) {
+        boolean reserve(long n) { return reserve(n, n) == n; }
+
+        private long reserve(long minimum, long requested) {
             for (;;) {
                 long total = TOTAL.get();
-                if (n > LIMIT - total) return false;
+                long n = Math.min(requested, LIMIT - total);
+                if (n < minimum) return 0;
                 if (TOTAL.compareAndSet(total, total + n)) {
                     charged.addAndGet(n);
-                    return true;
+                    return n;
                 }
             }
         }
@@ -85,8 +96,8 @@ final class JitOptimizer<K> {
         final Budget budget = new Budget();
         final int cacheKey;
         volatile boolean cancelled;
-        boolean complete, failed, exhausted, cacheHit;
-        long peakBytes;
+        boolean complete, failed, cacheHit;
+        long peakBytes, waitingBytes;
         JitWideAnalysis<K> analysis;
         JitWidePeriod factor;
         PlanStep.Sequence unit;
@@ -118,9 +129,25 @@ final class JitOptimizer<K> {
             if (hit == null || hit.body.get() != body || hit.bindings.get() != bindings ||
                     hit.advanced != advanced || hit.wide != wide) return false;
             var template = hit.result.get();
-            if (template == null || !budget.reserve(hit.bytes)) return false;
+            if (template == null) return false;
+            if (!budget.reserve(hit.bytes)) {
+                waitingBytes = hit.bytes;
+                return true;
+            }
             program = (JitTemplateProgram<K>) template;
             return true;
+        }
+
+        private long shortGrant() {
+            // At most five compact templates. Each port contributes at most
+            // one resource to each (512 bytes), with slack for construction.
+            // The short domain was checked by JitPeriodTemplate.supports.
+            long ports = 0;
+            for (var step : body.children()) {
+                var recipe = bindings.get(((PlanStep.Batch) step).recipe());
+                ports += (long) recipe.inputs().size() + recipe.outputs().size();
+            }
+            return Math.min(2L << 20, (ports + 2) << 12);
         }
 
         void step(long deadline) {
@@ -128,14 +155,19 @@ final class JitOptimizer<K> {
             try {
                 if (cancelled || complete) return;
                 if (!wide && cached()) {
-                    complete = cacheHit = true;
+                    complete = true;
+                    cacheHit = program != null;
                     peakBytes = budget.charged.get();
                     return;
                 }
-                // A wide slice visits <=2048 ports/guards. Short candidates
-                // have their own aggregate port budget.
-                if (!budget.reserve(wide ? 512L << 10 : 2L << 20)) {
-                    exhausted = complete = true;
+                // A wide slice adds at most three 4 KiB link pages. The
+                // analysis phase instead needs the column growth allowance
+                // plus 16 KiB for its header, one port and 128 final guards.
+                long minimum = wide ? 32L << 10 : shortGrant();
+                long grant = budget.reserve(minimum, wide ? 512L << 10 : minimum);
+                if (grant == 0) {
+                    waitingBytes = minimum;
+                    complete = true;
                     return;
                 }
                 long retained;
@@ -155,12 +187,12 @@ final class JitOptimizer<K> {
                         long repetitions = turns > Long.MAX_VALUE / multiplier ? Long.MAX_VALUE : turns * multiplier;
                         analysis = new JitWideAnalysis<>(unit, bindings, repetitions, funding);
                     }
-                    complete = analysis.advance(deadline, () -> cancelled);
+                    complete = analysis.advance(deadline, () -> cancelled, grant - (16L << 10));
                     peakBytes = Math.max(peakBytes, analysis.bytes());
                     if (complete) {
                         proof = analysis.result();
                         analysis = null;
-                        retained = proof == null ? 0 : proof.bytes();
+                        retained = proof == null ? 0 : 1024 + proof.bytes(); // includes installed owner and unit view
                     } else retained = analysis.bytes();
                 } else {
                     program = JitTemplateProgram.compile(body, bindings, advanced);
@@ -176,6 +208,7 @@ final class JitOptimizer<K> {
                 }
             } catch (RuntimeException error) {
                 failed = complete = true;
+                PlanRetention.checkSignal(error);
             } finally {
                 running.set(false);
                 if (cancelled) cleanup.clean();
@@ -185,7 +218,7 @@ final class JitOptimizer<K> {
 
     // Exactly one worker owns a partial analysis. Publishing the next task
     // transfers ownership to that worker. Only done publishes to the owner.
-    private static final class Slice<K> {
+    private static final class Slice<K> implements JitSubmission.Worker {
         final Work<K> work;
         final long submitted = System.nanoTime();
         final java.util.function.Predicate<Runnable> continuation;
@@ -197,45 +230,42 @@ final class JitOptimizer<K> {
             this.continuation = continuation;
         }
 
-        Runnable next() {
-            var started = new AtomicBoolean();
-            long queuedAt = System.nanoTime();
-            return () -> {
-                if (!started.compareAndSet(false, true)) return;
-                long start = System.nanoTime();
-                queuedNanos += start - queuedAt;
-                pieces++;
-                try {
-                    work.step(start + SLICE_NANOS);
-                } catch (Error error) {
-                    work.failed = work.complete = true;
-                    done = true;
-                    throw error;
-                }
+        @Override
+        public void runSlice(long queuedAt) {
+            long start = System.nanoTime();
+            queuedNanos += start - queuedAt;
+            pieces++;
+            try {
+                work.step(start + SLICE_NANOS);
                 computeNanos += System.nanoTime() - start;
-                if (!work.complete && !work.cancelled && continuation != null) {
-                    try {
-                        if (continuation.test(next())) return;
-                    } catch (RuntimeException unavailable) {
-                        // The executor stopped or filled up. Keep the cursor.
-                    }
-                }
-                done = true;
-            };
+            } catch (Error | java.util.concurrent.CancellationException error) {
+                abort();
+                throw error;
+            }
+            if (!work.complete && !work.cancelled && continuation != null &&
+                    new JitSubmission(this).forward(continuation, this::abort)) return;
+            done = true;
+        }
+
+        private void abort() {
+            work.failed = work.complete = true;
+            done = true;
         }
     }
 
     final long generation = GENERATIONS.incrementAndGet();
     private final Map<String, GraphRecipe<K>> recipes;
     Map<K, JitWideAnalysis.Funding> funding = Map.of();
-    private final ArrayDeque<Slot<K>> narrow = new ArrayDeque<>(), wide = new ArrayDeque<>();
+    private ArrayDeque<Slot<K>> narrow = new ArrayDeque<>(), wide = new ArrayDeque<>();
+    private int liveNarrow, liveWide;
     private final Map<Slot<K>, Work<K>> resident = new IdentityHashMap<>();
-    // Bound owner work per call, independently from graph size or worker count.
+    // Bound owner mailbox scans and unfinished continuations. An installed
+    // certificate still pays for its bytes but needs no mailbox polling.
     private static final int PREFETCH = 8;
     private final Map<Slot<K>, Slice<K>> pending = new java.util.LinkedHashMap<>();
     private final ArrayDeque<Slot<K>> resume = new ArrayDeque<>();
     private boolean advanced, shortTurn, installOnPoll, preferResume;
-    private long retryAfter, firstSubmit, lastTick;
+    private long retryAfter, firstSubmit, installedBytes;
     private long submitted, continuations, installed, discarded, rejected, failed;
     long applied, regrouped, queueNanos, computeNanos, firstResultNanos, installNanos, guardMisses;
     long serialDispatches, batchedDispatches;
@@ -249,7 +279,10 @@ final class JitOptimizer<K> {
         boolean isWide = turns != 0;
         var slot = new Slot<K>(body, turns);
         (isWide ? wide : narrow).addLast(slot);
-        if (isWide) wideCount++;
+        if (isWide) {
+            wideCount++;
+            liveWide++;
+        } else liveNarrow++;
         return slot;
     }
 
@@ -258,8 +291,9 @@ final class JitOptimizer<K> {
     }
 
     GraphJobRuntime.JitOptimizationMetrics diagnostics() {
-        long bytes = 0;
-        for (var work : resident.values()) bytes += work.budget.charged.get();
+        long bytes = installedBytes;
+        for (var slice : pending.values()) bytes += slice.work.budget.charged.get();
+        for (var slot : resume) bytes += slot.work.budget.charged.get();
         return new GraphJobRuntime.JitOptimizationMetrics(generation, regions, conservative, wideCount,
                 submitted + continuations, queueNanos, computeNanos, firstResultNanos, installNanos, bytes, guardMisses,
                 serialDispatches, batchedDispatches, peakBytes, pressure, cacheHits, Map.copyOf(reasons));
@@ -269,12 +303,21 @@ final class JitOptimizer<K> {
         if (slot == null || !slot.live) return;
         slot.live = false;
         release(slot);
+        // Retired slots may never have reached the worker. Drop an exhausted
+        // queue in O(1) without scanning siblings or waiting for another pump.
+        if (slot.wide) {
+            if (--liveWide == 0) {
+                funding = Map.of();
+                if (!wide.isEmpty()) wide = new ArrayDeque<>();
+            }
+        } else if (--liveNarrow == 0 && !narrow.isEmpty()) narrow = new ArrayDeque<>();
     }
 
     private void release(Slot<K> slot) {
         if (pending.remove(slot) != null) discarded++;
         resume.remove(slot);
         var work = resident.remove(slot);
+        if (slot.program != null || slot.proof != null) installedBytes -= work.budget.charged.get();
         if (work != null) work.cancel();
         slot.program = null;
         slot.proof = null;
@@ -316,16 +359,20 @@ final class JitOptimizer<K> {
         peakBytes = Math.max(peakBytes, work.peakBytes);
         if (work.cacheHit) cacheHits++;
         if (target.work != work || !target.live || work.cancelled) discarded++;
-        else if (work.exhausted) {
-            // Relieve pressure without permanently excluding a region just
-            // because another order happened to hold a large working set.
+        else if (work.waitingBytes != 0) {
+            // Only this occurrence waits. Keep a resumable prefix unless
+            // even an otherwise empty pool could not fund its next step.
             pressure++;
             long held = work.budget.charged.get();
-            release(target);
-            if (held + (512L << 10) <= Budget.LIMIT) {
+            target.waitingBytes = work.waitingBytes;
+            if (held > 0 && held + work.waitingBytes <= Budget.LIMIT) {
+                work.waitingBytes = 0;
+                work.complete = false;
+                resume.addLast(target);
+            } else if (held == 0) {
+                release(target);
                 (target.wide ? wide : narrow).addLast(target);
-                retryAfter = lastTick + 4;
-            }
+            } else release(target);
         } else if (work.failed) {
             failed++;
             release(target);
@@ -338,6 +385,7 @@ final class JitOptimizer<K> {
             target.program = work.program;
             target.proof = work.proof;
             target.unit = work.unit;
+            installedBytes += work.budget.charged.get();
             installed++;
             if (installed == 1) firstResultNanos = start - firstSubmit;
         }
@@ -350,39 +398,56 @@ final class JitOptimizer<K> {
             invalidate();
             advanced = complex;
         }
-        lastTick = tick;
         installOnPoll = legacyPoll;
         harvest();
         if (tick < retryAfter || pending.size() >= PREFETCH) return false;
-        for (int tries = 0; tries < 16; tries++) {
-            boolean fresh = resident.size() < PREFETCH && (!narrow.isEmpty() || advanced && !wide.isEmpty());
+        for (int tries = 0; tries < 2 * PREFETCH; tries++) {
+            boolean fresh = pending.size() + resume.size() < PREFETCH &&
+                    (!narrow.isEmpty() || advanced && !wide.isEmpty());
             Slot<K> slot;
             if (!resume.isEmpty() && (preferResume || !fresh)) {
                 slot = resume.removeFirst();
                 preferResume = false;
+                if (!slot.funded()) {
+                    resume.addLast(slot);
+                    continue;
+                }
             } else if (fresh) {
                 var queue = (advanced && !wide.isEmpty() && (!shortTurn || narrow.isEmpty())) ? wide : narrow;
                 shortTurn = queue == wide;
                 slot = queue.removeFirst();
                 if (!slot.live) continue;
+                preferResume = true;
+                if (!slot.funded()) {
+                    queue.addLast(slot);
+                    continue;
+                }
                 slot.work = new Work<>(slot, recipes, advanced, slot.wide ? funding : null);
                 resident.put(slot, slot.work);
-                preferResume = true;
             } else return false;
             var slice = new Slice<>(slot.work, continuation);
+            // Submission can run inline or reenter the owner. Publish
+            // first and only roll back the exact slice that was rejected.
+            var attempt = new JitSubmission(slice);
+            pending.put(slot, slice);
+            if (submitted++ == 0) firstSubmit = slice.submitted;
             try {
-                executor.execute(slice.next());
-                pending.put(slot, slice);
-                if (submitted++ == 0) firstSubmit = slice.submitted;
+                executor.execute(attempt);
                 return true;
-            } catch (RejectedExecutionException full) {
-                rejected++;
-                retryAfter = tick + 4;
-                resume.addLast(slot);
-                return false;
-            } catch (RuntimeException unavailable) {
-                failed++;
-                release(slot);
+            } catch (RuntimeException | Error unavailable) {
+                if (attempt.started(unavailable)) return true;
+                submitted--;
+                if (unavailable instanceof RejectedExecutionException) {
+                    rejected++;
+                    if (pending.remove(slot, slice)) {
+                        retryAfter = tick + 4;
+                        resume.addLast(slot);
+                    }
+                } else {
+                    failed++;
+                    if (pending.remove(slot, slice)) release(slot);
+                    PlanRetention.checkSignal(unavailable);
+                }
                 return false;
             }
         }

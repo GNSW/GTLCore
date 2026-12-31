@@ -15,9 +15,6 @@ import java.util.function.IntSupplier;
  * No row or allocation survives a change of captured sources.
  */
 final class CapturedSlotMatching<K> implements AutoCloseable {
-    private static final int MAX_SLOTS = 256;
-    private static final int MAX_MATRIX = 16384;
-
     private static final class Slot<K> {
         final Map<Integer, BigInteger> demand = new LinkedHashMap<>();
         final Set<K> choices = new LinkedHashSet<>();
@@ -35,20 +32,18 @@ final class CapturedSlotMatching<K> implements AutoCloseable {
     private final PlanningBudget budget;
     private final List<Slot<K>> slots = new ArrayList<>();
     private final Map<Set<K>, Integer> equivalent = new HashMap<>();
-    private final Map<K, BigInteger> refill = new LinkedHashMap<>();
     private final Map<K, Integer> owners = new LinkedHashMap<>();
     private final Map<K, Integer> quotients = new HashMap<>();
     private final Map<Integer, List<K>> keys = new HashMap<>();
     private final Map<Integer, List<Integer>> groups = new LinkedHashMap<>();
     private Iterator<List<Integer>> pending;
-    private StateEntityMatching<K> matching;
+    private CapturedStackMatching<K> matching;
+    private long matchingBytes;
     private BigInteger[] counts;
     private long memory;
-    private int cuts, rounds, before;
-    private boolean declined, terminalPreview, exactKeysOnly;
-    private List<Integer> matchingIds;
+    private long cuts, rounds, before;
+    private boolean declined, exactKeysOnly;
     private int occurrences;
-    private long adjacency;
 
     CapturedSlotMatching(Map<K, Map<Integer, BigInteger>> resources, Function<K, BigInteger> available,
                          List<ExactLinearProgram.Constraint> rows, PlanningBudget budget) {
@@ -75,9 +70,9 @@ final class CapturedSlotMatching<K> implements AutoCloseable {
     // Matching a fixed number of explicitly captured choices spends each
     // exact key separately (including its tag). Combining different resource
     // rows into a producer cut additionally requires the host unit contract.
-    static <K> boolean unitChoices(CapturedRecipe.Input<K> input, boolean mixed, Set<K> external, PlanningBudget budget) {
+    private static <K> boolean unitChoices(CapturedRecipe.Input<K> input, boolean mixed, Set<K> external, PlanningBudget budget) {
         if ((!mixed && input.multiplier() != 1) || input.multiplier() < 1 ||
-                input.candidates().size() < 2 || input.candidates().size() > MAX_MATRIX) return false;
+                input.candidates().size() < 2) return false;
         for (var item : input.candidates()) {
             budget.compilationCheck();
             K key = item.stack().what();
@@ -87,15 +82,12 @@ final class CapturedSlotMatching<K> implements AutoCloseable {
         return true;
     }
 
-    boolean full() { return slots.size() >= MAX_SLOTS; }
-
     // One mixed copy or one complete indivisible selection. A size conflict
     // stays in the joint model, where its exact consumption still reduces
     // the residual available to previously detached slots.
     static <K> long hardSize(CapturedRecipe.Input<K> input, boolean mixed, Set<K> external,
                              PlanningBudget budget, CapturedSlotMatching<K> existing) {
-        if (input.multiplier() <= 0 || input.candidates().size() < 2 ||
-                input.candidates().size() > MAX_MATRIX) return 0;
+        if (input.multiplier() <= 0 || input.candidates().size() < 2) return 0;
         var first = input.candidates().get(0).stack();
         if (first.amount() <= 0 || first.amount() > Long.MAX_VALUE / input.multiplier()) return 0;
         long size = mixed ? first.amount() : first.amount() * input.multiplier();
@@ -155,13 +147,14 @@ final class CapturedSlotMatching<K> implements AutoCloseable {
             return prior;
         }
         slot.demand.put(variable, copies);
-        adjacency += slot.choices.size();
         slots.add(slot);
         for (K key : slot.choices) {
             budget.compilationCheck();
-            var other = owners.putIfAbsent(key, id);
-            if (other == null) discover.accept(key);
-            else {
+            var other = owners.get(key);
+            if (other == null) {
+                owners.put(key, id);
+                discover.accept(key);
+            } else {
                 int a = root(other), b = root(id);
                 if (a != b) slots.get(Math.max(a, b)).parent = Math.min(a, b);
             }
@@ -169,9 +162,8 @@ final class CapturedSlotMatching<K> implements AutoCloseable {
         return id;
     }
 
-    boolean prepare(boolean terminalPreview) {
-        this.terminalPreview = terminalPreview;
-        if (!terminalPreview && exactKeysOnly) return false;
+    boolean prepare() {
+        if (exactKeysOnly) return false;
         for (int i = 0; i < slots.size(); i++) {
             budget.compilationCheck();
             groups.computeIfAbsent(root(i), k -> new ArrayList<>()).add(i);
@@ -184,17 +176,11 @@ final class CapturedSlotMatching<K> implements AutoCloseable {
         return !declined;
     }
 
-    // Building and emitting a dense terminal matching each touch its cells.
-    // Only grow with the captured edges, never the product of slot widths.
-    long matchingWork() { return terminalPreview ? 16L * adjacency : 0L; }
-
     /** Add the whole-component necessary balance before requesting any counts. */
     boolean prepareStep(IntSupplier variable) {
         if (!pending.hasNext()) return true;
         var ids = pending.next();
-        // For mandatory terminal demand, stock cannot affect any producer
-        // choice. Allocate the available units first and bill the exact residual.
-        if (!terminalPreview) addBalance(ids, keys.get(ids.get(0)), variable);
+        addBalance(ids, keys.get(ids.get(0)), variable);
         return false;
     }
 
@@ -282,7 +268,6 @@ final class CapturedSlotMatching<K> implements AutoCloseable {
 
     void begin(BigInteger[] point) {
         counts = point;
-        refill.clear();
         before = cuts;
         rounds++;
         pending = groups.values().iterator();
@@ -293,20 +278,12 @@ final class CapturedSlotMatching<K> implements AutoCloseable {
         if (declined) return true;
         if (matching != null) {
             if (!matching.step()) return false;
-            if (matching.feasible() || terminalPreview) {
-                for (var pick : terminalPreview ? matching.availablePicks() : matching.result()) {
-                    budget.check();
-                    var owner = slots.get(pick.slot());
-                    assign(owner, pick.state(), BigInteger.valueOf(pick.amount()));
-                }
-                if (terminalPreview) chargeMissing(matchingIds);
-            } else {
-                var deficit = matching.deficit(MAX_SLOTS);
-                if (deficit == null) declined = true;
-                else separate(deficit.slots(), null);
+            try {
+                if (matching.declined() != null) declined = true;
+                else if (matching.deficit() != null) separate(matching.deficit(), null);
+            } finally {
+                closeMatching();
             }
-            matching.close();
-            matching = null;
             return false;
         }
         if (!pending.hasNext()) {
@@ -315,17 +292,18 @@ final class CapturedSlotMatching<K> implements AutoCloseable {
             counts = null;
             return true;
         }
+        long edges = 0;
         var ids = pending.next();
-        var demands = new ArrayList<StateEntityAllocation.Demand>();
-        for (var id : ids) {
+        var active = new ArrayList<Integer>();
+        BigInteger need = BigInteger.ZERO;
+        for (int id : ids) {
             budget.check();
             var slot = slots.get(id);
             slot.picks.clear();
             slot.left = residual(BigInteger.ZERO, slot.demand).negate();
-            var amount = slot.left;
-            if (amount.signum() == 0) continue;
+            if (slot.left.signum() < 0) { declined = true; return true; }
+            if (slot.left.signum() == 0) continue;
             if (ids.size() == 1) {
-                // No adjacency matrix or long-sized aggregate needed.
                 for (K key : slot.choices) {
                     budget.check();
                     var count = capacity(key, slot.size);
@@ -333,72 +311,70 @@ final class CapturedSlotMatching<K> implements AutoCloseable {
                     if (count.signum() > 0) assign(slot, key, count.min(slot.left));
                     if (slot.left.signum() == 0) return false;
                 }
-                if (terminalPreview) chargeMissing(ids);
-                else declined = true;
+            declined = true;
                 return false;
             }
-            if (amount.bitLength() > 63) { declined = true; return true; }
-            demands.add(new StateEntityAllocation.Demand(id, amount.longValueExact(), true));
+            edges += slot.choices.size();
+            active.add(id);
+            need = need.add(slot.left);
         }
-        if (demands.isEmpty()) return false;
-        var supplies = new ArrayList<StateEntityAllocation.Supply<K>>();
+        if (active.isEmpty()) return false;
         var component = keys.get(ids.get(0));
-        // An unused alternative can connect many otherwise unrelated keys.
-        // Avoid constructing a set for small matrices or fully active groups.
-        long scratch = 256L + 64L * demands.size() + 128L * component.size();
-        boolean filter = !terminalPreview && demands.size() < ids.size() &&
-                (long) demands.size() * component.size() > 1024 && budget.tryReserve(scratch);
+        // Choices are already owned by the captured slots. Pay for the row
+        // queue, reachable keys and residual paths, never a dense cross-product.
+        // Each assignment also reserves its own reverse edge in the matcher.
+        long bytes = 1024L + 384L * active.size() + 256L * Math.min(edges, component.size());
+        if (!budget.tryReserveAfterCache(bytes)) { declined = true; return true; }
+        matchingBytes = bytes;
         try {
-            List<Integer> active = filter ? new ArrayList<>(demands.size()) : List.of();
-            Set<K> adjacent = filter ? new LinkedHashSet<>() : Set.of();
-            BigInteger shortage = BigInteger.ZERO;
-            if (filter) {
-                for (var demand : demands) {
-                    budget.check();
-                    active.add(demand.slot());
-                    var slot = slots.get(demand.slot());
-                    shortage = shortage.add(slot.left);
-                    for (K key : slot.choices) {
-                        budget.check();
-                        adjacent.add(key);
-                    }
-                }
+            var left = new LinkedHashMap<K, BigInteger>();
+            boolean filter = active.size() < ids.size();
+            if (filter) for (int id : active) for (K key : slots.get(id).choices) {
+                budget.check();
+                left.putIfAbsent(key, BigInteger.ZERO);
             }
+            // Check every original resource row, including the keys of a
+            // currently inactive slot. Only active choices can pay this point.
             for (K key : component) {
                 budget.check();
                 var count = capacity(key, slots.get(ids.get(0)).size);
                 if (count.signum() < 0) { declined = true; return true; }
-                if (count.signum() == 0 || filter && !adjacent.contains(key)) continue;
-                supplies.add(new StateEntityAllocation.Supply<>(key, count, 1));
-                if (filter && shortage.signum() > 0) shortage = shortage.subtract(count);
+                if (filter && !left.containsKey(key)) continue;
+                left.put(key, count);
+                if (filter && need.signum() > 0) need = need.subtract(count);
             }
-            // The active subset alone violates Hall's bound, even if the
-            // matrix is too large. Keep zero-capacity producers in the cut.
-            if (shortage.signum() > 0) {
-                separate(active, adjacent);
+            if (filter && need.signum() > 0) {
+                separate(active, left.keySet());
                 return false;
             }
+            matching = new CapturedStackMatching<>(left, budget);
+            for (int id : active) {
+                budget.check();
+                var slot = slots.get(id);
+                if (!matching.add(slot.choices, BigInteger.ONE, slot.left, slot.picks)) {
+                    declined = true;
+                    return true;
+                }
+            }
+            matching.requireStock(active::get);
+            return false;
         } finally {
-            if (filter) budget.release(scratch);
+            if (matching == null) closeMatching();
         }
-        long cells = (long) supplies.size() * demands.size();
-        if (cells > MAX_MATRIX && (!terminalPreview || cells > 4L * adjacency ||
-                cells > budget.availableBytes() / 64 || cells > budget.remainingWork() / 16)) {
-            declined = true;
-            return true;
-        }
-        matchingIds = ids;
-        matching = StateEntityMatching.create(demands, supplies,
-                (d, key) -> slots.get(d.slot()).choices.contains(key), budget);
-        if (matching == null) declined = true;
-        else if (terminalPreview) matching.maximizeAvailable();
-        return false;
+    }
+
+    private void closeMatching() {
+        if (matching != null) matching.close();
+        matching = null;
+        budget.release(matchingBytes);
+        matchingBytes = 0;
     }
 
     private void separate(List<Integer> ids, Set<K> adjacent) {
-        if (cuts >= 128) { declined = true; return; }
+        // addBalance checks the new row strictly separates the current
+        // count point and charges its storage before we retry the owner.
         addBalance(ids, adjacent == null ? neighbors(ids) : adjacent, null);
-        cuts++;
+        if (!declined) cuts++;
     }
 
     private void assign(Slot<K> slot, K key, BigInteger quantity) {
@@ -406,21 +382,8 @@ final class CapturedSlotMatching<K> implements AutoCloseable {
         slot.picks.merge(key, quantity, BigInteger::add);
     }
 
-    private void chargeMissing(List<Integer> ids) {
-        for (int id : ids) {
-            budget.check();
-            var slot = slots.get(id);
-            if (slot.left.signum() == 0) continue;
-            K key = slot.choices.iterator().next();
-            refill.merge(key, slot.left, BigInteger::add);
-            assign(slot, key, slot.left);
-        }
-    }
-
-    Map<K, BigInteger> refill() { return refill; }
-
-    boolean declined() { return declined || rounds >= 8 && retry(); }
-    boolean retry() { return cuts > before; }
+    boolean declined() { return declined; }
+    boolean retry() { return !declined && cuts > before; }
 
     boolean take(int id, CapturedRecipe.Input<K> input, BigInteger need, Map<Integer, BigInteger> result) {
         var picks = slots.get(id).picks;
@@ -446,9 +409,9 @@ final class CapturedSlotMatching<K> implements AutoCloseable {
     }
 
     @Override public void close() {
-        if (matching != null) matching.close();
-        matching = null; pending = null; counts = null; matchingIds = null;
-        equivalent.clear(); refill.clear();
+        closeMatching();
+        pending = null; counts = null;
+        equivalent.clear();
         owners.clear(); quotients.clear(); slots.clear(); groups.clear(); keys.clear();
         budget.release(memory);
         memory = 0;

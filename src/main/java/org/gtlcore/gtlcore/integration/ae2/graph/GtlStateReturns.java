@@ -42,6 +42,8 @@ import java.util.Set;
 public final class GtlStateReturns {
 
     static final String STATIC = "legacy-static-return/v1";
+    // No key or callback state escapes through this immutable result.
+    private static final Capture CONSUMED = exact(STATIC, null);
     private static final int MAX_DAMAGE_OUTCOMES = 256;
     private static final Set<Class<?>> TOOL_CLASSES = Set.of(GTToolItem.class, GTAxeItem.class,
             GTHoeItem.class, GTShovelItem.class, GTSwordItem.class);
@@ -205,7 +207,7 @@ public final class GtlStateReturns {
     }
 
     private static Capture exact(AEKey key) {
-        return exact(STATIC, key);
+        return key == null ? CONSUMED : exact(STATIC, key);
     }
 
     private static Capture exact(String semantics, AEKey key) {

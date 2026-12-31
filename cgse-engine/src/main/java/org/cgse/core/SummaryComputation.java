@@ -5,6 +5,7 @@ package org.cgse.core;
 
 import java.math.BigInteger;
 import java.util.ArrayDeque;
+import java.util.Collections;
 import java.util.Deque;
 import java.util.IdentityHashMap;
 import java.util.Iterator;
@@ -21,9 +22,59 @@ public final class SummaryComputation<K> implements AutoCloseable {
     private long sharedBytes;
     private Deque<Frame> stack = new ArrayDeque<>();
     private SequenceSummary<K> result;
+    private Map<String, BigInteger> flat;
+    private PlanStep countedWord;
+    private long ports, writes;
+    private K last;
+    private boolean path = true, adjacent;
 
-    public SummaryComputation(PlanStep step, Map<String, GraphRecipe<K>> recipes, PlanningBudget budget) {
+    private boolean ordered = true;
+
+    /** A scheduling signal only. Inline batches fit a single pass over
+     * the bindings. A nested fold or repeated visits may be larger. */
+    boolean expanded() {
+        return stack.size() > 1 || !stack.isEmpty() && stack.peek().step instanceof PlanStep.Sequence sequence &&
+                sequence.children().size() > recipes.size();
+    }
+
+    /** Live fold depth for the owning candidate's workspace estimate. */
+    int activeFrames() {
+        return stack.size();
+    }
+
+    JitExecutionGraph.Shape executionShape() {
+        return flat == null ? null : new JitExecutionGraph.Shape(ports, writes, ordered, ordered && path);
+    }
+
+    // Only the assembly fold collects counts. Every direct span of the
+    // root sequence occurs once, including a split run larger than long.
+    // A nested word or returned input needs the full assembly pass.
+    SummaryComputation(PlanStep step, Map<String, GraphRecipe<K>> recipes, PlanningBudget budget,
+                       boolean countBatches) {
         this(step, recipes, budget, Map.of());
+        if (countBatches && step instanceof PlanStep.Sequence) {
+            countedWord = step;
+            flat = new LinkedHashMap<>();
+        }
+    }
+
+    boolean indexes(PlanStep word, Map<String, GraphRecipe<K>> bindings) {
+        return result != null && flat != null && countedWord == word && recipes == bindings;
+    }
+
+    Map<String, BigInteger> batchCounts() {
+        if (result == null) throw new IllegalStateException("Summary incomplete");
+        return flat == null ? null : Collections.unmodifiableMap(flat);
+    }
+
+    /** A suspended fold must see one binding for every debit and return. */
+    public SummaryComputation(PlanStep step, Map<String, GraphRecipe<K>> recipes, PlanningBudget budget) {
+        this(step, Map.copyOf(recipes), budget, Map.of());
+    }
+
+    /** The internal owner keeps these bindings stable until the fold closes. */
+    static <K> SummaryComputation<K> borrowed(PlanStep step, Map<String, GraphRecipe<K>> recipes, PlanningBudget budget) {
+        return new SummaryComputation<>(step, recipes, budget, Map.of());
     }
 
     /** Known summaries belong to these immutable recipes and this planning pass. */
@@ -36,6 +87,8 @@ public final class SummaryComputation<K> implements AutoCloseable {
     }
 
     public boolean step() {
+        if (result != null) { budget.checkCancellation(); return true; }
+        if (stack.isEmpty()) throw new IllegalStateException("Summary computation retired");
         try {
             return advance();
         } catch (RuntimeException | Error failure) {
@@ -45,9 +98,30 @@ public final class SummaryComputation<K> implements AutoCloseable {
     }
 
     private boolean advance() {
-        budget.check();
-        if (result != null) return true;
         Frame frame = stack.peek();
+        // The port cursor survives a handoff. Charge the frame transition
+        // once, even when the caller processes one port at a time.
+        while (frame.spanRecipe != null) {
+            if (frame.ports.hasNext()) {
+                budget.check();
+                foldPort(frame);
+                if (!budget.continueTurn()) return false;
+            } else if (frame.debiting) {
+                frame.debiting = false;
+                frame.ports = frame.spanRecipe.outputs().entrySet().iterator();
+            } else {
+                frame.spanRecipe = null;
+                var sequence = (PlanStep.Sequence) frame.step;
+                if (frame.child < sequence.children().size()) {
+                    PlanStep next = sequence.children().get(frame.child);
+                    if (startSpan(frame, next)) {
+                        frame.child++;
+                        if (!(next instanceof PlanStep.Batch) && !budget.continueTurn()) return false;
+                    }
+                }
+            }
+        }
+        budget.check();
         if (frame.cached != null) {
             complete(frame.cached);
             return result != null;
@@ -60,66 +134,11 @@ public final class SummaryComputation<K> implements AutoCloseable {
         PlanStep identity = frame.step instanceof PlanStep.Repeat r && r.times() == 1 ? r.body() :
                 frame.step instanceof PlanStep.Sequence s && s.children().size() == 1 ? s.children().get(0) : null;
         if (identity != null && (frame.step instanceof PlanStep.Repeat || !directBatch(identity))) {
+            flat = null;
             frame.step = identity;
             SequenceSummary<K> previous = shared == null ? null : shared.get(identity);
             frame.cached = previous == null ? known.get(identity) : previous;
             return false;
-        }
-        if (frame.spanRecipe != null) {
-            int operations = 0;
-            while (operations < 32) {
-                if (frame.ports.hasNext()) {
-                    budget.check(); operations++;
-                    var entry = frame.ports.next();
-                    K key = entry.getKey();
-                    if (frame.returns) {
-                        if (!frame.debiting) {
-                            if (frame.spanRecipe.inputs().containsKey(key)) continue;
-                        } else {
-                            var out = frame.spanRecipe.outputs().get(key);
-                            if (out != null) {
-                                foldReturn(frame, key, entry.getValue(), out);
-                                continue;
-                            }
-                        }
-                    }
-                    if (frame.narrow && foldOrdinaryLong(frame, key, entry.getValue())) continue;
-                    BigInteger quantity = entry.getValue() == 1 ? frame.spanRuns :
-                            BigInteger.valueOf(entry.getValue()).multiply(frame.spanRuns);
-                    BigInteger change = frame.change.getOrDefault(key, BigInteger.ZERO);
-                    if (frame.debiting) {
-                        BigInteger after = change.subtract(quantity);
-                        require(frame.need, key, after.negate());
-                        frame.change.put(key, after);
-                    } else {
-                        BigInteger after = change.add(quantity);
-                        require(frame.peak, key, after);
-                        frame.change.put(key, after);
-                    }
-                    continue;
-                }
-                if (frame.debiting) {
-                    frame.debiting = false;
-                    frame.ports = frame.spanRecipe.outputs().entrySet().iterator();
-                    continue;
-                }
-                frame.spanRecipe = null;
-                // Fold adjacent batches in one bounded continuation.
-                // Their ports still pay for every arithmetic operation, but
-                // iterator hand-offs need no separate step/frame/fold maps.
-                var sequence = (PlanStep.Sequence) frame.step;
-                if (frame.child < sequence.children().size()) {
-                    PlanStep next = sequence.children().get(frame.child);
-                    if (!(next instanceof PlanStep.Batch) && operations > 29) return false;
-                    if (startSpan(frame, next)) {
-                        operations += frame.spanCost;
-                        frame.child++;
-                        continue;
-                    }
-                }
-                break;
-            }
-            if (frame.spanRecipe != null) return false;
         }
         if (frame.pending != null) {
             if (frame.keys.hasNext()) {
@@ -170,12 +189,14 @@ public final class SummaryComputation<K> implements AutoCloseable {
                 if (startSpan(frame, child)) return false;
                 // A repeated child of a sequence can be composed directly
                 // with the existing prefix. Keep the unscaled body shareable.
+                flat = null;
                 frame.use(child, body(child));
                 stack.push(new Frame(frame.source));
                 return false;
             }
         } else if (frame.child == 0) {
             frame.child++;
+            flat = null;
             stack.push(new Frame(((PlanStep.Repeat) frame.step).body()));
             return false;
         }
@@ -224,6 +245,54 @@ public final class SummaryComputation<K> implements AutoCloseable {
         if (peak.signum() > 0) frame.peak.put(key, peak);
     }
 
+    // In first-writer order every written key has a positive peak forever.
+    // Thus a debit with an earlier peak, other than the immediate predecessor,
+    // certifies an extra edge. Repeated external inputs don't add such edges.
+    private void observePort(Frame frame, K key) {
+        if (frame.debiting) {
+            if (!path || last == null) return;
+            if (last.equals(key)) adjacent = true;
+            else if (frame.peak.containsKey(key)) path = false;
+        } else {
+            ordered = !frame.change.containsKey(key);
+            if (last != null && !adjacent) path = false;
+            last = key;
+            adjacent = false;
+        }
+    }
+
+    private void foldPort(Frame frame) {
+        var entry = frame.ports.next();
+        K key = entry.getKey();
+        // The delta map retains even a zero net balance. Any
+        // earlier touch at a write rules out first-writer order.
+        if (flat != null && ordered) observePort(frame, key);
+        if (frame.returns) {
+            if (!frame.debiting) {
+                if (frame.spanRecipe.inputs().containsKey(key)) return;
+            } else {
+                var out = frame.spanRecipe.outputs().get(key);
+                if (out != null) {
+                    foldReturn(frame, key, entry.getValue(), out);
+                    return;
+                }
+            }
+        }
+        if (frame.narrow && foldOrdinaryLong(frame, key, entry.getValue())) return;
+        BigInteger quantity = entry.getValue() == 1 ? frame.spanRuns :
+                BigInteger.valueOf(entry.getValue()).multiply(frame.spanRuns);
+        BigInteger change = frame.change.getOrDefault(key, BigInteger.ZERO);
+        if (frame.debiting) {
+            BigInteger after = change.subtract(quantity);
+            require(frame.need, key, after.negate());
+            frame.change.put(key, after);
+        } else {
+            BigInteger after = change.add(quantity);
+            require(frame.peak, key, after);
+            frame.change.put(key, after);
+        }
+    }
+
     private boolean startSpan(Frame frame, PlanStep child) {
         boolean direct = child instanceof PlanStep.Batch;
         var batch = direct ? (PlanStep.Batch) child : RepeatedBatch.first(child);
@@ -234,9 +303,22 @@ public final class SummaryComputation<K> implements AutoCloseable {
         frame.spanRecipe = recipe;
         // This can include the same-recipe tail of a wide repeat.
         // Fold both sides of a returned key at its input port.
-        frame.spanCost = direct ? 0 : child instanceof PlanStep.Sequence ? 3 : 1;
-        for (int i = 0; i < frame.spanCost; i++) budget.check();
+        int spanCost = direct ? 0 : child instanceof PlanStep.Sequence ? 3 : 1;
+        for (int i = 0; i < spanCost; i++) budget.check();
         frame.spanRuns = direct ? BigInteger.valueOf(batch.runs()) : RepeatedBatch.runs(child, batch);
+        if (flat != null) {
+            if (frame.returns) flat = null;
+            else {
+                int before = flat.size();
+                flat.merge(batch.recipe(), frame.spanRuns, BigInteger::add);
+                if (before != flat.size()) {
+                    int outputs = recipe.executionOutputs().size();
+                    path &= outputs == 1;
+                    ports += recipe.inputs().size() + (long) outputs;
+                    writes += outputs;
+                }
+            }
+        }
         frame.narrow = direct || frame.spanRuns.bitLength() <= 63;
         frame.debiting = true;
         frame.ports = recipe.inputs().entrySet().iterator();
@@ -282,8 +364,7 @@ public final class SummaryComputation<K> implements AutoCloseable {
     // additional retention across siblings. If the table fills, prefer the
     // enclosing fold to its old subexpressions, reusing the paid capacity.
     private void remember(PlanStep step, SequenceSummary<K> value, long bytes) {
-        if (!budget.nextEnabled()) budget.reserve(bytes);
-        else if (!budget.tryReserve(bytes)) {
+        if (!budget.tryReserve(bytes)) {
             if (shared == null || bytes > sharedBytes && !budget.tryReserve(bytes - sharedBytes)) return;
             if (bytes < sharedBytes) budget.release(sharedBytes - bytes);
             shared = null;
@@ -373,7 +454,7 @@ public final class SummaryComputation<K> implements AutoCloseable {
         private SequenceSummary<K> pending;
         private GraphRecipe<K> spanRecipe;
         private Iterator<Map.Entry<K, Long>> ports;
-        private int child, phase, spanCost;
+        private int child, phase;
         private boolean debiting, narrow, returns;
         private BigInteger spanRuns;
         private BigInteger repetitions;

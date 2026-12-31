@@ -6,6 +6,7 @@ package org.cgse.core;
 import java.math.BigInteger;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -13,6 +14,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.IdentityHashMap;
+import java.util.concurrent.CancellationException;
 
 /** Immutable catalog index. Inventory changes do not invalidate the compiled structure. */
 public final class GraphCompiler<K> {
@@ -21,12 +23,11 @@ public final class GraphCompiler<K> {
     private final GraphMode mode;
     private final List<GraphRecipe<K>> verificationCatalog;
     private final Map<K, List<GraphRecipe<K>>> producers;
-    private final Map<CacheKey<K>, Compiled<K>> cache = new LinkedHashMap<>(16, 0.75f, true);
+    private final Map<CacheKey<K>, CachedGraph<K>> cache = new LinkedHashMap<>(16, 0.75f, true);
     private final Map<CountKey<K>, CountCatalog<K>> countCatalogs = new LinkedHashMap<>(16, 0.75f, true);
     private final Map<ClosureKey<K>, CountClosure<K>> countClosures = new LinkedHashMap<>(16, 0.75f, true);
-    private final Map<ClosureKey<K>, ClosureSize> countClosureLimits = new LinkedHashMap<>(16, 0.75f, true);
     private final Map<GraphTopology<K>, List<Region<K>>> topologies = new LinkedHashMap<>(16, 0.75f, true);
-    private long topologyWeight;
+    private long compiledWeight, topologyWeight;
     private long countClosureWeight;
     private long countCatalogWeight;
     private boolean countCatalogRequested, countCatalogReusable;
@@ -70,6 +71,16 @@ public final class GraphCompiler<K> {
         return value;
     }
 
+    // Under the compiler lock an expired order's material keys may
+    // already be unusable. Unlink by iterator, without hashing them again.
+    private <T, V> Map.Entry<T, V> evictOldest(Map<T, V> entries, String name) {
+        var iter = entries.entrySet().iterator();
+        var first = Map.Entry.copyOf(iter.next());
+        iter.remove();
+        evicted(name);
+        return first;
+    }
+
     private void evicted(String name) {
         long[] counters = cacheCounters.computeIfAbsent(name, ignored -> new long[3]);
         counters[2] = sum(counters[2], 1);
@@ -89,12 +100,9 @@ public final class GraphCompiler<K> {
 
     private synchronized CacheMetrics localCacheMetrics() {
         Map<String, CacheEntry> values = new LinkedHashMap<>();
-        long graphWeight = 0, graphBytes = 0;
-        for (var graph : cache.values()) {
-            graphWeight += graph.recipes().size() + graph.selected().size();
-            graphBytes += graph.estimatedBytes();
-        }
-        values.put("compiled", entry("compiled", cache.size(), graphWeight, graphBytes));
+        long graphBytes = 0;
+        for (var entry : cache.values()) graphBytes += entry.estimatedBytes();
+        values.put("compiled", entry("compiled", cache.size(), compiledWeight, graphBytes));
         values.put("topology", entry("topology", topologies.size(), topologyWeight, 64L * topologyWeight));
         // Port-equivalent reuse borrows the existing bounded topology cache.
         values.put("topology_ports", entry("topology_ports", 0, 0, 0));
@@ -102,8 +110,6 @@ public final class GraphCompiler<K> {
         // Overlap reuse borrows existing count catalogs; it owns no extra cache.
         values.put("count_overlap", entry("count_overlap", 0, 0, 0));
         values.put("count_closure", entry("count_closure", countClosures.size(), countClosureWeight, 64L * countClosureWeight));
-        long cutoffWeight = countClosureLimits.keySet().stream().mapToLong(k -> 1L + k.additional.size() + k.excluded.size()).sum();
-        values.put("closure_cutoff", entry("closure_cutoff", countClosureLimits.size(), cutoffWeight, 128L * cutoffWeight));
         values.put("source_index", entry("source_index", sourceIndex == null ? 0 : 1,
                 sourceIndex == null ? 0 : sourceIndex.recipes.size(), sourceIndex == null ? 0 : sourceIndex.bytes));
         long packedBytes = catalogIndex == null ? 0 : catalogIndex.estimatedBytes();
@@ -112,7 +118,7 @@ public final class GraphCompiler<K> {
         values.put("startup_index", catalog.startupMetrics());
         long demandWeight = 0, demandBytes = 0;
         for (var demand : demandPrograms) {
-            demandWeight += demand.recipes + (demand.program == null ? 0 : demand.program.weight);
+            demandWeight += demand.weight();
             demandBytes += demand.bytes();
         }
         values.put("demand_program", entry("demand_program", demandPrograms.size(), demandWeight, demandBytes));
@@ -162,14 +168,32 @@ public final class GraphCompiler<K> {
 
     // Retain the immutable partition, not a request's selected-source map. The
     // same port program can serve all compiled views with this exact partition.
-    private record DemandEntry<K>(List<Region<K>> regions, int recipes, GraphDemandProgram<K> program) {
-        long bytes() { return 256L + 72L * recipes + 64L * regions.size() + (program == null ? 0 : program.bytes); }
+    private static final class DemandEntry<K> {
+        final List<Region<K>> regions;
+        final int recipes;
+        GraphDemandProgram<K> program;
+        GraphDemandProgram.Preparation<K> pending;
+        boolean unsupported;
+
+        DemandEntry(Compiled<K> graph) {
+            regions = graph.regions();
+            recipes = graph.recipes().size();
+        }
+
+        long weight() { return recipes + (program != null ? program.weight : pending != null ? pending.weight : 0); }
+        long bytes() {
+            return 256L + 72L * recipes + 64L * regions.size() +
+                    (program != null ? program.bytes : pending != null ? pending.bytes : 0);
+        }
     }
 
-    /** Compile only an observed repeated graph; failed optional preparation is never cached as final. */
+    /** Only a complete program can be consumed by a solver. Lease unfinished
+     * work outside the lock. An optional refusal cannot poison a later request. */
     GraphDemandProgram<K> demandProgram(Compiled<K> graph, PlanningBudget budget) {
         if (graph.regions().isEmpty() || graph.regions().size() > 8192 ||
                 256L + 72L * graph.recipes().size() + 64L * graph.regions().size() > DEMAND_CACHE_BYTES) return null;
+        DemandEntry<K> entry;
+        GraphDemandProgram.Preparation<K> preparation;
         synchronized (this) {
             int found = -1;
             for (int i = 0; i < demandPrograms.size(); i++) if (demandPrograms.get(i).regions == graph.regions()) {
@@ -178,44 +202,61 @@ public final class GraphCompiler<K> {
             }
             if (found < 0) {
                 lookup("demand_program", null);
-                demandPrograms.add(0, new DemandEntry<>(graph.regions(), graph.recipes().size(), null));
+                demandPrograms.add(0, new DemandEntry<>(graph));
                 trimDemandPrograms();
                 return null;
             }
-            var entry = demandPrograms.remove(found);
+            entry = demandPrograms.remove(found);
             demandPrograms.add(0, entry);
             if (lookup("demand_program", entry.program) != null) return entry.program;
             if (preparingDemand) return null;
-            preparingDemand = true;
+            if (entry.unsupported) preparation = null;
+            else {
+                preparation = entry.pending == null ? new GraphDemandProgram.Preparation<>(entry.regions) : entry.pending;
+                entry.pending = null;
+                preparingDemand = true;
+            }
+        }
+        if (preparation == null) {
+            budget.checkpoint();
+            return null;
         }
         GraphDemandProgram<K> program = null;
+        boolean paused = false;
         try {
-            program = GraphDemandProgram.create(graph, budget);
+            program = preparation.resume(budget);
+            paused = program == null && !preparation.unsupported;
+        } catch (PlanningBudget.Exhausted | CancellationException interrupted) {
+            // Checkpoints precede cursor advances. Preserve earlier orders'
+            // work on the immutable catalog, and propagate this order's stop.
+            paused = true;
+            throw interrupted;
         } finally {
             synchronized (this) {
                 preparingDemand = false;
-                if (program != null) {
-                    demandPrograms.removeIf(entry -> entry.regions == graph.regions());
-                    demandPrograms.add(0, new DemandEntry<>(graph.regions(), graph.recipes().size(), program));
+                if (demandPrograms.contains(entry)) {
+                    entry.program = program;
+                    entry.unsupported = preparation.unsupported;
+                    if (paused) entry.pending = preparation;
                     trimDemandPrograms();
                 }
             }
         }
-        if (program == null) return null;
-        budget.note("demand_program", "compiled; regions=" + graph.regions().size() + "; weight=" + program.weight);
+        if (program != null)
+            budget.note("demand_program", "compiled; regions=" + graph.regions().size() + "; weight=" + program.weight);
         return program;
     }
 
     private void trimDemandPrograms() {
         long weight = 0, bytes = 0;
         for (var entry : demandPrograms) {
-            weight += entry.recipes + (entry.program == null ? 0 : entry.program.weight);
+            weight += entry.weight();
             bytes += entry.bytes();
         }
         while (!demandPrograms.isEmpty() && (demandPrograms.size() > 8 || weight > 65536 || bytes > DEMAND_CACHE_BYTES)) {
             var removed = demandPrograms.remove(demandPrograms.size() - 1);
             evicted("demand_program");
-            weight -= removed.recipes + (removed.program == null ? 0 : removed.program.weight);
+            weight -= removed.weight();
             bytes -= removed.bytes();
         }
     }
@@ -226,21 +267,25 @@ public final class GraphCompiler<K> {
 
     /** Derived search catalogs keep their parent's scope and physical verification model. */
     GraphCompiler(List<GraphRecipe<K>> catalog, GraphMode mode, List<GraphRecipe<K>> verificationCatalog) {
-        this.catalog = new GraphRecipeCatalog<>(catalog);
-        this.mode = java.util.Objects.requireNonNull(mode);
-        this.verificationCatalog = verificationCatalog == null ? this.catalog : verificationCatalog;
-        this.producers = new LinkedHashMap<>();
-        Set<String> ids = new HashSet<>();
-        for (GraphRecipe<K> recipe : this.catalog) {
-            if (!ids.add(recipe.id())) throw new IllegalArgumentException("Duplicate recipe ID: " + recipe.id());
-            for (K output : recipe.executionOutputs().keySet()) producers.computeIfAbsent(output, key -> new ArrayList<>()).add(recipe);
-        }
-        producers.replaceAll((key, values) -> List.copyOf(values));
-        this.catalog.producerIndex(producers);
+        this(indexed(catalog), null, mode, verificationCatalog);
     }
 
+    private static <K> GraphRecipeCatalog<K> indexed(List<GraphRecipe<K>> input) {
+        var recipes = List.copyOf(input);
+        Map<K, List<GraphRecipe<K>>> physical = new LinkedHashMap<>();
+        Set<String> ids = new HashSet<>();
+        for (var recipe : recipes) {
+            if (!ids.add(recipe.id())) throw new IllegalArgumentException("Duplicate recipe ID: " + recipe.id());
+            for (K output : recipe.executionOutputs().keySet())
+                physical.computeIfAbsent(output, key -> new ArrayList<>()).add(recipe);
+        }
+        physical.replaceAll((key, values) -> List.copyOf(values));
+        return new GraphRecipeCatalog<>(recipes, physical);
+    }
+
+    /** Source preferences need not cover all of the physical catalog. */
     GraphCompiler(List<GraphRecipe<K>> catalog, Map<K, List<GraphRecipe<K>>> producers) {
-        this(catalog, producers, GraphMode.FULL, null);
+        this(indexed(catalog), producers, GraphMode.FULL, null);
     }
 
     GraphCompiler(List<GraphRecipe<K>> catalog, Map<K, List<GraphRecipe<K>>> producers,
@@ -248,14 +293,14 @@ public final class GraphCompiler<K> {
         this(catalog, producers, GraphMode.ACYCLIC, verificationCatalog);
     }
 
-    /** Borrow an already frozen producer index without rebuilding it. */
+    /** Borrow a source ordering. Only a pre-indexed immutable catalog
+     * can also vouch for physical provider membership. */
     GraphCompiler(List<GraphRecipe<K>> catalog, Map<K, List<GraphRecipe<K>>> producers,
                   GraphMode mode, List<GraphRecipe<K>> verificationCatalog) {
-        this.catalog = new GraphRecipeCatalog<>(catalog);
-        this.producers = producers;
+        this.catalog = catalog instanceof GraphRecipeCatalog<K> indexed ? indexed : new GraphRecipeCatalog<>(catalog, null);
+        this.producers = producers != null ? producers : java.util.Objects.requireNonNull(this.catalog.producerIndex());
         this.mode = java.util.Objects.requireNonNull(mode);
         this.verificationCatalog = verificationCatalog == null ? this.catalog : verificationCatalog;
-        this.catalog.producerIndex(producers);
     }
 
     public GraphMode mode() { return mode; }
@@ -275,6 +320,12 @@ public final class GraphCompiler<K> {
         return verificationCatalog instanceof GraphRecipeCatalog<?> indexed && indexed.hasProducer(key);
     }
 
+    // Restricting a domain may remove every producer of the target. It
+    // cannot turn a manufacturing request into an order for direct supply.
+    boolean hasRegisteredProducer(K key) {
+        return !producers(key).isEmpty() || mode == GraphMode.ACYCLIC && hasVerificationProducer(key);
+    }
+
     public GraphDomainCompilation<K> beginDomain(K target, Set<K> additional,
                                                 GraphMode mode, PlanningBudget budget) {
         return new GraphDomainCompilation<>(this, target, additional, mode, budget);
@@ -287,9 +338,14 @@ public final class GraphCompiler<K> {
         return new GraphDomainCompilation<>(this, target, amount, stock, external, requiredSeeds, forceCraft, mode, budget);
     }
 
+    int productCount() { return producers.size(); }
+
     public List<GraphRecipe<K>> producers(K key) {
         return producers.getOrDefault(key, List.of());
     }
+
+    // Retained receipts must not pin the producer or startup indexes.
+    List<GraphRecipe<K>> fixedRecipes() { return catalog.fixedRecipes(); }
 
     public List<GraphRecipe<K>> catalog() {
         return catalog;
@@ -320,12 +376,20 @@ public final class GraphCompiler<K> {
         if (previous != null) topologyWeight -= key.recipes.size() + previous.size();
         topologyWeight += key.recipes.size() + regions.size();
         while (topologies.size() > 16 || topologyWeight > 32768) {
-            var first = topologies.entrySet().iterator().next();
+            var first = evictOldest(topologies, "topology");
             topologyWeight -= first.getKey().recipes.size() + first.getValue().size();
-            topologies.remove(first.getKey());
-            evicted("topology");
         }
     }
+
+    // Borrow existing catalog coordinates without requesting a new index
+    // or changing cache preparation policy. A null answer means unknown.
+    synchronized int[] knownConsumers(K key) {
+        if (catalogIndex != null) return catalogIndex.consumers(key);
+        if (sourceIndex == null) return null;
+        return sourceIndex.consumers.getOrDefault(key, NO_CONSUMERS);
+    }
+
+    private static final int[] NO_CONSUMERS = {};
 
     synchronized GraphSourceIndex<K> sourceIndex() {
         return lookup("source_index", sourceIndex);
@@ -336,83 +400,77 @@ public final class GraphCompiler<K> {
     }
 
     /**
-     * Inventory-independent backward closure, in the same source order as a cold
-     * traversal. A structural size cutoff only declines this optional model; it
-     * is never a missing-material result or an infeasibility certificate.
+     * Inventory-independent backward closure in source order. A declined
+     * workspace is request-local, never evidence against a future closure.
      */
-    CountClosure<K> countClosure(K target, Set<K> additional, Set<String> excluded,
-                                 int maxKeys, int maxRecipes, PlanningBudget budget) {
-        var scope = new ClosureKey<>(target, List.copyOf(additional), Set.copyOf(excluded));
-        boolean cacheable = additional.size() <= 256 && excluded.size() <= 256;
-        CountClosure<K> known = null;
-        ClosureSize limit = null;
-        if (cacheable) synchronized (this) {
-            known = lookup("count_closure", countClosures.get(scope));
-            limit = lookup("closure_cutoff", countClosureLimits.get(scope));
-        }
-        if (known != null) {
-            budget.compilationCheck();
-            if (known.keys().size() > maxKeys || known.recipes().size() > maxRecipes) return null;
-            budget.note("count_closure", "reused; recipes=" + known.recipes().size() + "; materials=" + known.keys().size());
-            return known;
-        }
-        if (limit != null && (limit.keys() > maxKeys || limit.recipes() > maxRecipes)) {
-            budget.compilationCheck();
-            budget.note("count_closure", "known structural cutoff; recipes_at_least=" + limit.recipes() + "; materials_at_least=" + limit.keys());
-            return null;
-        }
-        var found = new LinkedHashMap<String, GraphRecipe<K>>();
-        var keys = new LinkedHashSet<K>();
-        var queued = new LinkedHashSet<K>();
-        var pending = new ArrayDeque<K>();
-        queued.add(target);
-        pending.add(target);
-        for (K key : additional) if (queued.add(key)) pending.addLast(key);
-        long incidences = 0;
-        while (!pending.isEmpty()) {
-            budget.compilationCheck();
-            K key = pending.removeFirst();
-            keys.add(key);
-            if (keys.size() > maxKeys) {
-                rememberClosureLimit(scope, cacheable, keys.size(), found.size());
-                budget.note("count_model", "skipped; closure_keys=" + keys.size() + "; local_limit=" + maxKeys);
-                return null;
-            }
-            for (var recipe : producers(key)) {
-                budget.compilationCheck();
-                if (excluded.contains(recipe.id()) || found.putIfAbsent(recipe.id(), recipe) != null) continue;
-                if (found.size() > maxRecipes) {
-                    rememberClosureLimit(scope, cacheable, keys.size(), found.size());
-                    budget.note("count_model", "skipped; closure_recipes=" + found.size() + "; local_limit=" + maxRecipes);
-                    return null;
-                }
-                incidences += recipe.inputs().size() + recipe.outputs().size();
-                for (K input : recipe.inputs().keySet()) if (queued.add(input)) pending.addLast(input);
-            }
-        }
-        var result = new CountClosure<K>(List.copyOf(found.values()), List.copyOf(keys), incidences);
-        long weight = incidences + keys.size() + found.size();
-        if (cacheable && weight <= 32_768) synchronized (this) {
-            var previous = countClosures.put(scope, result);
-            countClosureWeight += weight - (previous == null ? 0 : previous.weight());
-            while (countClosures.size() > 16 || countClosureWeight > 32_768) {
-                var removed = countClosures.remove(countClosures.keySet().iterator().next());
-                countClosureWeight -= removed.weight();
-                evicted("count_closure");
-            }
-            countClosureLimits.remove(scope);
-        }
-        return result;
+    CountClosure<K> countClosure(K target, Set<K> additional, Set<String> excluded, PlanningBudget budget) {
+        return countClosure(target, additional, excluded, budget, Set.of());
     }
 
-    private synchronized void rememberClosureLimit(ClosureKey<K> scope, boolean cacheable, int keys, int recipes) {
-        if (!cacheable) return;
-        var previous = countClosureLimits.get(scope);
-        countClosureLimits.put(scope, new ClosureSize(Math.max(keys, previous == null ? 0 : previous.keys()),
-                Math.max(recipes, previous == null ? 0 : previous.recipes())));
-        while (countClosureLimits.size() > 32) {
-            countClosureLimits.remove(countClosureLimits.keySet().iterator().next());
-            evicted("closure_cutoff");
+    /** An input supplied by a priced proposal need not be expanded. Keep the
+     * full output binding and never cache this projection as the full graph. */
+    CountClosure<K> countClosure(K target, Set<K> additional, Set<String> excluded,
+                                 PlanningBudget budget, Set<K> supplied) {
+        boolean cacheable = supplied.isEmpty() && additional.size() <= 256 && excluded.size() <= 256;
+        var scope = cacheable ? new ClosureKey<>(target, List.copyOf(additional), Set.copyOf(excluded)) : null;
+        if (cacheable) {
+            CountClosure<K> known;
+            synchronized (this) {
+                known = lookup("count_closure", countClosures.get(scope));
+            }
+            if (known != null) {
+                budget.compilationCheck();
+                budget.note("count_closure", "reused; recipes=" + known.recipes().size() + "; materials=" + known.keys().size());
+                return known;
+            }
+        }
+
+        // The ordered key list is also the FIFO frontier. Charge the temporary
+        // sets and lists as they grow, including while a row is being read.
+        long bytes = 512L + 96L * (1L + additional.size());
+        if (!budget.tryReserve(bytes)) return null;
+        try {
+            var found = new LinkedHashMap<String, GraphRecipe<K>>();
+            var keys = new ArrayList<K>();
+            var queued = new HashSet<K>();
+            queued.add(target);
+            keys.add(target);
+            for (K key : additional) {
+                budget.compilationScan();
+                if (!supplied.contains(key) && queued.add(key)) keys.add(key);
+            }
+            long incidences = 0;
+            for (int cursor = 0; cursor < keys.size(); cursor++) {
+                budget.compilationCheck();
+                for (var recipe : producers(keys.get(cursor))) {
+                    budget.compilationCheck();
+                    if (excluded.contains(recipe.id()) || found.containsKey(recipe.id())) continue;
+                    if (found.size() == Integer.MAX_VALUE - 8 || !budget.tryReserve(96)) return null;
+                    bytes += 96;
+                    found.put(recipe.id(), recipe);
+                    incidences += recipe.inputs().size() + (long) recipe.outputs().size();
+                    for (K input : recipe.inputs().keySet()) {
+                        budget.compilationScan();
+                        if (supplied.contains(input) || queued.contains(input)) continue;
+                        if (keys.size() == Integer.MAX_VALUE - 8 || !budget.tryReserve(96)) return null;
+                        bytes += 96;
+                        queued.add(input);
+                        keys.add(input);
+                    }
+                }
+            }
+            var result = new CountClosure<>(List.copyOf(found.values()), List.copyOf(keys), incidences);
+            long weight = result.weight();
+            if (cacheable && weight <= 32_768) synchronized (this) {
+                var previous = countClosures.put(scope, result);
+                countClosureWeight += weight - (previous == null ? 0 : previous.weight());
+                while (countClosures.size() > 16 || countClosureWeight > 32_768) {
+                    countClosureWeight -= evictOldest(countClosures, "count_closure").getValue().weight();
+                }
+            }
+            return result;
+        } finally {
+            budget.release(bytes);
         }
     }
 
@@ -425,7 +483,6 @@ public final class GraphCompiler<K> {
 
     private record ClosureKey<K>(K target, List<K> additional, Set<String> excluded) {}
 
-    private record ClosureSize(int keys, int recipes) {}
 
     synchronized GraphCatalogIndex<K> catalogIndex() {
         catalogIndexReusable |= catalogIndexRequested;
@@ -469,9 +526,7 @@ public final class GraphCompiler<K> {
         var previous = countCatalogs.put(key, structure);
         countCatalogWeight += weight - (previous == null ? 0 : previous.weight());
         while (countCatalogs.size() > 32 || countCatalogWeight > 32_768) {
-            var removed = countCatalogs.remove(countCatalogs.keySet().iterator().next());
-            countCatalogWeight -= removed.weight();
-            evicted("count_catalog");
+            countCatalogWeight -= evictOldest(countCatalogs, "count_catalog").getValue().weight();
         }
     }
 
@@ -569,19 +624,23 @@ public final class GraphCompiler<K> {
         long bytes = preparingConservation ? ConservationKernel.MAX_BYTES : 0;
         for (var entry : conservationBases.entrySet()) bytes += conservationBytes(entry.getKey(), entry.getValue());
         while (conservationBases.size() > 8 || bytes > (1L << 20)) {
-            var key = conservationBases.keySet().iterator().next();
-            bytes -= conservationBytes(key, conservationBases.remove(key));
-            evicted("conservation_basis");
+            var first = evictOldest(conservationBases, "conservation_basis");
+            bytes -= conservationBytes(first.getKey(), first.getValue());
         }
     }
 
     public Compiled<K> compile(K target, Map<K, Integer> choices, Set<String> excluded, PlanningBudget budget) {
-        Compiled<K> cached = cached(target, choices, excluded);
+        // Freeze once before the first callback. Lookup, construction and
+        // publication must describe the same selection, including a hit.
+        choices = Map.copyOf(choices);
+        excluded = Set.copyOf(excluded);
+        budget.checkpoint();
+        Compiled<K> cached = cachedOwned(target, Set.of(), choices, excluded, Set.of(), budget);
         if (cached != null) return cached;
         GraphCompilation<K> work = begin(target, choices, excluded, budget);
         try {
             while (!work.step()) { /* Same continuation, without an executor for synchronous callers. */ }
-            publish(target, choices, excluded, work.result());
+            publishOwned(target, Set.of(), choices, excluded, Set.of(), work.result(), budget);
             return work.result();
         } finally {
             work.close();
@@ -606,34 +665,83 @@ public final class GraphCompiler<K> {
         return new GraphCompilation<>(this, target, additional, choices, excluded, stockLeaves, budget);
     }
 
-    public synchronized Compiled<K> cached(K target, Map<K, Integer> choices, Set<String> excluded) {
+    public Compiled<K> cached(K target, Map<K, Integer> choices, Set<String> excluded) {
         return cached(target, Set.of(), choices, excluded);
     }
 
-    public synchronized Compiled<K> cached(K target, Set<K> additional, Map<K, Integer> choices, Set<String> excluded) {
-        return lookup("compiled", cache.get(new CacheKey<>(target, List.copyOf(additional), choices, excluded)));
+    public Compiled<K> cached(K target, Set<K> additional, Map<K, Integer> choices, Set<String> excluded) {
+        return compiled(snapshotKey(target, additional, choices, excluded, Set.of()), false);
     }
 
-    public synchronized void publish(K target, Map<K, Integer> choices, Set<String> excluded, Compiled<K> result) {
-        publish(target, Set.of(), choices, excluded, result);
-    }
-
-    public synchronized void publish(K target, Set<K> additional, Map<K, Integer> choices, Set<String> excluded, Compiled<K> result) {
-        // Do not serialize entire calculations under the cache monitor. Only fully
-        // constructed immutable results become visible to other orders.
-        cache.put(new CacheKey<>(target, List.copyOf(additional), Map.copyOf(choices), Set.copyOf(excluded)), result);
-        long retainedNodes = 0;
-        for (Compiled<K> entry : cache.values()) retainedNodes += entry.recipes().size() + entry.selected().size();
-        // A single successfully compiled graph has already passed request limits.
-        // Retain it alone instead of discarding the result just published.
-        while (cache.size() > 1 && (cache.size() > 128 || retainedNodes > 32_768)) {
-            Compiled<K> removed = cache.remove(cache.keySet().iterator().next());
-            retainedNodes -= removed.recipes().size() + removed.selected().size();
-            evicted("compiled");
+    // Internal lookups borrow immutable request inputs only for this probe.
+    Compiled<K> cachedOwned(K target, Set<K> additional, Map<K, Integer> choices,
+                            Set<String> excluded, Set<K> supplied, PlanningBudget budget) {
+        try {
+            return compiled(new CacheKey<>(target, List.copyOf(additional), choices, excluded, supplied), true);
+        } catch (RuntimeException failure) {
+            PlanRetention.secondaryFailure(budget, "compiled_cache_read", failure);
+            return null;
         }
     }
 
-    public record Region<K>(List<GraphRecipe<K>> recipes, boolean cyclic) {}
+    private synchronized Compiled<K> compiled(CacheKey<K> key, boolean requireOwned) {
+        var entry = cache.get(key);
+        return lookup("compiled", entry == null || requireOwned && !entry.owned() ? null : entry.graph());
+    }
+
+    public void publish(K target, Map<K, Integer> choices, Set<String> excluded, Compiled<K> result) {
+        publish(target, Set.of(), choices, excluded, result);
+    }
+
+    /**
+     * Public views remain retrievable via cached(). A detached view carries
+     * no proof of its catalog, domain or selection, so it cannot authorize a
+     * recipe in a solve. Compile on the first internal lookup instead.
+     */
+    public void publish(K target, Set<K> additional, Map<K, Integer> choices, Set<String> excluded, Compiled<K> result) {
+        var key = snapshotKey(target, additional, choices, excluded, Set.of());
+        var snapshot = new Compiled<>(Collections.unmodifiableMap(new LinkedHashMap<>(result.recipes())),
+                Collections.unmodifiableMap(new LinkedHashMap<>(result.selected())), List.copyOf(result.regions()));
+        retain(key, snapshot, false);
+    }
+
+    // GraphCompilation transfers private, frozen containers. Keep their
+    // encounter order and identity without copying the graph twice.
+    void publishOwned(K target, Set<K> additional, Map<K, Integer> choices, Set<String> excluded,
+                      Set<K> supplied, Compiled<K> result, PlanningBudget budget) {
+        try {
+            retain(snapshotKey(target, additional, choices, excluded, supplied), result, true);
+        } catch (RuntimeException failure) {
+            PlanRetention.secondaryFailure(budget, "compiled_cache_write", failure);
+        }
+    }
+
+    private CacheKey<K> snapshotKey(K target, Set<K> additional, Map<K, Integer> choices,
+                                    Set<String> excluded, Set<K> supplied) {
+        return new CacheKey<>(target, List.copyOf(additional), Map.copyOf(choices), Set.copyOf(excluded), Set.copyOf(supplied));
+    }
+
+    private synchronized void retain(CacheKey<K> key, Compiled<K> graph, boolean owned) {
+        // The key can dwarf a small selected graph. Account for frozen
+        // preferences and exclusions on both replacement and LRU eviction.
+        long keySize = 1L + key.additional().size() + key.choices().size() + key.excluded().size() + key.supplied().size();
+        var entry = new CachedGraph<>(graph, owned, keySize);
+        var previous = cache.put(key, entry);
+        compiledWeight += entry.weight() - (previous == null ? 0 : previous.weight());
+        // Keep the newest entry on its own if it exceeds the normal allowance.
+        while (cache.size() > 1 && (cache.size() > 128 || compiledWeight > 32_768)) {
+            compiledWeight -= evictOldest(cache, "compiled").getValue().weight();
+        }
+    }
+
+    private record CachedGraph<K>(Compiled<K> graph, boolean owned, long keySize) {
+        long weight() { return keySize + graph.recipes().size() + graph.selected().size() + graph.regions().size(); }
+        long estimatedBytes() { return graph.estimatedBytes() + 64L * keySize; }
+    }
+
+    public record Region<K>(List<GraphRecipe<K>> recipes, boolean cyclic) {
+        public Region { recipes = List.copyOf(recipes); }
+    }
 
     /** Regions are consumers first, for backward requirement propagation. */
     public record Compiled<K>(Map<String, GraphRecipe<K>> recipes, Map<K, GraphRecipe<K>> selected,
@@ -645,7 +753,8 @@ public final class GraphCompiler<K> {
         }
     }
 
-    private record CacheKey<K>(K target, List<K> additional, Map<K, Integer> choices, Set<String> excluded) {}
+    private record CacheKey<K>(K target, List<K> additional, Map<K, Integer> choices,
+                               Set<String> excluded, Set<K> supplied) {}
 
     private record CountKey<K>(K target, List<K> seeds, Set<String> excluded, Set<K> external) {}
 }

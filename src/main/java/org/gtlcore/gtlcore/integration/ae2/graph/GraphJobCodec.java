@@ -44,6 +44,20 @@ public final class GraphJobCodec {
         tag.put("initial", amounts(plan.initial()));
         tag.put("initialExact", exactAmounts(plan.initialExact()));
         tag.put("deferredExternal", exactAmounts(state.deferredExternal()));
+        try {
+            if (state.supplyConsent() != null) tag.put("supplyConsent", exactAmounts(state.supplyConsent()));
+            if (jit && !state.stateBindings().isEmpty()) {
+                ListTag bindings = new ListTag();
+                for (String id : state.stateBindings()) {
+                    CompoundTag value = new CompoundTag();
+                    value.putString("id", id);
+                    bindings.add(value);
+                }
+                tag.put("stateBindings", bindings);
+            }
+        } catch (NoSuchMethodError olderEngine) {
+            // Earlier 0.5 snapshots carry only the selected physical suffix.
+        }
         tag.put("seeds", amounts(plan.seeds()));
         if (plan.seedOptimality() != null) {
             var proof = plan.seedOptimality();
@@ -251,12 +265,27 @@ public final class GraphJobCodec {
             recovery = new RecoveryObligation<>(row.getString("owner"), row.getString("scope"), amounts(row, "seeds", keys),
                     amount(row, "stage"), RecoveryObligation.Status.valueOf(row.getString("status")));
         }
-        return new GraphJobRuntime.Snapshot<>(plan, amounts(tag, "owned", keys), amounts(tag, "expected", keys),
-                amounts(tag, "uncertainInputs", keys), accepted, cursor, pipeline, amount(tag, "remainingDelivery"),
-                GraphJobRuntime.State.valueOf(tag.getString("state")), tag.getBoolean("suspended"), tag.getString("reason"), obligations, recovery, committed,
-                schema >= 7 ? exactAmounts(tag, "deferredExternal", keys) : Map.of(),
-                schema >= 10 && tag.contains("pendingSteps", Tag.TAG_COMPOUND) ? step(tag.getCompound("pendingSteps"), 0) : null,
-                schema >= 11 && tag.getBoolean("needsStateReplan"), backend);
+        var owned = amounts(tag, "owned", keys);
+        var expected = amounts(tag, "expected", keys);
+        var uncertain = amounts(tag, "uncertainInputs", keys);
+        long remaining = amount(tag, "remainingDelivery");
+        var state = GraphJobRuntime.State.valueOf(tag.getString("state"));
+        boolean suspended = tag.getBoolean("suspended");
+        String reason = tag.getString("reason");
+        var deferred = schema >= 7 ? exactAmounts(tag, "deferredExternal", keys) : Map.<AEKey, BigInteger>of();
+        var pending = schema >= 10 && tag.contains("pendingSteps", Tag.TAG_COMPOUND) ? step(tag.getCompound("pendingSteps"), 0) : null;
+        boolean replan = schema >= 11 && tag.getBoolean("needsStateReplan");
+        var bindings = new ArrayList<String>();
+        if (backend == GraphJobRuntime.Backend.JIT_GRAPH && tag.contains("stateBindings"))
+            for (Tag entry : list(tag, "stateBindings")) bindings.add(((CompoundTag) entry).getString("id"));
+        var consent = tag.contains("supplyConsent") ? exactAmounts(tag, "supplyConsent", keys) : null;
+        try {
+            return new GraphJobRuntime.Snapshot<>(plan, owned, expected, uncertain, accepted, cursor, pipeline, remaining,
+                    state, suspended, reason, obligations, recovery, committed, deferred, pending, replan, backend, bindings, consent);
+        } catch (NoSuchMethodError olderEngine) {
+            return new GraphJobRuntime.Snapshot<>(plan, owned, expected, uncertain, accepted, cursor, pipeline, remaining,
+                    state, suspended, reason, obligations, recovery, committed, deferred, pending, replan, backend);
+        }
     }
 
     private static ListTag exactAmounts(Map<AEKey, BigInteger> amounts) {

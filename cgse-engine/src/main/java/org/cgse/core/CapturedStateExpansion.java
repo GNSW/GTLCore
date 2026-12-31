@@ -19,10 +19,10 @@ import java.util.concurrent.CompletableFuture;
  * A fresh finite capture owns all changed ordinals;
  * neither its negative results nor its coverage replace the original capture. */
 final class CapturedStateExpansion<K> implements AutoCloseable {
-    private static final int MAX_ENTRIES = 128, MAX_PORTS = 4096, MAX_RULES = 32, MAX_STATES = 128;
 
     private static final class Domain<K> {
         final CapturedRecipe.Input<K> original;
+        boolean stateful;
         final Set<CapturedRecipe.Candidate<K>> candidates = new LinkedHashSet<>();
         Domain(CapturedRecipe.Input<K> original) { this.original = original; }
     }
@@ -35,7 +35,6 @@ final class CapturedStateExpansion<K> implements AutoCloseable {
     private final Set<K> external;
     private final boolean preserve, force;
     private final PlanningBudget budget;
-    private final long started, allowance;
     private final Iterator<K> known;
     private final Iterator<Map.Entry<K, Long>> requiredSeeds;
     private final List<List<Domain<K>>> drafts = new ArrayList<>();
@@ -44,80 +43,58 @@ final class CapturedStateExpansion<K> implements AutoCloseable {
     private final List<K> states = new ArrayList<>();
     private final Set<K> seen = new LinkedHashSet<>();
     private final Set<K> materialNeeds = new LinkedHashSet<>();
-    private final List<CapturedCatalog.Entry<K>> expanded = new ArrayList<>();
-    private final Map<K, List<Integer>> producers = new LinkedHashMap<>();
+    private List<CapturedCatalog.Entry<K>> expanded = new ArrayList<>();
+    private Map<K, List<Integer>> producers = new LinkedHashMap<>();
     private CapturedReachableWitness<K> reachable;
-    private long reachableStarted, reachableAllowance;
-    private boolean reachableExtended;
+    private final AnytimeQueue trials;
+    private AnytimeQueue.Ticket forward, finite;
+    private long nextProbe, frozenBytes;
+    private boolean prefix;
     private CapturedCatalog<K>.Work planning;
-    private PlanVerification<K> verification;
-    private ForceCraftProof<K> production;
-    private GraphPlan<K> proposed, result;
-    private int entry, state, use, freeze, ports, added;
+    private GraphPlan<K> result;
+    private int entry, state, use, freeze;
+    private long added;
+    private Domain<K> split;
+    private Iterator<CapturedRecipe.Candidate<K>> choices;
+    private boolean configured;
     private long memory;
     private boolean requestedTarget, prepared, seeded, boundary, closed, done;
 
     static <K> CapturedStateExpansion<K> create(List<CapturedCatalog.Entry<K>> entries, Iterable<K> known,
             K target, long amount, Map<K, Long> stock, Set<K> external, Map<K, Long> seeds,
             boolean preserve, boolean force, PlanningBudget budget) {
-        return create(entries, known, target, amount, stock, external, seeds, preserve, force, budget,
-                budget.remainingWork() < 16_384 ? 0 : budget.remainingWork() / 8);
-    }
-
-    static <K> CapturedStateExpansion<K> create(List<CapturedCatalog.Entry<K>> entries, Iterable<K> known,
-            K target, long amount, Map<K, Long> stock, Set<K> external, Map<K, Long> seeds,
-            boolean preserve, boolean force, PlanningBudget budget, long maximumWork) {
-        long allowance = Math.min(262_144, Math.min(maximumWork, budget.remainingWork()));
-        if (entries.size() > MAX_ENTRIES || allowance < 1024 || !budget.tryReserve(2048)) return null;
-        return new CapturedStateExpansion<>(entries, known, target, amount, stock, external, seeds, preserve, force, budget, allowance);
+        if (!budget.tryReserve(2048)) return null;
+        return new CapturedStateExpansion<>(entries, known, target, amount, stock, external, seeds, preserve, force, budget);
     }
 
     private CapturedStateExpansion(List<CapturedCatalog.Entry<K>> entries, Iterable<K> known, K target, long amount,
-            Map<K, Long> stock, Set<K> external, Map<K, Long> seeds, boolean preserve, boolean force, PlanningBudget budget, long allowance) {
+            Map<K, Long> stock, Set<K> external, Map<K, Long> seeds, boolean preserve, boolean force, PlanningBudget budget) {
         this.entries = entries; this.known = known.iterator(); this.target = target; this.amount = amount;
         this.stock = stock; this.external = external; this.seeds = seeds; this.preserve = preserve; this.force = force;
         requiredSeeds = seeds.entrySet().iterator();
-        this.budget = budget; memory = 2048; started = budget.nodes();
-        // One allowance includes discovery, compilation, solve and verification.
-        this.allowance = allowance;
+        this.budget = budget; memory = 2048;
+        trials = new AnytimeQueue(budget);
     }
 
     boolean step() {
         if (done) return true;
         try (var costs = budget.trace(PlanningCostTrace.Origin.ALLOCATION,
-                verification != null ? PlanningCostTrace.Stage.VERIFY : planning != null || reachable != null ? PlanningCostTrace.Stage.SEARCH : PlanningCostTrace.Stage.PREPARE)) {
+                planning != null || reachable != null ? PlanningCostTrace.Stage.SEARCH : PlanningCostTrace.Stage.PREPARE)) {
             budget.checkpoint();
-            if (!active()) return decline("work_limit");
             if (!prepared) prepare();
             else if (!seeded) seed();
-            else if (state < states.size()) expand();
-            else if (verification != null) verify();
-            else if (reachable != null) {
-                // Try a short physically funded prefix before asking the count
-                // portfolio to schedule this newly discovered finite graph.
-                if (!reachableExtended && budget.nodes() - reachableStarted >= reachableAllowance) {
-                    reachableExtended = true;
-                    long maximum = Math.min(8192, Math.max(0, allowance - (reachableStarted - started)) / 2);
-                    long spent = budget.nodes() - reachableStarted;
-                    if (maximum > reachableAllowance && reachable.promising(maximum - spent)) {
-                        reachableAllowance = maximum;
-                        budget.note("candidate_state_boundary", "continue_funded_prefix; spent=" + spent + "; allowance=" + reachableAllowance);
-                    }
-                }
-                if (budget.nodes() - reachableStarted >= reachableAllowance || reachable.step()) {
-                    proposed = reachable.result(); reachable.close(); reachable = null;
-                    if (proposed != null) verification = new PlanVerification<>(proposed, budget);
-                    else planning = new CapturedCatalog<>(expanded, false).begin(target, amount, stock, external, seeds, preserve, force, budget);
-                }
+            else if (forward != null || finite != null) trial();
+            else if (!prefix && state < states.size()) {
+                expand();
+                // An opaque family can produce a distinct state forever. Probe
+                // constructive prefixes at geometric growth, so re-freezing
+                // costs linear total space and work in discovered states.
+                prefix = boundary && added > 0 && state >= nextProbe && state < states.size();
+            } else {
+                long prior = memory;
+                freeze();
+                frozenBytes += memory - prior;
             }
-            else if (planning != null) {
-                if (planning.step()) {
-                    proposed = planning.result().plan();
-                    planning.close(); planning = null;
-                    if (!proposed.feasible()) return decline("finite_result");
-                    verification = new PlanVerification<>(proposed, budget);
-                }
-            } else freeze();
             return done;
         } catch (PlanningBudget.Exhausted limit) {
             if (limit.limit() != PlanningBudget.Limit.MEMORY_LIMIT) throw limit;
@@ -127,12 +104,40 @@ final class CapturedStateExpansion<K> implements AutoCloseable {
         }
     }
 
-    private boolean active() { return budget.nodes() - started < allowance; }
-
-    private boolean charge() {
-        budget.compilationCheck();
-        if (!active()) { decline("work_limit"); return false; }
-        return true;
+    /** Forward execution and finite counts are independent positive trials.
+     * Neither a failed prefix nor the finite catalog can reject a source. */
+    private void trial() {
+        if (finite != null) {
+            var waiting = planning == null ? null : planning.waitingFor();
+            finite.ready(waiting == null || waiting.isDone());
+        }
+        var ticket = trials.select();
+        if (ticket == null) return;
+        try (var turn = ticket.begin()) {
+            if (ticket == forward) {
+                if (!reachable.step()) return;
+                var proposed = reachable.result();
+                reachable.close(); reachable = null;
+                forward.finish(); forward = null;
+                if (proposed != null) { acceptVerified(proposed); return; }
+                if (prefix) {
+                    expanded = new ArrayList<>(); producers = new LinkedHashMap<>(); freeze = 0;
+                    budget.release(frozenBytes); memory -= frozenBytes; frozenBytes = 0;
+                    nextProbe = 2L * states.size();
+                    prefix = false;
+                    return;
+                }
+            } else {
+                if (planning == null)
+                    planning = new CapturedCatalog<>(expanded, false).begin(target, amount, stock, external, seeds, preserve, force, budget);
+                if (!planning.stepForWitness()) return;
+                var proposed = planning.result().plan();
+                planning.close(); planning = null;
+                finite.finish(); finite = null;
+                if (proposed.feasible()) { acceptVerified(proposed); return; }
+            }
+            if (finite == null && forward == null) decline("finite_result");
+        }
     }
 
     private boolean reserve(long bytes) {
@@ -143,11 +148,11 @@ final class CapturedStateExpansion<K> implements AutoCloseable {
     private void prepare() {
         if (entry == entries.size()) {
             if (!requestedTarget) {
-                if (!charge()) return;
+                budget.compilationCheck();
                 requestedTarget = true; requireMaterial(target); return;
             }
             if (requiredSeeds.hasNext()) {
-                if (!charge()) return;
+                budget.compilationCheck();
                 var seed = requiredSeeds.next();
                 if (seed.getValue() > 0) requireMaterial(seed.getKey());
                 return;
@@ -158,34 +163,32 @@ final class CapturedStateExpansion<K> implements AutoCloseable {
         }
         var source = entries.get(entry++);
         for (var output : source.recipe().outputs()) {
-            if (!charge()) return;
-            if (++ports > MAX_PORTS) { decline("domain_limit"); return; }
+            budget.compilationCheck();
             // Covers the frozen output references and temporary producer set.
             if (!reserve(128)) return;
         }
         if (!reserve(256)) return;
         var inputs = new ArrayList<Domain<K>>(); drafts.add(inputs);
         for (var input : source.recipe().inputs()) {
-            if (!charge()) return;
-            if (++ports > MAX_PORTS) { decline("domain_limit"); return; }
+            budget.compilationCheck();
             if (!reserve(256)) return;
             var domain = new Domain<>(input); inputs.add(domain);
             var seenRules = new LinkedHashSet<String>();
             for (var candidate : input.candidates()) {
-                if (!charge()) return;
-                if (++ports > MAX_PORTS) { decline("domain_limit"); return; }
+                budget.compilationCheck();
                 if (!reserve(256)) return;
                 // Freeze original finite captures as well as derived candidates.
                 // No family callback remains in the nested catalog.
                 domain.candidates.add(new CapturedRecipe.Candidate<>(candidate.stack(), candidate.remaining(),
                         candidate.configuration(), candidate.reusable()));
+                configured |= candidate.configuration() || candidate.reusable();
                 var family = candidate.family();
                 if (family == null && candidate.stack().amount() > 0 && !requireMaterial(candidate.stack().what())) return;
                 if (family == null || candidate.stack().amount() != 1 || candidate.configuration() || candidate.reusable()) continue;
                 if (seenRules.add(family.id())) {
                     if (!reserve(256)) return;
+                    domain.stateful = true;
                     uses.add(new Use<>(domain, family)); rules.putIfAbsent(family.id(), family);
-                    if (rules.size() > MAX_RULES) { decline("rule_limit"); return; }
                 }
             }
         }
@@ -193,16 +196,19 @@ final class CapturedStateExpansion<K> implements AutoCloseable {
 
     private boolean requireMaterial(K key) {
         if (materialNeeds.contains(key)) return true;
-        if (materialNeeds.size() == MAX_PORTS) { decline("material_domain_limit"); return false; }
         if (!reserve(128)) return false;
         materialNeeds.add(key); return true;
     }
 
     private void seed() {
-        if (!known.hasNext()) { seeded = true; return; }
+        if (!known.hasNext()) {
+            seeded = true;
+            nextProbe = (long) states.size() + uses.size() + rules.size();
+            return;
+        }
         K key = known.next();
         for (var family : rules.values()) {
-            if (!charge()) return;
+            budget.compilationCheck();
             if (eligible(family, key)) { remember(key); return; }
         }
     }
@@ -213,7 +219,6 @@ final class CapturedStateExpansion<K> implements AutoCloseable {
 
     private void remember(K key) {
         if (seen.contains(key)) return;
-        if (states.size() == MAX_STATES) { decline("state_limit"); return; }
         if (!reserve(192)) return;
         seen.add(key); states.add(key);
     }
@@ -221,13 +226,13 @@ final class CapturedStateExpansion<K> implements AutoCloseable {
     private void expand() {
         if (use == uses.size()) { use = 0; state++; return; }
         var transition = uses.get(use++); var family = transition.family(); K before = states.get(state);
-        if (!charge() || !eligible(family, before)) return;
+        budget.compilationCheck();
+        if (!eligible(family, before)) return;
         long capacity = family.capacity(before); K after = family.nominalAfterOne(before);
         long remaining = after != null && family.accepts(after) ? family.capacity(after) : 0;
         if (remaining < capacity - 1) { decline("invalid_state_algebra"); return; }
         var candidate = new CapturedRecipe.Candidate<>(new CapturedRecipe.Amount<>(before, 1), after, false);
         if (!transition.domain().candidates.contains(candidate)) {
-            if (ports + added == MAX_PORTS) { decline("domain_limit"); return; }
             if (!reserve(256)) return;
             transition.domain().candidates.add(candidate); added++;
         }
@@ -237,11 +242,36 @@ final class CapturedStateExpansion<K> implements AutoCloseable {
         // to solve the finite capture, never permission to unfold all wear.
         if (materialNeeds.contains(after)) boundary = true;
         for (var other : rules.values()) {
-            if (!charge()) return;
+            budget.compilationCheck();
             // Follow changes that unlock another use rule, not every decrement
             // of a durability / charge counter accepted by the same rules.
             if (!eligible(other, before) && eligible(other, after)) { boundary = true; remember(after); return; }
         }
+    }
+
+    // Configuration and read slots prevent the stock-forward witness. A
+    // material path can need several distinct transitions of the same recipe.
+    // Expose a single finite state axis as separate producers without forming
+    // a product of choices or splitting a mixed stack across firings.
+    private void splitTransitions(CapturedRecipe<K> recipe) {
+        Domain<K> axis = null;
+        for (var domain : drafts.get(freeze)) {
+            budget.compilationCheck();
+            if (domain.candidates.size() <= 1) continue;
+            if (axis != null || !domain.stateful ||
+                    domain.original.multiplier() > 1 && recipe.mixed(domain.original)) return;
+            axis = domain;
+        }
+        if (axis == null) return;
+        int extra = axis.candidates.size() - 1;
+        if ((long) expanded.size() + entries.size() - freeze + extra > Integer.MAX_VALUE) return;
+        long width = 2L * recipe.inputs().size() + recipe.outputs().size();
+        if (width > Long.MAX_VALUE / 128 / extra) return;
+        long bytes = 128L * extra * width;
+        if (!budget.tryReserve(bytes)) return;
+        memory += bytes;
+        split = axis;
+        choices = axis.candidates.iterator();
     }
 
     private void freeze() {
@@ -249,47 +279,49 @@ final class CapturedStateExpansion<K> implements AutoCloseable {
         if (added == 0) { decline("unchanged_domain"); return; }
         if (freeze < entries.size()) {
             var original = entries.get(freeze); var inputs = new ArrayList<CapturedRecipe.Input<K>>();
+            if (configured && split == null) {
+                splitTransitions(original.recipe());
+                if (done) return;
+            }
             for (var domain : drafts.get(freeze)) {
-                if (!charge() || !reserve(128L + 16L * domain.candidates.size())) return;
-                inputs.add(new CapturedRecipe.Input<>(domain.original.multiplier(), List.copyOf(domain.candidates), domain.original.mode()));
+                int size = domain == split ? 1 : domain.candidates.size();
+                budget.compilationCheck();
+                if (!reserve(128L + 16L * size)) return;
+                var candidates = domain == split ? List.of(choices.next()) : List.copyOf(domain.candidates);
+                inputs.add(new CapturedRecipe.Input<>(domain.original.multiplier(), candidates, domain.original.mode()));
             }
             if (!reserve(256)) return;
             var produced = new LinkedHashSet<K>();
             for (var output : original.recipe().outputs()) {
-                if (!charge()) return;
+                budget.compilationCheck();
                 if (output.amount() > 0) produced.add(output.what());
             }
             for (var input : inputs) for (var candidate : input.candidates()) {
-                if (!charge()) return;
+                budget.compilationCheck();
                 if (candidate.remaining() != null) produced.add(candidate.remaining());
             }
             for (var key : produced) {
-                if (!charge() || !reserve(160)) return;
-                producers.computeIfAbsent(key, ignored -> new ArrayList<>()).add(freeze);
+                budget.compilationCheck();
+                if (!reserve(160)) return;
+                producers.computeIfAbsent(key, ignored -> new ArrayList<>()).add(expanded.size());
             }
             // A new identity prevents shifted mixed-radix ordinals from aliasing
             // canonical recipes. Host dispatch keeps the original source binding.
-            expanded.add(new CapturedCatalog.Entry<>("state_boundary_" + freeze++, original.binding(),
+            expanded.add(new CapturedCatalog.Entry<>("state_boundary_" + expanded.size(), original.binding(),
                     new CapturedRecipe<>(inputs, original.recipe().outputs(), original.recipe().external(), true)));
+            if (choices == null || !choices.hasNext()) { freeze++; split = null; choices = null; }
             return;
         }
         budget.note("candidate_state_boundary", "expanded; states=" + states.size() + "; added=" + added +
-                "; allowance=" + allowance + "; negative_proofs=false");
-        reachableStarted = budget.nodes();
-        reachableAllowance = Math.min(8192, allowance / 16);
+                "; prefix=" + prefix + "; negative_proofs=false");
+        forward = trials.add("forward");
+        if (!prefix) finite = trials.add("finite");
         reachable = new CapturedReachableWitness<>(expanded, producers, target, amount, stock, external, seeds, preserve, force, budget);
     }
 
-    private void verify() {
-        if (!verification.step()) return;
-        if (force) {
-            if (production == null) production = new ForceCraftProof<>(proposed, verification, seeds, budget);
-            if (!production.step()) return;
-            if (!production.proved()) { decline("force_craft_not_proved"); return; }
-        }
+    private void acceptVerified(GraphPlan<K> proposed) {
         result = proposed; done = true;
-        budget.note("candidate_state_boundary", "verified; states=" + states.size() + "; added=" + added +
-                "; work=" + (budget.nodes() - started));
+        budget.note("candidate_state_boundary", "verified; states=" + states.size() + "; added=" + added);
     }
 
     private boolean decline(String reason) {
@@ -299,15 +331,14 @@ final class CapturedStateExpansion<K> implements AutoCloseable {
     }
 
     GraphPlan<K> result() { return result; }
-    CompletableFuture<?> waitingFor() { return planning == null ? null : planning.waitingFor(); }
+    CompletableFuture<?> waitingFor() { return forward != null || planning == null ? null : planning.waitingFor(); }
 
     @Override public void close() {
         if (closed) return; closed = true;
         if (planning != null) planning.close(); planning = null;
         if (reachable != null) reachable.close(); reachable = null;
-        if (verification != null) verification.close(); verification = null;
-        if (production != null) production.close(); production = null;
-        drafts.clear(); uses.clear(); rules.clear(); states.clear(); seen.clear(); materialNeeds.clear(); expanded.clear(); producers.clear(); proposed = null;
+        split = null; choices = null;
+        drafts.clear(); uses.clear(); rules.clear(); states.clear(); seen.clear(); materialNeeds.clear(); expanded.clear(); producers.clear();
         budget.release(memory); memory = 0; done = true;
     }
 }

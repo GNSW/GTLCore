@@ -1,114 +1,174 @@
 // Copyright (c) 2026 autumn
 // SPDX-License-Identifier: MPL-2.0
+
 package org.cgse.core;
 
 import java.math.BigInteger;
 import java.util.*;
-import java.util.function.BooleanSupplier;
 
-/** Bounded sparse elimination of an active propagation loop. Every proposal
- * retains an exact positive combination of original rows for proof replay. */
-final class CountCycleElimination {
-    private record State(Map<Integer, BigInteger> terms, BigInteger upper,
-                         Map<Integer, BigInteger> parents, int used) {}
-    private static final class Stop extends RuntimeException {
-        private Stop() { super(null, null, false, false); }
+/**
+ * Positive elimination on rows implicated by repeated bound changes.
+ * The trail determines pivot order only. A proposal is always a combination
+ * of the caller's original inequalities with an explicit integer divisor.
+ */
+final class CountCycleElimination implements AutoCloseable {
+    private record Row(Map<Integer, BigInteger> terms, BigInteger upper,
+                       Map<Integer, BigInteger> parents, long bytes) {}
+    private final PlanningBudget budget;
+    private final List<Integer> pivots = new ArrayList<>();
+    private final List<Row> rows = new ArrayList<>();
+    private final Set<Integer> seen = new HashSet<>();
+    private Row path;
+    private CountLpLearning.Cut proposal;
+    private int pivot = 1, index;
+    private long memory;
+    private boolean matrix, declined;
+
+    CountCycleElimination(PlanningBudget budget) { this.budget = budget; }
+
+    /** Feed the latest explanation first, keeping the most recent pivot per bound direction. */
+    boolean add(int variable, int id, ExactLinearProgram.Constraint row) {
+        int bound = 2 * variable + (row.terms().get(variable).signum() < 0 ? 1 : 0);
+        if (seen.contains(bound)) return true;
+        if (!reserve(384)) return false;
+        seen.add(bound);
+        pivots.add(variable);
+        rows.add(new Row(row.terms(), row.upper(), Map.of(id, BigInteger.ONE), 0));
+        return true;
     }
-    private final List<ExactLinearProgram.Constraint> rows;
-    private final List<Integer> recent;
-    private final BigInteger[] low, high;
-    private final Runnable charge;
-    private final BooleanSupplier stopped;
 
-    private CountCycleElimination(List<ExactLinearProgram.Constraint> rows, List<Integer> recent,
-            BigInteger[] low, BigInteger[] high, Runnable charge, BooleanSupplier stopped) {
-        this.rows = rows; this.recent = recent; this.low = low; this.high = high;
-        this.charge = charge; this.stopped = stopped;
+    CountLpLearning.Cut proposal() { return proposal; }
+    boolean declined() { return declined; }
+
+    boolean step() {
+        proposal = null;
+        if (declined || rows.size() < 2 || pivot == rows.size()) return true;
+        budget.check();
+        // A single return path often closes the loop. Follow it before
+        // visiting the other incidences in the elimination matrix.
+        if (!matrix) {
+            if (path == null) path = rows.get(0);
+            Row next = eliminate(path, rows.get(pivot), pivots.get(pivot));
+            if (next != null) {
+                release(path.bytes);
+                path = next;
+            }
+            if (++pivot == rows.size()) {
+                matrix = true;
+                pivot = 0;
+                if (path.bytes != 0) proposal = normalize(path);
+            }
+            return false;
+        }
+        if (path != null) { release(path.bytes); path = null; }
+        if (index != pivot) {
+            Row old = rows.get(index);
+            Row next = eliminate(old, rows.get(pivot), pivots.get(pivot));
+            if (next != null) {
+                release(old.bytes);
+                rows.set(index, next);
+                proposal = normalize(next);
+            }
+        }
+        if (++index == rows.size()) { pivot++; index = 0; }
+        return pivot == rows.size() || declined;
     }
 
-    static CountLpLearning.Cut find(List<ExactLinearProgram.Constraint> rows, List<Integer> recent,
-            BigInteger[] low, BigInteger[] high, Runnable charge, BooleanSupplier stopped) {
-        if (recent.size() < 3 || recent.size() > 16) return null;
-        try { return new CountCycleElimination(rows, recent, low, high, charge, stopped).search(); }
-        catch (Stop stop) { return null; }
+    private Row eliminate(Row left, Row right, int variable) {
+        var a = left.terms.get(variable);
+        var b = right.terms.get(variable);
+        if (a == null || b == null || a.signum() * b.signum() >= 0) return null;
+        // Size the work maps and the independent proposal before multiplying.
+        long entries = 4L + left.terms.size() + right.terms.size() + left.parents.size() + right.parents.size();
+        long factor = (Math.max(a.bitLength(), b.bitLength()) + 8L) / 8;
+        long bytes = 512L + entries * (256L + factor) + magnitude(left) + magnitude(right);
+        if (!reserve(bytes)) return null;
+        var common = a.gcd(b);
+        var lm = b.abs().divide(common);
+        var rm = a.abs().divide(common);
+        var terms = sum(left.terms, right.terms, lm, rm);
+        var parents = sum(left.parents, right.parents, lm, rm);
+        var upper = multiply(left.upper, lm).add(multiply(right.upper, rm));
+        // Only a common factor of the entire derivation may be removed
+        // here. Rounding belongs at the final, exported inequality.
+        var divisor = upper.abs();
+        divisor = gcd(divisor, terms);
+        divisor = gcd(divisor, parents);
+        if (divisor.compareTo(BigInteger.ONE) > 0) {
+            divide(terms, divisor);
+            divide(parents, divisor);
+            upper = upper.divide(divisor);
+        }
+        return new Row(terms, upper, parents, bytes);
     }
 
-    private void check() { if (stopped.getAsBoolean()) throw new Stop(); charge.run(); }
+    private long magnitude(Row row) {
+        long bytes = (row.upper.bitLength() + 7L) / 8;
+        for (var a : row.terms.values()) { budget.check(); bytes += (a.bitLength() + 7L) / 8; }
+        for (var a : row.parents.values()) { budget.check(); bytes += (a.bitLength() + 7L) / 8; }
+        return bytes;
+    }
 
-    private BigInteger product(BigInteger a, BigInteger b) {
-        for (long i = 0, units = 1 + ((long) a.bitLength() + b.bitLength()) / 64; i < units; i++) check();
+    private BigInteger multiply(BigInteger a, BigInteger b) {
+        budget.operation(PlanningBudget.Operation.INTEGER, Math.max(a.bitLength(), b.bitLength()));
         return a.multiply(b);
     }
 
-    private CountLpLearning.Cut search() {
-        for (int root = 0; root < recent.size(); root++) {
-            check(); int id = recent.get(root); var row = rows.get(id);
-            var state = new State(row.terms(), row.upper(), Map.of(id, BigInteger.ONE), 1 << root);
-            var beam = List.of(state);
-            for (int depth = 1; depth < Math.min(8, recent.size()); depth++) {
-                var next = new ArrayList<State>();
-                for (var left : beam) for (int i = 0; i < recent.size(); i++) {
-                    check();
-                    if ((left.used & (1 << i)) != 0) continue;
-                    var right = rows.get(recent.get(i));
-                    for (var pivot : left.terms.entrySet()) {
-                        check(); var opposite = right.terms().get(pivot.getKey());
-                        if (opposite == null || opposite.signum() * pivot.getValue().signum() >= 0) continue;
-                        var joined = combine(left, right, recent.get(i), i, pivot.getValue(), opposite);
-                        if (joined == null) continue;
-                        var cut = contradicted(joined);
-                        if (cut != null) return cut;
-                        // A path through a loop need not shrink at every edge.
-                        // Keep a small deterministic frontier, never a proof of
-                        // infeasibility when no useful consequence is found.
-                        if (!next.contains(joined)) next.add(joined);
-                        if (next.size() > 16) {
-                            next.sort(Comparator.comparingInt(s -> s.terms.size()));
-                            next.remove(next.size() - 1);
-                        }
-                    }
-                }
-                if (next.isEmpty()) break;
-                beam = next;
-            }
-        }
-        return null;
-    }
-
-    private State combine(State left, ExactLinearProgram.Constraint right, int id, int position,
-                          BigInteger a, BigInteger b) {
-        var gcd = a.gcd(b); var lm = b.abs().divide(gcd); var rm = a.abs().divide(gcd);
+    private Map<Integer, BigInteger> sum(Map<Integer, BigInteger> x, Map<Integer, BigInteger> y,
+                                         BigInteger lm, BigInteger rm) {
         var terms = new TreeMap<Integer, BigInteger>();
-        for (var entry : left.terms.entrySet()) { check(); terms.put(entry.getKey(), product(entry.getValue(), lm)); }
-        for (var entry : right.terms().entrySet()) { check(); terms.merge(entry.getKey(), product(entry.getValue(), rm), BigInteger::add); }
-        terms.values().removeIf(v -> v.signum() == 0);
-        // A resource balance may introduce several bounded side terms while
-        // eliminating an unbounded variable. Dropping that wider intermediate
-        // row can leave the same lower bounds amplifying indefinitely.
-        if (terms.size() > 16) return null;
-        BigInteger upper = product(left.upper, lm).add(product(right.upper(), rm));
-        if (upper.bitLength() > 2048 || terms.values().stream().anyMatch(v -> v.bitLength() > 2048)) return null;
-        var parents = new LinkedHashMap<Integer, BigInteger>();
-        for (var entry : left.parents.entrySet()) { check(); parents.put(entry.getKey(), product(entry.getValue(), lm)); }
-        parents.merge(id, rm, BigInteger::add);
-        if (parents.values().stream().anyMatch(v -> v.bitLength() > 2048)) return null;
-        return new State(terms, upper, parents, left.used | (1 << position));
+        for (var e : x.entrySet()) {
+            BigInteger v = multiply(e.getValue(), lm);
+            if (v.signum() != 0) terms.put(e.getKey(), v);
+        }
+        for (var e : y.entrySet()) {
+            BigInteger v = terms.merge(e.getKey(), multiply(e.getValue(), rm), BigInteger::add);
+            if (v.signum() == 0) terms.remove(e.getKey());
+        }
+        return terms;
     }
 
-    private CountLpLearning.Cut contradicted(State state) {
-        BigInteger divisor = BigInteger.ZERO;
-        for (var value : state.terms.values()) { check(); divisor = divisor.gcd(value); }
-        if (divisor.signum() == 0) divisor = BigInteger.ONE;
-        var qr = state.upper.divideAndRemainder(divisor);
-        BigInteger upper = qr[1].signum() < 0 ? qr[0].subtract(BigInteger.ONE) : qr[0];
-        var terms = new TreeMap<Integer, BigInteger>(); BigInteger minimum = BigInteger.ZERO;
-        for (var entry : state.terms.entrySet()) {
-            check(); BigInteger coefficient = entry.getValue().divide(divisor);
-            BigInteger bound = coefficient.signum() > 0 ? low[entry.getKey()] : high[entry.getKey()];
-            if (bound == null) return null;
-            terms.put(entry.getKey(), coefficient); minimum = minimum.add(product(coefficient, bound));
+    private BigInteger gcd(BigInteger start, Map<Integer, BigInteger> values) {
+        for (var value : values.values()) {
+            if (start.equals(BigInteger.ONE)) break;
+            budget.operation(PlanningBudget.Operation.INTEGER, Math.max(start.bitLength(), value.bitLength()));
+            start = start.gcd(value);
         }
-        return minimum.compareTo(upper) > 0 ? new CountLpLearning.Cut(
-                new ExactLinearProgram.Constraint(terms, upper), Map.copyOf(state.parents), divisor) : null;
+        return start;
+    }
+
+    private void divide(Map<Integer, BigInteger> values, BigInteger divisor) {
+        values.replaceAll((key, value) -> {
+            budget.operation(PlanningBudget.Operation.INTEGER, value.bitLength());
+            return value.divide(divisor);
+        });
+    }
+
+    private CountLpLearning.Cut normalize(Row row) {
+        var divisor = gcd(BigInteger.ZERO, row.terms).max(BigInteger.ONE);
+        var terms = new ExactLinearProgram.RowBuilder();
+        for (var e : row.terms.entrySet()) {
+            budget.operation(PlanningBudget.Operation.INTEGER, e.getValue().bitLength());
+            terms.add(e.getKey(), e.getValue().divide(divisor));
+        }
+        var upper = IntegerBounds.floor(row.upper, divisor);
+        return new CountLpLearning.Cut(terms.build(upper), row.parents, divisor);
+    }
+
+    private boolean reserve(long bytes) {
+        if (!budget.tryReserveSpare(bytes)) { declined = true; return false; }
+        memory += bytes;
+        return true;
+    }
+
+    private void release(long bytes) { budget.release(bytes); memory -= bytes; }
+
+    @Override public void close() {
+        release(memory);
+        rows.clear();
+        pivots.clear();
+        seen.clear();
+        path = null;
+        proposal = null;
     }
 }

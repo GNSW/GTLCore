@@ -16,7 +16,7 @@ final class CountLockBranch {
      * only the current values and immutable row identities define this cache.
      * A refused cache is just the ordinary scan, never a search conclusion.
      */
-    static final class Session implements AutoCloseable {
+    static final class Session implements AutoCloseable, PlanningBudget.Reclaimable {
 
         private record Edge(int row, int sign) {}
 
@@ -29,31 +29,24 @@ final class CountLockBranch {
         private BigInteger[] previousLow, previousHigh;
         private int[] up, down;
         private double[] degree;
-        private final BitSet dirtyRows = new BitSet(), dirtyColumns = new BitSet();
+        private BitSet dirtyRows = new BitSet(), dirtyColumns = new BitSet();
         private long memory, snapshotBytes;
         private boolean disabled;
 
         Session(int variables, PlanningBudget budget) {
             this.variables = variables;
             this.budget = budget;
-            long bytes = 512L + 144L * variables;
-            disabled = bytes > budget.availableBytes() / 8 || !budget.tryReserve(bytes);
-            memory = disabled ? 0 : bytes;
-            try {
-                int length = disabled ? 0 : variables;
-                previousLow = new BigInteger[length];
-                previousHigh = new BigInteger[length];
-                up = new int[length];
-                down = new int[length];
-                degree = new double[length];
-                for (int i = 0; i < length; i++) {
-                    scan();
-                    incident.add(new ArrayList<>());
-                }
-            } catch (RuntimeException | Error failure) {
-                budget.release(memory);
-                memory = 0;
-                throw failure;
+        }
+
+        private void initialize() {
+            previousLow = new BigInteger[variables];
+            previousHigh = new BigInteger[variables];
+            up = new int[variables];
+            down = new int[variables];
+            degree = new double[variables];
+            for (int i = 0; i < variables; i++) {
+                scan();
+                incident.add(new ArrayList<>());
             }
         }
 
@@ -62,7 +55,7 @@ final class CountLockBranch {
             if (disabled) return CountLockBranch.choose(rows, low, high, activity, budget);
             try {
                 if (low.length != variables || high.length != variables || activity.length != variables ||
-                        !extend(rows) || !reserveSnapshot(low, high)) {
+                        !extend(rows, low, high)) {
                     close();
                     return CountLockBranch.choose(rows, low, high, activity, budget);
                 }
@@ -126,20 +119,41 @@ final class CountLockBranch {
             }
         }
 
-        private boolean extend(List<ExactLinearProgram.Constraint> rows) {
+        private boolean extend(List<ExactLinearProgram.Constraint> rows, BigInteger[] low, BigInteger[] high) {
             if (rows.size() < source.size()) return false;
-            for (int r = 0; r < source.size(); r++) {
+            long extra = previousLow == null ? 512L + 144L * variables : 0;
+            long available = budget.availableBytes() + snapshotBytes;
+            // Reject only if even the empty row headers and lower endpoints
+            // cannot fit. Price actual appended edges before allocating any.
+            if (extra + 128L * (rows.size() - source.size()) + 32L * variables > available) return false;
+            for (int r = 0; r < rows.size(); r++) {
                 scan();
-                // Replacing/reordering a row invalidates all scores, even if
-                // its old coefficients happen to have the same dimensions.
-                if (rows.get(r) != source.get(r)) return false;
+                if (r < source.size()) {
+                    // Reordering or replacing even one row invalidates the scores.
+                    if (rows.get(r) != source.get(r)) return false;
+                } else {
+                    long bytes = 128L + 64L * rows.get(r).terms().size();
+                    if (bytes > available - extra) return false;
+                    extra += bytes;
+                }
             }
+            // Backtracking may release endpoints held only by this snapshot.
+            long snapshot = 0;
+            for (int i = 0; i < variables; i++) {
+                scan();
+                snapshot += 32L + (low[i].bitLength() + 7L) / 8;
+                if (high[i] != null) snapshot += 32L + (high[i].bitLength() + 7L) / 8;
+            }
+            if (snapshot > available - extra) return false;
+            long growth = extra + snapshot - snapshotBytes;
+            if (growth > 0 && !budget.tryReserveSpare(growth)) return false;
+            if (growth < 0) budget.release(-growth);
+            memory += growth;
+            snapshotBytes = snapshot;
+            if (previousLow == null) initialize();
             for (int r = source.size(); r < rows.size(); r++) {
                 var row = rows.get(r);
                 scan();
-                long bytes = 128L + 64L * row.terms().size();
-                if (bytes > budget.availableBytes() / 8 || !budget.tryReserve(bytes)) return false;
-                memory += bytes;
                 source.add(row);
                 active.add(false);
                 unfixed.add(-1);
@@ -154,47 +168,34 @@ final class CountLockBranch {
             return true;
         }
 
-        private boolean reserveSnapshot(BigInteger[] low, BigInteger[] high) {
-            // Backtracking may release the trail entries that previously owned
-            // these endpoint objects. Account for the retained snapshot too.
-            long bytes = 0;
-            for (int i = 0; i < variables; i++) {
-                scan();
-                bytes += 32L + (low[i].bitLength() + 7L) / 8;
-                if (high[i] != null) bytes += 32L + (high[i].bitLength() + 7L) / 8;
-            }
-            long growth = bytes - snapshotBytes;
-            if (growth > 0 && !budget.tryReserve(growth)) return false;
-            if (growth < 0) budget.release(-growth);
-            memory += growth;
-            snapshotBytes = bytes;
-            return true;
-        }
-
         private void scan() { budget.operation(PlanningBudget.Operation.SCAN, 0); }
+
+        @Override
+        public void trim(long request, PlanningBudget.Pressure level) {
+            if (level == PlanningBudget.Pressure.CACHE && memory > 0 && budget.shortage(request) > 0) close();
+        }
 
         @Override
         public void close() {
             disabled = true;
-            budget.release(memory);
+            if (memory != 0) budget.release(memory);
             memory = 0;
             snapshotBytes = 0;
             source = List.of();
             incident = List.of();
             active = List.of();
             unfixed = List.of();
-            previousLow = previousHigh = new BigInteger[0];
-            up = down = new int[0];
-            degree = new double[0];
-            dirtyRows.clear();
-            dirtyColumns.clear();
+            previousLow = previousHigh = null;
+            up = down = null;
+            degree = null;
+            dirtyRows = dirtyColumns = null;
         }
     }
 
     static Decision choose(List<ExactLinearProgram.Constraint> rows, BigInteger[] low, BigInteger[] high,
                            double[] activity, PlanningBudget budget) {
         long bytes = 256L + 24L * low.length;
-        if (!budget.tryReserve(bytes)) return null;
+        if (!budget.tryReserveSpare(bytes)) return null;
         try {
             int[] up = new int[low.length], down = new int[low.length];
             double[] degree = new double[low.length];

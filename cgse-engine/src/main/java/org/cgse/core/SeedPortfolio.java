@@ -6,28 +6,29 @@ package org.cgse.core;
 import java.math.BigInteger;
 import java.util.*;
 
-/** Inventory-constrained seed search followed by optional base-material/seed tradeoffs. */
+/** Inventory-constrained seed search and checked tradeoffs between loans and purchases. */
 final class SeedPortfolio<K> implements AutoCloseable {
-
     private final GraphCompiler<K> compiler;
     private final Map<K, Long> stock, mandatory;
     private final Set<K> external;
     private final Set<String> excluded;
     private final boolean force;
     private final PlanningBudget budget;
+    private final ReceiptOptions.Storage options;
     private SeedOptimization<K> search;
     private final PlanVerification<K> verified;
-    private GraphPlan<K> best;
-    private final List<GraphPlan<K>> frontier = new ArrayList<>();
+    private GraphPlan<K> best, checkedBest;
+    private RefillFrontier<K> staging;
     private boolean flexible, complete;
     private DemandExpansion<K> rescheduling;
     private AllocationSearch.Candidate<K> assembling;
-    private long rescheduleWork, rescheduleCharge;
-    private long rescheduleAllowance;
+    private RefillWitnessCheck<K> replay;
+    private GraphPlan<K> proposal;
+    private long rescheduleCharge;
     private Map<K, BigInteger> rescheduleStock, rescheduleGoals;
-    private K terminalProbe;
-    private boolean multipleTerminals, probeTried;
+    private Set<K> purchasable;
     private boolean rescheduleTried;
+    private Iterator<GraphRecipe<K>> direct;
 
     SeedPortfolio(GraphCompiler<K> compiler, GraphPlan<K> plan, Map<K, Long> stock, Map<K, Long> mandatory,
                   Set<K> external, Set<String> excluded, boolean force, PlanningBudget budget) {
@@ -46,16 +47,23 @@ final class SeedPortfolio<K> implements AutoCloseable {
             this.excluded = excluded;
             this.force = force;
             this.budget = budget;
-            frontier.add(plan);
+            options = new ReceiptOptions.Storage(budget);
             if (compiler.mode() == GraphMode.ACYCLIC) { complete = true; return; }
-            search = searchFor(plan);
         }
+    }
+
+    private java.util.function.Consumer<GraphPlan<K>> improvements;
+
+    void publishTo(java.util.function.Consumer<GraphPlan<K>> owner) {
+        improvements = owner;
+        if (search != null) search.publishTo(owner);
     }
 
     private SeedOptimization<K> searchFor(GraphPlan<K> plan) {
         // The coordinator retains the original verifier through both passes.
         // Re-test identity after every reschedule and option replacement.
-        var next = new SeedOptimization<>(compiler, plan, stock, mandatory, external, excluded, force, budget, flexible);
+        var next = new SeedOptimization<>(compiler, plan, stock, mandatory, external, excluded, force, budget, flexible, options);
+        next.publishTo(improvements);
         if (verified != null) next.reuse(verified);
         return next;
     }
@@ -71,58 +79,112 @@ final class SeedPortfolio<K> implements AutoCloseable {
         if (!rescheduleTried) {
             rescheduleTried = true;
             boolean missingSeed = !best.feasible() && best.seeds().keySet().stream().anyMatch(best.missingExact()::containsKey);
-            if (missingSeed && best.recipes().size() <= 256) beginReschedule();
+            if (missingSeed) beginReschedule();
         }
         if (rescheduling != null) {
-            long before = budget.threadWork();
-            boolean done = rescheduleWork >= rescheduleAllowance || rescheduling.step();
-            rescheduleWork += budget.threadWork() - before;
-            if (!done) return false;
+            if (!rescheduling.step()) return false;
             var word = rescheduling.result();
             rescheduling.close(); rescheduling = null;
             if (word != null)
                 assembling = new AllocationSearch.Candidate<>(word, best.recipes(), best.target(), best.amount(), stock,
                         mandatory, external, best.preserveSeeds(), force, true, budget, System.nanoTime())
                         .startupCatalog(compiler.verificationCatalog(), excluded);
-            else if (!probeTried && !multipleTerminals && terminalProbe != null &&
-                    !best.missingExact().containsKey(terminalProbe) && rescheduleWork < rescheduleAllowance) {
-                // A finite one-unit terminal hypothesis retains the old nested
-                // execution capability without forward loans. Search must finish
-                // and Candidate must derive every actual deficit from its word.
-                probeTried = true;
-                rescheduleStock.merge(terminalProbe, BigInteger.ONE, BigInteger::add);
-                rescheduling = new DemandExpansion<>(best.recipes(), rescheduleStock, rescheduleGoals, budget).externallySupplied(external);
+            else if (purchasable != null && !purchasable.isEmpty()) {
+                // Terminal purchases relax only word discovery. Assembly
+                // derives the entire finite bill from the selected word
+                // against the original stock and the actual external ports.
+                for (K key : rescheduleStock.keySet()) {
+                    budget.operation(PlanningBudget.Operation.SCAN, 0);
+                    if (external.contains(key)) purchasable.add(key);
+                }
+                rescheduling = new DemandExpansion<>(best.recipes(), rescheduleStock, rescheduleGoals, purchasable, budget);
+                purchasable = null;
                 return false;
             }
             releaseReschedule();
             return false;
         }
-        if (assembling != null) {
-            if (!assembling.step()) return false;
-            var proposal = assembling.plan;
-            assembling.close(); assembling = null;
-            if (proposal != null && (dominates(proposal, best) || terminalReplacement(proposal))) {
-                retain(proposal); best = proposal;
-                search.close(); search = searchFor(best);
+        if (replay != null) {
+            if (!replay.step(proposal, direct != null)) return false;
+            if (replay.accepted()) {
+                if (staging == null) {
+                    var offered = direct == null ? proposal : PlanRetention.terminalResult(proposal);
+                    boolean prefer = direct == null && terminalReplacement(proposal);
+                    staging = RefillFrontier.trade(best, offered, prefer, budget);
+                }
+                if (!staging.step()) return false;
+                var joined = options.retain(best, staging.result());
+                if (joined != best) {
+                    // The primary may be unchanged when an incomparable bill
+                    // is added. Only the replayed witness earns a receipt.
+                    if (PlanRetention.sameWitness(joined, proposal)) checkedBest = joined;
+                    best = joined;
+                    if (improvements != null) improvements.accept(best);
+                }
             }
+            staging = null;
+            replay.reset(); replay = null; proposal = null;
             return false;
         }
+        if (assembling != null) {
+            if (!assembling.step()) return false;
+            var p = assembling.plan;
+            if (p != null && (!best.feasible() || p.feasible()) && (!p.feasible() || !assembling.initialBeyondLong)) {
+                // Reuse a matching arithmetic fold but still check the bill,
+                // recipe bindings, physical prefixes and any production claim.
+                proposal = p;
+                replay = new RefillWitnessCheck<>(compiler, stock, external, mandatory, excluded, force, budget);
+                replay.fromAssembly(assembling);
+            }
+            assembling.close(); assembling = null;
+            return false;
+        }
+        if (direct != null) return directTrade();
+        // Rescheduling precedes the first support trial. Start it once,
+        // with the checked primary and all retained alternatives in scope.
+        if (search == null) search = searchFor(best);
         if (!search.step()) return false;
-        GraphPlan<K> found = search.result();
-        for (var option : search.options()) retain(option);
-        retain(found);
-        best = found;
+        best = takeSearchResult();
+        boolean sameDomain = search.unchangedPurchaseDomain();
         search.close();
         search = null;
         // Never turn a runnable order into a refill request. Fixed-material
         // search already considers all actual inventory on feasible orders.
-        if (!flexible && !best.feasible() && !best.seeds().isEmpty() && budget.remainingWork() >= 8192) {
+        if (!flexible && !best.feasible() && !best.seeds().isEmpty()) {
             flexible = true;
-            search = searchFor(best);
+            if (!sameDomain) {
+                search = searchFor(best);
+                return false;
+            }
+        }
+        if (!best.feasible() && compiler.producers(best.target()).size() > 1) {
+            direct = compiler.producers(best.target()).iterator();
             return false;
         }
+        return finish();
+    }
+
+    // Even a minimal loan can leave a choice of raw materials. Each
+    // direct batch is checked in isolation against the actual inventory.
+    private boolean directTrade() {
+        budget.check();
+        if (best.feasible() || !direct.hasNext()) return finish();
+        var recipe = direct.next();
+        if (excluded.contains(recipe.id()) || recipe.inputs().containsKey(best.target())) return false;
+        long yield = recipe.outputs().getOrDefault(best.target(), 0L);
+        if (yield > 0) {
+            var word = new PlanStep.Batch(recipe.id(), 1 + (best.amount() - 1) / yield);
+            if (word.equals(best.steps()) && best.recipes().get(recipe.id()) == recipe) return false;
+            assembling = new AllocationSearch.Candidate<>(word, Map.of(recipe.id(), recipe),
+                    best.target(), best.amount(), stock, mandatory, external, true, force, true, budget, System.nanoTime())
+                    .startupCatalog(compiler.verificationCatalog(), excluded);
+        }
+        return false;
+    }
+
+    private boolean finish() {
         complete = true;
-        budget.note("seed_material_tradeoffs", "verified_options=" + frontier.size() + "; base_material_search=" + flexible);
+        budget.note("seed_material_tradeoffs", "verified_options=" + (1 + best.alternatives().size()) + "; base_material_search=" + flexible);
         return true;
     }
 
@@ -132,10 +194,10 @@ final class SeedPortfolio<K> implements AutoCloseable {
         // or allocate scratch before reserving its conservative upper bound.
         long keys = (long) mandatory.size() + 1;
         for (var recipe : best.recipes().values()) { budget.check(); keys += recipe.inputs().size(); }
-        long bytes = 256L + 192L * keys + 128L * ((long) mandatory.size() + 1);
+        long bytes = 320L + 256L * keys + 128L * ((long) mandatory.size() + 1);
         if (!budget.tryReserve(bytes)) return;
         rescheduleCharge = bytes;
-        rescheduleAllowance = Math.min(262_144, budget.remainingWork() / 8);
+        purchasable = new LinkedHashSet<>();
         var held = rescheduleStock = new LinkedHashMap<K, BigInteger>();
         for (var recipe : best.recipes().values()) for (K key : recipe.inputs().keySet()) fundRescheduleKey(key, held);
         var goals = rescheduleGoals = new LinkedHashMap<K, BigInteger>();
@@ -146,20 +208,19 @@ final class SeedPortfolio<K> implements AutoCloseable {
         fundRescheduleKey(best.target(), held);
         BigInteger reserve = goals.getOrDefault(best.target(), BigInteger.ZERO);
         goals.put(best.target(), BigInteger.valueOf(best.amount()).add(force ? reserve.max(PlanningInventory.exactAmount(stock, best.target())) : reserve));
-        rescheduling = new DemandExpansion<>(best.recipes(), held, goals, budget).externallySupplied(external);
+        rescheduling = new DemandExpansion<>(best.recipes(), held, goals, external, budget);
     }
 
     private void fundRescheduleKey(K key, Map<K, BigInteger> held) {
         budget.check();
         if (held.containsKey(key)) return;
         BigInteger have = PlanningInventory.exactAmount(stock, key);
-        if (!best.seeds().containsKey(key) && compiler.producers(key).isEmpty())
+        boolean terminal = compiler.producers(key).isEmpty();
+        if (!best.seeds().containsKey(key) && terminal)
             have = have.add(best.missingExact().getOrDefault(key, BigInteger.ZERO));
         held.put(key, have);
-        if (!external.contains(key) && compiler.producers(key).isEmpty() && !mandatory.containsKey(key) && !key.equals(best.target())) {
-            if (terminalProbe == null) terminalProbe = key;
-            else if (!terminalProbe.equals(key)) multipleTerminals = true;
-        }
+        if (terminal && !external.contains(key) && !mandatory.containsKey(key) && !key.equals(best.target()))
+            purchasable.add(key);
     }
 
     private boolean terminalReplacement(GraphPlan<K> proposal) {
@@ -178,14 +239,8 @@ final class SeedPortfolio<K> implements AutoCloseable {
 
     private void releaseReschedule() {
         rescheduleStock = rescheduleGoals = null;
+        purchasable = null;
         budget.release(rescheduleCharge); rescheduleCharge = 0;
-    }
-
-    private void retain(GraphPlan<K> plan) {
-        if (frontier.stream().anyMatch(old -> dominates(old, plan))) return;
-        frontier.removeIf(old -> dominates(plan, old));
-        // A bounded Pareto archive is an incumbent cache, never an optimality proof.
-        if (frontier.size() < 32) frontier.add(plan);
     }
 
     static <K> boolean dominates(GraphPlan<K> left, GraphPlan<K> right) {
@@ -198,19 +253,33 @@ final class SeedPortfolio<K> implements AutoCloseable {
         return true;
     }
 
+    private GraphPlan<K> takeSearchResult() {
+        var plan = search.result();
+        if (search.productionVerifiedResult(plan)) checkedBest = plan;
+        return plan;
+    }
+
+    boolean productionVerifiedResult(GraphPlan<K> plan) {
+        return PlanRetention.sameWitness(checkedBest, plan) ||
+                search != null && search.productionVerifiedResult(plan);
+    }
+
     GraphPlan<K> result() {
-        GraphPlan<K> retained = search == null ? best : search.result();
-        List<GraphPlan<K>> options = new ArrayList<>(frontier);
-        options.removeIf(option -> option == retained || dominates(option, retained) && dominates(retained, option));
-        return retained.withAlternatives(options);
+        return search == null ? best : search.result();
     }
 
     @Override
     public void close() {
+        staging = null;
         if (rescheduling != null) { rescheduling.close(); rescheduling = null; }
+        if (replay != null) { replay.reset(); replay = null; proposal = null; }
         if (assembling != null) { assembling.close(); assembling = null; }
         releaseReschedule();
-        if (search != null) search.close();
-        search = null;
+        if (search != null) {
+            best = takeSearchResult();
+            search.close();
+            search = null;
+        }
+        options.close();
     }
 }

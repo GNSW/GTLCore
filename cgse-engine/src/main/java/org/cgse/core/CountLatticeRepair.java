@@ -6,269 +6,308 @@ package org.cgse.core;
 import java.math.BigInteger;
 import java.util.*;
 
-/** Exact two-row lattice repair around a relaxation, including trial faces of bounded intervals. */
+/**
+ * Repair two independent faces by solving for a pivot pair. Each side
+ * streams edits around the supplied relaxation. Matching residues make
+ * both missing counts integral, not necessarily feasible. Only exact
+ * checks of the original rows can publish a point.
+ */
 final class CountLatticeRepair implements AutoCloseable {
 
-    private record Entry(int code, BigInteger a, BigInteger b) {}
+    private record Key(BigInteger a, BigInteger b) {}
+    private record Entry(long[] edits, BigInteger a, BigInteger b, Entry next) {}
 
     private final List<ExactLinearProgram.Constraint> rows;
-    private final BigInteger[] lower, upper, base;
+    private final BigInteger[] lower, upper;
     private final PlanningBudget budget;
-    private final Map<List<BigInteger>, List<Entry>> left = new HashMap<>();
-    private final long allowance;
-    private int[] free, sizes;
-    private BigInteger[] a, b;
-    private BigInteger determinant, rhsA, rhsB, sumA = BigInteger.ZERO, sumB = BigInteger.ZERO;
-    private BigInteger[] counts;
-    private Iterator<Entry> matches;
-    private int first, second, split, leftStates, rightStates, index, phase;
-    private long work, memory;
+    private BigInteger[] base, a, b, counts;
+    private BigInteger determinant, modulus, rhsA, rhsB;
+    private int first, second;
+    private Side left, right, current;
+    private Entry match;
+    private long memory;
     private boolean complete;
 
     CountLatticeRepair(List<ExactLinearProgram.Constraint> rows, BigInteger[] lower, BigInteger[] upper,
-                       ExactRational[] point, int attempt, PlanningBudget budget) {
-        this(rows, lower, upper, point, attempt, budget, null);
-    }
-
-    CountLatticeRepair(List<ExactLinearProgram.Constraint> rows, BigInteger[] lower, BigInteger[] upper,
-                       ExactRational[] point, int attempt, PlanningBudget budget, CountLatticeStructure structure) {
+                       ExactRational[] point, CountLatticeStructure.Face face,
+                       PlanningBudget budget, CountLatticeStructure structure) {
+        if (!structure.matches(rows, budget)) throw new IllegalArgumentException("Foreign lattice structure");
         this.rows = rows;
         this.lower = lower;
         this.upper = upper;
         this.budget = budget;
-        allowance = Math.min(1_000_000, budget.remainingWork() / 8);
-        base = new BigInteger[lower.length];
-        if (point == null || lower.length > 64 || allowance < 1024) {
+        long bytes = structure.workspaceBytes(lower, upper);
+        if (!budget.tryReserveSpare(bytes)) {
             complete = true;
             return;
         }
-        long before = budget.threadWork();
-        CountLatticeStructure owned = null;
+        memory = bytes;
         try {
-            for (int i = 0; i < upper.length; i++) {
-                budget.check();
-                if (upper[i] == null) {
-                    complete = true;
-                    return;
-                }
-            }
-            if (structure == null) structure = owned = CountLatticeStructure.create(rows, budget);
-            else if (!structure.matches(rows, budget)) throw new IllegalArgumentException("Foreign lattice structure");
-            if (structure == null || !structure.usable()) {
-                complete = true;
-                return;
-            }
-            long bytes = structure.workspaceBytes(lower, upper);
-            if (!budget.tryReserve(bytes)) {
-                complete = true;
-                return;
-            }
-            memory = bytes;
-            initialize(structure, point, attempt);
+            initialize(structure.equations(point, face), point);
+        } catch (ExactRational.PrecisionLimit declined) {
+            close();
         } catch (RuntimeException | Error failure) {
             close();
             throw failure;
-        } finally {
-            if (owned != null) owned.close();
-            work = budget.threadWork() - before;
         }
     }
 
-    private void initialize(CountLatticeStructure structure, ExactRational[] point, int attempt) {
-        for (int i = 0; i < base.length; i++) {
-            charge();
+    private void initialize(List<CountLatticeStructure.Equation> equations, ExactRational[] point) {
+        int n = lower.length;
+        base = new BigInteger[n];
+        for (int i = 0; i < n; i++) {
+            budget.check();
             base[i] = point[i].floor().max(lower[i]).min(upper[i]);
         }
-        // A small amount of allowed surplus must not disable lattice repair.
-        // Pick an integer face INSIDE each proved interval. These equalities
-        // are candidate restrictions only; failure never certifies infeasibility.
-        var equations = structure.equations(point, attempt);
-        if (equations.size() < 2) {
-            complete = true;
-            return;
-        }
-        var x = equations.get(0);
-        CountLatticeStructure.Equation y = null;
-        // Prefer the fractional basis coordinates, retaining all other bounds.
-        List<Integer> candidates = new ArrayList<>();
-        for (int i = 0; i < lower.length; i++) {
-            charge();
-            if (!lower[i].equals(upper[i])) candidates.add(i);
-        }
-        candidates.sort((i, j) -> {
-            charge();
-            return Boolean.compare(point[i].integral(), point[j].integral());
-        });
-        outer:
-        for (int i : candidates) for (int j : candidates) if (i != j) for (int r = 1; r < equations.size(); r++) {
-            charge();
-            var next = equations.get(r);
-            BigInteger det = coefficient(x, i).multiply(coefficient(next, j)).subtract(coefficient(x, j).multiply(coefficient(next, i)));
-            if (det.signum() != 0) {
-                first = i;
-                second = j;
-                determinant = det;
-                y = next;
-                break outer;
+
+        // Find a pivot on the first nonconstant row. Against this pivot
+        // only columns in the union of the two supports can give rank two.
+        // When the next row has no pivot entry its own support suffices.
+        CountLatticeStructure.Equation x = null, y = null;
+        for (var row : equations) {
+            budget.check();
+            if (x == null) {
+                first = pivot(row, point);
+                if (first >= 0) x = row;
+            } else if (independent(x, row, point)) {
+                y = row;
+                break;
             }
         }
         if (y == null) {
             complete = true;
             return;
         }
-        a = new BigInteger[lower.length];
-        b = new BigInteger[lower.length];
-        for (int i = 0; i < lower.length; i++) {
-            charge();
-            a[i] = coefficient(x, i).multiply(coefficient(y, second)).subtract(coefficient(y, i).multiply(coefficient(x, second)));
-            b[i] = coefficient(y, i).multiply(coefficient(x, first)).subtract(coefficient(x, i).multiply(coefficient(y, first)));
-        }
-        rhsA = x.upper().multiply(coefficient(y, second)).subtract(y.upper().multiply(coefficient(x, second)));
-        rhsB = y.upper().multiply(coefficient(x, first)).subtract(x.upper().multiply(coefficient(y, first)));
-        List<Integer> lhs = new ArrayList<>(), rhs = new ArrayList<>();
-        Map<Integer, Integer> widths = new HashMap<>();
-        long nl = 1, nr = 1;
-        if (attempt > 0) {
-            budget.charge(candidates.size());
-            Collections.rotate(candidates, attempt);
-        }
-        for (int i : candidates) {
-            charge();
+        a = new BigInteger[n];
+        b = new BigInteger[n];
+        rhsA = x.upper().multiply(at(y, second)).subtract(y.upper().multiply(at(x, second)));
+        rhsB = y.upper().multiply(at(x, first)).subtract(x.upper().multiply(at(y, first)));
+        modulus = determinant.abs();
+        BigInteger divisorA = modulus, divisorB = modulus;
+        var l = new ArrayList<Integer>();
+        var r = new ArrayList<Integer>();
+        for (int i = 0; i < n; i++) {
+            budget.check();
             if (i == first || i == second) continue;
-            BigInteger start = lower[i], end = upper[i];
-            if (attempt == 1 || attempt == 2) {
-                BigInteger radius = BigInteger.valueOf(attempt == 1 ? 4 : 16);
-                start = start.max(base[i].subtract(radius));
-                end = end.min(base[i].add(radius));
-            }
-            BigInteger size = end.subtract(start).add(BigInteger.ONE);
-            if (size.compareTo(BigInteger.valueOf(4096)) > 0) continue;
-            int width = size.intValueExact();
-            if (nl <= nr && nl * width <= 65536) {
-                lhs.add(i);
-                nl *= width;
-                base[i] = start;
-                widths.put(i, width);
-            } else if (nr * width <= 65536) {
-                rhs.add(i);
-                nr *= width;
-                base[i] = start;
-                widths.put(i, width);
-            }
-        }
-        split = lhs.size();
-        lhs.addAll(rhs);
-        free = lhs.stream().mapToInt(Integer::intValue).toArray();
-        sizes = Arrays.stream(free).map(widths::get).toArray();
-        leftStates = (int) nl;
-        rightStates = (int) nr;
-        for (int i = 0; i < base.length; i++) if (i != first && i != second) {
-            charge();
+            a[i] = at(x, i).multiply(at(y, second)).subtract(at(y, i).multiply(at(x, second)));
+            b[i] = at(y, i).multiply(at(x, first)).subtract(at(x, i).multiply(at(y, first)));
             rhsA = rhsA.subtract(a[i].multiply(base[i]));
             rhsB = rhsB.subtract(b[i].multiply(base[i]));
+            if (!lower[i].equals(upper[i])) {
+                divisorA = divisorA.gcd(a[i]);
+                divisorB = divisorB.gcd(b[i]);
+                (l.size() <= r.size() ? l : r).add(i);
+            }
         }
-        BigInteger maxA = BigInteger.ZERO, maxB = BigInteger.ZERO;
-        for (int i = 0; i < split; i++) {
-            charge();
-            BigInteger extent = BigInteger.valueOf(sizes[i] - 1L);
-            maxA = maxA.add(a[free[i]].abs().multiply(extent));
-            maxB = maxB.add(b[free[i]].abs().multiply(extent));
+        // Fixed coordinates have already been substituted. If the
+        // remaining edits cannot repair even one pivot, skip this face.
+        if (rhsA.mod(divisorA).signum() != 0 || rhsB.mod(divisorB).signum() != 0) {
+            complete = true;
+            return;
         }
-        long entryBytes = 256L + (maxA.bitLength() + maxB.bitLength() + 14L) / 8 + (determinant.bitLength() + 7L) / 4;
-        long bytes = 2048L + entryBytes * leftStates;
-        if (!budget.tryReserve(bytes)) complete = true;
-        else memory += bytes;
+        left = new Side(l);
+        right = new Side(r);
+        current = left;
+    }
+
+    private int pivot(CountLatticeStructure.Equation row, ExactRational[] point) {
+        int best = -1;
+        for (int i : row.terms().keySet()) {
+            budget.check();
+            if (!lower[i].equals(upper[i]) && at(row, i).signum() != 0 &&
+                    (best < 0 || point[best].integral() && !point[i].integral())) best = i;
+        }
+        return best;
+    }
+
+    private boolean independent(CountLatticeStructure.Equation x, CountLatticeStructure.Equation y,
+                                ExactRational[] point) {
+        second = -1;
+        BigInteger pivot = at(y, first);
+        for (int i : y.terms().keySet()) consider(x, y, point, i);
+        if (pivot.signum() != 0 && second < 0)
+            for (int i : x.terms().keySet()) if (!y.terms().containsKey(i)) consider(x, y, point, i);
+        return second >= 0;
+    }
+
+    private void consider(CountLatticeStructure.Equation x, CountLatticeStructure.Equation y,
+                          ExactRational[] point, int i) {
+        budget.check();
+        if (i == first || lower[i].equals(upper[i]) || second >= 0 &&
+                (!point[second].integral() || point[i].integral())) return;
+        var det = at(x, first).multiply(at(y, i)).subtract(at(x, i).multiply(at(y, first)));
+        if (det.signum() != 0) {
+            second = i;
+            determinant = det;
+        }
+    }
+
+    private static BigInteger at(CountLatticeStructure.Equation row, int i) {
+        return row.terms().getOrDefault(i, BigInteger.ZERO);
+    }
+
+    private Key key(BigInteger x, BigInteger y) {
+        return new Key(x.mod(modulus), y.mod(modulus));
+    }
+
+    // A digit orders legal values by distance from the base, with
+    // positive edits first at a tie. Enumerate bounded compositions of
+    // each total digit sum. No product of domain sizes is materialized.
+    private final class Side {
+        final int[] ids;
+        final long[] edits, below, above, width;
+        Map<Key, Entry> index = new HashMap<>();
+        BigInteger sumA, sumB;
+        long bytes;
+        boolean started, done;
+
+        Side(List<Integer> columns) {
+            ids = columns.stream().mapToInt(Integer::intValue).toArray();
+            edits = new long[ids.length];
+            below = new long[ids.length];
+            above = new long[ids.length];
+            width = new long[ids.length];
+            for (int k = 0; k < ids.length; k++) {
+                budget.check();
+                int i = ids[k];
+                below[k] = distance(base[i], lower[i]);
+                above[k] = distance(upper[i], base[i]);
+                width[k] = distance(upper[i], lower[i]);
+            }
+        }
+
+        // Reaching edit d requires at least d paid visits. A larger
+        // distance cannot be addressed by a single request's work clock.
+        private long distance(BigInteger high, BigInteger low) {
+            return high.subtract(low).min(BigInteger.valueOf(Long.MAX_VALUE)).longValueExact();
+        }
+
+        private long shift(int k, long digit) {
+            long both = Math.min(below[k], above[k]);
+            if ((digit >>> 1) + (digit & 1) <= both)
+                return (digit & 1) == 0 ? -(digit >>> 1) : (digit >>> 1) + 1;
+            return below[k] > above[k] ? -(digit - both) : digit - both;
+        }
+
+        boolean advance() {
+            if (!started) {
+                started = true;
+                return true;
+            }
+            long prefix = 0;
+            for (int k = 0; k < ids.length; k++) {
+                budget.check();
+                if (prefix > 0 && edits[k] < width[k]) {
+                    edits[k]++;
+                    return fill(k, prefix - 1);
+                }
+                prefix += edits[k];
+            }
+            return prefix < Long.MAX_VALUE && fill(ids.length, prefix + 1);
+        }
+
+        private boolean fill(int length, long total) {
+            for (int k = 0; k < length; k++) {
+                budget.check();
+                edits[k] = Math.min(width[k], total);
+                total -= edits[k];
+            }
+            return total == 0;
+        }
+
+        void emit(Side other) {
+            sumA = sumB = BigInteger.ZERO;
+            for (int k = 0; k < ids.length; k++) {
+                budget.check();
+                if (edits[k] == 0) continue;
+                var delta = BigInteger.valueOf(shift(k, edits[k]));
+                sumA = sumA.add(a[ids[k]].multiply(delta));
+                sumB = sumB.add(b[ids[k]].multiply(delta));
+            }
+            match = other.index.get(key(rhsA.subtract(sumA), rhsB.subtract(sumB)));
+            if (other.done) return;
+            long cost = 432L + 8L * ids.length + (sumA.bitLength() + (long) sumB.bitLength() + 14) / 8 +
+                    (modulus.bitLength() + 7L) / 4;
+            if (!budget.tryReserveSpare(cost)) {
+                done = true;
+                return;
+            }
+            bytes += cost;
+            var residue = key(sumA, sumB);
+            index.put(residue, new Entry(edits.clone(), sumA, sumB, index.get(residue)));
+        }
+
+        void apply(BigInteger[] values, long[] digits) {
+            for (int k = 0; k < ids.length; k++) {
+                budget.check();
+                int i = ids[k];
+                values[i] = base[i].add(BigInteger.valueOf(shift(k, digits[k])));
+            }
+        }
+
+        void release() {
+            if (bytes == 0) return;
+            index = new HashMap<>();
+            budget.release(bytes);
+            bytes = 0;
+        }
     }
 
     boolean step() {
         if (complete) return true;
-        charge();
-        if (work >= allowance) return finish("work_limit");
-        if (phase == 0) {
-            left.computeIfAbsent(key(sumA, sumB), unused -> new ArrayList<>()).add(new Entry(index, sumA, sumB));
-            if (++index == leftStates) {
-                index = 0;
-                sumA = sumB = BigInteger.ZERO;
-                phase = 1;
-            } else advance(index - 1, 0, split);
-            return false;
-        }
-        if (matches == null) matches = left.getOrDefault(key(rhsA.subtract(sumA), rhsB.subtract(sumB)), List.of()).iterator();
-        if (matches.hasNext()) {
-            Entry entry = matches.next();
-            BigInteger[] u = rhsA.subtract(sumA).subtract(entry.a()).divideAndRemainder(determinant);
-            BigInteger[] v = rhsB.subtract(sumB).subtract(entry.b()).divideAndRemainder(determinant);
-            if (u[1].signum() != 0 || v[1].signum() != 0) throw new IllegalStateException("Invalid lattice residue");
-            if (u[0].compareTo(lower[first]) < 0 || u[0].compareTo(upper[first]) > 0 || v[0].compareTo(lower[second]) < 0 || v[0].compareTo(upper[second]) > 0) return false;
-            BigInteger[] candidate = base.clone();
-            candidate[first] = u[0];
-            candidate[second] = v[0];
-            decode(candidate, entry.code(), 0, split);
-            decode(candidate, index, split, free.length);
-            for (var row : rows) {
-                BigInteger sum = BigInteger.ZERO;
-                for (var term : row.terms().entrySet()) {
-                    charge();
-                    sum = sum.add(term.getValue().multiply(candidate[term.getKey()]));
-                }
-                if (sum.compareTo(row.upper()) > 0) return false;
-            }
+        budget.check();
+        var other = current == left ? right : left;
+        if (match != null) {
+            Entry next = match;
+            match = next.next;
+            var u = rhsA.subtract(current.sumA).subtract(next.a).divide(determinant);
+            var v = rhsB.subtract(current.sumB).subtract(next.b).divide(determinant);
+            if (u.compareTo(lower[first]) < 0 || u.compareTo(upper[first]) > 0 ||
+                    v.compareTo(lower[second]) < 0 || v.compareTo(upper[second]) > 0) return false;
+            budget.charge(base.length);
+            var candidate = base.clone();
+            candidate[first] = u;
+            candidate[second] = v;
+            current.apply(candidate, current.edits);
+            other.apply(candidate, next.edits);
+            for (var row : rows) if (!CountBounds.holds(row, candidate, budget)) return false;
             counts = candidate;
-            return finish("verified_witness");
+            return complete = true;
         }
-        matches = null;
-        if (++index == rightStates) return finish("face_unresolved");
-        advance(index - 1, split, free.length);
+        if (current.done && other.done || current.done && current.index.isEmpty()
+                || other.done && other.index.isEmpty()) return complete = true;
+        if (!other.done && current.started) {
+            current = other;
+            other = current == left ? right : left;
+        }
+        if (current.advance()) current.emit(other);
+        else {
+            current.done = true;
+            // No future probes from this side can need the other index.
+            other.release();
+        }
         return false;
     }
 
-    private static BigInteger coefficient(CountLatticeStructure.Equation row, int id) {
-        return row.terms().getOrDefault(id, BigInteger.ZERO);
+    BigInteger[] counts() { return counts == null ? null : counts.clone(); }
+
+    long cachedBytes() {
+        return complete ? 0 : current.bytes + (match == null ? (current == left ? right : left).bytes : 0);
     }
 
-    private List<BigInteger> key(BigInteger x, BigInteger y) {
-        return List.of(x.mod(determinant.abs()), y.mod(determinant.abs()));
+    void trim(long request) {
+        if (complete) return;
+        var other = current == left ? right : left;
+        if (match == null && other.bytes > current.bytes) other.release();
+        if (budget.shortage(request) > 0) current.release();
+        if (budget.shortage(request) > 0 && match == null && other.bytes != 0) other.release();
     }
 
-    private void advance(int previous, int start, int end) {
-        for (int i = start; i < end; i++) {
-            charge();
-            int digit = previous % sizes[i];
-            previous /= sizes[i];
-            int delta = digit + 1 == sizes[i] ? -digit : 1;
-            sumA = sumA.add(a[free[i]].multiply(BigInteger.valueOf(delta)));
-            sumB = sumB.add(b[free[i]].multiply(BigInteger.valueOf(delta)));
-            if (delta == 1) break;
-        }
-    }
-
-    private void decode(BigInteger[] values, int code, int start, int end) {
-        for (int i = start; i < end; i++) {
-            charge();
-            values[free[i]] = base[free[i]].add(BigInteger.valueOf(code % sizes[i]));
-            code /= sizes[i];
-        }
-    }
-
-    private void charge() {
-        budget.check();
-        work++;
-    }
-
-    private boolean finish(String detail) {
-        complete = true;
-        budget.note("count_lattice", detail + "; free=" + free.length + "; left_states=" + leftStates + "; right_states=" + rightStates + "; work=" + work);
-        return true;
-    }
-
-    BigInteger[] counts() {
-        return counts == null ? null : counts.clone();
-    }
-
-    @Override
-    public void close() {
-        left.clear();
+    @Override public void close() {
+        if (left != null) left.release();
+        if (right != null) right.release();
         budget.release(memory);
         memory = 0;
+        complete = true;
     }
 }

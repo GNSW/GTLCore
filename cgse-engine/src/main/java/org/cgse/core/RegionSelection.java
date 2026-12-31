@@ -13,9 +13,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
-/** Resumable local sequence/ratio search; feasibility is checked by a separate witness verifier. */
+/** Incremental regional proposals. The complete witness is verified in the enclosing graph. */
 public final class RegionSelection<K> implements AutoCloseable {
-
     public record Choice<K>(PlanStep body, SequenceSummary<K> summary, BigInteger runs, Map<K, Long> seeds) {}
 
     private final GraphCompiler.Region<K> region;
@@ -30,8 +29,7 @@ public final class RegionSelection<K> implements AutoCloseable {
     private final Set<K> external;
     private final Map<String, GraphRecipe<K>> byId = new LinkedHashMap<>();
     private final Set<K> produced = new LinkedHashSet<>();
-    private final List<List<GraphRecipe<K>>> permutations = new ArrayList<>();
-    private int phase, index, order, variant;
+    private int phase, index, order;
     private int missing;
     private BigInteger runs;
     private List<PlanStep> children;
@@ -53,20 +51,16 @@ public final class RegionSelection<K> implements AutoCloseable {
     private int workingCopies = 1;
     private RegionOrder<K> ordering;
     private List<GraphRecipe<K>> preferredOrder;
-    private boolean blockedSupport;
-    private long permutationBytes;
-    private long work, stepStarted;
+    private AnytimeQueue frontier;
+    private AnytimeQueue.Ticket countTicket, periodTicket;
+    private Choice<K> counted;
+    private boolean complete;
     private RegionCounts<K> counts;
     private UniqueRegionPeriod<K> period;
-    private boolean multipleUnits;
-    private boolean triedPeriod;
-    private long countWork, countsStarted;
     private RegionSelection<K> single;
     private boolean triedSingles;
-    private boolean triedPartialCounts;
-    private boolean triedReturnCounts;
+    private boolean singlesFirst;
     private RegionBootstrap<K> bootstrap;
-    private boolean triedBootstrap;
     private boolean regionScout;
 
     RegionSelection<K> scoutRegions(boolean enabled) {
@@ -98,7 +92,6 @@ public final class RegionSelection<K> implements AutoCloseable {
 
     public RegionSelection(GraphCompiler.Region<K> region, Map<K, BigInteger> demand, Map<K, Long> stock,
                            K target, long amount, boolean preserve, boolean forceTarget, Set<K> external, PlanningBudget budget) {
-        long before = budget.threadWork();
         this.region = region;
         this.demand = demand;
         this.stock = stock;
@@ -109,7 +102,6 @@ public final class RegionSelection<K> implements AutoCloseable {
         this.forceTarget = forceTarget;
         this.budget = budget;
         this.external = external;
-        work = budget.threadWork() - before;
     }
 
     RegionSelection<K> allowTargetSeedConsumption(boolean allow) {
@@ -119,79 +111,129 @@ public final class RegionSelection<K> implements AutoCloseable {
     }
 
     public boolean step() {
-        stepStarted = budget.threadWork();
-        try {
-            return advance();
-        } finally {
-            work += budget.threadWork() - stepStarted;
+        if (complete) return true;
+        if (bootstrap != null) {
+            if (!bootstrap.step()) return false;
+            best = bootstrap.result();
+            bootstrap.close();
+            bootstrap = null;
+            return completed();
+        }
+        if (frontier == null) {
+            if (!advanceOrder()) return false;
+            return finish();
+        }
+        var ticket = frontier.select();
+        if (ticket == null) {
+            if (counted != null && (best == null || !regionFunded(best) &&
+                    (!deliberateCopies() || !missingSeed(best)))) {
+                if (regionFunded(counted)) best = counted;
+                else consider(counted);
+            }
+            return finish();
+        }
+        try (var turn = ticket.begin()) {
+            if (ticket == periodTicket) {
+                if (period == null) period = new UniqueRegionPeriod<>(region.recipes(), byId, demand, stock, external,
+                        target, amount, preserve, forceTarget, budget).cyclicComponent()
+                        .parallel(catalystPolicy, catalystStock).ratesOnly(deliberateCopies());
+                if (!period.step()) {
+                    // The first demand on each producer is a single structural
+                    // pass. Share service as soon as it has to revisit one.
+                    if (period.feedback()) startAlternatives();
+                    return false;
+                }
+                var proposal = period.result();
+                period.close();
+                period = null;
+                ticket.finish();
+                if (proposal == null) {
+                    startAlternatives();
+                    return false;
+                }
+                best = proposal;
+                return finish();
+            }
+            if (ticket == countTicket) {
+                if (counts == null) counts = new RegionCounts<>(region.recipes(), demand, stock, external,
+                        target, amount, forceTarget, preserve, budget).seedCredits(seedCredits);
+                if (!counts.step()) return false;
+                counted = counts.result();
+                counts.close();
+                counts = null;
+                ticket.finish();
+                if (counted == null || deliberateCopies() || !regionFunded(counted)) return false;
+                best = counted;
+                return finish();
+            }
+            if (!advanceOrder()) return false;
+            ticket.finish();
+            if (best == null || !regionFunded(best)) return false;
+            return finish();
         }
     }
 
-    private long currentWork() {
-        return work + budget.threadWork() - stepStarted;
+    private boolean completed() {
+        complete = true;
+        return true;
     }
 
-    private boolean advance() {
+    private boolean missingSeed(Choice<K> choice) {
+        for (var seed : choice.seeds().entrySet()) {
+            budget.operation(PlanningBudget.Operation.SCAN, 0);
+            if (!external.contains(seed.getKey()) &&
+                    PlanningInventory.exactAmount(stock, seed.getKey()).compareTo(BigInteger.valueOf(seed.getValue())) < 0)
+                return true;
+        }
+        return false;
+    }
+
+    private boolean deliberateCopies() {
+        return preserve && catalystPolicy.parallelism() > 1;
+    }
+
+    private void startOrders() {
+        phase = 1;
+        if (waves != null || !region.cyclic() || region.recipes().size() == 1) return;
+        // The full-support order, balanced counts and unique-period replay
+        // offer candidates independently. None can reject another support.
+        frontier = new AnytimeQueue(budget);
+        if (!regionScout && seedCredits.isEmpty()) periodTicket = frontier.add(UniqueRegionPeriod.class);
+        else startAlternatives();
+    }
+
+    private void startAlternatives() {
+        if (countTicket != null) return;
+        frontier.add(this);
+        countTicket = frontier.add(RegionCounts.class);
+        // Two rotations already cover both orders of a pair.
+        if (region.recipes().size() > 2) phase = 9;
+    }
+
+    private GraphRecipeCatalog<?> startupSources;
+    void startupSources(GraphRecipeCatalog<?> sources) { startupSources = sources; }
+
+    private CatalystWaves<K> waves;
+
+    /** Try the paid route once, without starting another order search. */
+    void regroup(CatalystWaves<K> schedule) {
+        waves = schedule;
+        var order = schedule.order(region);
+        if (order.size() != region.recipes().size()) phase = 8;
+        else preferredOrder = order;
+    }
+
+    private boolean advanceOrder() {
         budget.check();
         budget.phase(PlanningBudget.Phase.SOLVE);
         List<GraphRecipe<K>> recipes = region.recipes();
-        if (period != null) {
-            if (!period.step()) return false;
-            var proposal = period.result();
-            period.close();
-            period = null;
-            countWork += currentWork() - countsStarted;
-            if (proposal != null) {
-                best = proposal;
-                phase = 8;
-                return true;
-            }
-        }
-        // A speculative local ordering must leave budget for allocation search.
-        // Keep a concrete candidate even when this local search is cut short.
-        // Its deficits do not prove that stock is missing: the caller must still
-        // try other allocations or independently prove that no plan can start.
-        if (phase != 8 && phase != 10 && phase != 11 && phase != 12 && phase != 13 && phase != 14 && region.cyclic() && currentWork() - countWork > 32_768L + 128L * recipes.size()) {
-            if (ordering != null) {
-                ordering.close();
-                ordering = null;
-            }
-            phase = 8;
-            if (computation != null) computation.close();
-            computation = null;
-            return complete();
-        }
         switch (phase) {
             case 0 -> {
                 if (index < recipes.size()) {
                     GraphRecipe<K> recipe = recipes.get(index++);
                     byId.put(recipe.id(), recipe);
                     produced.addAll(recipe.outputs().keySet());
-                    if (recipes.size() <= 6 && recipe.outputs().size() == 1)
-                        multipleUnits |= recipe.outputs().values().iterator().next() > 1;
-                } else {
-                    // Preserve recovery contracts and partial region scouts.
-                    if (budget.nextEnabled() && !triedPeriod && region.cyclic() && !regionScout &&
-                            seedCredits.isEmpty() && recipes.size() > 1 && recipes.size() <= 1024 &&
-                            (recipes.size() > 6 || multipleUnits && !stock.isEmpty())) {
-                        triedPeriod = true;
-                        countsStarted = currentWork();
-                        period = new UniqueRegionPeriod<>(recipes, byId, demand, stock, external, target,
-                                amount, preserve, forceTarget, budget).cyclicComponent().ratesOnly(recipes.size() <= 6);
-                        return false;
-                    }
-                    if (region.cyclic() && recipes.size() > 6) {
-                        countsStarted = currentWork();
-                        counts = new RegionCounts<>(recipes, demand, stock, external, target, amount, forceTarget, preserve, budget)
-                                .seedCredits(seedCredits).scoutRegions(regionScout);
-                        phase = 10;
-                        return false;
-                    }
-                    if (region.cyclic() && recipes.size() > 2) {
-                        ordering = new RegionOrder<>(recipes, produced, stock, external, budget);
-                        phase = 9;
-                    } else phase = 1;
-                }
+                } else startOrders();
             }
             case 1 -> {
                 children = new ArrayList<>();
@@ -204,22 +246,14 @@ public final class RegionSelection<K> implements AutoCloseable {
             case 2 -> {
                 if (index < recipes.size()) {
                     int trial = order - (preferredOrder == null ? 0 : 1);
-                    GraphRecipe<K> recipe = trial < 0 ? preferredOrder.get(index) : trial < recipes.size() ?
-                            recipes.get((index - trial + recipes.size()) % recipes.size()) : permutations.get(trial - recipes.size()).get(index);
-                    long coefficient = recipes.size() <= 6 ? 1 + ((variant >>> (2 * index)) & 3) : 1;
-                    children.add(new PlanStep.Batch(recipe.id(), coefficient));
-                    unitProduced = unitProduced.add(BigInteger.valueOf(recipe.executionOutputs().getOrDefault(target, 0L))
-                            .multiply(BigInteger.valueOf(coefficient)));
+                    GraphRecipe<K> recipe = trial < 0 ? preferredOrder.get(index) :
+                            recipes.get((index - trial + recipes.size()) % recipes.size());
+                    children.add(new PlanStep.Batch(recipe.id(), 1));
+                    unitProduced = unitProduced.add(BigInteger.valueOf(recipe.executionOutputs().getOrDefault(target, 0L)));
                     index++;
                 } else {
                     body = children.size() == 1 ? children.get(0) : new PlanStep.Sequence(children);
-                    // Net production is independent of execution order. Test
-                    // it before computing exact prefix and peak inventories.
-                    if (region.cyclic() && recipes.size() <= 6 && !ratioCanAdvance()) {
-                        nextTrial();
-                        return complete();
-                    }
-                    computation = new SummaryComputation<>(body, byId, budget);
+                    computation = SummaryComputation.borrowed(body, byId, budget);
                     phase = 3;
                 }
             }
@@ -230,14 +264,25 @@ public final class RegionSelection<K> implements AutoCloseable {
                     if (!scaled && region.cyclic()) {
                         scaled = true;
                         workingCopies = (int) Math.min(catalystPolicy.parallelism(), amount);
-                        for (K key : produced) if (summary.required(key).signum() > 0)
+                        for (K key : produced) if (summary.required(key).signum() > 0) {
+                            int allowance = waves == null ? catalystPolicy.maxExtraCopies() : waves.allowance(key);
+                            // A closed carrier cannot pay for an extra lane. A
+                            // bootstrap excludes these same rows. This limits
+                            // the optional grouping, never a growth trial.
+                            if (allowance != 0 && startupSources != null && !external.contains(key) &&
+                                    summary.delta(key).signum() == 0 && startupSources.onlySourceIn(key, byId)) allowance = 0;
                             workingCopies = (int) Math.min(workingCopies, PlanningInventory.exactAmount(catalystStock, key)
-                                    .divide(summary.required(key)).add(BigInteger.valueOf(catalystPolicy.maxExtraCopies()))
+                                    .divide(summary.required(key)).add(BigInteger.valueOf(allowance))
                                     .min(BigInteger.valueOf(Integer.MAX_VALUE)).longValue());
-                        workingCopies = Math.max(1, workingCopies);
+                        }
+                        // A productive singleton may spend unreserved copies
+                        // during a retry. Its net attempt already priced all
+                        // parallel working copies against actual stock.
+                        workingCopies = consumeTargetSeed && forceTarget && produced.contains(target) &&
+                                recipes.size() == 1 ? 1 : Math.max(1, workingCopies);
                         if (recipes.size() > 1 && workingCopies > 1) {
                             body = parallelBody(workingCopies);
-                            computation = new SummaryComputation<>(body, byId, budget);
+                            computation = SummaryComputation.borrowed(body, byId, budget);
                             return false;
                         }
                     }
@@ -251,7 +296,10 @@ public final class RegionSelection<K> implements AutoCloseable {
             case 4 -> {
                 if (keys.hasNext()) {
                     K key = keys.next();
-                    BigInteger gap = demand.getOrDefault(key, BigInteger.ZERO).subtract(PlanningInventory.exactAmount(stock, key));
+                    // Supply covers working inventory and any retained seed.
+                    // Forced output is a separate manufacturing obligation.
+                    BigInteger gap = external.contains(key) ? BigInteger.ZERO :
+                            demand.getOrDefault(key, BigInteger.ZERO).subtract(PlanningInventory.exactAmount(stock, key));
                     needsWork |= gap.signum() > 0;
                     BigInteger gain = unitSummary.delta(key);
                     if (gain.signum() > 0) count = count.max(CheckedAmounts.ceilDiv(gap, gain));
@@ -269,21 +317,24 @@ public final class RegionSelection<K> implements AutoCloseable {
                         // initial target seed. The final rewritten witness must
                         // separately pass ForceCraftProof; gross turnover alone
                         // never certifies an executable forced order.
-                        // Preserved catalysts and single-recipe self-growth
-                        // retain their existing net-production contract: extra
-                        // stored copies must not replace the configured seed
-                        // loan with consumption of the target inventory.
+                        // Explicit and automatic seed reserves remain net
+                        // constraints even on an opening-stock retry.
                         else count = count.max(CheckedAmounts.ceilDiv(BigInteger.valueOf(amount),
-                                consumeTargetSeed && !preserve && recipes.size() > 1 ? unitProduced : unitSummary.delta(target)));
+                                external.contains(target) || consumeTargetSeed && (!preserve || recipes.size() == 1)
+                                        ? unitProduced : unitSummary.delta(target)));
                     }
-                    if (!possible) {
-                        nextTrial();
-                        return complete();
-                    }
+                if (!possible) {
+                    // Rotation changes the opening prefix but never the net
+                    // vector or gross production of this multiset.
+                    if (count.signum() == 0 && needsWork || forceTarget && produced.contains(target) &&
+                            (unitSummary.delta(target).signum() <= 0 || unitProduced.signum() == 0)) phase = 8;
+                    else nextTrial();
+                    return orderDone();
+                }
                     if (recipes.size() > 1 && count.signum() > 0 && count.compareTo(BigInteger.valueOf(workingCopies)) < 0) {
                         workingCopies = count.intValueExact();
                         body = parallelBody(workingCopies);
-                        computation = new SummaryComputation<>(body, byId, budget);
+                        computation = SummaryComputation.borrowed(body, byId, budget);
                         phase = 3;
                         return false;
                     }
@@ -308,14 +359,14 @@ public final class RegionSelection<K> implements AutoCloseable {
                                 workingCopies = 1;
                                 body = children.size() == 1 ? children.get(0) : new PlanStep.Sequence(children);
                                 computation.close();
-                                computation = new SummaryComputation<>(body, byId, budget);
+                                computation = SummaryComputation.borrowed(body, byId, budget);
                                 phase = 3;
                             } else nextTrial();
-                            return complete();
+                            return orderDone();
                         }
                         long seed = requiredSeed.longValueExact();
                         reserve.put(key, seed);
-                        if (summary.delta(key).signum() > 0) {
+                        if (!external.contains(key) && summary.delta(key).signum() > 0) {
                             BigInteger gap = demand.getOrDefault(key, BigInteger.ZERO).add(BigInteger.valueOf(extraSeed(key, seed)))
                                     .subtract(PlanningInventory.exactAmount(stock, key));
                             count = count.max(CheckedAmounts.ceilDiv(gap, unitSummary.delta(key)));
@@ -334,7 +385,7 @@ public final class RegionSelection<K> implements AutoCloseable {
                             if (full.signum() > 0) waves.add(PlanStep.repeat(body, full));
                             waves.add(parallelBody(tail));
                             body = new PlanStep.Sequence(waves);
-                            computation = new SummaryComputation<>(body, byId, budget);
+                            computation = SummaryComputation.borrowed(body, byId, budget);
                             runs = BigInteger.ONE;
                             phase = 7;
                             return false;
@@ -354,17 +405,10 @@ public final class RegionSelection<K> implements AutoCloseable {
                         missing++;
                     }
                 } else {
-                    consider(new Choice<>(body, summary, runs, Map.copyOf(reserve)));
-                    if (missing == 0) phase = 8;
-                    else if (budget.nextEnabled() && region.cyclic() && recipes.size() > 2 && recipes.size() <= 6 &&
-                            !triedReturnCounts && !regionScout && (!preserve || catalystPolicy.maxExtraCopies() == 0) &&
-                            produced.stream().anyMatch(k -> stock.getOrDefault(k, 0L) > 0)) {
-                        triedReturnCounts = true;
-                        countsStarted = currentWork();
-                        counts = new RegionCounts<>(recipes, demand, stock, external, target, amount, forceTarget, preserve,
-                                budget).seedCredits(seedCredits);
-                        phase = 14;
-                    }
+                    var choice = new Choice<>(body, summary, runs, PlanningInventory.orderedCopy(reserve));
+                if (waves != null) { best = choice; phase = 8; return true; }
+                consider(choice);
+                    if (missing == 0 || fundedStartup != null) phase = 8;
                     else nextTrial();
                 }
             }
@@ -375,34 +419,30 @@ public final class RegionSelection<K> implements AutoCloseable {
                 }
             }
             case 9 -> {
+                if (ordering == null) ordering = new RegionOrder<>(recipes, produced, stock, external, budget);
                 if (ordering.step()) {
                     preferredOrder = ordering.result();
-                    if (budget.nextEnabled() && preferredOrder == null && recipes.size() <= 6)
-                        blockedSupport = ordering.blockedSupport();
+                    // An unstartable full support makes individual directions
+                    // promising. Neither it nor a failed direction prunes the other.
+                    singlesFirst = preferredOrder == null && ordering.blockedSupport();
                     ordering.close();
                     ordering = null;
-                    phase = 1;
-                }
-            }
-            case 10 -> {
-                if (!counts.step()) return false;
-                best = counts.result();
-                counts.close();
-                counts = null;
-                countWork += currentWork() - countsStarted;
-                if (best != null) phase = 8;
-                else {
-                    ordering = new RegionOrder<>(recipes, produced, stock, external, budget);
-                    phase = 9;
+                    phase = singlesFirst ? 11 : 1;
+                    triedSingles = singlesFirst;
+                    index = 0;
                 }
             }
             case 11 -> {
                 if (index >= recipes.size()) {
-                    phase = 8;
-                    return complete();
+                    phase = singlesFirst ? 1 : 8;
+                    return orderDone();
                 }
                 if (single == null) {
                     GraphRecipe<K> recipe = recipes.get(index);
+                    if (forceTarget && produced.contains(target) && RecipeCountModel.change(recipe, target) <= 0) {
+                        index++;
+                        return false;
+                    }
                     single = new RegionSelection<>(new GraphCompiler.Region<>(List.of(recipe),
                             !Collections.disjoint(recipe.inputs().keySet(), recipe.outputs().keySet())), demand, stock,
                             target, amount, preserve, forceTarget, external, budget, catalystPolicy, catalystStock)
@@ -422,107 +462,48 @@ public final class RegionSelection<K> implements AutoCloseable {
                     // traversal has zero net gain. The caller proves missing
                     // stock independently and verifies the complete program.
                     consider(choice);
-                    if (recipes.size() > 6) phase = 8;
+                    if (fundedStartup != null) phase = 8;
                 }
-            }
-            case 12 -> {
-                if (!bootstrap.step()) return false;
-                best = bootstrap.result();
-                bootstrap.close();
-                bootstrap = null;
-                phase = 8;
-            }
-            case 14 -> {
-                if (!counts.step()) return false;
-                Choice<K> choice = counts.result();
-                var topUp = counts.topUp();
-                boolean demandBlocked = counts.demandBlocked();
-                counts.close();
-                counts = null;
-                countWork += currentWork() - countsStarted;
-                if (choice != null && regionFunded(choice, topUp)) {
-                    best = choice;
-                    phase = 8;
-                    return true;
-                }
-                triedPartialCounts = true;
-                // Reordering cannot repair a net deficit in this selection.
-                // Keep the existing preview candidate and leave the other
-                // source choices and physical checks to the enclosing search.
-                if (demandBlocked && best != null) phase = 8;
-                else nextTrial();
-            }
-            case 13 -> {
-                if (!counts.step()) return false;
-                Choice<K> choice = counts.result();
-                counts.close();
-                counts = null;
-                countWork += currentWork() - countsStarted;
-                // Inputs outside this SCC are propagated to their producers
-                // afterwards. Prefer closing its internal deficits to asking
-                // the player for a craftable intermediate merely because its
-                // upstream raw materials are not in stock yet.
-                if (choice != null && (best == null || regionFunded(choice))) {
-                    best = choice;
-                    preference = null;
-                }
-                phase = 8;
             }
             default -> {
                 return true;
             }
         }
-        return complete();
+        return orderDone();
     }
 
-    private boolean complete() {
-        if (phase == 8 && (best == null || region.recipes().size() <= 6 && best.runs().signum() > 0) &&
-                region.cyclic() && region.recipes().size() > 1 && !triedSingles) {
-            triedSingles = true;
-            phase = 11;
-            index = 0;
-        }
-        // A small SCC may need only a multi-recipe path through the cycle,
-        // or ratios outside the bounded ordering trials. Trying every recipe
-        // together and then single recipes misses both cases. Resolve exact
-        // counts locally before escalating the entire catalog's source search.
-        // Do not replace deliberate extra catalyst copies with a smaller seed
-        // contract: their existing bootstrap path must still manufacture them.
-        if (phase == 8 && !triedPartialCounts && region.cyclic() && region.recipes().size() > 1 && region.recipes().size() <= 6 &&
-                (best == null || !regionFunded(best) && best.seeds().entrySet().stream()
-                        .allMatch(e -> external.contains(e.getKey()) || e.getValue() <= stock.getOrDefault(e.getKey(), 0L)))) {
-            triedPartialCounts = true;
-            countsStarted = currentWork();
-            counts = new RegionCounts<>(region.recipes(), demand, stock, external, target, amount, forceTarget, preserve, budget)
-                    .seedCredits(seedCredits).scoutRegions(regionScout);
-            phase = 13;
-        }
+    private boolean orderDone() {
+        if (phase != 8) return false;
+        if (frontier == null || triedSingles || best != null && regionFunded(best)) return true;
+        triedSingles = true;
+        phase = 11;
+        index = 0;
+        return false;
+    }
+
+    private boolean finish() {
+        closeTrials();
+        if (waves != null) return completed();
         // Keep the ordinary material preference and exact ratio repair first.
         // If their chosen parallel seed loan cannot start, an already funded
         // ordering must survive incomparable upstream-feed costs. That feed is
         // expanded by the enclosing graph; the original seed policy is retained.
-        if (phase == 8 && fundedStartup != null && best != null && !regionFunded(best) &&
-                best.seeds().entrySet().stream().anyMatch(e ->
-                        !external.contains(e.getKey()) && e.getValue() > stock.getOrDefault(e.getKey(), 0L))) {
+        if (fundedStartup != null && best != null && !regionFunded(best) && missingSeed(best)) {
             best = fundedStartup;
             preference = null;
         }
         // Parallel working copies are a separate, deliberate recovery contract.
         // Only the minimum-startup strategy may shrink its seed set here.
-        if (phase == 8 && !triedBootstrap && preserve && catalystPolicy.parallelism() == 1 && best != null && best.runs().signum() > 0 &&
-                region.cyclic() && best.seeds().entrySet().stream().anyMatch(e -> !external.contains(e.getKey()) && e.getValue() > stock.getOrDefault(e.getKey(), 0L))) {
-            triedBootstrap = true;
-            bootstrap = new RegionBootstrap<>(region.recipes(), best, stock, external, budget);
-            phase = 12;
+        if (preserve && catalystPolicy.parallelism() == 1 && best != null && best.runs().signum() > 0 &&
+                region.cyclic() && missingSeed(best)) {
+            bootstrap = new RegionBootstrap<>(byId, produced, best, stock, external, budget);
+            return false;
         }
-        return phase == 8;
+        return completed();
     }
 
     private boolean regionFunded(Choice<K> choice) {
-        return regionFunded(choice, Map.of());
-    }
-
-    private boolean regionFunded(Choice<K> choice, Map<K, BigInteger> topUp) {
+        if (choice == fundedStartup) return true;
         BigInteger runs = choice.runs(), preceding = runs.subtract(BigInteger.ONE).max(BigInteger.ZERO);
         for (K key : produced) {
             budget.check();
@@ -531,8 +512,7 @@ public final class RegionSelection<K> implements AutoCloseable {
             BigInteger prefix = runs.signum() == 0 ? BigInteger.ZERO : choice.summary().required(key)
                     .add(delta.negate().max(BigInteger.ZERO).multiply(preceding));
             BigInteger goal = demand.getOrDefault(key, BigInteger.ZERO).add(BigInteger.valueOf(extraSeed(key, choice.seeds().getOrDefault(key, 0L))));
-            if (prefix.max(goal.subtract(delta.multiply(runs))).compareTo(PlanningInventory.exactAmount(stock, key)
-                    .add(topUp.getOrDefault(key, BigInteger.ZERO))) > 0) return false;
+            if (prefix.max(goal.subtract(delta.multiply(runs))).compareTo(PlanningInventory.exactAmount(stock, key)) > 0) return false;
         }
         return true;
     }
@@ -588,91 +568,18 @@ public final class RegionSelection<K> implements AutoCloseable {
         phase = 6;
     }
 
-    private BigInteger ratioGain(K key) {
-        BigInteger value = BigInteger.ZERO;
-        for (var child : children) {
-            budget.operation(PlanningBudget.Operation.SCAN, 1);
-            var batch = (PlanStep.Batch) child;
-            var recipe = byId.get(batch.recipe());
-            long delta = recipe.outputs().getOrDefault(key, 0L) - recipe.inputs().getOrDefault(key, 0L);
-            value = value.add(BigInteger.valueOf(delta).multiply(BigInteger.valueOf(batch.runs())));
-        }
-        return value;
-    }
-
-    private boolean ratioCanAdvance() {
-        if (forceTarget && produced.contains(target) && ratioGain(target).signum() <= 0) return false;
-        boolean deficient = false;
-        for (K key : produced) {
-            budget.operation(PlanningBudget.Operation.SCAN, 1);
-            if (demand.getOrDefault(key, BigInteger.ZERO).compareTo(PlanningInventory.exactAmount(stock, key)) <= 0) continue;
-            deficient = true;
-            if (ratioGain(key).signum() > 0) return true;
-        }
-        // Otherwise the original trial chooses zero repetitions and rejects
-        // the still-outstanding demand. Singles and exact counts stay eligible.
-        return !deficient;
-    }
-
     private void nextTrial() {
-        int size = region.recipes().size();
-        int rotations = size + (preferredOrder == null ? 0 : 1);
-        // Only materialize the extra orders if the preferred order and rotations failed.
-        if (++order == rotations && variant == 0 && size > 2 && size <= 6)
-            permutations(new ArrayList<>(region.recipes()), 0);
-        if (order == rotations + permutations.size()) {
-            order = 0;
-            // Finish comparing startup bills at this ratio. Changing positive
-            // coefficients cannot activate a blocked support. complete() still
-            // tries single recipes, exact subsets and startup replenishment.
-            if (blockedSupport && best != null) {
-                phase = 8;
-                return;
-            }
-            variant++;
-        }
-        int ratioChoices = region.cyclic() && size <= 6 ? 1 << (2 * size) : 1;
-        phase = variant == ratioChoices ? 8 : 1;
-    }
-
-    private boolean triedOrder(List<GraphRecipe<K>> values) {
-        if (values.equals(preferredOrder)) return true;
-        var recipes = region.recipes();
-        int start = recipes.indexOf(values.get(0));
-        for (int i = 1; i < values.size(); i++)
-            if (values.get(i) != recipes.get((start + i) % recipes.size())) return false;
-        return true;
-    }
-
-    private void permutations(List<GraphRecipe<K>> values, int at) {
-        // At most six entries and 128 alternatives: this helper has a fixed bound.
-        budget.check();
-        if (permutations.size() + region.recipes().size() >= 128) return;
-        if (at == values.size()) {
-            if (budget.nextEnabled() && triedOrder(values)) return;
-            long bytes = 64L + 8L * values.size();
-            budget.reserve(bytes);
-            permutationBytes += bytes;
-            permutations.add(List.copyOf(values));
-            return;
-        }
-        for (int i = at; i < values.size(); i++) {
-            Collections.swap(values, at, i);
-            permutations(values, at + 1);
-            Collections.swap(values, at, i);
-        }
+        if (waves != null) { phase = 8; return; }
+        int rotations = region.recipes().size() + (preferredOrder == null ? 0 : 1);
+        phase = ++order < rotations ? 1 : 8;
     }
 
     public Choice<K> result() {
-        if (phase != 8) throw new IllegalStateException("Region search is incomplete");
+        if (!complete) throw new IllegalStateException("Region search is incomplete");
         return best;
     }
 
-    @Override
-    public void close() {
-        budget.release(permutationBytes);
-        permutationBytes = 0;
-        permutations.clear();
+    private void closeTrials() {
         if (computation != null) computation.close();
         computation = null;
         if (ordering != null) ordering.close();
@@ -683,6 +590,11 @@ public final class RegionSelection<K> implements AutoCloseable {
         counts = null;
         if (single != null) single.close();
         single = null;
+    }
+
+    @Override
+    public void close() {
+        closeTrials();
         if (bootstrap != null) bootstrap.close();
         bootstrap = null;
     }

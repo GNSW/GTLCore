@@ -345,7 +345,11 @@ final class CountReturnCurve<K> implements AutoCloseable {
         } else {
             terms = null;
             if (left.signum() > 0) {
-                tableau.requirePayment(payments, left, guard, forward ? threshold.subtract(held) : threshold);
+                // Without a producer that can fire below the threshold,
+                // the first increase to it is impossible. No amount of
+                // this action's own returned material can finance it.
+                if (forward && guard >= 0 && payments.isEmpty()) tableau.excludeUnfunded(guard);
+                else tableau.requirePayment(payments, left, guard, forward ? threshold.subtract(held) : threshold);
                 payments = null;
                 phase = Phase.IDLE;
             } else {

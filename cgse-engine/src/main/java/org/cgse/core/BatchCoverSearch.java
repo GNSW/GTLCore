@@ -11,13 +11,12 @@ import java.util.*;
  * input vectors. Each advance examines one lot, label or predecessor.
  */
 final class BatchCoverSearch implements AutoCloseable {
-    private enum Phase { START, PAIR, EDGES, SEARCH, TRACE, DONE }
+    private enum Phase { START, PAIR, EXACT, EDGES, SEARCH, TRACE, DONE }
     private record Label(BigInteger state, BigInteger cost, BigInteger net, Label previous, int source) {}
     private record Edge(BigInteger cost, BigInteger output, int source) {}
     private static final Comparator<Label> ORDER = Comparator.comparing(Label::cost)
             .thenComparing(Label::net).thenComparing(Label::state);
     private final PlanningBudget budget;
-    private final long available;
     private final List<BigInteger> input = new ArrayList<>(), output = new ArrayList<>();
     private final Map<Integer, BigInteger> counts = new HashMap<>();
     private BigInteger need, single, singleRuns, cutoff, target, modulus, gcd = BigInteger.ZERO;
@@ -27,14 +26,15 @@ final class BatchCoverSearch implements AutoCloseable {
     private TreeSet<Label> queue;
     private Label current;
     private RefillBatchCounts<?> pair;
+    private boolean commonRate = true;
+    private ExactLots exact;
     private List<Edge> edges;
     private Phase phase = Phase.START;
     private long memory;
 
-    BatchCoverSearch(BigInteger need, PlanningBudget budget, long available) {
+    BatchCoverSearch(BigInteger need, PlanningBudget budget) {
         this.need = need;
         this.budget = budget;
-        this.available = available;
     }
 
     void add(BigInteger a, BigInteger c) {
@@ -50,6 +50,7 @@ final class BatchCoverSearch implements AutoCloseable {
             singleRuns = runs;
         }
         int ratio = c.multiply(output.get(anchor)).compareTo(input.get(anchor).multiply(a));
+        commonRate &= ratio == 0;
         if (ratio < 0 || ratio == 0 && a.compareTo(output.get(anchor)) < 0) anchor = i;
     }
 
@@ -94,12 +95,26 @@ final class BatchCoverSearch implements AutoCloseable {
                 // Two lots need no residue graph. Reuse the Euclidean
                 // reductions from backward expansion. Preserve the single
                 // source on ties, regardless of the minimizing counts.
-                if (input.size() == 2 && budget.nextEnabled() &&
+                if (input.size() == 2 &&
                         reserve(1536L + 8L * (need.bitLength() + (long) single.bitLength()))) {
                     pair = new RefillBatchCounts<>(output.get(0).divide(gcd), input.get(0),
                             output.get(1).divide(gcd), input.get(1), need, budget);
                     phase = Phase.PAIR;
+                } else if (commonRate && input.size() > 2 && need.compareTo(modulus) > 0 &&
+                        reserveArithmetic()) {
+                    exact = new ExactLots();
+                    phase = Phase.EXACT;
                 } else start(need.compareTo(modulus) <= 0);
+            }
+            case EXACT -> {
+                if (!exact.step()) return false;
+                releaseGraph();
+                if (counts.isEmpty()) start(false);
+                else {
+                    phase = Phase.DONE;
+                    improved = complete = true;
+                    return true;
+                }
             }
             case PAIR -> {
                 if (pair.stepCost() > 1) budget.charge(pair.stepCost() - 1);
@@ -154,7 +169,81 @@ final class BatchCoverSearch implements AutoCloseable {
 
     boolean improved() { return improved; }
     boolean complete() { return complete; }
+    boolean enumerating() { return phase == Phase.EDGES || phase == Phase.SEARCH; }
     BigInteger count(int index) { return counts.getOrDefault(index, BigInteger.ZERO); }
+
+    /**
+     * Equal prices make an exact cover optimal. For anchor a and two other
+     * lots b,c, solve a*z + b*x + c*y = need. Modulo g=gcd(a,b), all possible
+     * y are y0 + stride*t. Then the least nonnegative x is (h + v*t) mod m
+     * with m=a/g. Minimize b*x + c*y, leaving nonnegative room for anchors.
+     * Try a linear number of supports. A miss leaves the full search intact.
+     */
+    private final class ExactLots {
+        private int second = -1, third = -1;
+        private BigInteger b, g, m, inverse, c, y0, stride, h, v;
+
+        boolean step() {
+            if (pair != null) {
+                if (pair.stepCost() > 1) budget.charge(pair.stepCost() - 1);
+                if (!pair.advance()) return false;
+                BigInteger t = pair.secondCount();
+                pair = null;
+                return fit(h.add(v.multiply(t)).mod(m), y0.add(stride.multiply(t)));
+            }
+            if (second == -1) {
+                if (at == output.size()) return true;
+                int i = at++;
+                if (i == anchor) return false;
+                b = output.get(i).divide(gcd);
+                if (b.compareTo(need) > 0 || b.mod(modulus).signum() == 0) return false;
+                budget.operations(PlanningBudget.Operation.INTEGER, need.bitLength(), 12);
+                second = i;
+                g = modulus.gcd(b);
+                m = modulus.divide(g);
+                inverse = b.divide(g).modInverse(m);
+                var qr = need.divideAndRemainder(g);
+                return qr[1].signum() == 0 && fit(qr[0].multiply(inverse).mod(m), BigInteger.ZERO);
+            }
+            if (at == output.size()) return true;
+            third = at++;
+            if (third == anchor) return false;
+            c = output.get(third).divide(gcd);
+            if (c.equals(b) || c.compareTo(need) > 0 || c.mod(modulus).signum() == 0) return false;
+            budget.operations(PlanningBudget.Operation.INTEGER, need.bitLength(), 24);
+            var d = g.gcd(c);
+            if (need.mod(d).signum() != 0) return false;
+            stride = g.divide(d);
+            var unit = c.divide(d);
+            y0 = stride.equals(BigInteger.ONE) ? BigInteger.ZERO :
+                    need.divide(d).multiply(unit.modInverse(stride)).mod(stride);
+            var left = need.subtract(c.multiply(y0));
+            if (left.signum() < 0) return false;
+            h = left.divide(g).multiply(inverse).mod(m);
+            if (y0.signum() > 0 && fit(h, y0)) return true;
+            v = unit.negate().multiply(inverse).mod(m);
+            if (v.signum() == 0) return false;
+            // Over one period t < m, the first count in this auxiliary
+            // two-lot cover is 1+v-floor((h+v*t)/m), always positive.
+            // The price differs from b*x + c*y by a constant. A later
+            // period only increases y. Reuse the sliced Euclidean solver.
+            pair = new RefillBatchCounts<>(m, b.multiply(m), v, b.multiply(v).add(c.multiply(stride)),
+                    m.multiply(v.add(BigInteger.ONE)).subtract(h), budget);
+            return false;
+        }
+
+        private boolean fit(BigInteger x, BigInteger y) {
+            BigInteger left = need.subtract(b.multiply(x));
+            if (y.signum() > 0) left = left.subtract(c.multiply(y));
+            if (left.signum() < 0) return false;
+            var qr = left.divideAndRemainder(modulus);
+            if (qr[1].signum() != 0) throw new IllegalStateException("Invalid lot residue");
+            counts.put(anchor, qr[0]);
+            counts.put(second, x);
+            if (y.signum() > 0) counts.put(third, y);
+            return true;
+        }
+    }
 
     private boolean advance() {
         if (current != null && at < edges.size()) {
@@ -193,14 +282,22 @@ final class BatchCoverSearch implements AutoCloseable {
         return true;
     }
 
+    private boolean reserveArithmetic() {
+        long bytes = 4096L + 16L * need.bitLength();
+        if (!budget.tryReserveSpare(bytes)) return false;
+        memory = bytes;
+        return true;
+    }
+
     private boolean reserve(long bytes) {
-        if (bytes > available - memory || !budget.tryReserve(bytes)) return false;
+        if (!budget.tryReserveSpare(bytes)) return false;
         memory += bytes;
         return true;
     }
 
     private void releaseGraph() {
         pair = null;
+        exact = null;
         queue = null;
         best = null;
         edges = null;

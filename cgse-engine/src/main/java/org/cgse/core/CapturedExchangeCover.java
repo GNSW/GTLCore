@@ -166,7 +166,7 @@ final class CapturedExchangeCover<K> implements AutoCloseable {
                 if (total.signum() >= 0) return false;
                 int m = p.offers.size();
                 if (m == 0 || !reserve(1536L + 352L * m)) return fail();
-                cover = new BatchCoverSearch(total.negate(), budget, budget.availableBytes());
+                cover = new BatchCoverSearch(total.negate(), budget);
                 payer = 0;
                 stage = Stage.IMPORTS;
             }

@@ -46,6 +46,7 @@ final class MissingStockAnalysis<K> implements AutoCloseable {
     private int wakeCursor;
     private long memory;
     private boolean complete, blocked, closed;
+    private FirstProduction<K> prefix;
 
     MissingStockAnalysis(GraphCompiler<K> compiler, K target, Map<K, Long> stock, Set<K> external,
                          Set<K> required, Set<String> excluded, boolean force, PlanningBudget budget) {
@@ -62,19 +63,46 @@ final class MissingStockAnalysis<K> implements AutoCloseable {
         this.budget = budget;
     }
 
-    boolean step() {
-        budget.operation(PlanningBudget.Operation.SCAN, 1);
+    /** Local first-firing exclusions in exactly the count model's row order.
+     * A projection may omit suppliers, so it cannot issue a target verdict. */
+    MissingStockAnalysis(CountScheduleInput<K> domain) {
+        compiler = null;
+        recipes = domain.recipes;
+        stock = domain.stock;
+        external = domain.external;
+        budget = domain.budget;
+        sharedIndex = null;
+        sharedSources = null;
+        target = null;
+        excluded = Set.of();
+        required = Set.of();
+        force = false;
+    }
+
+    boolean step() { return step(true); }
+
+    // A count repair asks only for unreachable rows, not a target verdict.
+    boolean stepReachability() { return step(false); }
+
+    private boolean step(boolean verifyTarget) {
         if (complete) return true;
         if (closed) throw new IllegalStateException("Missing stock analysis is closed");
+        if (building != null) return finish();
+        budget.operation(PlanningBudget.Operation.SCAN, 1);
+        if (prefix != null) {
+            if (!prefix.step()) return false;
+            blocked = prefix.blocked();
+            prefix.close();
+            prefix = null;
+            return finish();
+        }
         if (waiting == null) {
             reserve(16L + 4L * recipes.size());
             waiting = new int[recipes.size()];
-            if (sharedIndex == null && sharedSources == null && compiler.reuseCatalogIndex()) building = new GraphCatalogIndex.Builder<>(recipes, budget);
         }
         if (indexing < recipes.size()) {
             int id = indexing++;
             GraphRecipe<K> recipe = recipes.get(id);
-            if (building != null) building.add(recipe, id);
             if (excluded.contains(recipe.id())) {
                 waiting[id] = -1;
                 return false;
@@ -95,12 +123,6 @@ final class MissingStockAnalysis<K> implements AutoCloseable {
             waiting[id] = count;
             if (count == 0) ready.add(id);
             return false;
-        }
-        if (building != null) {
-            if (!building.step()) return false;
-            if (building.result() != null) compiler.rememberCatalogIndex(building.result());
-            building.close();
-            building = null;
         }
         if (indexedWaking != null && wakeCursor < indexedWaking.length) {
             wake(indexedWaking[wakeCursor++]);
@@ -137,10 +159,29 @@ final class MissingStockAnalysis<K> implements AutoCloseable {
             outputs = firing.outputs().keySet().iterator();
             return false;
         }
+        if (compiler == null) return complete = true;
         blocked = force ? !produced.contains(target) && !external.contains(target) : !available(target, 1);
-        for (K key : required) {
+        // The closure is a relaxation. A single unreachable requirement
+        // settles the negative, irrespective of the remaining seeds.
+        if (!blocked) for (K key : required) {
             budget.operation(PlanningBudget.Operation.SCAN, 1);
-            if (!available(key, 1)) blocked = true;
+            if (!available(key, 1)) { blocked = true; break; }
+        }
+        if (!blocked && verifyTarget) {
+            prefix = FirstProduction.begin(compiler, target, stock, external, excluded, budget);
+            if (prefix != null) return false;
+        }
+        return finish();
+    }
+
+    // The current closure keeps its own stock, flags and material
+    // order. A cache miss can prepare structure for a future request
+    // only after the current verdict no longer needs more workspace.
+    private boolean finish() {
+        if (building != null || sharedIndex == null && sharedSources == null && compiler.reuseCatalogIndex()) {
+            if (building == null) building = new GraphCatalogIndex.Builder<>(recipes, budget);
+            if (!building.prepare(compiler)) return false;
+            building = null;
         }
         complete = true;
         return true;
@@ -167,8 +208,14 @@ final class MissingStockAnalysis<K> implements AutoCloseable {
     }
 
     boolean blocked() {
+        if (compiler == null) throw new IllegalStateException("Projected closure has no target verdict");
         if (!complete) throw new IllegalStateException("Missing stock analysis is incomplete");
         return blocked;
+    }
+
+    boolean inaccessible(int recipe) {
+        if (compiler != null || !complete || closed) throw new IllegalStateException("No active projected closure");
+        return waiting[recipe] > 0;
     }
 
     Set<String> unreachableRecipes() {
@@ -183,6 +230,7 @@ final class MissingStockAnalysis<K> implements AutoCloseable {
 
     @Override
     public void close() {
+        if (prefix != null) { prefix.close(); prefix = null; }
         if (building != null) building.close();
         building = null;
         budget.release(memory);

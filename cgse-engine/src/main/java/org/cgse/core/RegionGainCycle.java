@@ -5,6 +5,7 @@ package org.cgse.core;
 import java.math.BigInteger;
 import java.util.*;
 import java.util.function.BiFunction;
+import java.util.function.IntFunction;
 
 import static java.math.BigInteger.*;
 
@@ -28,13 +29,18 @@ final class RegionGainCycle<K> {
     private BigInteger offset = ZERO, floor = ZERO, gain, copies;
     private final List<PlanStep> cycle = new ArrayList<>(), rest = new ArrayList<>();
     private PlanStep body;
+    private final IntFunction<BigInteger> workingStock;
+    private BigInteger width, remainder;
     private int i, visited;
     private enum Phase { INPUT, ELIMINATE, COUNTS, CUT, FIRST, CYCLE, TAIL, DONE }
     private Phase phase = Phase.INPUT;
 
     RegionGainCycle(List<GraphRecipe<K>> recipes, Map<K, Integer> producer, BigInteger[] opening,
                     BigInteger[] output, BigInteger[] minimum,
-                    BiFunction<Integer, BigInteger, BigInteger> deficit, PlanningBudget budget) {
+                    BiFunction<Integer, BigInteger, BigInteger> deficit, PlanningBudget budget,
+                    int parallelism, IntFunction<BigInteger> workingStock) {
+        this.width = valueOf(parallelism);
+        this.workingStock = workingStock;
         this.recipes = recipes;
         this.producer = producer;
         this.opening = opening;
@@ -116,6 +122,13 @@ final class RegionGainCycle<K> {
             before[j] = CheckedAmounts.ceilDiv(prefix.subtract(opening[j]), output[j]);
             prefix = prefix.subtract(before[j].multiply(output[j])).max(ZERO);
         }
+        // A lap restores every transfer lane and increases the head.
+        // A width-w wave therefore needs w times each first-lap debit,
+        // and the same bound suffices for every subsequent wave.
+        if (width.compareTo(ONE) > 0 && prefix.signum() > 0) {
+            budget.operation(PlanningBudget.Operation.INTEGER, prefix.bitLength());
+            width = width.min(workingStock.apply(j).divide(prefix).max(ONE));
+        }
         BigInteger gap = deficit.apply(j, prefix);
         need[j] = gap;
         if (j != head) {
@@ -144,6 +157,8 @@ final class RegionGainCycle<K> {
         int j = previous[i];
         if (j == head) {
             if (copies.signum() <= 0 || copies.bitLength() > 256) return false;
+            width = width.min(copies);
+            remainder = copies.remainder(width);
             i = 0;
             phase = Phase.CUT;
         } else {
@@ -173,13 +188,24 @@ final class RegionGainCycle<K> {
 
     private boolean emit(boolean full) {
         BigInteger runs = !full ? count[i] : phase == Phase.FIRST ? before[i] : batch[i].subtract(before[i]);
-        if (runs.signum() > 0) (full ? cycle : rest).add(PlanStep.batch(recipes.get(i).id(), runs));
+        if (runs.signum() > 0) {
+            String id = recipes.get(i).id();
+            if (full) {
+                cycle.add(PlanStep.batch(id, runs.multiply(width)));
+                // Retain exactly the original firing counts, including the
+                // last incomplete wave before the residual transfer pass.
+                if (remainder.signum() > 0) {
+                    budget.check();
+                    rest.add(PlanStep.batch(id, runs.multiply(remainder)));
+                }
+            } else rest.add(PlanStep.batch(id, runs));
+        }
         i = next[i] - 1;
         if (phase == Phase.FIRST && i == next[head] - 1) {
             phase = Phase.CYCLE;
         } else if (full && phase == Phase.CYCLE && i == head) {
             budget.operations(PlanningBudget.Operation.SCAN, 0, cycle.size());
-            body = PlanStep.repeat(new PlanStep.Sequence(cycle), copies);
+            body = PlanStep.repeat(new PlanStep.Sequence(cycle), copies.divide(width));
             i = tail;
             phase = Phase.TAIL;
         } else if (!full && i == tail) {

@@ -31,7 +31,6 @@ final class CountRecoveryFuel<K> {
     }
 
     private boolean prepare(Collection<GraphRecipe<K>> programs) {
-        long started = budget.threadWork(), allowance = Math.min(65536, budget.remainingWork() / 16);
         Set<K> produced = new HashSet<>();
         Map<Map<K, Long>, List<GraphRecipe<K>>> byInputs = new HashMap<>();
         for (var recipe : programs) {
@@ -44,21 +43,21 @@ final class CountRecoveryFuel<K> {
         Set<K> catalysts = new HashSet<>(), fuels = new HashSet<>();
         for (var returned : programs) {
             budget.check();
-            if (!ordinary(returned) || taken.contains(returned.id())) continue;
+            if (!ordinary(returned) || taken.contains(returned.id()) ||
+                    Collections.disjoint(returned.inputs().keySet(), returned.outputs().keySet())) continue;
             for (K cost : returned.inputs().keySet()) {
                 budget.check();
+                if (produced.contains(cost) || original.external.contains(cost)) continue;
                 Map<K, Long> inputs = new LinkedHashMap<>(returned.inputs());
                 long costUnits = inputs.remove(cost);
                 for (var burned : byInputs.getOrDefault(inputs, List.of())) {
                     budget.check();
-                    if (budget.threadWork() - started >= allowance) return false;
                     if (taken.contains(burned.id())) continue;
                     Map<K, Long> difference = new LinkedHashMap<>(returned.outputs());
                     if (burned.outputs().entrySet().stream().anyMatch(e -> !e.getValue().equals(difference.remove(e.getKey()))) || difference.size() != 1) continue;
                     K cat = difference.keySet().iterator().next();
                     long catUnits = difference.get(cat);
-                    if (cat.equals(cost) || inputs.getOrDefault(cat, 0L) != catUnits || produced.contains(cost) ||
-                            original.external.contains(cat) || original.external.contains(cost) ||
+                    if (cat.equals(cost) || inputs.getOrDefault(cat, 0L) != catUnits || original.external.contains(cat) ||
                             inputs.keySet().stream().anyMatch(key -> !key.equals(cat) && produced.contains(key)))
                         continue;
                     String id = "@recovery_fuel/" + routes.size();
@@ -76,24 +75,30 @@ final class CountRecoveryFuel<K> {
                 if (taken.contains(returned.id())) break;
             }
         }
-        if (routes.size() < 2 || !Collections.disjoint(catalysts, fuels)) return false;
+        if (routes.isEmpty() || !Collections.disjoint(catalysts, fuels)) return false;
         // Account resources are isolated from all remaining programs. No future
         // catalyst/fuel production is used to fund the recovered schedule.
         Set<K> accounts = new HashSet<>(catalysts);
         accounts.addAll(fuels);
         for (var route : routes) {
             budget.check();
-            if (accounts.stream().anyMatch(key -> !key.equals(route.catalyst) &&
-                    (route.burned.inputs().containsKey(key) || route.burned.outputs().containsKey(key))))
-                return false;
+            if (sharesAccount(route.burned, accounts, route.catalyst)) return false;
         }
         for (var recipe : programs) if (!taken.contains(recipe.id())) {
             budget.check();
-            if (accounts.stream().anyMatch(key -> recipe.inputs().containsKey(key) || recipe.outputs().containsKey(key))) return false;
+            if (sharesAccount(recipe, accounts, null)) return false;
         }
         budget.note("count_recovery_fuel", "routes=" + routes.size() + "; accounts=" + accounts.size() +
                 "; recipes=" + programs.size() + "->" + recipes.size());
         return true;
+    }
+
+    private boolean sharesAccount(GraphRecipe<K> recipe, Set<K> accounts, K allowed) {
+        for (var ports : List.of(recipe.inputs(), recipe.outputs())) for (var key : ports.keySet()) {
+            budget.check();
+            if (!key.equals(allowed) && accounts.contains(key)) return true;
+        }
+        return false;
     }
 
     private static boolean ordinary(GraphRecipe<?> recipe) {
@@ -140,24 +145,12 @@ final class CountRecoveryFuel<K> {
         return PlanningInventory.exactSnapshot(stock);
     }
 
-    PlanStep lift(GraphPlan<K> plan, LongConsumer retain) {
-        Map<String, BigInteger> counts = plan.patternTimesExact();
-        Map<K, BigInteger> fuelNeed = new LinkedHashMap<>(), catAvailable = new LinkedHashMap<>();
-        for (var route : routes) {
-            budget.check();
-            BigInteger n = counts.getOrDefault(route.id, BigInteger.ZERO);
-            fuelNeed.merge(route.fuel, n.multiply(BigInteger.valueOf(route.fuelUnits)), BigInteger::add);
-            catAvailable.put(route.catalyst, available(route.catalyst));
-        }
-        if (catAvailable.values().stream().anyMatch(value -> value.signum() < 0)) return null;
-        for (var entry : fuelNeed.entrySet()) {
-            BigInteger available = available(entry.getKey());
-            if (available.signum() < 0) return null;
-            entry.setValue(entry.getValue().subtract(available).max(BigInteger.ZERO));
-        }
-        Map<String, BigInteger> burns = allocateBurns(counts, fuelNeed, catAvailable);
-        if (burns == null) return null;
-        return lift(plan, counts, burns, retain);
+    Allocation fixed(GraphPlan<K> plan, LongConsumer retain) {
+        return new Allocation(plan, false, retain);
+    }
+
+    Allocation repair(GraphPlan<K> plan, LongConsumer retain) {
+        return new Allocation(plan, true, retain);
     }
 
     private PlanStep lift(GraphPlan<K> plan, Map<String, BigInteger> counts, Map<String, BigInteger> burns, LongConsumer retain) {
@@ -184,18 +177,150 @@ final class CountRecoveryFuel<K> {
         return new PlanStep.Sequence(first);
     }
 
-    /** Couple source quantities and burn choices after independent fuel credits fail. */
-    PlanStep repair(GraphPlan<K> plan, LongConsumer retain) {
-        int n = routes.size();
-        if (n > 64 || recipes.size() > 128) return null;
-        long allowance = Math.min(524288, budget.remainingWork() / 16);
-        if (allowance < 8192) return null;
-        long bytes = 4096L + 2048L * n + 512L * recipes.values().stream()
-                .mapToLong(r -> (long) r.inputs().size() + r.outputs().size()).sum();
-        if (!budget.tryReserve(bytes)) return null;
-        long started = budget.threadWork();
-        try {
-            Map<String, BigInteger> counts = plan.patternTimesExact();
+    private BigInteger available(K key) {
+        return PlanningInventory.exactAmount(stock, key).subtract(original.goal(key));
+    }
+
+    /** Fixed program counts or a joint program/burn repair. Neither local
+     * infeasibility nor an interrupted allocation constrains the parent. */
+    final class Allocation implements AutoCloseable {
+        private final GraphPlan<K> plan;
+        private final boolean joint;
+        private final LongConsumer retain;
+        private final Map<String, BigInteger> counts;
+        private List<ExactLinearProgram.Constraint> rows;
+        private BigInteger[] upper;
+        private CountQuickSolve fixed;
+        private CountLcg coupled, rounding;
+        private AnytimeQueue orders;
+        private AnytimeQueue.Ticket ordinary;
+        private PlanStep result;
+        private long memory;
+        private boolean started, done;
+
+        private Allocation(GraphPlan<K> plan, boolean joint, LongConsumer retain) {
+            this.plan = plan;
+            this.joint = joint;
+            this.retain = retain;
+            counts = plan.patternTimesExact();
+        }
+
+        boolean step() {
+            if (done) return true;
+            if (!started) {
+                started = true;
+                if (joint) prepareRepair();
+                else prepareFixed();
+                return done = fixed == null && coupled == null;
+            }
+            if (!joint) {
+                if (!fixed.step()) return false;
+                accept(fixed.counts());
+                return done = true;
+            }
+            // The same bounded burn equations admit opposite useful dives.
+            // Share one service slot. A stalled dive keeps its deductions
+            // without preventing the other from reaching a physical lift.
+            var ticket = orders.select();
+            var solver = ticket == ordinary ? coupled : rounding;
+            try (var turn = ticket.begin()) {
+                if (!solver.step()) return false;
+            }
+            ticket.ready(false);
+            var values = solver.counts();
+            solver.close();
+            if (ticket == ordinary) coupled = null;
+            else rounding = null;
+            accept(values);
+            return done = result != null || coupled == null && rounding == null;
+        }
+
+        private void accept(BigInteger[] values) {
+            if (values != null && valid(values)) {
+                var burns = new HashMap<String, BigInteger>();
+                var repaired = joint ? new HashMap<>(counts) : counts;
+                int n = routes.size();
+                for (int i = 0; i < n; i++) {
+                    budget.check();
+                    var id = routes.get(i).id;
+                    if (joint) repaired.put(id, values[i]);
+                    burns.put(id, values[joint ? n + i : i]);
+                }
+                budget.note("count_recovery_fuel", (joint ? "joint_account_repair" : "exact_account_allocation")
+                        + "; variables=" + values.length);
+                result = lift(plan, repaired, burns, retain);
+            }
+        }
+
+        PlanStep result() { return result; }
+        boolean isRepair() { return joint; }
+
+        private boolean valid(BigInteger[] values) {
+            if (values.length != upper.length) return false;
+            for (int i = 0; i < values.length; i++) {
+                budget.check();
+                if (values[i].signum() < 0 || values[i].compareTo(upper[i]) > 0) return false;
+            }
+            for (var row : rows) {
+                BigInteger total = BigInteger.ZERO;
+                for (var term : row.terms().entrySet()) {
+                    budget.check();
+                    total = total.add(term.getValue().multiply(values[term.getKey()]));
+                }
+                if (total.compareTo(row.upper()) > 0) return false;
+            }
+            return true;
+        }
+
+        /** Only burn choices are variables. Try one linear pass by best
+         * avoided fuel per catalyst, then let exact allocation choose jointly. */
+        private void prepareFixed() {
+            long bytes = 2048L + 1536L * routes.size();
+            if (!budget.tryReserve(bytes)) return;
+            memory = bytes;
+            Map<K, BigInteger> fuelNeed = new LinkedHashMap<>(), catAvailable = new LinkedHashMap<>();
+            for (var route : routes) {
+                budget.check();
+                BigInteger n = counts.getOrDefault(route.id, BigInteger.ZERO);
+                fuelNeed.merge(route.fuel, n.multiply(BigInteger.valueOf(route.fuelUnits)), BigInteger::add);
+                catAvailable.put(route.catalyst, available(route.catalyst));
+            }
+            if (catAvailable.values().stream().anyMatch(value -> value.signum() < 0)) return;
+            for (var entry : fuelNeed.entrySet()) {
+                BigInteger available = available(entry.getKey());
+                if (available.signum() < 0) return;
+                entry.setValue(entry.getValue().subtract(available).max(BigInteger.ZERO));
+            }
+            var burns = greedy(counts, fuelNeed, catAvailable);
+            if (burns != null) {
+                result = lift(plan, counts, burns, retain);
+                return;
+            }
+            BigInteger[] lower = new BigInteger[routes.size()];
+            upper = new BigInteger[routes.size()];
+            Arrays.fill(lower, BigInteger.ZERO);
+            Map<K, Map<Integer, BigInteger>> catalysts = new LinkedHashMap<>(), fuels = new LinkedHashMap<>();
+            for (int i = 0; i < routes.size(); i++) {
+                budget.check();
+                var route = routes.get(i);
+                upper[i] = counts.getOrDefault(route.id, BigInteger.ZERO).min(catAvailable.get(route.catalyst).divide(BigInteger.valueOf(route.catalystUnits)));
+                catalysts.computeIfAbsent(route.catalyst, unused -> new LinkedHashMap<>()).put(i, BigInteger.valueOf(route.catalystUnits));
+                fuels.computeIfAbsent(route.fuel, unused -> new LinkedHashMap<>()).put(i, BigInteger.valueOf(route.fuelUnits).negate());
+            }
+            rows = new ArrayList<>();
+            catalysts.forEach((key, terms) -> rows.add(new ExactLinearProgram.Constraint(terms, catAvailable.get(key))));
+            fuels.forEach((key, terms) -> rows.add(new ExactLinearProgram.Constraint(terms, fuelNeed.get(key).negate())));
+            fixed = new CountQuickSolve(rows, lower, upper, budget, false, false);
+        }
+
+        /** Changing program counts as well requires the material balances. */
+        private void prepareRepair() {
+            int n = routes.size();
+            if (n > (Integer.MAX_VALUE - 8) / 2) return;
+            long bytes = 4096L + 2048L * n + 128L * original.keys.size() + 512L * recipes.values().stream()
+                    .mapToLong(r -> (long) r.inputs().size() + r.outputs().size()).sum();
+            if (!budget.tryReserve(bytes)) return;
+            memory = bytes;
             Set<String> variable = new HashSet<>();
             routes.forEach(r -> variable.add(r.id));
             Map<K, BigInteger> available = new LinkedHashMap<>();
@@ -204,7 +329,8 @@ final class CountRecoveryFuel<K> {
                 available.put(key, available(key));
             }
             Map<K, Map<Integer, BigInteger>> materials = new LinkedHashMap<>();
-            BigInteger[] lower = new BigInteger[2 * n], upper = new BigInteger[2 * n];
+            BigInteger[] lower = new BigInteger[2 * n];
+            upper = new BigInteger[2 * n];
             Arrays.fill(lower, BigInteger.ZERO);
             for (var recipe : recipes.values()) if (!variable.contains(recipe.id())) {
                 var times = counts.getOrDefault(recipe.id(), BigInteger.ZERO);
@@ -214,7 +340,7 @@ final class CountRecoveryFuel<K> {
                     available.compute(term.getKey(), (key, value) -> (value == null ? available(key) : value).add(term.getValue().multiply(times)));
                 }
             }
-            List<ExactLinearProgram.Constraint> rows = new ArrayList<>();
+            rows = new ArrayList<>();
             for (int i = 0; i < n; i++) {
                 var route = routes.get(i);
                 BigInteger bound = null;
@@ -225,7 +351,7 @@ final class CountRecoveryFuel<K> {
                     var capacity = PlanningInventory.exactAmount(stock, input.getKey()).divide(BigInteger.valueOf(input.getValue()));
                     bound = bound == null ? capacity : bound.min(capacity);
                 }
-                if (bound == null) return null; // No invented finite domain.
+                if (bound == null) return; // No invented finite domain.
                 upper[i] = bound;
                 upper[n + i] = available(route.catalyst).max(BigInteger.ZERO).divide(BigInteger.valueOf(route.catalystUnits)).min(bound);
                 var summary = SequenceSummary.recipe(route.returned);
@@ -239,104 +365,47 @@ final class CountRecoveryFuel<K> {
                 rows.add(new ExactLinearProgram.Constraint(Map.of(n + i, BigInteger.ONE, i, BigInteger.ONE.negate()), BigInteger.ZERO));
             }
             materials.forEach((key, terms) -> rows.add(new ExactLinearProgram.Constraint(terms, available.getOrDefault(key, available(key)))));
-            try (var search = new CountLcg(rows, lower, upper, budget, allowance).integerRelaxation()) {
-                while (budget.threadWork() - started < allowance && !search.step()) { /* local witness allocation */ }
-                var values = search.counts();
-                if (values == null) return null;
-                for (int i = 0; i < values.length; i++) {
-                    budget.check();
-                    if (values[i].signum() < 0 || values[i].compareTo(upper[i]) > 0) return null;
-                }
-                for (var row : rows) {
-                    BigInteger total = BigInteger.ZERO;
-                    for (var term : row.terms().entrySet()) {
-                        budget.check();
-                        total = total.add(term.getValue().multiply(values[term.getKey()]));
-                    }
-                    if (total.compareTo(row.upper()) > 0) return null;
-                }
-                var repaired = new HashMap<>(counts);
-                Map<String, BigInteger> burns = new HashMap<>();
-                for (int i = 0; i < n; i++) {
-                    repaired.put(routes.get(i).id, values[i]);
-                    burns.put(routes.get(i).id, values[n + i]);
-                }
-                budget.note("count_recovery_fuel", "joint_account_repair; variables=" + values.length + "; work=" + (budget.threadWork() - started));
-                return lift(plan, repaired, burns, retain);
-            }
-        } finally { budget.release(bytes); }
-    }
-
-    private BigInteger available(K key) {
-        return PlanningInventory.exactAmount(stock, key).subtract(original.goal(key));
-    }
-
-    /** Bounded witness construction; failure says nothing about the original choice space. */
-    private Map<String, BigInteger> allocateBurns(Map<String, BigInteger> counts, Map<K, BigInteger> need, Map<K, BigInteger> available) {
-        List<Route<K>> ordered = new ArrayList<>(routes);
-        ordered.sort((a, b) -> BigInteger.valueOf(b.fuelUnits).multiply(BigInteger.valueOf(a.catalystUnits))
-                .compareTo(BigInteger.valueOf(a.fuelUnits).multiply(BigInteger.valueOf(b.catalystUnits))));
-        List<K> fuels = new ArrayList<>(need.keySet());
-        for (int attempt = 0; attempt < Math.min(4, fuels.size() + 1); attempt++) {
-            Map<K, BigInteger> remaining = new HashMap<>(available);
-            Map<String, BigInteger> burns = new HashMap<>();
-            boolean fits = true;
-            for (int index = 0; index < fuels.size(); index++) {
-                K fuel = fuels.get((index + attempt) % fuels.size());
-                BigInteger deficit = need.get(fuel);
-                for (var route : ordered) {
-                    budget.check();
-                    if (deficit.signum() <= 0) break;
-                    if (!route.fuel.equals(fuel)) continue;
-                    BigInteger cost = BigInteger.valueOf(route.fuelUnits), cat = BigInteger.valueOf(route.catalystUnits);
-                    BigInteger capacity = remaining.get(route.catalyst).divide(cat).min(counts.getOrDefault(route.id, BigInteger.ZERO));
-                    BigInteger burn = capacity.min(deficit.add(cost).subtract(BigInteger.ONE).divide(cost));
-                    if (burn.signum() == 0) continue;
-                    burns.put(route.id, burn);
-                    remaining.put(route.catalyst, remaining.get(route.catalyst).subtract(cat.multiply(burn)));
-                    deficit = deficit.subtract(cost.multiply(burn));
-                }
-                if (deficit.signum() > 0) {
-                    fits = false;
-                    break;
-                }
-            }
-            if (fits) return burns;
+            coupled = CountLcg.proposal(rows, lower, upper, budget, false).integerRelaxation();
+            orders = AnytimeQueue.variants(budget);
+            ordinary = orders.add("joint burn counts");
+            orders.add("joint burn rounding");
+            rounding = CountLcg.proposal(rows, lower, upper, budget, false).integerRelaxation().lockBranching();
         }
-        return allocateExact(counts, need, available);
+
+        @Override public void close() {
+            if (fixed != null) { fixed.close(); fixed = null; }
+            if (coupled != null) { coupled.close(); coupled = null; }
+            if (rounding != null) { rounding.close(); rounding = null; }
+            budget.release(memory);
+            memory = 0;
+            done = true;
+        }
     }
 
-    /** Only the remaining burn/return choices are integer variables; never one variable per run. */
-    private Map<String, BigInteger> allocateExact(Map<String, BigInteger> counts, Map<K, BigInteger> need, Map<K, BigInteger> available) {
-        if (routes.size() > 128 || need.size() + available.size() > 128) return null;
-        BigInteger[] lower = new BigInteger[routes.size()], upper = new BigInteger[routes.size()];
-        Arrays.fill(lower, BigInteger.ZERO);
-        Map<K, Map<Integer, BigInteger>> catalysts = new LinkedHashMap<>(), fuels = new LinkedHashMap<>();
-        for (int i = 0; i < routes.size(); i++) {
+    private Map<String, BigInteger> greedy(Map<String, BigInteger> counts, Map<K, BigInteger> need,
+                                          Map<K, BigInteger> available) {
+        var ordered = new ArrayList<>(routes);
+        ordered.sort((a, b) -> {
             budget.check();
-            var route = routes.get(i);
-            upper[i] = counts.getOrDefault(route.id, BigInteger.ZERO).min(available.get(route.catalyst).divide(BigInteger.valueOf(route.catalystUnits)));
-            catalysts.computeIfAbsent(route.catalyst, unused -> new LinkedHashMap<>()).put(i, BigInteger.valueOf(route.catalystUnits));
-            fuels.computeIfAbsent(route.fuel, unused -> new LinkedHashMap<>()).put(i, BigInteger.valueOf(route.fuelUnits).negate());
+            return BigInteger.valueOf(b.fuelUnits).multiply(BigInteger.valueOf(a.catalystUnits))
+                    .compareTo(BigInteger.valueOf(a.fuelUnits).multiply(BigInteger.valueOf(b.catalystUnits)));
+        });
+        var remaining = new HashMap<>(available);
+        var gaps = new HashMap<>(need);
+        var burns = new HashMap<String, BigInteger>();
+        for (var route : ordered) {
+            budget.check();
+            var deficit = gaps.get(route.fuel);
+            if (deficit.signum() <= 0) continue;
+            var cost = BigInteger.valueOf(route.fuelUnits);
+            var cat = BigInteger.valueOf(route.catalystUnits);
+            var capacity = remaining.get(route.catalyst).divide(cat).min(counts.getOrDefault(route.id, BigInteger.ZERO));
+            var burn = capacity.min(CheckedAmounts.ceilDiv(deficit, cost));
+            if (burn.signum() == 0) continue;
+            burns.put(route.id, burn);
+            remaining.put(route.catalyst, remaining.get(route.catalyst).subtract(cat.multiply(burn)));
+            gaps.put(route.fuel, deficit.subtract(cost.multiply(burn)));
         }
-        List<ExactLinearProgram.Constraint> rows = new ArrayList<>();
-        catalysts.forEach((key, terms) -> rows.add(new ExactLinearProgram.Constraint(terms, available.get(key))));
-        fuels.forEach((key, terms) -> rows.add(new ExactLinearProgram.Constraint(terms, need.get(key).negate())));
-        long started = budget.threadWork(), allowance = Math.min(131072, budget.remainingWork() / 32);
-        try (var work = new CountQuickSolve(rows, lower, upper, budget, false, false, allowance / 2)) {
-            while (budget.threadWork() - started < allowance && !work.step()) { /* bounded optional allocation */ }
-            BigInteger[] values = work.counts();
-            if (values == null) return null; // Even a local proof applies only to these fixed program counts.
-            for (int i = 0; i < values.length; i++) if (values[i].signum() < 0 || values[i].compareTo(upper[i]) > 0) return null;
-            for (var row : rows) {
-                BigInteger total = BigInteger.ZERO;
-                for (var term : row.terms().entrySet()) total = total.add(term.getValue().multiply(values[term.getKey()]));
-                if (total.compareTo(row.upper()) > 0) return null;
-            }
-            Map<String, BigInteger> result = new HashMap<>();
-            for (int i = 0; i < values.length; i++) result.put(routes.get(i).id, values[i]);
-            budget.note("count_recovery_fuel", "exact_account_allocation; variables=" + values.length + "; work=" + (budget.threadWork() - started));
-            return result;
-        }
+        return gaps.values().stream().anyMatch(gap -> gap.signum() > 0) ? null : burns;
     }
 }

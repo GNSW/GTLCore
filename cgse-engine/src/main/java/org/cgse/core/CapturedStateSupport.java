@@ -18,12 +18,10 @@ import java.util.TreeSet;
  * mathematical proof. The full capture and its ordinary state attempt survive
  * a failed selected attempt. No stock is manufactured by this analysis. */
 final class CapturedStateSupport<K> implements AutoCloseable {
-    private static final int MAX_SOURCES = 128, MAX_PORTS = 4096, MAX_RULES = 32, MAX_KEYS = 8192;
     private final List<CapturedCatalog.Entry<K>> entries;
     private final Map<K, List<Integer>> producers;
     private final CapturedStateProducers<K> retained;
     private final PlanningBudget budget;
-    private final long started, allowance;
     private final boolean recover;
     private final List<K> recoveryRequests;
     private final List<Integer> sourceHints;
@@ -40,11 +38,12 @@ final class CapturedStateSupport<K> implements AutoCloseable {
     private boolean projected;
     private List<Integer> providers = List.of();
     private List<CapturedCatalog.Entry<K>> result;
-    private int provider, scanning = -1, output, input, candidate, ports;
+    private int provider, scanning = -1, output, input, candidate;
+    private long ports;
     private int recoveryEntry, recoveryInput, recoveryCandidate, recoveryStart, recoveryEnd = -1, recoveryRounds, relatedKey;
     private StateFamily<K> relatedRule;
     private long memory = 2048;
-    private boolean done, closed, hintMatched;
+    private boolean done, closed, hintMatched, unindexed;
 
     static <K> CapturedStateSupport<K> create(List<CapturedCatalog.Entry<K>> entries, Map<K, List<Integer>> producers,
             K target, Set<K> seeds, PlanningBudget budget) {
@@ -53,35 +52,32 @@ final class CapturedStateSupport<K> implements AutoCloseable {
 
     static <K> CapturedStateSupport<K> create(List<CapturedCatalog.Entry<K>> entries, Map<K, List<Integer>> producers,
             K target, Set<K> seeds, PlanningBudget budget, CapturedStateProducers<K> retained) {
-        if (budget.remainingWork() < 16_384 || !budget.tryReserve(2048)) return null;
-        return new CapturedStateSupport<>(entries, producers, target, seeds, budget, retained, false, Long.MAX_VALUE, null);
+        if (!budget.tryReserve(2048)) return null;
+        return new CapturedStateSupport<>(entries, producers, target, seeds, budget, retained, false, null);
     }
 
     /** Optional second support after a selected state attempt missed a source.
      * It never changes the canonical producer index or exports a proof. */
     static <K> CapturedStateSupport<K> recover(List<CapturedCatalog.Entry<K>> entries, Map<K, List<Integer>> producers,
-            K target, Set<K> seeds, PlanningBudget budget, CapturedStateProducers<K> retained, long maximumWork) {
-        if (budget.remainingWork() < 16_384 || maximumWork < 4096 || !budget.tryReserve(2048)) return null;
-        return new CapturedStateSupport<>(entries, producers, target, seeds, budget, retained, true, maximumWork, null);
+            K target, Set<K> seeds, PlanningBudget budget, CapturedStateProducers<K> retained) {
+        if (!budget.tryReserve(2048)) return null;
+        return new CapturedStateSupport<>(entries, producers, target, seeds, budget, retained, true, null);
     }
 
     /** Hints are immutable global source positions from this same capture. */
     static <K> CapturedStateSupport<K> recoverHints(List<CapturedCatalog.Entry<K>> entries, Map<K, List<Integer>> producers,
             K target, Set<K> seeds, PlanningBudget budget, CapturedStateProducers<K> retained,
-            long maximumWork, List<Integer> hints) {
-        if (hints == null || hints.isEmpty() || budget.remainingWork() < 16_384 || maximumWork < 4096 || !budget.tryReserve(2048)) return null;
-        return new CapturedStateSupport<>(entries, producers, target, seeds, budget, retained, true, maximumWork, hints);
+            List<Integer> hints) {
+        if (hints == null || hints.isEmpty() || !budget.tryReserve(2048)) return null;
+        return new CapturedStateSupport<>(entries, producers, target, seeds, budget, retained, true, hints);
     }
 
     private CapturedStateSupport(List<CapturedCatalog.Entry<K>> entries, Map<K, List<Integer>> producers,
-            K target, Set<K> seeds, PlanningBudget budget, CapturedStateProducers<K> retained, boolean recover, long maximumWork,
+            K target, Set<K> seeds, PlanningBudget budget, CapturedStateProducers<K> retained, boolean recover,
             List<Integer> sourceHints) {
         this.entries = entries; this.producers = producers; this.seeds = seeds.iterator(); this.budget = budget;
         this.retained = retained; this.recover = recover; this.sourceHints = sourceHints;
         recoveryRequests = recover ? new ArrayList<>() : List.of();
-        started = budget.nodes(); allowance = sourceHints != null ? Math.min(8192, Math.min(maximumWork / 8, budget.remainingWork() / 16)) :
-                recover ? Math.min(262_144, Math.min(maximumWork / 4, budget.remainingWork() / 8)) :
-                Math.min(65_536, budget.remainingWork() / 16);
         try { require(target); }
         catch (RuntimeException | Error failure) { close(); throw failure; }
     }
@@ -90,13 +86,6 @@ final class CapturedStateSupport<K> implements AutoCloseable {
         if (done) return true;
         try (var costs = budget.trace(PlanningCostTrace.Origin.ALLOCATION, PlanningCostTrace.Stage.PREPARE)) {
             budget.compilationCheck(); budget.phase(PlanningBudget.Phase.BUILD);
-            if (recover && budget.nodes() - started >= allowance - selected.size() - 8) {
-                // A bounded positive support is already useful even if later
-                // unrelated rules remain unscanned. Reserve its copy cost and
-                // let exact planning validate it; no closure/absence is proved.
-                finishBounded(); return done;
-            }
-            if (budget.nodes() - started >= allowance) return decline("work_limit");
             if (seeds.hasNext()) require(seeds.next());
             else if (scanning >= 0) scanSource();
             else if (provider < providers.size()) select(providers.get(provider++));
@@ -134,7 +123,7 @@ final class CapturedStateSupport<K> implements AutoCloseable {
         if (recoveryEnd < 0) { recoveryEnd = recoveryRequests.size(); recoveryRounds++; }
         if (recoveryEntry == (sourceHints == null ? entries.size() : sourceHints.size())) {
             // New ordinary dependencies may refer to a source visited earlier.
-            // Reach a fixed point under the same allowance, not source order.
+            // Revisit each source only for newly discovered keys.
             if (recoveryEnd != recoveryRequests.size()) {
                 recoveryEntry = 0; recoveryStart = recoveryEnd; recoveryEnd = -1; return;
             }
@@ -159,7 +148,6 @@ final class CapturedStateSupport<K> implements AutoCloseable {
         // Bound each cooperative step even for a very wide unselected entry.
         for (int scan = 0; scan < 32; scan++) {
             budget.compilationScan();
-            if (budget.nodes() - started >= allowance - selected.size() - 8) { finishBounded(); return; }
             if (recoveryInput == recipe.inputs().size()) { nextRecoverySource(); return; }
             var choices = recipe.inputs().get(recoveryInput).candidates();
             if (recoveryCandidate == choices.size()) { recoveryInput++; recoveryCandidate = 0; continue; }
@@ -187,17 +175,10 @@ final class CapturedStateSupport<K> implements AutoCloseable {
         relatedRule = null;
     }
 
-    private void finishBounded() {
-        budget.note(recoveryStage(), "bounded; rounds=" + recoveryRounds +
-                "; selected=" + selected.size() + "; negative_proofs=false");
-        finish();
-    }
-
     private String recoveryStage() { return sourceHints == null ? "candidate_state_support_recovery" : "candidate_state_source_hints"; }
 
     private void require(K key) {
         if (requested.contains(key)) return;
-        if (requested.size() == MAX_KEYS) { decline("key_limit"); return; }
         if (!reserve(recover ? 176 : 160)) return;
         requested.add(key); keys.addLast(key);
         if (recover) recoveryRequests.add(key);
@@ -205,7 +186,6 @@ final class CapturedStateSupport<K> implements AutoCloseable {
 
     private void select(int index) {
         if (selected.contains(index)) return;
-        if (selected.size() == MAX_SOURCES) { decline("source_limit"); return; }
         if (!reserve(160)) return;
         selected.add(index); pending.addLast(index);
     }
@@ -213,18 +193,17 @@ final class CapturedStateSupport<K> implements AutoCloseable {
     private void scanSource() {
         var recipe = entries.get(scanning).recipe();
         if (output < recipe.outputs().size()) {
-            output++; port();
+            output++; ports++;
         } else if (input < recipe.inputs().size()) {
             var slot = recipe.inputs().get(input);
-            if (candidate == 0 && !port()) return;
+            if (candidate == 0) ports++;
             if (candidate < slot.candidates().size()) {
-                if (!port()) return;
+                ports++;
                 var choice = slot.candidates().get(candidate++);
                 require(choice.stack().what());
                 if (done) return;
                 var family = choice.family();
                 if (family != null && choice.stack().amount() == 1 && !choice.configuration() && !choice.reusable() && !rules.containsKey(family.id())) {
-                    if (rules.size() == MAX_RULES) { decline("rule_limit"); return; }
                     if (!reserve(192)) return;
                     rules.put(family.id(), family); pendingRules.addLast(family);
                 }
@@ -232,25 +211,22 @@ final class CapturedStateSupport<K> implements AutoCloseable {
         } else scanning = -1;
     }
 
-    private boolean port() {
-        if (++ports > MAX_PORTS) { decline("port_limit"); return false; }
-        return true;
-    }
-
     private void finish() {
         if (sourceHints != null && !hintMatched) { decline("no_retained_state_source"); return; }
+        // A final tool state may only be produced by a transition of a
+        // different key. Try the state index before compiling the whole graph.
+        unindexed = !recover && selected.isEmpty();
         if (selected.isEmpty() || selected.size() == entries.size()) { decline("unchanged_support"); return; }
         var sources = new ArrayList<CapturedCatalog.Entry<K>>(selected.size());
         // Original priority and original entry objects survive the selection.
         // Dynamic candidates get their own identities only in the later view.
         for (int index : selected) {
             budget.compilationCheck();
-            if (budget.nodes() - started >= allowance) { decline("work_limit"); return; }
             sources.add(entries.get(index));
         }
         result = List.copyOf(sources); done = true;
         budget.note("candidate_state_support", "selected=" + result.size() + "; catalog=" + entries.size() +
-                "; rules=" + rules.size() + "; ports=" + ports + "; work=" + (budget.nodes() - started) + "; negative_proofs=false");
+                "; rules=" + rules.size() + "; ports=" + ports + "; negative_proofs=false");
     }
 
     private boolean reserve(long bytes) {
@@ -264,6 +240,7 @@ final class CapturedStateSupport<K> implements AutoCloseable {
         return true;
     }
 
+    boolean unindexed() { return unindexed; }
     List<CapturedCatalog.Entry<K>> result() { return result; }
 
     /** Optional copy for later retention, not input to the current solve. */

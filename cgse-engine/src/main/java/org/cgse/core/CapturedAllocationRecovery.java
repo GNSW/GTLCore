@@ -46,24 +46,43 @@ final class CapturedAllocationRecovery<K> implements AutoCloseable {
         this.budget = budget;
         try {
             long terms = 0;
-            for (var slot : allocation) { budget.compilationCheck(); terms += slot.size(); }
-            if (!reserve(512L + 512L * allocation.size() + 160L * terms)) { done = true; return; }
-            remaining = new BigInteger[allocation.size()]; position = new int[allocation.size()];
+            boolean uniform = true;
+            for (var slot : allocation) {
+                budget.compilationCheck();
+                terms += slot.size();
+                uniform &= slot.size() == 1;
+            }
+            long bytes = uniform ? 192L * allocation.size() : 512L * allocation.size() + 160L * terms;
+            if (!reserve(512L + bytes)) { done = true; return; }
+            remaining = new BigInteger[allocation.size()];
+            if (!uniform) position = new int[allocation.size()];
             for (int slot = 0; slot < allocation.size(); slot++) {
                 budget.compilationCheck();
                 var input = recipe.inputs().get(slot);
-                var ids = new ArrayList<Integer>(); var amounts = new ArrayList<BigInteger>();
+                var ids = uniform ? List.<Integer>of() : new ArrayList<Integer>();
+                var amounts = uniform ? List.<BigInteger>of() : new ArrayList<BigInteger>();
                 BigInteger total = BigInteger.ZERO;
                 for (var e : allocation.get(slot).entrySet()) {
                     budget.compilationCheck();
                     if (e.getKey() < 0 || e.getKey() >= input.candidates().size() || e.getValue().signum() < 0)
                         throw new IllegalArgumentException("Invalid integral candidate allocation");
                     if (e.getValue().signum() == 0) continue;
-                    ids.add(e.getKey()); amounts.add(e.getValue()); total = total.add(e.getValue());
+                    // If every input has one owner there is nothing to
+                    // permute. One physical group covers the whole order.
+                    if (uniform) {
+                        groups.add(Map.of(e.getKey(), input.multiplier()));
+                        remaining[slot] = firings;
+                    } else {
+                        ids.add(e.getKey()); amounts.add(e.getValue());
+                    }
+                    total = total.add(e.getValue());
                 }
-                if (!total.equals(firings.multiply(BigInteger.valueOf(mixed(slot) ? input.multiplier() : 1))))
-                    throw new IllegalArgumentException("Incomplete integral slot allocation");
-                candidates.add(ids); counts.add(amounts); groups.add(Map.of()); remaining[slot] = BigInteger.ZERO;
+                var expected = mixed(slot) && input.multiplier() > 1
+                        ? firings.multiply(BigInteger.valueOf(input.multiplier())) : firings;
+                if (!total.equals(expected)) throw new IllegalArgumentException("Incomplete integral slot allocation");
+                if (!uniform) {
+                    candidates.add(ids); counts.add(amounts); groups.add(Map.of()); remaining[slot] = BigInteger.ZERO;
+                }
             }
         } catch (RuntimeException | Error failure) { close(); throw failure; }
     }
@@ -75,15 +94,6 @@ final class CapturedAllocationRecovery<K> implements AutoCloseable {
      * choice says nothing about startup. A later trial rotates one of the
      * remaining slot runs against the first variable slot, preserving counts.
      */
-    int prioritize(Map<K, Long> stock, Set<K> external, Map<K, BigInteger> credit, int retry) {
-        return prioritize(stock, external, credit, retry, Map.of());
-    }
-
-    int prioritize(Map<K, Long> stock, Set<K> external, Map<K, BigInteger> credit, int retry,
-                   Map<K, List<Integer>> producers) {
-        return prioritize(stock, external, credit, retry, producers, false);
-    }
-
     int prioritize(Map<K, Long> stock, Set<K> external, Map<K, BigInteger> credit, int retry,
                    Map<K, List<Integer>> producers, boolean sourceFirst) {
         if (done) return 0;

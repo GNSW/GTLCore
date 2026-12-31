@@ -27,6 +27,7 @@ final class SeedSupport<K> {
         this.external = external;
         returned = new HashSet<>(choices);
         returned.addAll(mandatory);
+        if (!force && base.containsKey(target)) returned.remove(target);
         this.target = target;
         this.amount = BigInteger.valueOf(amount);
         this.force = force;
@@ -48,8 +49,9 @@ final class SeedSupport<K> {
         // seed enabled. This checks the scope of the clause, not just the
         // failed assignment that suggested it.
         if (!verified(cut)) throw new IllegalStateException("Invalid startup support explanation");
-        long started = budget.threadWork();
-        for (int i = cut.nextSetBit(0); i >= 0 && budget.threadWork() - started < 8192; i = cut.nextSetBit(i + 1)) {
+        // Shortening a verified cut is optional. Yield only between
+        // independent rechecks, retaining every untested selector.
+        for (int i = cut.nextSetBit(0); i >= 0 && !budget.yieldRequested(); i = cut.nextSetBit(i + 1)) {
             cut.clear(i);
             if (!verified(cut)) cut.set(i);
         }
@@ -68,6 +70,21 @@ final class SeedSupport<K> {
         var result = new LinkedHashMap<>(base);
         for (int i = selected.nextSetBit(0); i >= 0; i = selected.nextSetBit(i + 1)) result.put(choices.get(i), loans.get(choices.get(i)));
         return result;
+    }
+
+    // Before the first strictly increasing firing for a coordinate
+    // its balance cannot exceed its opening value. Pure returns and
+    // net debits therefore never justify an unlimited supply.
+    private boolean grows(GraphRecipe<K> recipe, K key) {
+        return recipe.batchSensitiveInputs() || recipe.outputs().get(key) > recipe.inputs().getOrDefault(key, 0L);
+    }
+
+    BigInteger floor(Map<K, BigInteger> opening) {
+        return SeedLaunch.floor(recipes, target, opening, external, budget);
+    }
+
+    boolean blocked(Map<K, BigInteger> opening) {
+        return blocked(opening, closure(opening));
     }
 
     private boolean blocked(Map<K, BigInteger> initial, Set<K> unlimited) {
@@ -90,17 +107,32 @@ final class SeedSupport<K> {
     // on its first unsatisfied input and resume just after that input as soon
     // as it is supplied. Each physical arc is tested at most once per probe.
     private Set<K> closure(Map<K, BigInteger> initial) {
+        return closure(initial, null);
+    }
+
+    // Can any producer be supplied before using this material?
+    // Its own input cannot be supplied by a recipe reading it, even
+    // indirectly, without forming a physical return path.
+    boolean independent(K key, Map<K, BigInteger> initial) {
+        return closure(initial, key).contains(key);
+    }
+
+    private Set<K> closure(Map<K, BigInteger> initial, K omitted) {
         long memory = 512L + 224L * recipes.size();
-        if (!budget.tryReserve(memory)) return scan(initial);
+        if (!budget.tryReserve(memory)) return scan(initial, omitted);
         try {
             Set<K> unlimited = new HashSet<>(external);
-            if (!blocked(initial, unlimited)) return unlimited;
+            if (omitted == null && !blocked(initial, unlimited)) return unlimited;
             Map<K, Watch<K>> waiting = new HashMap<>();
             Deque<Watch<K>> ready = new ArrayDeque<>();
             var pending = recipes.iterator();
             loop:
             while (!ready.isEmpty() || pending.hasNext()) {
                 Watch<K> watch = ready.isEmpty() ? new Watch<>(pending.next()) : ready.removeLast();
+                if (omitted != null && watch.recipe.inputs().containsKey(omitted)) {
+                    budget.check();
+                    continue;
+                }
                 while (watch.inputs.hasNext()) {
                     budget.check();
                     var input = watch.inputs.next();
@@ -113,8 +145,8 @@ final class SeedSupport<K> {
                 }
                 for (K output : watch.recipe.outputs().keySet()) {
                     budget.check();
-                    if (!unlimited.add(output)) continue;
-                    if (target.equals(output)) return unlimited;
+                    if (!grows(watch.recipe, output) || !unlimited.add(output)) continue;
+                    if ((omitted == null ? target : omitted).equals(output)) return unlimited;
                     for (var wake = waiting.remove(output); wake != null; wake = wake.next) {
                         budget.check();
                         ready.addLast(wake);
@@ -127,12 +159,16 @@ final class SeedSupport<K> {
         }
     }
 
-    private Set<K> scan(Map<K, BigInteger> initial) {
+    private Set<K> scan(Map<K, BigInteger> initial, K omitted) {
         Set<K> unlimited = new HashSet<>(external);
         boolean changed;
         do {
             changed = false;
             for (var recipe : recipes) {
+                if (omitted != null && recipe.inputs().containsKey(omitted)) {
+                    budget.check();
+                    continue;
+                }
                 boolean enabled = true;
                 for (var input : recipe.inputs().entrySet()) {
                     budget.check();
@@ -146,7 +182,7 @@ final class SeedSupport<K> {
                 // spent. Failure of this relaxation is a necessary condition.
                 if (enabled) for (K output : recipe.outputs().keySet()) {
                     budget.check();
-                    changed |= unlimited.add(output);
+                    if (grows(recipe, output)) changed |= unlimited.add(output);
                 }
             }
         } while (changed);

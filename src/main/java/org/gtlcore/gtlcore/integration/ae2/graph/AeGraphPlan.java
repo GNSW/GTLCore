@@ -27,6 +27,7 @@ public final class AeGraphPlan implements ICraftingPlan {
     private final GraphPlan<AEKey> graph;
     private final Map<String, IPatternDetails> bindings;
     private final Map<AEKey, BigInteger> emitted;
+    private final Map<AEKey, BigInteger> providerEmissions;
     private final long bytes;
     private final BigInteger exactBytes;
     private final CraftingCostModel.Mode costMode;
@@ -67,6 +68,12 @@ public final class AeGraphPlan implements ICraftingPlan {
     AeGraphPlan(GraphPlan<AEKey> graph, Map<String, IPatternDetails> bindings, Set<AEKey> emitable,
                 Map<AEKey, Long> stock, boolean fallback, RequestPlanningWork.ReuseCandidate<AEKey> reuseCandidate,
                 Set<AEKey> impreciseStock, boolean useJit) {
+        this(graph, bindings, emitable, stock, fallback, reuseCandidate, impreciseStock, useJit, emitable);
+    }
+
+    AeGraphPlan(GraphPlan<AEKey> graph, Map<String, IPatternDetails> bindings, Set<AEKey> emitable,
+                Map<AEKey, Long> stock, boolean fallback, RequestPlanningWork.ReuseCandidate<AEKey> reuseCandidate,
+                Set<AEKey> impreciseStock, boolean useJit, Set<AEKey> providerEmitted) {
         this.useJit = useJit;
         // Unknown saturated storages supply a lower bound only. Exact readers,
         // including a physical inventory of exactly MAX, can establish a deficit.
@@ -79,12 +86,18 @@ public final class AeGraphPlan implements ICraftingPlan {
         this.graph = graph;
         this.fallback = fallback;
         this.reuseCandidate = reuseCandidate;
-        this.bindings = Collections.unmodifiableMap(new LinkedHashMap<>(bindings));
         selectedCounts = graph.patternTimesExact();
+        // The catalog also holds unused alternatives and their native NBT.
+        // Both the summary and intake read only the selected execution word.
+        Map<String, IPatternDetails> handles = new LinkedHashMap<>();
         Map<IPatternDetails, BigInteger> selected = new LinkedHashMap<>();
-        selectedCounts.forEach((recipe, count) -> selected.merge(
-                java.util.Objects.requireNonNull(this.bindings.get(graph.recipes().get(recipe).binding()), "Missing pattern binding"),
-                count, BigInteger::add));
+        selectedCounts.forEach((recipe, count) -> {
+            String binding = graph.recipes().get(recipe).binding();
+            var pattern = java.util.Objects.requireNonNull(bindings.get(binding), "Missing pattern binding");
+            handles.put(binding, pattern);
+            selected.merge(pattern, count, BigInteger::add);
+        });
+        this.bindings = Collections.unmodifiableMap(handles);
         // Pattern definitions can have clustered hash codes (large families of
         // NBT recipes). Map.copyOf's linear probing magnifies those collisions.
         // This map is owned exclusively by the immutable plan; retain its hash
@@ -96,6 +109,10 @@ public final class AeGraphPlan implements ICraftingPlan {
             if (emitable.contains(key) && deficit.signum() > 0) emissions.put(key, deficit);
         });
         this.emitted = Map.copyOf(emissions);
+        // Generated physical stock can look unlimited to planning. Only an
+        // AE emitter can cover a deficit by future insertion at submission.
+        emissions.keySet().retainAll(providerEmitted);
+        providerEmissions = emissions.size() == emitted.size() ? emitted : Map.copyOf(emissions);
         costMode = ConfigHolder.INSTANCE == null ? CraftingCostModel.Mode.LEGACY : ConfigHolder.INSTANCE.ae.ae2GraphByteCostMode;
         this.exactBytes = CraftingCostModel.bytes(graph, costMode, key -> key.getType().getAmountPerByte());
         this.bytes = ExactAmounts.capped(exactBytes);
@@ -138,6 +155,10 @@ public final class AeGraphPlan implements ICraftingPlan {
 
     public Map<AEKey, Long> emitted() {
         return ExactAmounts.longView(emitted);
+    }
+
+    Map<AEKey, BigInteger> providerEmissions() {
+        return providerEmissions;
     }
 
     public Map<AEKey, BigInteger> emittedExact() {

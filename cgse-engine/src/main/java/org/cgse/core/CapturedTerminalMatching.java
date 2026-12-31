@@ -11,21 +11,30 @@ import java.util.*;
  * the leaves. Count every consumer before rounding a shared producer.
  * Cycles, optional producers and stateful choices stay in ordinary search.
  */
-final class CapturedTerminalMatching<K> implements AutoCloseable {
+final class CapturedTerminalMatching<K> implements AutoCloseable, PlanningBudget.Reclaimable {
     private final class Source {
         final int index;
         final CapturedRecipe<K> recipe;
         final CapturedRecipeDomain<K>.Encoder domain;
         final CapturedRecipe.Amount<K> output;
+        // A singleton port is read directly from the captured input.
         final List<Row> rows = new ArrayList<>();
         int consumers;
         boolean active;
         BigInteger firings;
+        long workspace;
+        int start, limit;
+
+        boolean reserveRows(long bytes) {
+            if (!reserve(bytes)) return false;
+            workspace += bytes;
+            return true;
+        }
 
         Source(int index, CapturedRecipe<K> recipe, CapturedRecipeDomain<K> domain) {
             this.index = index;
             this.recipe = recipe;
-            this.domain = domain.encoder();
+            this.domain = domain.size().equals(BigInteger.ONE) ? null : domain.encoder();
             output = recipe.outputs().get(0);
         }
     }
@@ -59,8 +68,11 @@ final class CapturedTerminalMatching<K> implements AutoCloseable {
     private final ArrayDeque<Source> ready = new ArrayDeque<>();
     private final List<CapturedFlowAllocation.Variant> variants = new ArrayList<>();
     private final CapturedStackMatching<K> matching;
-    private final long started, allowance;
     private int scanning, counted, restoring;
+    private boolean parked;
+    private List<CapturedFlowAllocation.Variant> baseline;
+    private CapturedStackMatching<K>.Exchanges exchanges;
+    private long proposalBytes;
     private boolean initialized, matched;
     private CapturedAllocationRecovery<K> recovery;
     private long reserved, bindingBytes, peakScratch;
@@ -77,9 +89,12 @@ final class CapturedTerminalMatching<K> implements AutoCloseable {
         this.force = force;
         this.mode = mode;
         this.budget = budget;
-        started = budget.nodes();
-        allowance = budget.remainingWork() / 8;
-        matching = new CapturedStackMatching<>(left, budget, started, allowance);
+        matching = new CapturedStackMatching<>(left, budget);
+    }
+
+    // Discovery charges this check outside step, once per admitted source.
+    void admissionCheck() {
+        budget.compilationCheck();
     }
 
     void addSource(int index, CapturedRecipe<K> recipe, CapturedRecipeDomain<K> domain) {
@@ -96,8 +111,9 @@ final class CapturedTerminalMatching<K> implements AutoCloseable {
         if (source.active) return true;
         var recipe = source.recipe;
         int size = recipe.structuralSize();
-        if (size > allowance) { declined = "work"; return false; }
-        if (!reserve(416L + 512L * recipe.inputs().size() + 8L * size)) return false;
+        // Partial bindings also need the singleton rows of the encoder input.
+        long allocation = source.domain == null ? 0 : 96L * recipe.inputs().size();
+        if (!source.reserveRows(160L + 16L * size + allocation)) return false;
         source.active = true;
         sources.add(source);
         return true;
@@ -105,10 +121,6 @@ final class CapturedTerminalMatching<K> implements AutoCloseable {
 
     boolean step() {
         if (declined != null) return true;
-        // Once the integer assignment is paid, the work left is
-        // decoding and transferring it. It still owns the request's
-        // compilation, cancellation and storage checks.
-        if (!matched && budget.nodes() - started >= allowance) { declined = "work"; return true; }
         if (!initialized) {
             initialized = true;
             if (!byOutput.containsKey(target)) { declined = "output"; return true; }
@@ -144,32 +156,101 @@ final class CapturedTerminalMatching<K> implements AutoCloseable {
             count(source);
             // Discovery is over. Reuse its storage for the actual consumer-first
             // order instead of paying a second traversal during scheduling.
-            if (budget.nextEnabled()) sources.set(counted, source);
+            sources.set(counted, source);
             counted++;
         } else if (!matched) {
             if (!matching.step()) return false;
             if (matching.declined() != null) { declined = matching.declined(); return true; }
-            matching.finishMatching();
             byOutput.clear();
             for (var e : left.entrySet()) {
                 budget.compilationCheck();
                 if (e.getValue().signum() < 0) missing.put(e.getKey(), e.getValue().negate());
             }
-            // Only deficits and assignments survive into ordinal recovery.
+            // Numeric balances are no longer needed. Keep homogeneous
+            // assignments as a reclaimable cursor for alternative payments.
             // Keep the map tables and assigned edges charged until close.
             long released = 320L * (left.size() - missing.size());
             left.clear();
             budget.release(released);
             reserved -= released;
+            parked = !missing.isEmpty() && matching.exchangeable();
+            if (!parked) matching.finishMatching();
             matched = true;
         } else if (restoring < sources.size()) {
             // Every producer of an intermediate was counted after ALL of
             // its consumers. In reverse order all inputs are already payable
             // with the assigned stock and the explicitly requested refills.
-            restore(sources.get(budget.nextEnabled() ? sources.size() - 1 - restoring : restoring));
+            int index = sources.size() - 1 - restoring;
+            var source = sources.get(index);
+            if (recovery == null) source.start = variants.size();
+            if (restore(source)) {
+                source.limit = variants.size();
+                if (!parked) releaseRows(index);
+                if (++restoring == sources.size() && !parked) matching.close();
+            }
         } else return true;
         return false;
     }
+
+    private void releaseRows(int index) {
+        var source = sources.set(index, null);
+        budget.release(source.workspace);
+        reserved -= source.workspace;
+    }
+
+    /** The first physical witness takes precedence over the residual index. */
+    @Override public void trim(long request, PlanningBudget.Pressure level) {
+        if (!parked) return;
+        parked = false;
+        for (int i = 0; i < restoring; i++) releaseRows(sources.size() - 1 - i);
+        if (restoring == sources.size()) matching.close();
+        else matching.finishMatching();
+    }
+
+    boolean parked() { return parked; }
+
+    boolean beginExchanges() {
+        if (!parked) return false;
+        parked = false;
+        exchanges = matching.exchanges(missing);
+        if (exchanges == null) return false;
+        baseline = List.copyOf(variants);
+        return true;
+    }
+
+    /** Expose the next paid assignment. Restore ordinals only for sources
+     * traversed by an alternating path. Other stack counts are unchanged. */
+    boolean exchange() {
+        if (restoring == sources.size()) {
+            if (exchanges.done()) { variants.clear(); return true; }
+            if (!exchanges.step()) return false;
+            variants.clear();
+            if (proposalBytes != 0) {
+                budget.release(proposalBytes);
+                reserved -= proposalBytes;
+                proposalBytes = 0;
+            }
+            restoring = 0;
+            bindingBytes = peakScratch = 0;
+            return false;
+        }
+        var source = sources.get(sources.size() - 1 - restoring);
+        if (recovery == null && !changed(source)) {
+            budget.compilationCharge(source.limit - source.start);
+            variants.addAll(baseline.subList(source.start, source.limit));
+        } else if (!restore(source)) return declined != null;
+        return ++restoring == sources.size();
+    }
+
+    private boolean changed(Source source) {
+        for (var row : source.rows) {
+            budget.compilationCheck();
+            if (row != null && exchanges.changed(row.assigned)) return true;
+        }
+        return false;
+    }
+
+    boolean hasExchange() { return declined == null && !variants.isEmpty(); }
 
     private void scan(Source source, CapturedRecipe.Input<K> input) {
         long copies = input.multiplier();
@@ -178,7 +259,11 @@ final class CapturedTerminalMatching<K> implements AutoCloseable {
         boolean mixed = source.recipe.mixed(input);
         Map<K, BigInteger> quantities = null;
         Source upstream = null;
-        var choices = new ArrayList<K>(input.candidates().size());
+        // Only unfiltered singleton inputs can use an implicit row. Projection
+        // may leave a different candidate at a nonzero original index.
+        boolean fixed = input.candidates().size() == 1;
+        if (!fixed && !source.reserveRows(640)) return;
+        var choices = fixed ? List.<K>of() : new ArrayList<K>(input.candidates().size());
         for (var item : input.candidates()) {
             budget.compilationCheck();
             K key = item.stack().what();
@@ -194,7 +279,7 @@ final class CapturedTerminalMatching<K> implements AutoCloseable {
             }
             if (unit == 0) unit = count;
             if (unit != count && quantities == null) {
-                if (!reserve(128L + 192L * input.candidates().size())) return;
+                if (!source.reserveRows(128L + 192L * input.candidates().size())) return;
                 quantities = new LinkedHashMap<>();
                 var first = BigInteger.valueOf(mixed ? unit : unit * copies);
                 for (K earlier : choices) {
@@ -215,15 +300,17 @@ final class CapturedTerminalMatching<K> implements AutoCloseable {
                 upstream = byOutput.get(key);
                 if (upstream == null) { declined = "non_terminal"; return; }
             }
-            choices.add(key);
-            if (upstream != null && choices.size() > 1) { declined = "non_terminal"; return; }
+            if (!fixed) {
+                choices.add(key);
+                if (upstream != null && choices.size() > 1) { declined = "non_terminal"; return; }
+            }
         }
-        if (choices.isEmpty()) { declined = "empty_projection"; return; }
+        if (unit == 0) { declined = "empty_projection"; return; }
         if (upstream != null) {
             if (!activate(upstream)) return;
             upstream.consumers++;
         }
-        source.rows.add(new Row(choices, unit, copies, mixed, quantities));
+        source.rows.add(fixed ? null : new Row(choices, unit, copies, mixed, quantities));
     }
 
     private void count(Source source) {
@@ -233,17 +320,23 @@ final class CapturedTerminalMatching<K> implements AutoCloseable {
         var needed = balance.negate();
         var output = BigInteger.valueOf(source.output.amount());
         source.firings = needed.signum() <= 0 ? BigInteger.ZERO :
-                needed.subtract(BigInteger.ONE).divide(output).add(BigInteger.ONE);
+                output.equals(BigInteger.ONE) ? needed : CheckedAmounts.ceilDiv(needed, output);
         left.put(key, source.firings.multiply(output).subtract(needed));
-        for (var row : source.rows) {
+        for (int slot = 0; slot < source.rows.size(); slot++) {
             budget.compilationCheck();
-            var demand = row.copies.multiply(source.firings);
+            var row = source.rows.get(slot);
+            if (row == null) {
+                var port = source.recipe.inputs().get(slot);
+                var input = port.candidates().get(0).stack();
+                long size = input.amount() * port.multiplier(); // Checked during scan.
+                consume(input.what(), size == 1 ? source.firings : source.firings.multiply(BigInteger.valueOf(size)));
+                continue;
+            }
+            var demand = row.copies.equals(BigInteger.ONE) ? source.firings : row.copies.multiply(source.firings);
             if (row.choices.size() == 1) {
                 K input = row.choices.get(0);
-                left.put(input, left.get(input).subtract(row.size.multiply(demand)));
+                consume(input, row.size.multiply(demand));
                 row.assigned.put(input, demand);
-                var upstream = byOutput.get(input);
-                if (upstream != null && --upstream.consumers == 0) ready.addLast(upstream);
             } else if (!matching.add(row.choices, row.size, demand, row.assigned, row.quantities)) {
                 declined = matching.declined();
                 return;
@@ -251,15 +344,40 @@ final class CapturedTerminalMatching<K> implements AutoCloseable {
         }
     }
 
-    private void restore(Source source) {
-        if (source.firings.signum() == 0) { restoring++; return; }
+    private void consume(K input, BigInteger amount) {
+        left.put(input, left.get(input).subtract(amount));
+        var upstream = byOutput.get(input);
+        if (upstream != null && --upstream.consumers == 0) ready.addLast(upstream);
+    }
+
+    private boolean restore(Source source) {
+        if (source.firings.signum() == 0) return true;
+        if (source.domain == null) {
+            // No slot assignment, ranking or binding allocation. The
+            // singleton was decoded and charged during domain discovery.
+            budget.compilationCheck();
+            if (!admit(256, 1)) return false;
+            variants.add(new CapturedFlowAllocation.Variant(source.index, BigInteger.ZERO, source.firings));
+            return true;
+        }
         if (recovery == null) {
             var counts = new ArrayList<Map<Integer, BigInteger>>(source.rows.size());
             for (int slot = 0; slot < source.rows.size(); slot++) {
                 var input = source.recipe.inputs().get(slot);
                 var choices = input.candidates();
                 var demand = source.rows.get(slot);
+                if (demand == null) {
+                    budget.compilationCheck();
+                    var copies = input.multiplier() > 1 && source.recipe.mixed(input)
+                            ? source.firings.multiply(BigInteger.valueOf(input.multiplier())) : source.firings;
+                    counts.add(Map.of(0, copies));
+                    continue;
+                }
                 var selected = demand.assigned;
+                if (parked || exchanges != null) {
+                    budget.compilationCharge(selected.size());
+                    selected = new LinkedHashMap<>(selected);
+                }
                 var row = new LinkedHashMap<Integer, BigInteger>();
                 for (int i = 0; i < choices.size() && !selected.isEmpty(); i++) {
                     budget.compilationCheck();
@@ -274,18 +392,14 @@ final class CapturedTerminalMatching<K> implements AutoCloseable {
                 counts.add(row);
             }
             recovery = new CapturedAllocationRecovery<>(source.recipe, source.domain, source.firings, counts, budget);
-            if (budget.nextEnabled()) recovery.alignBatches();
+            recovery.alignBatches();
         } else if (recovery.step()) {
-            if (!recovery.complete()) { declined = "recovery"; return; }
+            // This is a fixed integral decomposition. Its only early stop
+            // before all firings are emitted is a denied workspace request.
+            if (!recovery.complete()) { declined = "storage"; return false; }
             var ordinals = recovery.results();
-            // A compact assignment can still require a large physical plan.
-            // Check all retained bindings before resolving the first one.
-            long bytes = recovery.resolvedBytes();
             peakScratch = Math.max(peakScratch, source.domain.resolveScratch());
-            long space = budget.availableBytes() - bindingBytes - peakScratch;
-            if (space < bytes || ordinals.size() > (space - bytes) / 256) { declined = "storage"; return; }
-            bindingBytes += bytes + 256L * ordinals.size();
-            if (!reserve(160L * ordinals.size())) return;
+            if (!admit(recovery.resolvedBytes(), ordinals.size())) return false;
             var batches = recovery.batches();
             for (var ordinal : ordinals) {
                 budget.compilationCheck();
@@ -293,14 +407,29 @@ final class CapturedTerminalMatching<K> implements AutoCloseable {
             }
             recovery.close();
             recovery = null;
-            restoring++;
+            return true;
         }
+        return false;
+    }
+
+    // A compact assignment can still require a large physical plan.
+    // Check all retained bindings before resolving the first one.
+    private boolean admit(long bytes, int count) {
+        long space = budget.availableBytes() - bindingBytes - peakScratch;
+        if (parked && (space < bytes || count > (space - bytes) / 256)) {
+            trim(bytes, PlanningBudget.Pressure.CACHE);
+            space = budget.availableBytes() - bindingBytes - peakScratch;
+        }
+        if (space < bytes || count > (space - bytes) / 256) { declined = "storage"; return false; }
+        bindingBytes += bytes + 256L * count;
+        if (exchanges != null) proposalBytes += 160L * count;
+        return reserve(160L * count);
     }
 
     String declined() { return declined; }
     List<CapturedFlowAllocation.Variant> results() { return List.copyOf(variants); }
 
-    Map<K, BigInteger> missing() { return missing; }
+    Map<K, BigInteger> missing() { return exchanges == null ? missing : exchanges.bill(); }
     boolean stockUnresolved() { return matching.stockUnresolved(); }
 
     private boolean reserve(long bytes) {

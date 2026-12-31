@@ -10,6 +10,7 @@ import org.gtlcore.gtlcore.integration.ae2.crafting.IPatternProviderAutoExpand;
 import org.gtlcore.gtlcore.integration.ae2.patternrelay.PatternRelayPart;
 
 import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.resources.ResourceLocation;
 
 import appeng.api.crafting.IPatternDetails;
 import appeng.api.networking.crafting.ICraftingProvider;
@@ -23,15 +24,19 @@ final class GtlDispatchPolicy {
     private GtlDispatchPolicy() {}
 
     static boolean configuration(AEKey key) {
-        if (reusable(key)) return true;
+        if (!(key instanceof AEItemKey item)) return false;
+        var id = BuiltInRegistries.ITEM.getKey(item.getItem());
         // Non-GT keys cannot be its programmed circuit. Do not initialize GT's
         // registry holders merely to classify vanilla inputs or fluid templates.
-        return key instanceof AEItemKey item && BuiltInRegistries.ITEM.getKey(item.getItem()).getNamespace().equals("gtceu") &&
-                AEUtils.isIntegratedCircuit(key);
+        return reusable(item, id) || id.getNamespace().equals("gtceu") && AEUtils.isIntegratedCircuit(key);
     }
 
     static boolean reusable(AEKey key) {
-        return key instanceof AEItemKey item && BuiltInRegistries.ITEM.getKey(item.getItem()).toString().equals("gtlcore:virtual_ingredient") &&
+        return key instanceof AEItemKey item && reusable(item, BuiltInRegistries.ITEM.getKey(item.getItem()));
+    }
+
+    private static boolean reusable(AEItemKey item, ResourceLocation id) {
+        return id.getNamespace().equals("gtlcore") && id.getPath().equals("virtual_ingredient") &&
                 VirtualIngredientBehavior.isMarked(item.getReadOnlyStack()) && !VirtualIngredientBehavior.canonicalStack(item.getReadOnlyStack()).isEmpty();
     }
 

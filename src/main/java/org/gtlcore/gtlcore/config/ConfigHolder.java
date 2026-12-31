@@ -313,10 +313,6 @@ public class ConfigHolder {
         public AECraftingEngine ae2CraftingEngine = AECraftingEngine.GRAPH;
 
         @Configurable
-        @Configurable.Comment("config.gtlcore.option.ae2CgseNext.comment")
-        public boolean ae2CgseNext = true;
-
-        @Configurable
         @Configurable.Comment("config.gtlcore.option.ae2CgseNextUnitFlow.comment")
         public boolean ae2CgseNextUnitFlow = true;
 
@@ -398,7 +394,7 @@ public class ConfigHolder {
 
         @Configurable
         @Configurable.Comment("config.gtlcore.option.ae2GraphPlannerParallelWorkBudget.comment")
-        public boolean ae2GraphPlannerParallelWorkBudget = false;
+        public boolean ae2GraphPlannerParallelWorkBudget = true;
 
         @Configurable
         @Configurable.Comment("config.gtlcore.option.ae2GraphFallback.comment")
@@ -423,6 +419,15 @@ public class ConfigHolder {
         @Configurable.Range(min = 16, max = 1024)
         @Configurable.Comment("config.gtlcore.option.ae2GraphPlannerMemoryMiB.comment")
         public int ae2GraphPlannerMemoryMiB = 128;
+
+        @Configurable
+        @Configurable.Comment("config.gtlcore.option.ae2GraphPlannerParallelMemoryBudget.comment")
+        public boolean ae2GraphPlannerParallelMemoryBudget = true;
+
+        @Configurable
+        @Configurable.Range(min = 1, max = 1024)
+        @Configurable.Comment("config.gtlcore.option.ae2GraphPlannerWorkerMemoryMiB.comment")
+        public int ae2GraphPlannerWorkerMemoryMiB = 32;
 
         @Configurable
         @Configurable.Range(min = 16, max = 16384)
@@ -560,11 +565,6 @@ public class ConfigHolder {
     }
 
     public static class InteractionOptions {
-
-        @Configurable
-        @Configurable.Range(min = 1, max = 600000)
-        @Configurable.Comment("config.gtlcore.option.ae2GraphPlannerNoticeAfterMs.comment")
-        public int ae2GraphPlannerNoticeAfterMs = 2000;
 
         @Configurable
         @Configurable.Range(min = 100, max = 5000)

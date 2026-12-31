@@ -28,23 +28,14 @@ final class CountRowTemplates {
 
     private static final class Work {
         final PlanningBudget budget;
-        final long started, allowance;
         final boolean retaining;
         Work(PlanningBudget budget, boolean retaining) {
             this.budget = budget;
             this.retaining = retaining;
-            started = retaining ? 0 : budget.threadWork();
-            allowance = retaining ? 0 : Math.min(65536, budget.remainingWork() / 32);
-        }
-        long remaining() {
-            return retaining ? budget.remainingCachePreparationWork() : Math.max(0, allowance - (budget.threadWork() - started));
         }
         void check() {
             if (retaining) charge(1);
-            else {
-                if (remaining() == 0) throw new Stop();
-                budget.check();
-            }
+            else budget.check();
         }
         void charge(long units) {
             if (retaining) {
@@ -171,7 +162,6 @@ final class CountRowTemplates {
 
     List<Consequence> reuse(RecipeCountModel<?> model, PlanningBudget budget) {
         var work = new Work(budget, false);
-        if (work.allowance < 1024) return List.of();
         if (!budget.tryReserve(SNAPSHOT_BYTES)) return List.of();
         long scratch = SNAPSHOT_BYTES, localHits = 0, localMisses = 0;
         List<Consequence> result = new ArrayList<>();
@@ -189,7 +179,7 @@ final class CountRowTemplates {
             // immutable templates too: concurrent eviction may leave this request
             // as their sole owner. No exact work or host callback holds the lock.
             long workspace = 262144L + 96L * model.rowKeys.size() + snapshot.bytes + 1024L * terms + 512L * resultTerms;
-            if (workspace > budget.availableBytes() / 8 || !budget.tryReserve(workspace)) return List.of();
+            if (!budget.tryReserveSpare(workspace)) return List.of();
             scratch += workspace;
             Map<Object, Integer> positions = new HashMap<>();
             for (int i = 0; i < model.rowKeys.size(); i++) { work.check(); positions.put(model.rowKeys.get(i), i); }
@@ -224,7 +214,6 @@ final class CountRowTemplates {
                 if (cut == null) { localMisses++; continue; }
                 result.add(cut);
                 localHits++;
-                if (result.size() == 16) break;
             }
         } catch (Stop ignored) {
             // Already completed exact consequences remain valid.
@@ -311,8 +300,11 @@ final class CountRowTemplates {
         if (row == null) return null;
         steps.add(new CountProof.Combination(localParents, divisor, CountProof.row(row)));
         var proof = new CountProof.Derivation("current_inventory_template", model.recipes.size(), axioms, steps);
-        if (CountProof.verify(proof, work.remaining(), work::charge) != CountProof.Verdict.VERIFIED) return null;
-        if (journal && work.budget.proofJournal() != null) work.budget.proofJournal().add(proof);
+        var verdict = work.retaining
+                ? CountProof.verify(proof, work.budget.remainingCachePreparationWork(), work::charge)
+                : CountProof.replay(proof, work.budget, CountProof::verify);
+        if (verdict != CountProof.Verdict.VERIFIED) return null;
+        if (journal) work.budget.exportProof(sink -> sink.add(proof));
         return new Consequence(row);
     }
 
@@ -332,7 +324,6 @@ final class CountRowTemplates {
     private static BigInteger floor(BigInteger upper, BigInteger divisor, Work work) {
         work.check();
         work.operation(PlanningBudget.Operation.INTEGER, Math.max(upper.bitLength(), divisor.bitLength()));
-        var qr = upper.divideAndRemainder(divisor);
-        return qr[1].signum() < 0 ? qr[0].subtract(BigInteger.ONE) : qr[0];
+        return IntegerBounds.floor(upper, divisor);
     }
 }

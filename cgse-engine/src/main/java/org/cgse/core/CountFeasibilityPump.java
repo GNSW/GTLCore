@@ -8,12 +8,15 @@ import java.util.*;
 
 /** Exact L1 projection/rounding pump. Restricted or interrupted attempts export witnesses only. */
 final class CountFeasibilityPump implements AutoCloseable {
+    private final PlanningBudget.Charges charges = new PlanningBudget.Charges();
 
     private final List<ExactLinearProgram.Constraint> rows;
     private final BigInteger[] lower, upper;
     private final PlanningBudget budget;
-    private final Set<List<BigInteger>> rounded = new HashSet<>();
-    private final long allowance;
+    private final Map<List<BigInteger>, ExactRational[]> projections = new HashMap<>();
+    private record Perturbation(List<BigInteger> center, int offset, int direction, int changes) {}
+    private final Set<Perturbation> attempted = new HashSet<>();
+    private List<BigInteger> projecting;
     private ExactRational[] point;
     private ExactLinearProgram projection;
     private BigInteger[] counts;
@@ -22,14 +25,13 @@ final class CountFeasibilityPump implements AutoCloseable {
     private boolean complete;
 
     CountFeasibilityPump(List<ExactLinearProgram.Constraint> rows, BigInteger[] lower, BigInteger[] upper,
-                         ExactRational[] point, PlanningBudget budget, long maximumWork) {
+                         ExactRational[] point, PlanningBudget budget) {
         this.rows = rows;
         this.lower = lower;
         this.upper = upper;
         this.point = point;
         this.budget = budget;
-        allowance = Math.min(maximumWork, budget.remainingWork() / 16);
-        if (point == null || lower.length > 48 || rows.size() > 192 || allowance < 2048) {
+        if (point == null || lower.length > Integer.MAX_VALUE / 2) {
             complete = true;
             return;
         }
@@ -43,10 +45,9 @@ final class CountFeasibilityPump implements AutoCloseable {
 
     boolean step() {
         if (complete) return true;
-        long started = budget.threadWork();
+        long started = budget.threadTicks();
         try {
             budget.check();
-            if (work >= allowance || rounds == 6) return finish("local_limit");
             if (projection != null) {
                 if (!projection.step()) return false;
                 if (projection.result() != ExactLinearProgram.Result.OPTIMAL) return finish("projection_unresolved");
@@ -54,6 +55,15 @@ final class CountFeasibilityPump implements AutoCloseable {
                 projection.close();
                 projection = null;
                 rounds++;
+                // Projection includes every original constraint and both
+                // endpoints. Drop only the auxiliary distance variables.
+                counts = ExactLinearProgram.integralPoint(point);
+                if (counts != null) return finish("verified_projection");
+                long bytes = 160L + 256L * point.length;
+                for (var value : point) bytes += (value.numerator().bitLength() + (long) value.denominator().bitLength()) >>> 3;
+                if (!reserve(bytes)) return finish("projection_memory");
+                projections.put(projecting, point);
+                projecting = null;
                 return false;
             }
             BigInteger[] target = new BigInteger[lower.length];
@@ -67,7 +77,12 @@ final class CountFeasibilityPump implements AutoCloseable {
                 counts = target;
                 return finish("verified_witness");
             }
-            if (!rounded.add(List.of(target))) {
+            if (projections.containsKey(Arrays.asList(target))) {
+                if (target.length == 0 || !reserve(128L + 80L * target.length)) return finish("perturbation_memory");
+                // The perturbation rule is deterministic. A repeated center
+                // alone need not repeat the move, so retain its full phase.
+                if (!attempted.add(new Perturbation(List.of(target), rounds % target.length, rounds % 2, rounds % 3)))
+                    return finish("repeated_move");
                 // A deterministic perturbation only changes the next proposal.
                 // It neither fixes variables nor forbids a region of the model.
                 for (int at = 0; at < target.length; at++) {
@@ -83,6 +98,16 @@ final class CountFeasibilityPump implements AutoCloseable {
                     return finish("verified_witness");
                 }
             }
+            // The nearest-point LP depends only on this target and the
+            // frozen rows and bounds. Reuse its exact optimum when a move
+            // revisits the same target in a different perturbation phase.
+            var previous = projections.get(Arrays.asList(target));
+            if (previous != null) {
+                point = previous;
+                rounds++;
+                return false;
+            }
+            projecting = List.of(target);
             List<ExactLinearProgram.Constraint> problem = new ArrayList<>(rows);
             int n = lower.length;
             BigInteger[] objective = new BigInteger[2 * n];
@@ -98,8 +123,14 @@ final class CountFeasibilityPump implements AutoCloseable {
             projection = new ExactLinearProgram(2 * n, problem, objective, budget);
             return false;
         } finally {
-            work += budget.threadWork() - started;
+            work += charges.add(budget, started);
         }
+    }
+
+    private boolean reserve(long bytes) {
+        if (!budget.tryReserve(bytes)) return false;
+        memory += bytes;
+        return true;
     }
 
     private BigInteger clamp(int id, BigInteger value) {
@@ -109,14 +140,7 @@ final class CountFeasibilityPump implements AutoCloseable {
 
     private boolean valid(BigInteger[] value) {
         for (int i = 0; i < value.length; i++) if (value[i].compareTo(lower[i]) < 0 || upper[i] != null && value[i].compareTo(upper[i]) > 0) return false;
-        for (var row : rows) {
-            BigInteger sum = BigInteger.ZERO;
-            for (var term : row.terms().entrySet()) {
-                budget.check();
-                sum = sum.add(term.getValue().multiply(value[term.getKey()]));
-            }
-            if (sum.compareTo(row.upper()) > 0) return false;
-        }
+        for (var row : rows) if (!CountBounds.holds(row, value, budget)) return false;
         return true;
     }
 
@@ -134,6 +158,9 @@ final class CountFeasibilityPump implements AutoCloseable {
     public void close() {
         if (projection != null) projection.close();
         projection = null;
+        projecting = null;
+        attempted.clear();
+        projections.clear();
         budget.release(memory);
         memory = 0;
     }

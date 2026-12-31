@@ -11,13 +11,15 @@ import java.util.Arrays;
  * The two numerical passes read the same paths, including holes in the domains.
  */
 final class CountMessagePaths {
-    private static final int VALUES = CountMessageSearch.MAX_WIDTH + 1;
+    static final int CACHED_SUM = (1 << Short.SIZE) - 1;
+    private final int stride;
     private final int[] ids, coefficients, widths, domain;
     private final long[][] live;
     private final int[] first, end;
     private final int minimum, target, words;
     private boolean valid;
-    private int edges, used;
+    private int used;
+    private long edges;
     private short[] sources;
     private int[] start, finish;
     private long retained;
@@ -28,6 +30,9 @@ final class CountMessagePaths {
         this.coefficients = coefficients;
         this.widths = widths;
         int terms = ids.length;
+        int largest = 0;
+        for (int id : ids) largest = Math.max(largest, widths[id]);
+        stride = largest + 1;
         this.minimum = minimum;
         this.target = target;
         words = (target >>> 6) + 1;
@@ -50,13 +55,14 @@ final class CountMessagePaths {
     // just its source sum, since the shift fixes its destination. Store
     // them lazily on the first numerical pass, in ascending sum order.
     void cache(PlanningBudget budget) {
-        if (!valid || edges == 0 || sources != null) return;
-        int slots = ids.length * VALUES;
+        if (!valid || edges == 0 || sources != null || target > CACHED_SUM ||
+                edges > Integer.MAX_VALUE - 8 || ids.length > (Integer.MAX_VALUE - 8) / stride) return;
+        int slots = ids.length * stride;
         long bytes = 96L + 8L * slots + 2L * edges;
-        budget.charge(2L * slots);
-        if (!budget.tryReserve(bytes)) return;
+        if (!budget.tryReserveSpare(bytes)) return;
         retained = bytes;
-        sources = new short[edges];
+        budget.charge(2L * slots);
+        sources = new short[(int) edges];
         start = new int[slots];
         finish = new int[slots];
     }
@@ -117,8 +123,8 @@ final class CountMessagePaths {
         if (hi < lo) return -1;
         if (lo == 0 && hi == span) return 0;
         if (Math.min(hi, span - lo) < Long.SIZE) {
-            if (hi <= span - lo) return singleWord(masks, layers, budget, lo, hi, 1);
-            return singleWord(masks, layers, budget, span - hi, span - lo, -1);
+            if (hi <= span - lo) return singleWord(ids, coefficients, masks, layers, budget, lo, hi, 1);
+            return singleWord(ids, coefficients, masks, layers, budget, span - hi, span - lo, -1);
         }
         budget.charge(2L * words);
         Arrays.fill(layers[0], 0, words, 0L);
@@ -127,7 +133,8 @@ final class CountMessagePaths {
         return project(masks, scratch, layers, budget);
     }
 
-    private int singleWord(int[] masks, long[][] layers, PlanningBudget budget, int lo, int hi, int sign) {
+    private static int singleWord(int[] ids, int[] coefficients, int[] masks, long[][] layers,
+                                  PlanningBudget budget, int lo, int hi, int sign) {
         long sums = 1;
         int operations = 0;
         for (int k = 0; k < ids.length; k++) {
@@ -201,7 +208,7 @@ final class CountMessagePaths {
             layers[n][hiWord] &= -1L >>> (63 - (target & 63));
         }
         int changed = 0;
-        boolean index = layers == live && budget.nextEnabled();
+        boolean index = layers == live;
         for (int k = n - 1; k >= 0; k--) {
             int i = ids[k], supported = 0;
             long[] prev = layers[k], next = layers[k + 1];
@@ -252,7 +259,7 @@ final class CountMessagePaths {
                 double[] prefix, double[] next, double[] adjoint, double[] message, PlanningBudget budget) {
         int span = Math.min(end[k] - first[k], end[k + 1] - first[k + 1]);
         int stop = Math.min(widths[ids[k]] + 1, value + prefix.length / span);
-        int cost = 0;
+        long cost = 0;
         while (value < stop) {
             int v = value++;
             cost++;
@@ -267,7 +274,7 @@ final class CountMessagePaths {
 
     private int cached(int k, int v, int d, double probability, double[] prefix, double[] next,
                        double[] adjoint, double[] message) {
-        int slot = k * VALUES + v;
+        int slot = k * stride + v;
         int cost = 2;
         if (finish[slot] == 0) {
             long[] from = live[k], to = live[k + 1];
@@ -283,13 +290,13 @@ final class CountMessagePaths {
         int a = start[slot], b = finish[slot];
         if (adjoint == null) {
             for (int n = a; n < b; n++) {
-                int s = sources[n];
+                int s = Short.toUnsignedInt(sources[n]);
                 next[s + d] += prefix[s] * probability;
             }
         } else {
             double sum = 0;
             for (int n = a; n < b; n++) {
-                int s = sources[n];
+                int s = Short.toUnsignedInt(sources[n]);
                 sum += prefix[s] * adjoint[s + d];
                 next[s] += probability * adjoint[s + d];
             }
@@ -298,12 +305,12 @@ final class CountMessagePaths {
         return cost + (adjoint == null ? 1 : 2) * (b - a);
     }
 
-    private int accumulate(int k, int v, int d, double probability, double[] prefix, double[] next,
+    private long accumulate(int k, int v, int d, double probability, double[] prefix, double[] next,
                            double[] adjoint, double[] message) {
         long[] from = live[k], to = live[k + 1];
         int start = Math.max(first[k], first[k + 1] - d) >>> 6;
         int last = (Math.min(end[k], end[k + 1] - d) - 1) >> 6;
-        int count = 0;
+        long count = 0;
         double sum = 0;
         for (int w = start; w <= last; w++) {
             int base = w << 6;
@@ -324,5 +331,133 @@ final class CountMessagePaths {
         }
         if (adjoint != null) message[v] = sum;
         return 5 + Math.max(0, last - start + 1) + (adjoint == null ? count : 2 * count);
+    }
+
+    // Exact contribution of each variable to one resource balance.
+    // The input row has checked nonnegative total span fitting in an int.
+    // After zero terms have been removed, fixing the first column
+    // of a pair forces the second. This also covers a unary residue.
+    private static int forced(int[] ids, int[] a, int rhs, int[] mask, PlanningBudget budget) {
+        int x = ids[0], left = 0;
+        if (ids.length == 1) {
+            budget.wordOperations(4, 1);
+            long v = (long) rhs / a[0];
+            if (rhs % a[0] != 0 || v < 0 || v >= Integer.SIZE || (mask[x] & (1 << v)) == 0) return -1;
+            if (mask[x] == (1 << v)) return 0;
+            mask[x] = 1 << v;
+            return 1;
+        }
+        int y = ids[1], right = 0;
+        budget.wordOperations(6 * Integer.bitCount(mask[x]), 2);
+        for (int z = mask[x]; z != 0; z &= z - 1) {
+            long rest = rhs - (long) a[0] * Integer.numberOfTrailingZeros(z);
+            long v = rest / a[1];
+            if (v >= 0 && v < Integer.SIZE && rest % a[1] == 0 && (mask[y] & (1 << v)) != 0) {
+                left |= Integer.lowestOneBit(z);
+                right |= 1 << v;
+            }
+        }
+        if (left == 0) return -1;
+        if (mask[x] == left && mask[y] == right) return 0;
+        mask[x] = left;
+        mask[y] = right;
+        return 1;
+    }
+
+    // Paths use positions relative to the current minimum. A fixed term
+    // contributes no width, and the shorter tail always fits the initial
+    // owner's scratch. No mutable state is shared between two solvers.
+    static int tight(int[] ids, int[] a, int rhs, int[] mask, long[][] layers, long[] scratch, PlanningBudget budget) {
+        if (ids.length == 1 || ids.length == 2) return forced(ids, a, rhs, mask, budget);
+        int terms = 0;
+        long low = rhs;
+        int span = 0, largest = 0;
+        boolean robust = true;
+        budget.wordOperations(5 * ids.length, 2 * ids.length);
+        for (int k = 0; k < ids.length; k++) {
+            int z = mask[ids[k]];
+            if (z == 0) return -1;
+            int l = Integer.numberOfTrailingZeros(z), h = 31 - Integer.numberOfLeadingZeros(z);
+            low -= (long) a[k] * (a[k] > 0 ? l : h);
+            if (l != h) {
+                terms++;
+                int weight = Math.abs(a[k]), block = weight * (h - l);
+                // Removing any one previous term leaves at least
+                // span-largest. If the next contiguous progression
+                // bridges that interval, its sum has no holes either.
+                if (robust && (weight > span - largest + 1 || Integer.bitCount(z) != h - l + 1)) robust = false;
+                span += block;
+                largest = Math.max(largest, block);
+            }
+        }
+        if (low < 0 || low > span) return -1;
+        int goal = (int) Math.min(low, span - low), sign = goal == low ? 1 : -1;
+        if (robust && goal >= largest) return 0;
+        if (goal < 64) return singleWord(ids, a, mask, layers, budget, goal, goal, sign);
+        int upper = (goal >>> 6) + 1, depth = 0, prior = 0, length = 1;
+        layers[0][0] = 1;
+        for (int k = 0; k < ids.length && depth < terms - 1; k++) {
+            int z = mask[ids[k]];
+            if ((z & (z - 1)) == 0) continue;
+            int t = a[k] * sign;
+            int l = Integer.numberOfTrailingZeros(z), h = 31 - Integer.numberOfLeadingZeros(z);
+            int origin = t > 0 ? l : h;
+            prior += Math.abs(t) * (h - l);
+            int used = (Math.min(goal, prior) >>> 6) + 1;
+            long[] prev = layers[depth++], next = layers[depth];
+            budget.charge(used + (long) Integer.bitCount(z) * length);
+            System.arraycopy(prev, 0, next, 0, length);
+            Arrays.fill(next, length, used, 0);
+            for (int rest = z ^ (1 << origin); rest != 0; rest &= rest - 1) {
+                int d = t * (Integer.numberOfTrailingZeros(rest) - origin);
+                int word = d >>> 6, tail = d & 63;
+                int end = Math.min(length, used - word);
+                for (int j = 0; j < end; j++) next[j + word] |= prev[j] << tail;
+                if (tail != 0)
+                    for (int j = 0; j < Math.min(length, used - word - 1); j++)
+                        next[j + word + 1] |= prev[j] >>> (64 - tail);
+            }
+            length = used;
+        }
+        long[] after = layers[terms];
+        budget.wordOperations(0, upper);
+        Arrays.fill(after, 0, upper, 0);
+        after[upper - 1] = 1L << (goal & 63);
+        int edits = 0;
+        for (int k = ids.length - 1; k >= 0; k--) {
+            int id = ids[k], z = mask[id];
+            if ((z & (z - 1)) == 0) continue;
+            int t = a[k] * sign;
+            int l = Integer.numberOfTrailingZeros(z), h = 31 - Integer.numberOfLeadingZeros(z);
+            int origin = t > 0 ? l : h;
+            span -= Math.abs(t) * (h - l);
+            length = (Math.min(goal, span) >>> 6) + 1;
+            long[] before = layers[depth--];
+            int supported = 0;
+            budget.charge((long) (Integer.bitCount(z) + 2) * length);
+            Arrays.fill(scratch, 0, length, 0);
+            for (int rest = z; rest != 0; rest &= rest - 1) {
+                int v = Integer.numberOfTrailingZeros(rest), d = t * (v - origin);
+                int word = d >>> 6, tail = d & 63;
+                long found = 0;
+                for (int j = 0; j < length && j + word < upper; j++) {
+                    long x = after[j + word] >>> tail;
+                    if (tail != 0 && j + word + 1 < upper) x |= after[j + word + 1] << (64 - tail);
+                    long live = x & before[j];
+                    found |= live;
+                    scratch[j] |= live;
+                }
+                if (found != 0) supported |= 1 << v;
+            }
+            if (supported == 0) return -1;
+            if (z != supported) {
+                edits = 1;
+                mask[id] = supported;
+            }
+            System.arraycopy(scratch, 0, before, 0, length);
+            after = before;
+            upper = length;
+        }
+        return edits;
     }
 }

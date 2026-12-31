@@ -7,12 +7,13 @@ import java.math.BigInteger;
 import java.util.*;
 
 /**
- * Coefficient-lock guided rounding dives, following SCIP's diving strategy.
- * Propagation runs at every node; a small exact feasibility LP repairs the
- * relaxation after a fixing. Reverse branches are retained within a local
- * quota. A dive exports checked integer witnesses, never an infeasibility proof.
+ * A one-level reversible rounding dive. Each step fixes a fractional
+ * coordinate. If its child cannot continue, try the other neighboring
+ * integer. The owning branch still covers all other values and deeper
+ * reversals. A dive exports witnesses only, never negative evidence.
  */
 final class CountDiving implements AutoCloseable {
+    private final PlanningBudget.Charges charges = new PlanningBudget.Charges();
 
     private record Node(BigInteger[] lower, BigInteger[] upper, ExactRational[] point, int depth) {}
 
@@ -20,7 +21,7 @@ final class CountDiving implements AutoCloseable {
     private final BigInteger[] originalLower, originalUpper;
     private final PlanningBudget budget;
     private final Deque<Node> pending = new ArrayDeque<>();
-    private final long allowance, nodeBytes;
+    private final long nodeBytes;
     private int[] downLocks, upLocks;
     private Node active;
     private List<ExactLinearProgram.Constraint> problem;
@@ -30,7 +31,7 @@ final class CountDiving implements AutoCloseable {
     private BigInteger[] lower, upper, counts;
     private ExactRational[] point;
     private int visited, relaxations, reversals;
-    private long work, nodeStart, memory;
+    private long work, memory, boundBytes;
     private boolean complete;
 
     CountDiving(List<ExactLinearProgram.Constraint> rows, BigInteger[] lower, BigInteger[] upper,
@@ -39,46 +40,43 @@ final class CountDiving implements AutoCloseable {
         originalLower = lower;
         originalUpper = upper;
         this.budget = budget;
-        allowance = Math.min(32768, budget.remainingWork() / 16);
         nodeBytes = 256L + 192L * lower.length;
-        if (point == null || lower.length == 0 || lower.length > 96 || rows.size() > 384 || allowance < 2048) {
+        if (point == null || lower.length == 0) {
             complete = true;
             return;
         }
         long bytes = 1024L + 32L * rows.size() + 32L * lower.length;
-        if (!budget.tryReserve(bytes)) {
+        if (!budget.tryReserveSpare(bytes)) {
             complete = true;
             return;
         }
         memory = bytes;
-        long before = budget.threadWork();
+        long before = budget.threadTicks();
         try {
             downLocks = new int[lower.length];
             upLocks = new int[lower.length];
             for (var row : rows) for (var term : row.terms().entrySet()) {
                 budget.check();
-                if (budget.threadWork() - before >= allowance / 4) {
-                    complete = true;
-                    return;
-                }
                 if (term.getValue().signum() < 0) downLocks[term.getKey()]++;
                 else if (term.getValue().signum() > 0) upLocks[term.getKey()]++;
             }
-            push(lower, upper, point, 0);
+            if (budget.tryReserveSpare(nodeBytes)) {
+                memory += nodeBytes;
+                pending.push(new Node(lower.clone(), upper.clone(), point, 0));
+            } else complete = true;
         } catch (RuntimeException | Error failure) {
             close();
             throw failure;
         } finally {
-            work += budget.threadWork() - before;
+            work += charges.add(budget, before);
         }
     }
 
     boolean step() {
         if (complete) return true;
-        long before = budget.threadWork();
+        long before = budget.threadTicks();
         try {
             budget.check();
-            if (work >= allowance || visited >= 32) return finish("local_limit");
             if (active == null) {
                 if (pending.isEmpty()) return finish("unresolved");
                 active = pending.pop();
@@ -86,24 +84,12 @@ final class CountDiving implements AutoCloseable {
                 lower = active.lower();
                 upper = active.upper();
                 point = active.point();
-                problem = new ArrayList<>(rows);
-                for (int i = 0; i < lower.length; i++) {
-                    budget.check();
-                    problem.add(bound(i, lower[i], true));
-                    if (upper[i] != null) problem.add(bound(i, upper[i], false));
-                }
-                nodeStart = work;
-                propagating = new CountBounds(lower.length, problem, budget);
+                propagating = CountBounds.propagateInto(lower, upper, rows, budget);
                 return false;
             }
             if (propagating != null) {
-                if (!propagating.step()) {
-                    if (work - nodeStart >= 4096) discard();
-                    return false;
-                }
+                if (!propagating.step()) return false;
                 boolean blocked = propagating.blocked();
-                lower = propagating.lowerBounds();
-                upper = propagating.upperBounds();
                 propagating.close();
                 propagating = null;
                 if (blocked) {
@@ -114,41 +100,37 @@ final class CountDiving implements AutoCloseable {
                 // Even incomplete propagation yields sound bounds. Check the
                 // rounded proposal against every original row before accepting.
                 if (acceptRounded(point)) return finish("verified_rounding");
-                if (active.depth() >= 32) {
+                if (active.depth() == 0 && rationalValid(point)) return branch();
+                // Only the LP needs explicit rows for the live box. Use the
+                // tightened bounds, not the parent box before propagation.
+                long bytes = 256L + 16L * rows.size() + 512L * lower.length;
+                if (!budget.tryReserveSpare(bytes)) {
                     discard();
                     return false;
                 }
-                if (active.depth() == 0 && rationalValid(point)) return branch();
-                if (relaxations >= 12) return finish("relaxation_limit");
+                boundBytes = bytes;
+                problem = new ArrayList<>(rows);
+                for (int i = 0; i < lower.length; i++) {
+                    budget.check();
+                    if (lower[i].signum() != 0) problem.add(bound(i, lower[i], true));
+                    if (upper[i] != null) problem.add(bound(i, upper[i], false));
+                }
                 BigInteger[] objective = new BigInteger[lower.length];
                 Arrays.fill(objective, BigInteger.ZERO);
                 // A completed feasibility basis can seed a deeper dive. The
                 // LP independently checks that this branch retains every
                 // ancestor assumption, so reversal to a sibling is safe too.
-                long bytes = (problem.size() + 2L) * (lower.length + 2L) * 768L +
-                        64L * (problem.size() + lower.length + 2L);
-                boolean retain = bytes <= Math.min(4L << 20, budget.availableBytes() / 8);
-                // Keep the short cold dive's choices stable. Once that dive
-                // reverses or needs repeated repairs, reuse an eligible basis
-                // instead of paying for every feasibility LP from scratch.
-                var ancestor = relaxations < 3 && reversals == 0 ? null : basis;
-                linear = new ExactLinearProgram(lower.length, problem, objective, budget, ancestor, retain);
+                linear = new ExactLinearProgram(lower.length, problem, objective, budget, basis, true);
+                if (basis != null) basis.close();
+                basis = null;
                 relaxations++;
-                nodeStart = work;
                 return false;
             }
             if (linear != null) {
-                if (!linear.step()) {
-                    if (work - nodeStart >= 8192) discard();
-                    return false;
-                }
+                if (!linear.step()) return false;
                 var status = linear.result();
                 point = linear.point();
-                var nextBasis = linear.takeBasis();
-                if (nextBasis != null) {
-                    if (basis != null) basis.close();
-                    basis = nextBasis;
-                }
+                basis = linear.takeBasis();
                 linear.close();
                 linear = null;
                 if (status != ExactLinearProgram.Result.OPTIMAL || point == null) {
@@ -164,7 +146,7 @@ final class CountDiving implements AutoCloseable {
         } catch (ExactRational.PrecisionLimit ignored) {
             return finish("precision_limit");
         } finally {
-            work += budget.threadWork() - before;
+            work += charges.add(budget, before);
         }
     }
 
@@ -188,27 +170,34 @@ final class CountDiving implements AutoCloseable {
             }
         }
         if (chosen >= 0) {
-            // Stack order explores the cheaper rounding direction first. The
-            // reverse domain remains available if propagation contradicts it.
+            // Advancing the dive commits its previous choice. The opposite
+            // rounding of this column remains available until the next step.
+            while (!pending.isEmpty()) {
+                pending.pop();
+                memory -= nodeBytes;
+                budget.release(nodeBytes);
+            }
             child(chosen, !preferredUp);
-            child(chosen, preferredUp);
+            // No later stage reads the parent after a fixing. Transfer its
+            // owned box to the preferred child without a third simultaneous
+            // allocation or mutation of either caller's array.
+            var value = preferredUp ? point[chosen].ceil() : point[chosen].floor();
+            lower[chosen] = upper[chosen] = value;
+            pending.addFirst(new Node(lower, upper, point, active.depth() + 1));
+            active = null;
         }
         discard();
         return false;
     }
 
     private void child(int id, boolean up) {
-        BigInteger[] low = lower.clone(), high = upper.clone();
-        if (up) low[id] = low[id].max(point[id].ceil());
-        else high[id] = high[id] == null ? point[id].floor() : high[id].min(point[id].floor());
-        if (high[id] != null && low[id].compareTo(high[id]) > 0) return;
-        push(low, high, point, active.depth() + 1);
-    }
-
-    private void push(BigInteger[] low, BigInteger[] high, ExactRational[] value, int depth) {
-        if (!budget.tryReserve(nodeBytes)) return;
+        var value = up ? point[id].ceil() : point[id].floor();
+        if (value.compareTo(lower[id]) < 0 || upper[id] != null && value.compareTo(upper[id]) > 0) return;
+        if (!budget.tryReserveSpare(nodeBytes)) return;
         memory += nodeBytes;
-        pending.push(new Node(low.clone(), high.clone(), value, depth));
+        BigInteger[] low = lower.clone(), high = upper.clone();
+        low[id] = high[id] = value;
+        pending.addLast(new Node(low, high, point, active.depth() + 1));
     }
 
     private boolean acceptRounded(ExactRational[] value) {
@@ -222,14 +211,7 @@ final class CountDiving implements AutoCloseable {
                     originalUpper[i] != null && candidate[i].compareTo(originalUpper[i]) > 0)
                 return false;
         }
-        for (var row : rows) {
-            BigInteger sum = BigInteger.ZERO;
-            for (var term : row.terms().entrySet()) {
-                budget.check();
-                sum = sum.add(term.getValue().multiply(candidate[term.getKey()]));
-            }
-            if (sum.compareTo(row.upper()) > 0) return false;
-        }
+        for (var row : rows) if (!CountBounds.holds(row, candidate, budget)) return false;
         counts = candidate;
         return true;
     }
@@ -267,6 +249,8 @@ final class CountDiving implements AutoCloseable {
         }
         active = null;
         problem = null;
+        budget.release(boundBytes);
+        boundBytes = 0;
     }
 
     private boolean finish(String detail) {

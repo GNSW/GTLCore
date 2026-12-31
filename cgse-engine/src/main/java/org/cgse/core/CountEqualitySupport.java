@@ -9,7 +9,8 @@ import java.util.function.IntConsumer;
 
 /** Exact bounded-sum supports borrowed by a private candidate search. */
 final class CountEqualitySupport implements AutoCloseable {
-    private static final int MAX_TERMS = 12, MAX_WIDTH = 15, MAX_RANGE = 2048;
+    static final int MAX_TERMS = 12;
+    private static final int MAX_WIDTH = 15, MAX_RANGE = 2048;
     private static final int STRIDE = (MAX_RANGE >>> 6) + 1;
 
     /** Borrowed until the next call. All bounds describe the same input box. */
@@ -53,8 +54,17 @@ final class CountEqualitySupport implements AutoCloseable {
         this.memory = memory;
     }
 
+    static long workspaceBytes(int variables, int rows, long terms) {
+        return 65536L + 512L * terms + 192L * rows + 128L * variables;
+    }
+
     static CountEqualitySupport create(List<ExactLinearProgram.Constraint> rows, BigInteger[] low,
                                        BigInteger[] high, PlanningBudget budget) {
+        return create(rows, low, high, budget, null);
+    }
+
+    static CountEqualitySupport create(List<ExactLinearProgram.Constraint> rows, BigInteger[] low,
+                                       BigInteger[] high, PlanningBudget budget, Runnable blocked) {
         if (low.length > 512 || rows.size() > 2048 || low.length != high.length) return null;
         long terms = 0;
         for (var row : rows) terms += row.terms().size();
@@ -63,8 +73,11 @@ final class CountEqualitySupport implements AutoCloseable {
         // prefix/suffix arrays (including temporary shifted words) are covered.
         // Cached pre-update endpoints and supported hulls can each retain
         // distinct 1024-bit integers after the LCG trail has backtracked.
-        long bytes = 65536L + 512L * terms + 192L * rows.size() + 128L * low.length;
-        if (!budget.tryReserve(bytes)) return null;
+        long bytes = workspaceBytes(low.length, rows.size(), terms);
+        if (!budget.tryReserve(bytes)) {
+            if (blocked != null) blocked.run();
+            return null;
+        }
         var result = new CountEqualitySupport(budget, bytes);
         try {
             var known = new HashMap<Map<Integer, BigInteger>, Integer>();

@@ -11,9 +11,6 @@ import java.util.Set;
 
 /** Reuse an auxiliary count assignment through the canonical scheduling and validation tools. */
 final class CapturedFlowWitness<K> implements AutoCloseable {
-    static final long BASE_ORDER_WORK = 32_768;
-
-
     private final K target;
     private final long amount, started = System.nanoTime();
     private final Map<K, Long> stock, seeds;
@@ -22,12 +19,11 @@ final class CapturedFlowWitness<K> implements AutoCloseable {
     private final GraphMode mode;
     private final PlanningBudget budget;
     private final Map<String, GraphRecipe<K>> recipes = new LinkedHashMap<>();
-    private final long searchStarted, allowance;
+    private final PlanningBudget.Meter cost = new PlanningBudget.Meter();
     private CountScheduleInput<K> model;
     private CountSchedule<K> schedule;
     private AllocationSearch.Candidate<K> assembly;
     private PlanVerification<K> verification;
-    private ForceCraftProof<K> production;
     private PlanningBudget.CandidateObservation observation;
     private GraphPlan<K> result;
     private long memory;
@@ -56,24 +52,11 @@ final class CapturedFlowWitness<K> implements AutoCloseable {
         this.mode = mode;
         this.target = target; this.amount = amount; this.stock = stock; this.external = external;
         this.seeds = seeds; this.preserve = preserve; this.force = force; this.budget = budget;
-        searchStarted = budget.searchWork();
-        // A dense binding can be cheap to find but expensive to restore and replay.
-        // Scale this positive trial by the actual witness, retaining the order cap
-        // and at least three quarters of remaining search for general planning.
-        long work = BASE_ORDER_WORK;
-        if (budget.nextEnabled()) {
-            for (var recipe : recipes) {
-                budget.compilationCheck();
-                work += 64L * (1L + recipe.slots().size() + recipe.outputs().size());
-            }
-        }
-        allowance = Math.min(work, budget.remainingWork() / 4);
         long bytes = 512L + 160L * (recipes.size() + seeds.size());
-        // Even a small remaining share can schedule a concrete single binding.
-        // NEXT charges the actual schedule, with the same request-wide limits.
-        if (allowance < (budget.nextEnabled() ? 1 : 1024) || !budget.tryReserve(bytes)) { done = true; return; }
+        if (!budget.tryReserve(bytes)) { done = true; return; }
         memory = bytes;
-        try (var costs = budget.trace(PlanningCostTrace.Origin.ALLOCATION, PlanningCostTrace.Stage.PREPARE)) {
+        try (var active = cost.enter(budget);
+             var costs = budget.trace(PlanningCostTrace.Origin.ALLOCATION, PlanningCostTrace.Stage.PREPARE)) {
             // A stock walk has already paid the slots in order. Reordering
             // its counts can lose that witness. Keep the same assembly,
             // physical replay and forced-production proof as counted plans.
@@ -104,37 +87,26 @@ final class CapturedFlowWitness<K> implements AutoCloseable {
 
     boolean step() {
         var observed = observation;
-        long work = observed == null ? 0 : budget.threadWork(), nanos = observed == null ? 0 : System.nanoTime();
-        try (var costs = budget.trace(PlanningCostTrace.Origin.ALLOCATION, PlanningCostTrace.Stage.OTHER)) {
+        long work = observed == null ? 0 : budget.threadTicks(), nanos = observed == null ? 0 : System.nanoTime();
+        try (var active = cost.enter(budget);
+             var costs = budget.trace(PlanningCostTrace.Origin.ALLOCATION, PlanningCostTrace.Stage.OTHER)) {
             return stepMeasured();
-        } finally { if (observed != null) observed.step(work, nanos); }
+        } finally { if (observed != null) observed.visit(work, nanos); }
     }
 
     private boolean stepMeasured() {
         if (done) return true;
         budget.phase(assembly == null ? PlanningBudget.Phase.SOLVE : PlanningBudget.Phase.VERIFY);
-        // A scheduling slice limits discovery. Once a physical order exists,
-        // finish assembly and verification under the request's own limits.
-        if (assembly == null && budget.searchWork() - searchStarted >= allowance &&
-                !schedule.checkingOrder()) {
-            if (budget.nextEnabled()) budget.note("candidate_flow", "inconclusive; witness_work=" + allowance);
-            finishObservation(PlanningBudget.CandidateOutcome.INCONCLUSIVE); done = true; return true;
-        }
         if (verification != null) {
             if (!verification.step()) return false;
-            if (force) {
-                if (production == null) production = new ForceCraftProof<>(assembly.plan, verification, seeds, budget);
-                if (!production.step()) return false;
-                if (!production.proved()) { rejectOrder(); return done; }
-            }
-            result = assembly.plan; done = true;
-            finishObservation(PlanningBudget.CandidateOutcome.ACCEPTED);
-            budget.note("candidate_flow", (fundedPreview ? "verified_when_supplied" : "verified_execution") +
-                    "; recipes=" + recipes.size() + "; work=" + (budget.searchWork() - searchStarted));
+            acceptWitness();
         } else if (assembly != null) {
             if (!assembly.step()) return false;
             if (assembly.plan == null) rejectOrder();
-            else verification = new PlanVerification<>(assembly.plan, budget, assembly);
+            else {
+                verification = assembly.pendingReplay();
+                if (verification == null) acceptWitness();
+            }
         } else if (schedule.step()) {
             if (schedule.witness() == null) orderRejected = done = true;
             else assemble(schedule.witness());
@@ -142,18 +114,25 @@ final class CapturedFlowWitness<K> implements AutoCloseable {
         return done;
     }
 
+    private void acceptWitness() {
+        result = assembly.plan; done = true;
+        finishObservation(PlanningBudget.CandidateOutcome.ACCEPTED);
+        budget.note("candidate_flow", (fundedPreview ? "verified_when_supplied" : "verified_execution") +
+                "; recipes=" + recipes.size() + "; work=" + cost.search());
+    }
+
     private void assemble(PlanStep order) {
         if (!fundedPreview) observation = budget.observeCandidate(PlanningBudget.CandidateOrigin.ALLOCATION);
-        long work = budget.threadWork(), nanos = System.nanoTime();
+        long work = budget.threadTicks(), nanos = System.nanoTime();
         try {
             assembly = new AllocationSearch.Candidate<>(order, recipes, target, amount, stock,
                     seeds, external, preserve, force, false, budget, started, mode);
-        } finally { if (observation != null) observation.step(work, nanos); }
+            if (schedule != null) assembly.fromSchedule(schedule.takeFold());
+        } finally { if (observation != null) observation.visit(work, nanos); }
     }
 
     private void rejectOrder() {
         finishObservation(PlanningBudget.CandidateOutcome.REJECTED);
-        if (production != null) production.close(); production = null;
         if (verification != null) verification.close(); verification = null;
         assembly.close(); assembly = null;
         orderRejected = done = schedule == null || !schedule.retryAfterRejectedWitness();
@@ -174,7 +153,6 @@ final class CapturedFlowWitness<K> implements AutoCloseable {
 
     @Override public void close() {
         finishObservation(PlanningBudget.CandidateOutcome.ABANDONED);
-        if (production != null) production.close(); production = null;
         if (verification != null) verification.close(); verification = null;
         if (assembly != null) assembly.close(); assembly = null;
         if (schedule != null) schedule.close(); schedule = null;

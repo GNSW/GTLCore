@@ -2,13 +2,14 @@ package org.gtlcore.gtlcore.client.bloom;
 
 import org.gtlcore.gtlcore.GTLCore;
 
+import com.lowdragmc.lowdraglib.client.model.custommodel.LDLMetadataSection;
+
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.server.packs.resources.ResourceManager;
 
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
-import com.lowdragmc.lowdraglib.client.model.custommodel.LDLMetadataSection;
 import org.jetbrains.annotations.Nullable;
 
 import java.util.ArrayList;

@@ -2,6 +2,7 @@ package org.gtlcore.gtlcore.mixin.bloom;
 
 import org.gtlcore.gtlcore.client.bloom.TerrainCapture;
 
+import net.caffeinemc.mods.sodium.api.util.ColorMixer;
 import net.minecraft.client.renderer.block.model.BakedQuad;
 import net.minecraft.world.phys.Vec3;
 
@@ -15,7 +16,6 @@ import me.jellysquid.mods.sodium.client.render.chunk.compile.pipeline.BlockRende
 import me.jellysquid.mods.sodium.client.render.chunk.terrain.material.Material;
 import me.jellysquid.mods.sodium.client.render.chunk.vertex.format.ChunkVertexEncoder;
 import me.jellysquid.mods.sodium.client.util.ModelQuadUtil;
-import net.caffeinemc.mods.sodium.api.util.ColorMixer;
 import org.embeddedt.embeddium.render.chunk.ChunkColorWriter;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
@@ -45,10 +45,11 @@ public abstract class EmbeddiumBlockRendererMixin {
     }
 
     // These paths bypass writeGeometry. Let Forge handle just this block with its model data.
-    @Inject(method = "renderModel", at = {
-            @At(value = "INVOKE", target = "Lme/jellysquid/mods/sodium/client/compat/ccl/SinkingVertexBuilder;flush(Lme/jellysquid/mods/sodium/client/render/chunk/compile/buffers/ChunkModelBuilder;Lme/jellysquid/mods/sodium/client/render/chunk/terrain/material/Material;Lorg/joml/Vector3fc;)Z"),
-            @At(value = "INVOKE", target = "Lorg/embeddedt/embeddium/render/frapi/FRAPIRenderHandler;flush(Lme/jellysquid/mods/sodium/client/render/chunk/compile/ChunkBuildBuffers;Lorg/joml/Vector3fc;)V")
-    })
+    @Inject(method = "renderModel",
+            at = {
+                    @At(value = "INVOKE", target = "Lme/jellysquid/mods/sodium/client/compat/ccl/SinkingVertexBuilder;flush(Lme/jellysquid/mods/sodium/client/render/chunk/compile/buffers/ChunkModelBuilder;Lme/jellysquid/mods/sodium/client/render/chunk/terrain/material/Material;Lorg/joml/Vector3fc;)Z"),
+                    @At(value = "INVOKE", target = "Lorg/embeddedt/embeddium/render/frapi/FRAPIRenderHandler;flush(Lme/jellysquid/mods/sodium/client/render/chunk/compile/ChunkBuildBuffers;Lorg/joml/Vector3fc;)V")
+            })
     private void gtlcore$custom(BlockRenderContext context, ChunkBuildBuffers buffers, CallbackInfo ci) {
         var capture = ((TerrainCapture.Holder) context).gtlcore$capture();
         if (capture != null) capture.requireLocal();
@@ -56,8 +57,9 @@ public abstract class EmbeddiumBlockRendererMixin {
 
     // Capture before compact encoding. Connected UVs, neighbour culling, model offsets, tint
     // and vertex reordering have already been resolved against Embeddium's own world slice.
-    @Inject(method = "writeGeometry", at = @At(value = "INVOKE",
-            target = "Lme/jellysquid/mods/sodium/client/render/chunk/vertex/builder/ChunkMeshBufferBuilder;push([Lme/jellysquid/mods/sodium/client/render/chunk/vertex/format/ChunkVertexEncoder$Vertex;Lme/jellysquid/mods/sodium/client/render/chunk/terrain/material/Material;)V"))
+    @Inject(method = "writeGeometry",
+            at = @At(value = "INVOKE",
+                     target = "Lme/jellysquid/mods/sodium/client/render/chunk/vertex/builder/ChunkMeshBufferBuilder;push([Lme/jellysquid/mods/sodium/client/render/chunk/vertex/format/ChunkVertexEncoder$Vertex;Lme/jellysquid/mods/sodium/client/render/chunk/terrain/material/Material;)V"))
     private void gtlcore$quad(BlockRenderContext context, ChunkModelBuilder builder, Vec3 offset,
                               Material material, BakedQuadView quad, int[] colors, QuadLightData light, CallbackInfo ci) {
         var capture = ((TerrainCapture.Holder) context).gtlcore$capture();

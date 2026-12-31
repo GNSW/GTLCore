@@ -7,7 +7,6 @@ import net.minecraft.resources.ResourceLocation;
 import com.mojang.blaze3d.vertex.VertexConsumer;
 import com.mojang.blaze3d.vertex.VertexFormat;
 import com.mojang.blaze3d.vertex.VertexMultiConsumer;
-
 import org.jetbrains.annotations.Nullable;
 
 /** Client-only API, usable from KubeJS client_scripts through Java.loadClass. No KubeJS dependency. */

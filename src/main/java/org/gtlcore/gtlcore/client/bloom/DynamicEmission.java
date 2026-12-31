@@ -5,13 +5,12 @@ import net.minecraft.resources.ResourceLocation;
 
 import com.mojang.blaze3d.systems.RenderSystem;
 import com.mojang.blaze3d.vertex.*;
+import org.jetbrains.annotations.Nullable;
+import org.joml.Matrix4fc;
 
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Objects;
-
-import org.jetbrains.annotations.Nullable;
-import org.joml.Matrix4fc;
 
 import static org.lwjgl.opengl.GL33C.*;
 
@@ -125,6 +124,7 @@ public final class DynamicEmission {
     }
 
     private static final class Batch {
+
         final BufferBuilder builder = new BufferBuilder(4096);
         ResourceLocation texture;
         int textureId;

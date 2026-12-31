@@ -207,7 +207,8 @@ public final class EmissiveAliases {
     private static void request(ResourceLocation sprite) {
         // A missing file, unsupported custom sprite or occupied alias can never cause a loop.
         if (!reserved(sprite) && !sprite.getPath().equals("missingno") && !discovered.contains(sprite) && !observed.contains(sprite) &&
-                !BloomMetadata.matchesTexture(sprite) && observed.add(sprite)) requests.add(sprite);
+                !BloomMetadata.matchesTexture(sprite) && observed.add(sprite))
+            requests.add(sprite);
     }
 
     static boolean reserved(ResourceLocation sprite) {

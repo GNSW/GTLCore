@@ -153,7 +153,8 @@ public final class BloomClient {
 
     private static void stage(RenderLevelStageEvent event) {
         if (camera == null || event.getStage() != RenderLevelStageEvent.Stage.AFTER_SOLID_BLOCKS ||
-                ShaderCompat.shadowPass()) return;
+                ShaderCompat.shadowPass())
+            return;
         frustum = event.getFrustum();
         fogStart = RenderSystem.getShaderFogStart();
         fogEnd = RenderSystem.getShaderFogEnd();

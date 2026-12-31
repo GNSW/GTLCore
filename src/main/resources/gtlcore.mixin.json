@@ -8,6 +8,7 @@
   "client": [
     "gtm.cover.TagFilterGuiMixin",
     "mc.client.C2FirstClickMixin",
+    "mc.client.CubicSamplerMixin",
     "mc.client.MultiLineEditBoxAccessor",
     "mc.client.IndexCompoundTagAccessor",
     "mc.client.IndexStackTagMixin",
@@ -62,6 +63,8 @@
     "ldlib.client.PreviewWorldStorageMixin",
     "mc.client.PreviewReloadMixin",
     "mc.client.WorldOpenFlowsMixin",
+    "ae2.client.AEBaseBlockEntityBoundsMixin",
+    "ae2.client.EmbeddiumCableRenderMixin",
     "ae2.client.BuiltInModelHooksAccessor",
     "ae2.client.ModelBakeryMixin",
     "ae2.gui.CraftAmountScreenMixin",

@@ -9,6 +9,7 @@ import net.minecraft.server.packs.resources.Resource;
 import net.minecraft.server.packs.resources.ResourceManager;
 
 import com.google.gson.*;
+import org.jetbrains.annotations.Nullable;
 
 import java.awt.image.BufferedImage;
 import java.io.ByteArrayInputStream;
@@ -24,12 +25,25 @@ final class SurfaceMaterialResources {
     private record Profile(String hash, String category, int width, int height, int frameWidth, int frameHeight,
                            String structure, ResourceLocation mask, String maskHash) {}
 
-    private record Pair(Resource specular, Resource normal) {}
+    private record Key(ResourceLocation sprite, boolean normal, double strength, PbrStyle style) {}
 
-    private record Key(ResourceLocation sprite, double strength, double normalStrength, boolean normals, PbrStyle style) {}
+    private record Panel(int width, int height, int frameWidth, int frameHeight, double strength, PbrStyle style) {}
 
     private Map<ResourceLocation, Profile> profiles;
-    private final Map<Key, Optional<Pair>> cache = new HashMap<>();
+    private final Map<Key, Optional<Resource>> cache = new HashMap<>();
+    private final Map<Panel, byte[]> panelNormals = new HashMap<>();
+
+    // Oculus requests both channels consecutively. Only keep the last validated source
+    // and its generated specular pixels available to the emission merge in this session.
+    private Profile lastProfile;
+    private Resource lastSource, lastSpecular;
+    private BufferedImage albedo, specular;
+
+    @Nullable
+    BufferedImage decoded(Resource resource) {
+        if (resource == lastSource) return albedo;
+        return resource == lastSpecular ? specular : null;
+    }
 
     // Bound by the small profile table. Metadata eligibility and both material channels
     // share one source lookup; never keep a second copy of the block atlas in this cache.
@@ -39,7 +53,8 @@ final class SurfaceMaterialResources {
         if (!BloomConfig.surfaces() || normal && !BloomConfig.normals()) return false;
         if (profiles == null) profiles = readProfiles(manager);
         Profile profile = profiles.get(sprite);
-        return profile != null && (!normal || !profile.structure().equals("none"));
+        return profile != null && (!normal || profile.mask() != null ||
+                profile.structure().equals("panel") && BloomConfig.style() != PbrStyle.CLASSIC && BloomConfig.normalStrength() > 0);
     }
 
     Optional<Resource> source(ResourceManager manager, ResourceLocation sprite) {
@@ -48,9 +63,9 @@ final class SurfaceMaterialResources {
     }
 
     Optional<Resource> resource(ResourceManager manager, ResourceLocation sprite, Resource source, boolean normal) {
-        Key key = new Key(sprite, BloomConfig.surfaceStrength(), BloomConfig.normalStrength(), BloomConfig.normals(), BloomConfig.style());
-        Optional<Pair> pair = cache.computeIfAbsent(key, k -> generate(manager, k, profiles.get(sprite), source));
-        return pair.map(p -> normal ? p.normal() : p.specular());
+        double strength = normal ? BloomConfig.normalStrength() : BloomConfig.surfaceStrength();
+        Key key = new Key(sprite, normal, strength, BloomConfig.style());
+        return cache.computeIfAbsent(key, k -> generate(manager, k, profiles.get(sprite), source));
     }
 
     private static Map<ResourceLocation, Profile> readProfiles(ResourceManager manager) {
@@ -89,41 +104,80 @@ final class SurfaceMaterialResources {
         }
     }
 
-    private static Optional<Pair> generate(ResourceManager manager, Key key, Profile p, Resource source) {
+    private Optional<Resource> generate(ResourceManager manager, Key key, Profile p, Resource source) {
         try {
-            byte[] bytes = read(source, 4 * 1024 * 1024);
-            if (!sha256(bytes).equals(p.hash())) return Optional.empty();
-            BufferedImage base = LabPbrPixels.decodePng(bytes);
-            if (base.getWidth() != p.width() || base.getHeight() != p.height()) return Optional.empty();
-            var animation = source.metadata().getSection(AnimationMetadataSection.SERIALIZER).orElse(AnimationMetadataSection.EMPTY);
-            var frame = animation.calculateFrameSize(p.width(), p.height());
-            if (frame.width() != p.frameWidth() || frame.height() != p.frameHeight()) return Optional.empty();
-            BufferedImage mask = null;
-            if (key.normals() && p.mask() != null) {
-                Optional<Resource> mr = manager.getResource(p.mask());
-                if (mr.isPresent()) {
-                    byte[] mb = read(mr.get(), 4 * 1024 * 1024);
-                    if (sha256(mb).equals(p.maskHash())) {
-                        BufferedImage candidate = LabPbrPixels.decodePng(mb);
-                        if (candidate.getWidth() == p.width() && candidate.getHeight() == p.height()) mask = candidate;
-                    }
-                }
+            if (lastSource != source || lastProfile != p) {
+                lastProfile = p;
+                lastSource = source;
+                albedo = specular = null;
+                lastSpecular = null;
+                albedo = load(source, p);
             }
-            // Connected-texture layouts can rearrange subtiles; without the actual topology,
-            // color-neighborhood derivatives across their atlas boundaries are not meaningful.
-            // Keep the semantic uniform finish and no normals for these exact CTM profiles.
-            double variation = key.sprite().getPath().endsWith("_ctm") ? 0.0 : key.strength();
-            SurfaceMaterialPixels.Result result = SurfaceMaterialPixels.generate(base, p.category(), p.frameWidth(), p.frameHeight(),
-                    mask, variation, key.normalStrength(), key.style(), key.normals() && p.structure().equals("panel"));
-            return Optional.of(new Pair(resource(source, result.specular()), result.normal() == null ? null : resource(source, result.normal())));
+            if (albedo == null) return Optional.empty();
+
+            boolean panel = p.structure().equals("panel");
+            Panel layout = null;
+            if (key.normal() && panel && opaque(albedo)) {
+                // Opaque panel normals depend only on frame geometry and bevel parameters.
+                // Each sprite still carries its own pack and animation metadata.
+                layout = new Panel(p.width(), p.height(), p.frameWidth(), p.frameHeight(), key.strength(), key.style());
+                byte[] png = panelNormals.get(layout);
+                if (png != null) return Optional.of(resource(source, png));
+            }
+            BufferedImage mask = null;
+            if (key.normal() && p.mask() != null) {
+                Optional<Resource> mr = manager.getResource(p.mask());
+                if (mr.isEmpty()) return Optional.empty();
+                byte[] bytes = read(mr.get(), 4 * 1024 * 1024);
+                if (!sha256(bytes).equals(p.maskHash())) return Optional.empty();
+                mask = LabPbrPixels.decodePng(bytes);
+                if (mask.getWidth() != p.width() || mask.getHeight() != p.height()) return Optional.empty();
+            }
+
+            // A connected sprite rearranges subtiles, so derivatives across boundaries are invalid.
+            double variation = key.normal() || key.sprite().getPath().endsWith("_ctm") ? 0.0 : key.strength();
+            var result = SurfaceMaterialPixels.generate(albedo, p.category(), p.frameWidth(), p.frameHeight(),
+                    mask, variation, key.normal() ? key.strength() : 0, key.style(), panel, !key.normal(), key.normal());
+            BufferedImage image = key.normal() ? result.normal() : result.specular();
+            if (image == null) return Optional.empty();
+            byte[] png = LabPbrPixels.encodePng(image);
+            Resource generated = resource(source, png);
+            if (layout != null) panelNormals.put(layout, png);
+            if (!key.normal()) {
+                lastSpecular = generated;
+                specular = image;
+            }
+            return Optional.of(generated);
         } catch (Exception failure) {
             GTLCore.LOGGER.warn("Surface material ignored for {}: {}", key.sprite(), failure.toString());
             return Optional.empty();
         }
     }
 
-    private static Resource resource(Resource source, BufferedImage image) throws Exception {
-        byte[] bytes = LabPbrPixels.encodePng(image);
+    @Nullable
+    private static BufferedImage load(Resource source, Profile p) throws Exception {
+        byte[] bytes = read(source, 4 * 1024 * 1024);
+        if (!sha256(bytes).equals(p.hash())) return null;
+        BufferedImage image = LabPbrPixels.decodePng(bytes);
+        if (image.getWidth() != p.width() || image.getHeight() != p.height()) return null;
+        var animation = source.metadata().getSection(AnimationMetadataSection.SERIALIZER).orElse(AnimationMetadataSection.EMPTY);
+        var frame = animation.calculateFrameSize(p.width(), p.height());
+        return frame.width() == p.frameWidth() && frame.height() == p.frameHeight() ? image : null;
+    }
+
+    private static boolean opaque(BufferedImage image) {
+        if (!image.getColorModel().hasAlpha()) return true;
+        int width = image.getWidth();
+        int[] row = new int[width];
+        for (int y = 0; y < image.getHeight(); y++) {
+            image.getRGB(0, y, width, 1, row, 0, width);
+            for (int pixel : row)
+                if (pixel >>> 24 != 255) return false;
+        }
+        return true;
+    }
+
+    private static Resource resource(Resource source, byte[] bytes) {
         return new Resource(source.source(), () -> new ByteArrayInputStream(bytes), source::metadata);
     }
 

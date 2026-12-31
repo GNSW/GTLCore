@@ -33,8 +33,9 @@ public final class BridgeMixinPlugin implements IMixinConfigPlugin {
         if (mixin.equals("org.gtlcore.gtlcore.mixin.extendedae.BlockFishbigMixin")) {
             return mods != null && mods.getModFileById("expatternprovider") != null;
         }
-        if (!mixin.startsWith("org.gtlcore.gtlcore.mixin.bloom.")) return true;
-        if (mods != null && mods.getModFileById("gtlbloom") != null) return false;
+        boolean bloom = mixin.startsWith("org.gtlcore.gtlcore.mixin.bloom.");
+        if (!bloom && !mixin.endsWith(".ae2.client.EmbeddiumCableRenderMixin")) return true;
+        if (bloom && mods != null && mods.getModFileById("gtlbloom") != null) return false;
         if (mixin.contains(".Embeddium")) {
             var file = mods == null ? null : mods.getModFileById("embeddium");
             return file != null && file.getMods().stream().anyMatch(mod -> mod.getModId().equals("embeddium") &&

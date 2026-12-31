@@ -172,10 +172,7 @@ public final class BloomRules {
     }
 
     static synchronized void scriptBlock(BlockRule rule, boolean add) {
-        if (add ? scriptBlocks.add(rule) : scriptBlocks.remove(rule)) {
-            if (add) EmissiveAliases.addedBlock(rule.block());
-            publish();
-        }
+        if (add ? scriptBlocks.add(rule) : scriptBlocks.remove(rule)) publish();
     }
 
     static synchronized void scriptTexture(ResourceLocation texture, boolean add) {
@@ -183,6 +180,7 @@ public final class BloomRules {
     }
 
     static synchronized void clearScripts() {
+        if (scriptBlocks.isEmpty() && scriptTextures.isEmpty()) return;
         scriptBlocks.clear();
         scriptTextures.clear();
         publish();
@@ -219,10 +217,11 @@ public final class BloomRules {
         }
         var textures = new HashSet<>(loaded.textures());
         textures.addAll(scriptTextures);
-        Set<ResourceLocation> previousTextures = snapshot.textures();
-        Set<BlockState> previousBlocks = snapshot.blocks();
+        boolean blocksChanged = !snapshot.blocks().equals(blocks);
+        boolean texturesChanged = !snapshot.textures().equals(textures);
+        if (!blocksChanged && !texturesChanged) return;
         snapshot = new Snapshot(Set.copyOf(blocks), Set.copyOf(textures));
-        if (!previousTextures.equals(snapshot.textures()) || !previousBlocks.equals(snapshot.blocks())) ShaderEmissionBridge.rulesChanged();
+        ShaderEmissionBridge.rulesChanged(blocksChanged, texturesChanged);
         BloomClient.requestRebuild();
     }
 

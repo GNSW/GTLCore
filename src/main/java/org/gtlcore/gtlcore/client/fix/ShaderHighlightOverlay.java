@@ -79,18 +79,20 @@ public final class ShaderHighlightOverlay {
         if (event.getStage() != RenderLevelStageEvent.Stage.AFTER_PARTICLES) {
             return;
         }
+        var entries = BlockHighlightHandler.entries();
+        if (entries.isEmpty() && controllerMark == null) return;
         Minecraft mc = Minecraft.getInstance();
         ClientLevel level = mc.level;
         if (level == null) {
             return;
         }
 
-        BlockHighlightHandler.removeExpired(System.currentTimeMillis());
-        boolean blink = BlockHighlightHandler.blink();
+        if (!entries.isEmpty()) BlockHighlightHandler.removeExpired(System.currentTimeMillis());
         AABB controllerBox = activeControllerBox(level);
-        if (!blink && controllerBox == null) {
-            return;
-        }
+        // Acquiring the shared buffer can flush another render type even if we draw no lines.
+        int first = !entries.isEmpty() && BlockHighlightHandler.blink() ? 0 : entries.size();
+        while (first < entries.size() && !entries.get(first).dim().equals(level.dimension())) first++;
+        if (first == entries.size() && controllerBox == null) return;
 
         PoseStack poseStack = event.getPoseStack();
         var camera = event.getCamera().getPosition();
@@ -98,14 +100,14 @@ public final class ShaderHighlightOverlay {
         var consumer = bufferSource.getBuffer(HIGHLIGHT_LINES);
 
         poseStack.pushPose();
-        if (blink) {
-            for (BlockHighlightHandler.Entry entry : BlockHighlightHandler.entries()) {
-                if (!entry.dim().equals(level.dimension())) {
-                    continue;
-                }
-                AABB box = entry.box().move(-camera.x, -camera.y, -camera.z);
-                LevelRenderer.renderLineBox(poseStack, consumer, box, 1.0F, 0.0F, 0.0F, 1.0F);
-            }
+        for (int i = first; i < entries.size(); i++) {
+            var entry = entries.get(i);
+            if (!entry.dim().equals(level.dimension())) continue;
+            AABB box = entry.box();
+            LevelRenderer.renderLineBox(poseStack, consumer,
+                    box.minX - camera.x, box.minY - camera.y, box.minZ - camera.z,
+                    box.maxX - camera.x, box.maxY - camera.y, box.maxZ - camera.z,
+                    1.0F, 0.0F, 0.0F, 1.0F);
         }
         if (controllerBox != null) {
             LevelRenderer.renderLineBox(poseStack, consumer, controllerBox.move(-camera.x, -camera.y, -camera.z),

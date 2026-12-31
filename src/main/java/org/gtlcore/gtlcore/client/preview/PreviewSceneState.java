@@ -123,6 +123,7 @@ public final class PreviewSceneState {
     }
 
     public static void releaseInvisible() {
+        if (LIVE.isEmpty()) return;
         for (var scene : List.copyOf(LIVE)) {
             if (scene.key != null && PreviewFrameBudget.frame() - scene.lastRendered > 2) scene.release();
         }

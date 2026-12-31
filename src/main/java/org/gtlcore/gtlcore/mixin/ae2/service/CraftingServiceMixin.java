@@ -39,9 +39,11 @@ import appeng.crafting.CraftingLink;
 import appeng.crafting.execution.CraftingSubmitResult;
 import appeng.hooks.ticking.TickHandler;
 import appeng.me.cluster.implementations.CraftingCPUCluster;
+import appeng.me.helpers.InterestManager;
 import appeng.me.service.CraftingService;
 import appeng.me.service.helpers.NetworkCraftingProviders;
 import com.google.common.collect.ImmutableSet;
+import com.llamalad7.mixinextras.injector.ModifyExpressionValue;
 import org.apache.commons.lang3.mutable.MutableObject;
 import org.objectweb.asm.Opcodes;
 import org.spongepowered.asm.mixin.Final;
@@ -68,7 +70,10 @@ public abstract class CraftingServiceMixin implements IMaxFastCraftingProviderVe
 
     @Override
     public void gtlcore$expectGraphOutput(AEKey key) {
-        this.currentlyCrafting.add(key);
+        // Providers can return items synchronously inside pushPattern. Make
+        // them routable now, but leave AE's last notified set intact until
+        // onServerEndTick computes the changes for crafting-card emitters.
+        this.gtlcore$pendingGraphOutputs.add(key);
         this.lastProcessedCraftingLogicChangeTick = -1;
     }
 
@@ -137,6 +142,9 @@ public abstract class CraftingServiceMixin implements IMaxFastCraftingProviderVe
     @Unique
     private Set<AEKey> gtlcore$lastTransfiniteRequests;
 
+    @Unique
+    private Set<AEKey> gtlcore$pendingGraphOutputs;
+
     @Shadow(remap = false)
     @Final
     private IGrid grid;
@@ -152,6 +160,10 @@ public abstract class CraftingServiceMixin implements IMaxFastCraftingProviderVe
     @Shadow(remap = false)
     @Final
     private Set<AEKey> currentlyCrafting;
+
+    @Shadow(remap = false)
+    @Final
+    private InterestManager<?> interestManager;
 
     @Shadow(remap = false)
     @Final
@@ -171,6 +183,7 @@ public abstract class CraftingServiceMixin implements IMaxFastCraftingProviderVe
                                                     IEnergyService energyService, CallbackInfo ci) {
         this.gtlcore$transfiniteControllers = new HashSet<>();
         this.gtlcore$lastTransfiniteRequests = Set.of();
+        this.gtlcore$pendingGraphOutputs = new HashSet<>();
     }
 
     @Override
@@ -221,6 +234,19 @@ public abstract class CraftingServiceMixin implements IMaxFastCraftingProviderVe
         for (TransfiniteComputationArrayMachine controller : this.gtlcore$transfiniteControllers) {
             controller.collectRequestingKeys(this.currentlyCrafting);
         }
+        // Both CPU types have now supplied their actual outstanding keys.
+        // Drop provisional pushes (including rejected or already returned
+        // ones) before AE queries watchers. A skipped tick never gets here.
+        this.gtlcore$pendingGraphOutputs.clear();
+    }
+
+    // An unfiltered crafting card watches every request. AE stores these
+    // watchers separately from the key map tested by the request diff.
+    @ModifyExpressionValue(method = "onServerEndTick",
+                           at = @At(value = "INVOKE", target = "Lcom/google/common/collect/Multimap;isEmpty()Z", ordinal = 0),
+                           remap = false)
+    private boolean gtlcore$noRequestWatchers(boolean noKeyWatchers) {
+        return noKeyWatchers && this.interestManager.getAllStacksWatchers().isEmpty();
     }
 
     @Inject(method = "removeNode", at = @At("TAIL"), remap = false)
@@ -369,6 +395,10 @@ public abstract class CraftingServiceMixin implements IMaxFastCraftingProviderVe
         if (cir.getReturnValue()) {
             return;
         }
+        if (this.gtlcore$pendingGraphOutputs.contains(what)) {
+            cir.setReturnValue(true);
+            return;
+        }
         for (TransfiniteComputationArrayMachine controller : this.gtlcore$transfiniteControllers) {
             if (controller.isRequesting(what)) {
                 cir.setReturnValue(true);
@@ -380,6 +410,10 @@ public abstract class CraftingServiceMixin implements IMaxFastCraftingProviderVe
     @Inject(method = "isRequestingAny", at = @At("RETURN"), cancellable = true, remap = false)
     private void gtlcore$isTransfiniteRequestingAny(CallbackInfoReturnable<Boolean> cir) {
         if (cir.getReturnValue()) {
+            return;
+        }
+        if (!this.gtlcore$pendingGraphOutputs.isEmpty()) {
+            cir.setReturnValue(true);
             return;
         }
         for (TransfiniteComputationArrayMachine controller : this.gtlcore$transfiniteControllers) {

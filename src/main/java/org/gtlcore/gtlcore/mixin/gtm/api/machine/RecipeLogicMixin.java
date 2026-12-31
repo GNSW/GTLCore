@@ -15,10 +15,13 @@ import com.gregtechceu.gtceu.api.capability.recipe.IO;
 import com.gregtechceu.gtceu.api.capability.recipe.IRecipeCapabilityHolder;
 import com.gregtechceu.gtceu.api.capability.recipe.ItemRecipeCapability;
 import com.gregtechceu.gtceu.api.capability.recipe.RecipeCapability;
+import com.gregtechceu.gtceu.api.machine.feature.IOverclockMachine;
 import com.gregtechceu.gtceu.api.machine.feature.IRecipeLogicMachine;
 import com.gregtechceu.gtceu.api.machine.feature.ITieredMachine;
+import com.gregtechceu.gtceu.api.machine.multiblock.WorkableElectricMultiblockMachine;
 import com.gregtechceu.gtceu.api.machine.trait.RecipeLogic;
 import com.gregtechceu.gtceu.api.recipe.GTRecipe;
+import com.gregtechceu.gtceu.api.recipe.RecipeHelper;
 import com.gregtechceu.gtceu.api.recipe.logic.OCParams;
 import com.gregtechceu.gtceu.api.recipe.logic.OCResult;
 import com.gregtechceu.gtceu.common.machine.multiblock.electric.research.ResearchStationMachine;
@@ -147,7 +150,7 @@ public abstract class RecipeLogicMixin implements ILockRecipe, IRecipeStatus {
             }
             return true;
         }
-        return io == IO.OUT && handleRecipeOutput(this.machine, recipe);
+        return handleRecipeInput(this.machine, recipe);
     }
 
     @Unique
@@ -308,7 +311,11 @@ public abstract class RecipeLogicMixin implements ILockRecipe, IRecipeStatus {
                 if (this.isLock) this.lockRecipe = match;
                 return true;
             }
-        }
+        } else if (!(this.machine instanceof WorkableElectricMultiblockMachine) &&
+                this.machine instanceof IOverclockMachine overclockMachine &&
+                RecipeHelper.getRecipeEUtTier(match) > overclockMachine.getMaxOverclockTier()) {
+                    RecipeResult.of(this.machine, RecipeResult.FAIL_VOLTAGE_TIER);
+                }
         return false;
     }
 
@@ -325,9 +332,7 @@ public abstract class RecipeLogicMixin implements ILockRecipe, IRecipeStatus {
         }
         this.machine.afterWorking();
         if (this.lastRecipe != null) {
-            // Respect custom output handling (e.g. the research station
-            // writes its data item directly to the object holder).
-            this.handleRecipeIO(this.lastRecipe, IO.OUT);
+            handleRecipeOutput(this.machine, this.lastRecipe);
             if (this.machine instanceof ISuspendableMachine suspendableMachine && suspendableMachine.gtlcore$isSuspendAfterFinish()) {
                 this.setStatus(RecipeLogic.Status.SUSPEND);
                 suspendableMachine.gtlcore$setSuspendAfterFinish(false);

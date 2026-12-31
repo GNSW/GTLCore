@@ -229,6 +229,17 @@ public record ModuleRenderInfo(
         return flipped ? rollFace(face, newModuleFront) : face;
     }
 
+    // 正面朝上/朝下时模块绕正面轴滚动的角度由 moduleUp 给出，applyBlockRotation 只处理水平正面，
+    // 这里必须复用 applyGTTransform 的完整旋转；否则模块里带朝向的方块和结构对不上。
+    public static Direction calculateBlockFacing(Direction originalFace, Direction newModuleFront, Direction newModuleUp,
+                                                 boolean flipped) {
+        if (newModuleFront.getAxis() != Direction.Axis.Y) {
+            return calculateBlockFacing(originalFace, newModuleFront, flipped);
+        }
+        BlockPos facing = new BlockPos(originalFace.getStepX(), originalFace.getStepY(), originalFace.getStepZ());
+        return vectorToDirection(applyGTTransform(facing, newModuleFront, newModuleUp, flipped));
+    }
+
     /**
      * 绕正面轴滚 180°，用在翻转的模块上：正面轴上的两个方向不变，另外两个轴各自互换。
      * 不能借 {@link #rotateByFrontAxis} 算——那四个分支是在已 yaw 的坐标系里定的离散映射，

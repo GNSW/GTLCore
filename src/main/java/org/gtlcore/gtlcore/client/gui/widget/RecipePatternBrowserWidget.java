@@ -2,6 +2,7 @@ package org.gtlcore.gtlcore.client.gui.widget;
 
 import org.gtlcore.gtlcore.api.gui.RecipePatternLabelWidget;
 import org.gtlcore.gtlcore.api.gui.RecipePatternUiTextures;
+import org.gtlcore.gtlcore.api.gui.TagDropField;
 import org.gtlcore.gtlcore.client.ae2.wireless.UniversalSearch;
 import org.gtlcore.gtlcore.common.machine.multiblock.part.ae.MERecipePatternBufferPartMachine;
 import org.gtlcore.gtlcore.integration.ae2.handler.MERecipePatternFilter;
@@ -159,7 +160,7 @@ public class RecipePatternBrowserWidget extends WidgetGroup {
 
     private WidgetGroup createSearchPage() {
         WidgetGroup view = new WidgetGroup(0, 0, 332, 226).setClientSideWidget();
-        TextFieldWidget field = new TextFieldWidget(4, 4, 210, 18, () -> search, value -> search = value) {
+        TextFieldWidget field = new TagDropField(4, 4, 210, 18, () -> search, value -> search = value, () -> TagDropField.Mode.MATERIAL) {
 
             @Override
             public boolean keyPressed(int keyCode, int scanCode, int modifiers) {
@@ -172,7 +173,6 @@ public class RecipePatternBrowserWidget extends WidgetGroup {
         }.setMaxStringLength(MERecipePatternFilter.MAX_EXPRESSION_LENGTH)
                 .setBordered(false).setTextColor(0xFFFFFFFF).setBackground(RecipePatternUiTextures.INPUT_BACKGROUND);
         field.setHoverTooltips(Component.translatable(PREFIX + "search_hint"));
-        enableMaterialDrop(field, value -> search = value);
         view.addWidget(field);
         view.addWidget(button(220, 4, 48, 18, () -> text("search"), this::submitSearch));
         view.addWidget(button(272, 4, 56, 18, () -> text("visibility." + searchVisibility.name().toLowerCase(Locale.ROOT)),
@@ -249,11 +249,11 @@ public class RecipePatternBrowserWidget extends WidgetGroup {
                 () -> isWhitelistMode() ? text(whitelistActive ? "whitelist_active" : "whitelist_inactive", whitelistFilteredCount) : blockedCounts(), MUTED_COLOR));
         view.addWidget(button(4, 32, 74, 18, () -> Component.translatable(ruleTarget.translationKey()).getString(),
                 () -> ruleTarget = Target.values()[(ruleTarget.ordinal() + 1) % Target.values().length]));
-        TextFieldWidget field = new TextFieldWidget(82, 32, 206, 18, () -> ruleExpression, value -> ruleExpression = value)
+        TextFieldWidget field = new TagDropField(82, 32, 206, 18, () -> ruleExpression, value -> ruleExpression = value,
+                () -> ruleTarget == Target.RECIPE_ID ? TagDropField.Mode.ID : TagDropField.Mode.MATERIAL)
                 .setMaxStringLength(MERecipePatternFilter.MAX_EXPRESSION_LENGTH)
                 .setBordered(false).setTextColor(0xFFFFFFFF).setBackground(RecipePatternUiTextures.INPUT_BACKGROUND);
         field.setHoverTooltips(Component.translatable(PREFIX + "rule_hint"), Component.translatable(PREFIX + "lists_hint"));
-        enableMaterialDrop(field, value -> ruleExpression = value);
         view.addWidget(field);
         view.addWidget(button(292, 32, 36, 18, () -> text("add_rule"), () -> {
             if (ruleExpression.isBlank()) return;
@@ -337,16 +337,6 @@ public class RecipePatternBrowserWidget extends WidgetGroup {
                 if (!hints.isEmpty()) gui.getModularUIGui().setHoverTooltip(List.copyOf(hints), ItemStack.EMPTY, null, null);
             }
         }.setHoverTexture(RecipePatternUiTextures.BUTTON_HOVER);
-    }
-
-    private void enableMaterialDrop(TextFieldWidget field, Consumer<String> responder) {
-        field.setDraggingConsumer(value -> materialId(value) != null, null, null, value -> {
-            String id = materialId(value);
-            if (id != null) {
-                responder.accept(id);
-                field.setCurrentString(id);
-            }
-        });
     }
 
     private static String materialId(Object value) {

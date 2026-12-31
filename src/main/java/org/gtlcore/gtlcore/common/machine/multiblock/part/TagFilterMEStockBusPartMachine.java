@@ -1,5 +1,6 @@
 package org.gtlcore.gtlcore.common.machine.multiblock.part;
 
+import org.gtlcore.gtlcore.api.gui.TagDropField;
 import org.gtlcore.gtlcore.api.gui.TagFilterConfigurator;
 import org.gtlcore.gtlcore.api.machine.trait.MEPart.IMEAutoRequestPart;
 import org.gtlcore.gtlcore.api.machine.trait.MEPart.IModifiableSyncOffset;
@@ -253,7 +254,7 @@ public class TagFilterMEStockBusPartMachine extends MEInputBusPartMachine
     public IFancyConfigurator createTagFilterConfigurator() {
         return new TagFilterConfigurator(
                 this::getTagWhite, value -> tagWhite = value,
-                this::getTagBlack, value -> tagBlack = value);
+                this::getTagBlack, value -> tagBlack = value, TagDropField.Mode.ITEM);
     }
 
     private class ExportOnlyAEStockingItemList extends ExportOnlyAEItemList implements IOptimizedMEList {

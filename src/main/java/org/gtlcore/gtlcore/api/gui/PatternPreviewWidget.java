@@ -205,7 +205,7 @@ public class PatternPreviewWidget extends WidgetGroup {
                     }
                     if (hoverPosFace != null) {
                         var state = getDummyWorld().getBlockState(hoverPosFace.pos);
-                        hoverItem = state.getBlock().getCloneItemStack(getDummyWorld(), hoverPosFace.pos, state);
+                        hoverItem = PreviewMachineIndex.pick(getDummyWorld(), hoverPosFace.pos, state);
                     }
                     BlockPosFace tmp = dragging ? clickPosFace : hoverPosFace;
                     if (selectedPosFace != null || tmp != null) {
@@ -295,7 +295,7 @@ public class PatternPreviewWidget extends WidgetGroup {
                 // Some positions have a pick-block stack but no material entry.
                 if (material == null) {
                     var state = LEVEL.getBlockState(pos);
-                    material = AEItemKey.of(state.getBlock().getCloneItemStack(LEVEL, pos, state));
+                    material = AEItemKey.of(PreviewMachineIndex.pick(LEVEL, pos, state));
                 }
                 if (material == null) return false;
                 var alternatives = candidatesByPredicate.computeIfAbsent(predicate, key -> Stream.concat(key.common.stream(), key.limited.stream())
@@ -1173,7 +1173,7 @@ public class PatternPreviewWidget extends WidgetGroup {
                     if (localPos.equals(moduleControllerPosInShape)) {
                         newFace = moduleFront;
                     } else {
-                        newFace = ModuleRenderInfo.calculateBlockFacing(originalFace, moduleFront, flipped);
+                        newFace = ModuleRenderInfo.calculateBlockFacing(originalFace, moduleFront, moduleUp, flipped);
                     }
 
                     if (rotationState.test(newFace)) {
@@ -1184,7 +1184,12 @@ public class PatternPreviewWidget extends WidgetGroup {
 
             // 翻转的模块在实机上是"扳手点正面两下"，也就是 upwardsFacing 取反；
             // 预览的 checkPatternAt 直接读方块状态的这个属性，所以这里必须跟着改，否则模块不会成型。
-            if (flipped && blockState.hasProperty(IMachineBlock.UPWARDS_FACING_PROPERTY)) {
+            // 正面朝上/朝下的模块，该属性存的是模块局部 +Y 指向的水平方向（moduleUp），
+            // 不写它时模块 pattern 会按默认 NORTH 做滚转，朝下的模块不会成型。
+            if (moduleFront.getAxis() == Direction.Axis.Y && moduleUp.getAxis() != Direction.Axis.Y &&
+                    blockState.hasProperty(IMachineBlock.UPWARDS_FACING_PROPERTY)) {
+                blockState = blockState.setValue(IMachineBlock.UPWARDS_FACING_PROPERTY, moduleUp);
+            } else if (flipped && blockState.hasProperty(IMachineBlock.UPWARDS_FACING_PROPERTY)) {
                 blockState = blockState.setValue(IMachineBlock.UPWARDS_FACING_PROPERTY,
                         blockState.getValue(IMachineBlock.UPWARDS_FACING_PROPERTY).getOpposite());
             }
@@ -1222,8 +1227,7 @@ public class PatternPreviewWidget extends WidgetGroup {
             var entry = entries.next();
             BlockPos pos = entry.getKey();
             BlockState blockState = materials == null ? world.getBlockState(pos) : entry.getValue().getBlockState();
-            ItemStack itemStack = materials == null ? PreviewMachineIndex.pick(world, pos, blockState) :
-                    blockState.getBlock().getCloneItemStack(world, pos, blockState);
+            ItemStack itemStack = PreviewMachineIndex.pick(world, pos, blockState);
 
             if (itemStack.isEmpty() && !blockState.getFluidState().isEmpty()) {
                 Fluid fluid = blockState.getFluidState().getType();

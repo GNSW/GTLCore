@@ -1,6 +1,7 @@
 package org.gtlcore.gtlcore.integration.ae2.wireless;
 
 import org.gtlcore.gtlcore.GTLCore;
+import org.gtlcore.gtlcore.common.item.manipulator.ManipulatorTask;
 
 import net.minecraft.core.BlockPos;
 import net.minecraft.server.level.ServerLevel;
@@ -39,7 +40,7 @@ public final class WirelessBindingToolPlacementHandler {
         if (!(event.getEntity() instanceof ServerPlayer player) || !player.isShiftKeyDown()) {
             return;
         }
-        if (event.getPlacedBlock().isAir()) {
+        if (event.getPlacedBlock().isAir() || ManipulatorTask.suppressesAutoBinding(event)) {
             return;
         }
         ItemStack stack = WirelessBindingToolLocator.find(player);

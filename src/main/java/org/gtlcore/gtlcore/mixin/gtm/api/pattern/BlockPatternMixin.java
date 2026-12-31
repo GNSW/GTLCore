@@ -30,6 +30,7 @@ import com.lowdragmc.lowdraglib.utils.BlockInfo;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.StairBlock;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.block.state.properties.BlockStateProperties;
 
@@ -356,8 +357,8 @@ public abstract class BlockPatternMixin implements BlockPatternAccessor {
     }
 
     /**
-     * @author .
-     * @reason .
+     * @author 大肥鱼
+     * @reason 保留楼梯谓词指定的预览朝向，避免通用朝向重设把预览楼梯转错。
      */
     @Overwrite(remap = false)
     public BlockInfo[][][] getPreview(int[] repetition) {
@@ -409,7 +410,9 @@ public abstract class BlockPatternMixin implements BlockPatternAccessor {
             long packed = entry.getLongKey();
             var info = entry.getValue();
             var state = info.getBlockState();
-            if (state.hasProperty(BlockStateProperties.FACING) || state.hasProperty(BlockStateProperties.HORIZONTAL_FACING)) {
+            // 楼梯候选已由 StairsPatternHelper 这类谓词固定朝向；resetFacing 只按邻格是否为空猜方向，会转错并导致 JEI 预览匹配失败。
+            if (!(state.getBlock() instanceof StairBlock) &&
+                    (state.hasProperty(BlockStateProperties.FACING) || state.hasProperty(BlockStateProperties.HORIZONTAL_FACING))) {
                 resetFacing(BlockPos.of(packed), state, null, (p, f) -> {
                     BlockInfo adjacent = blocks.get(p.relative(f).asLong());
                     if (adjacent != null && adjacent.getBlockState().getBlock() != Blocks.AIR) return false;

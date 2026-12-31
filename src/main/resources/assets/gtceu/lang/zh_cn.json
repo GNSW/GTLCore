@@ -1047,6 +1047,7 @@
   "gtceu.recipe.fail.processing.plant.no.input": "未插入机器",
   "gtceu.recipe.fail.processing.plant.wrong.input": "插入的机器电压或配方类型不匹配",
   "gtceu.recipe.fail.reason": "配方失败原因：%s",
+  "gtceu.recipe.fail.rock_breaker.missing_fluid": "输入仓缺少所需流体",
   "gtceu.recipe.fail.rotor.different": "转子支架输入异常",
   "gtceu.recipe.fail.rotor.isEmpty": "缺少涡轮转子",
   "gtceu.recipe.fail.rotor_holder.tier": "转子支架等级太低",

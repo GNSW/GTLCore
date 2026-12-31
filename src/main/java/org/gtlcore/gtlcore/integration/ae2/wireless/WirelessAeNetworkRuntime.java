@@ -1,5 +1,7 @@
 package org.gtlcore.gtlcore.integration.ae2.wireless;
 
+import org.gtlcore.gtlcore.common.item.manipulator.ManipulatorTask;
+
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.core.GlobalPos;
@@ -197,7 +199,7 @@ public final class WirelessAeNetworkRuntime {
         if (event.getLevel() instanceof ServerLevel serverLevel) {
             invalidateTopology();
             COMPONENT_SNAPSHOTS.clear();
-            clearMemberBinding(serverLevel, event.getPos());
+            if (!ManipulatorTask.isCheckingPermission(event)) clearMemberBinding(serverLevel, event.getPos());
         }
     }
 
@@ -205,7 +207,7 @@ public final class WirelessAeNetworkRuntime {
         if (event.getLevel() instanceof ServerLevel serverLevel) {
             invalidateTopology();
             COMPONENT_SNAPSHOTS.clear();
-            clearMemberBinding(serverLevel, event.getPos());
+            if (!ManipulatorTask.isCheckingPermission(event)) clearMemberBinding(serverLevel, event.getPos());
         }
     }
 
@@ -754,7 +756,7 @@ public final class WirelessAeNetworkRuntime {
         COMPONENT_SNAPSHOTS.clear();
     }
 
-    private static void clearMemberBinding(ServerLevel level, BlockPos pos) {
+    public static void clearMemberBinding(ServerLevel level, BlockPos pos) {
         GlobalPos member = GlobalPos.of(level.dimension(), pos.immutable());
         clearMemberRetries(key -> key.pos().equals(member));
         forgetWiredConnectionChecksAt(member);

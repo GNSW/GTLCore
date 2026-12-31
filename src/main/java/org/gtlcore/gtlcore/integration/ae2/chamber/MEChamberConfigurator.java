@@ -1,6 +1,7 @@
 package org.gtlcore.gtlcore.integration.ae2.chamber;
 
 import org.gtlcore.gtlcore.api.gui.AdvancedMEConfigurator;
+import org.gtlcore.gtlcore.api.gui.TagDropField;
 import org.gtlcore.gtlcore.api.gui.TagFilterConfigurator;
 import org.gtlcore.gtlcore.api.machine.trait.MEPart.IModifiableSyncOffset;
 import org.gtlcore.gtlcore.common.machine.multiblock.part.TagFilterMEStockBusPartMachine;
@@ -45,7 +46,8 @@ public final class MEChamberConfigurator {
             case CIRCUIT -> createClientCircuitConfigurator(details);
             case SYNC_OFFSET -> createClientOffsetConfigurator(details.syncOffset());
             case TAG_FILTER -> new TagFilterConfigurator(
-                    details::tagWhite, value -> {}, details::tagBlack, value -> {});
+                    details::tagWhite, value -> {}, details::tagBlack, value -> {},
+                    details.itemStorage() ? TagDropField.Mode.ITEM : TagDropField.Mode.FLUID);
         };
         return createView(configurator);
     }
@@ -76,7 +78,8 @@ public final class MEChamberConfigurator {
                     () -> machine instanceof IModifiableSyncOffset configurable ? configurable.getOffset() : 0);
             case TAG_FILTER -> new TagFilterConfigurator(
                     () -> readWhitelist(machine), value -> setWhitelist(machine, value),
-                    () -> readBlacklist(machine), value -> setBlacklist(machine, value));
+                    () -> readBlacklist(machine), value -> setBlacklist(machine, value),
+                    machine instanceof TagFilterMEStockBusPartMachine ? TagDropField.Mode.ITEM : TagDropField.Mode.FLUID);
         };
     }
 

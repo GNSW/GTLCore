@@ -136,10 +136,28 @@ public abstract class WorkableMultiblockMachineMixin extends MultiblockControlle
         gtlcore$theoreticalParallel = 0;
     }
 
-    @Inject(method = "setActiveRecipeType", at = @At("TAIL"), remap = false)
-    public void afterSetActiveRecipeType(int activeRecipeType, CallbackInfo ci) {
-        if (!isRemote()) recipeLogic.updateTickSubscription();
+    @Shadow(remap = false)
+    private int activeRecipeType;
+
+    @WrapMethod(method = "setActiveRecipeType", remap = false)
+    private void gtlcore$invalidateRecipeCacheOnModeChange(int activeRecipeType, Operation<Void> original) {
+        boolean changed = this.activeRecipeType != activeRecipeType;
+        original.call(activeRecipeType);
+        if (!isRemote()) {
+            // 配方复用的快速路径不看 activeRecipeType；不标记作废会一直重复上一模式的配方。
+            if (changed && gtlcore$usesCachedRecipeFastPath(recipeLogic)) recipeLogic.markLastRecipeDirty();
+            recipeLogic.updateTickSubscription();
+        }
         gtlcore$theoreticalParallel = 0;
+    }
+
+    @Unique
+    private static boolean gtlcore$usesCachedRecipeFastPath(RecipeLogic logic) {
+        try {
+            return logic.getClass().getMethod("findAndHandleRecipe").getDeclaringClass() == RecipeLogic.class;
+        } catch (NoSuchMethodException e) {
+            return false;
+        }
     }
 
     /**

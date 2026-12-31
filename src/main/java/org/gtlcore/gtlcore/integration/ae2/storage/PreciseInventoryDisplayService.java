@@ -42,6 +42,16 @@ public final class PreciseInventoryDisplayService {
         return query.amounts;
     }
 
+    /** Keys for which the network contains a known non-decrementing generator. */
+    public static Set<AEKey> queryInfinite(MEStorage root, List<AEKey> keys, IActionSource source) {
+        if (source == null || keys.isEmpty()) return Set.of();
+        if (keys.size() > 256) throw new IllegalArgumentException("Display queries must be batched");
+        Query query = new Query(source);
+        query.visit(root, keys, 0);
+        if (query.exhausted) throw new IllegalStateException("Display query exceeded its traversal budget");
+        return query.infiniteStorages();
+    }
+
     private static final class Query {
 
         private final Map<AEKey, BigInteger> amounts = new HashMap<>();
@@ -113,6 +123,27 @@ public final class PreciseInventoryDisplayService {
                     if (amount.signum() > 0) amounts.merge(key, amount, BigInteger::add);
                 }
             });
+        }
+
+        private Set<AEKey> infiniteStorages() {
+            Set<AEKey> result = new HashSet<>();
+            otherStorages.forEach((storage, keys) -> {
+                if (!isInfiniteStorage(storage)) return;
+                for (AEKey key : keys) {
+                    checkBudget();
+                    if (storage.extract(key, Long.MAX_VALUE, Actionable.SIMULATE, source) == Long.MAX_VALUE) result.add(key);
+                }
+            });
+            return result;
+        }
+
+        private static boolean isInfiniteStorage(MEStorage storage) {
+            String type = storage.getClass().getName();
+            // 这些来源按需生成物品/流体且不扣库存；核心自己的无限磁盘是 BigInteger/Int128 有限库存，不算无限来源。
+            return type.equals("appeng.me.cells.CreativeCellInventory") ||
+                    type.equals("com.glodblock.github.extendedae.common.inventory.InfinityCellInventory") ||
+                    type.equals("org.gtlcore.gtlcore.integration.ae2.storage.CircuitInfinityCellInventory") ||
+                    type.equals("org.gtlcore.gtlcore.common.machine.VirtualIngredientSupplyMachine");
         }
     }
 }

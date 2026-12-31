@@ -814,6 +814,13 @@
   "gui.gtlcore.stellar_thermal_container": "恒星热力容器",
   "gui.gtlcore.tag_blacklist": "标签黑名单",
   "gui.gtlcore.tag_filter_config": "标签过滤配置",
+  "gui.gtlcore.tag_drop.choose": "选择要填入的内容",
+  "gui.gtlcore.tag_drop.item": "物品标签",
+  "gui.gtlcore.tag_drop.fluid": "流体标签",
+  "gui.gtlcore.tag_drop.item_id": "物品 ID",
+  "gui.gtlcore.tag_drop.fluid_id": "流体 ID",
+  "gui.gtlcore.tag_drop.empty": "没有可用标签，点击关闭",
+  "gui.gtlcore.tag_drop.too_long": "超出输入框长度限制，点击关闭",
   "gui.gtlcore.tag_whitelist": "标签白名单",
   "gui.gtlcore.tier_blocks": "等级方块",
   "gui.gtlcore.ultimate_terminal_settings": "终极终端设置",
@@ -2176,5 +2183,9 @@
   "message.gtlcore.pattern_tape.restored": "已成功还原 %s 并恢复所有样板与配置！",
   "tooltip.gtlcore.me_auto_request.enabled": "自动下单：开启（配置的材料不足时自动从ME网络下单）",
   "tooltip.gtlcore.me_auto_request.disabled": "自动下单：关闭（点击开启，配置的材料不足时自动下单）",
-  "gtlcore.creative.chest.ipc": "每次输出物品量"
+  "gtlcore.creative.chest.ipc": "每次输出物品量",
+  "tooltip.gtlcore.pipe.wire_cutter.laser": "§8使用剪线钳连接/断开激光管道",
+  "tooltip.gtlcore.pipe.wire_cutter.optical": "§8使用剪线钳连接/断开光缆",
+  "tooltip.gtlcore.pipe.wrench.basic": "§8使用扳手连接/断开管道",
+  "tooltip.gtlcore.pipe.wrench.blockable": "§8使用扳手连接/断开管道，潜行阻止外部从该面输入（管道内仍可向外部输出）"
 }

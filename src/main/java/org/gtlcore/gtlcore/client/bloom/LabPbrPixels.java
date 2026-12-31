@@ -1,5 +1,7 @@
 package org.gtlcore.gtlcore.client.bloom;
 
+import org.gtlcore.gtlcore.config.PbrStyle;
+
 import java.awt.image.BufferedImage;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
@@ -47,7 +49,15 @@ public final class LabPbrPixels {
      */
     public static BufferedImage generate(BufferedImage base, BufferedImage existingSpecular,
                                          boolean existingIsLabPbr, double strength) {
+        return generate(base, existingSpecular, existingIsLabPbr, strength, PbrStyle.CLASSIC, 0);
+    }
+
+    /** Peak channel preserves saturated indicators. An absolute curve avoids pumping across frames. */
+    public static BufferedImage generate(BufferedImage base, BufferedImage existingSpecular,
+                                         boolean existingIsLabPbr, double strength, PbrStyle style, double contrast) {
         Objects.requireNonNull(base, "base");
+        if (!Double.isFinite(contrast) || contrast < 0 || contrast > 1)
+            throw new IllegalArgumentException("Emission contrast outside [0, 1]");
         if (!Double.isFinite(strength) || strength < 0.0 || strength > 1.0)
             throw new IllegalArgumentException("Generated emission strength must be finite and in [0, 1]");
         if (existingSpecular != null) {
@@ -57,20 +67,26 @@ public final class LabPbrPixels {
                 throw new IllegalArgumentException("Existing specular map dimensions differ from base canvas");
         }
 
-        BufferedImage result = new BufferedImage(base.getWidth(), base.getHeight(), BufferedImage.TYPE_INT_ARGB);
-        for (int y = 0; y < base.getHeight(); y++) {
-            for (int x = 0; x < base.getWidth(); x++) {
-                int coverage = base.getRGB(x, y) >>> 24;
-                int emission = (int) Math.round(coverage * 254.0 * strength / 255.0);
-                int rgb = 0;
-                if (existingSpecular != null) {
-                    int pixel = existingSpecular.getRGB(x, y);
-                    rgb = pixel & 0x00FFFFFF;
-                    int previousEmission = pixel >>> 24;
-                    if (previousEmission != 255) emission = Math.max(emission, previousEmission);
-                }
-                result.setRGB(x, y, (emission << 24) | rgb);
+        int w = base.getWidth(), h = base.getHeight();
+        var result = new BufferedImage(w, h, BufferedImage.TYPE_INT_ARGB);
+        double amount = style.emissionContrast * contrast;
+        int[] pixels = new int[w];
+        int[] material = existingSpecular == null ? null : new int[w];
+        for (int y = 0; y < h; y++) {
+            base.getRGB(0, y, w, 1, pixels, 0, w);
+            if (material != null) existingSpecular.getRGB(0, y, w, 1, material, 0, w);
+            for (int x = 0; x < w; x++) {
+                int p = pixels[x];
+                int peak = Math.max(p & 255, Math.max(p >> 8 & 255, p >> 16 & 255));
+                double dark = (255 - peak) / 255.0;
+                double gain = 1 - amount * dark * dark * (3 - 2 * dark);
+                int emission = (int) Math.round((p >>> 24) * 254.0 * strength / 255.0 * gain);
+                int previous = material == null ? 0 : material[x];
+                int authored = previous >>> 24;
+                if (authored != 255) emission = Math.max(emission, authored);
+                pixels[x] = emission << 24 | previous & 0x00ffffff;
             }
+            result.setRGB(0, y, w, 1, pixels, 0, w);
         }
         return result;
     }

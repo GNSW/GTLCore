@@ -8,6 +8,8 @@ import net.minecraft.resources.ResourceLocation;
 import net.minecraft.server.packs.resources.Resource;
 import net.minecraft.server.packs.resources.ResourceManager;
 
+import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
+import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Pseudo;
 import org.spongepowered.asm.mixin.injection.At;
@@ -26,9 +28,14 @@ public abstract class OculusAtlasEmissionMixin {
 
     private static final String LOAD = "load(Lnet/minecraft/client/renderer/texture/TextureAtlas;Lnet/minecraft/server/packs/resources/ResourceManager;Lnet/irisshaders/iris/texture/pbr/loader/PBRTextureLoader$PBRTextureConsumer;)V";
 
-    @Inject(method = LOAD, at = @At("HEAD"), require = 1)
-    private void gtlcore$bloom$begin(TextureAtlas atlas, ResourceManager resources, @Coerce Object consumer, CallbackInfo ci) {
+    @WrapMethod(method = LOAD, remap = false, require = 1)
+    private void gtlcore$bloom$load(TextureAtlas atlas, ResourceManager resources, @Coerce Object consumer, Operation<Void> original) {
         ShaderEmissionBridge.beginAtlas(atlas);
+        try {
+            original.call(atlas, resources, consumer);
+        } finally {
+            ShaderEmissionBridge.endAtlas();
+        }
     }
 
     @Redirect(method = "createPBRSprite", at = @At(value = "INVOKE", target = "Lnet/minecraft/server/packs/resources/ResourceManager;getResource(Lnet/minecraft/resources/ResourceLocation;)Ljava/util/Optional;", remap = true), require = 1)
@@ -51,10 +58,5 @@ public abstract class OculusAtlasEmissionMixin {
     @Inject(method = LOAD, at = @At(value = "INVOKE", target = "Lnet/irisshaders/iris/texture/pbr/loader/PBRTextureLoader$PBRTextureConsumer;acceptNormalTexture(Lnet/minecraft/client/renderer/texture/AbstractTexture;)V"), require = 1)
     private void gtlcore$bloom$uploadedNormal(TextureAtlas atlas, ResourceManager resources, @Coerce Object consumer, CallbackInfo ci) {
         ShaderEmissionBridge.uploadedNormalAtlas();
-    }
-
-    @Inject(method = LOAD, at = @At("RETURN"), require = 1)
-    private void gtlcore$bloom$end(TextureAtlas atlas, ResourceManager resources, @Coerce Object consumer, CallbackInfo ci) {
-        ShaderEmissionBridge.endAtlas();
     }
 }

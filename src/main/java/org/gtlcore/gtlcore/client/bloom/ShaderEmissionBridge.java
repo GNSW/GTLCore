@@ -1,19 +1,18 @@
 package org.gtlcore.gtlcore.client.bloom;
 
 import org.gtlcore.gtlcore.GTLCore;
+import org.gtlcore.gtlcore.config.BloomOptions.Mode;
 
 import net.minecraft.client.renderer.RenderType;
 import net.minecraft.client.renderer.block.model.BakedQuad;
 import net.minecraft.client.renderer.texture.TextureAtlas;
 import net.minecraft.resources.ResourceLocation;
-import net.minecraft.server.packs.metadata.MetadataSectionSerializer;
 import net.minecraft.server.packs.resources.Resource;
 import net.minecraft.server.packs.resources.ResourceManager;
 
-import com.google.gson.JsonObject;
-
 import java.io.ByteArrayInputStream;
-import java.lang.reflect.Method;
+import java.lang.invoke.MethodHandle;
+import java.lang.invoke.MethodHandles;
 import java.util.*;
 
 /**
@@ -22,18 +21,7 @@ import java.util.*;
  */
 public final class ShaderEmissionBridge {
 
-    private static final MetadataSectionSerializer<Boolean> SHIMMER = new MetadataSectionSerializer<>() {
-
-        public String getMetadataSectionName() {
-            return "shimmer";
-        }
-
-        public Boolean fromJson(JsonObject value) {
-            return value.has("bloom") && value.get("bloom").getAsBoolean();
-        }
-    };
-    private static Method inUse;
-    private static Object api;
+    private static MethodHandle inUse;
     private static volatile boolean initialized;
     private static volatile boolean active;
     private static volatile boolean supportedOculus;
@@ -76,11 +64,10 @@ public final class ShaderEmissionBridge {
             for (String name : new String[] { "net.irisshaders.iris.api.v0.IrisApi", "net.coderbot.iris.api.v0.IrisApi" }) {
                 try {
                     Class<?> type = Class.forName(name);
-                    api = type.getMethod("getInstance").invoke(null);
-                    inUse = type.getMethod("isShaderPackInUse");
+                    Object api = type.getMethod("getInstance").invoke(null);
+                    inUse = MethodHandles.publicLookup().unreflect(type.getMethod("isShaderPackInUse")).bindTo(api);
                     break;
                 } catch (ReflectiveOperationException | LinkageError absent) {
-                    api = null;
                     inUse = null;
                 }
             }
@@ -93,38 +80,54 @@ public final class ShaderEmissionBridge {
         initialize();
         if (inUse == null) return false;
         try {
-            return (boolean) inUse.invoke(api);
-        } catch (ReflectiveOperationException | LinkageError failure) {
+            return (boolean) inUse.invokeExact();
+        } catch (Throwable failure) {
+            if (failure instanceof VirtualMachineError fatal) throw fatal;
             // A present but failing shader API must never re-enable local bloom over an unknown pipeline.
             reason = "Shader API failed; local bloom disabled for safety";
             return true;
         }
     }
 
+    // The renderer checks again after terrain because Oculus can replace a pipeline during
+    // dimension entry. Stable frames do not allocate snapshots or query the shader API in OFF.
     public static void update() {
-        active = shaderInUse();
-        var policy = new BloomPolicy(BloomConfig.mode(), active, supportedOculus);
-        var materials = BloomConfig.materials();
+        Mode mode = BloomConfig.mode();
+        boolean shaders = mode != Mode.OFF && shaderInUse();
+        if (active != shaders) active = shaders;
         BloomPolicy previous = appliedPolicy;
-        var previousMaterials = appliedMaterials;
+        boolean changed = previous == null || previous.mode() != mode || previous.shaders() != shaders ||
+                previous.materialBridge() != supportedOculus;
+        BloomPolicy policy = changed ? new BloomPolicy(mode, shaders, supportedOculus) : previous;
+        if (policy.pbr()) EmissiveAliases.applyRequests();
+        boolean tuningChanged = policy.pbr() && !current(appliedMaterials);
+        if (!changed && !tuningChanged) return;
         appliedPolicy = policy;
-        appliedMaterials = materials;
+        if (tuningChanged) appliedMaterials = BloomConfig.materials();
         if (previous != null) {
             if (policy.resetLocalPipeline(previous)) BloomClient.pauseLocalPipeline();
-            if (policy.refreshMaterials(previous, !materials.equals(previousMaterials))) refreshMaterials();
+            if (policy.refreshMaterials(previous, tuningChanged)) refreshMaterials();
         }
-        reason = switch (policy.mode()) {
+        reason = switch (mode) {
             case OFF -> "Integrated bloom disabled";
             case FORCE_LOCAL -> "Local bloom selected; generated PBR disabled";
             case FORCE_PBR -> active ? "PBR selected; no local fallback" : "PBR selected; waiting for an active shader";
             case AUTO -> active ? "Shaders active; PBR selected" : "Shaders inactive; local bloom selected";
         };
-        if (!policy.equals(previous)) GTLCore.LOGGER.info("Bloom mode {}: {} (material bridge={})",
-                policy.mode(), reason, supportedOculus);
+        if (changed) GTLCore.LOGGER.info("Bloom mode {}: {} (material bridge={})", mode, reason, supportedOculus);
+    }
+
+    private static boolean current(BloomConfig.Materials value) {
+        return value != null && value.indicator() == BloomConfig.indicator() && value.screen() == BloomConfig.screen() &&
+                value.core() == BloomConfig.core() && value.defaultEmission() == BloomConfig.defaultEmission() &&
+                value.emissiveOnly() == BloomConfig.emissiveOnly() && value.surfaces() == BloomConfig.surfaces() &&
+                value.normals() == BloomConfig.normals() &&
+                value.variation() == BloomConfig.surfaceStrength() && value.normalStrength() == BloomConfig.normalStrength() &&
+                value.style() == BloomConfig.style() && value.contrast() == BloomConfig.contrast();
     }
 
     public static void beginAtlas(TextureAtlas atlas) {
-        if (atlas.location().equals(TextureAtlas.LOCATION_BLOCKS)) {
+        if (BloomConfig.generatedMaterialsEnabled() && atlas.location().equals(TextureAtlas.LOCATION_BLOCKS)) {
             if (!uploaded.isEmpty() || !uploadedNormals.isEmpty()) BloomClient.requestRebuild();
             uploaded = Set.of();
             uploadedNormals = Set.of();
@@ -165,25 +168,21 @@ public final class ShaderEmissionBridge {
         uploaded = Set.of();
         uploadedNormals = Set.of();
         // Keep the master gate current throughout reload, never briefly enable old bloom.
-        active = shaderInUse();
+        active = BloomConfig.mode() != Mode.OFF && shaderInUse();
         pending.remove();
         BloomClient.requestRebuild();
     }
 
     public static void shaderReload() {
+        if (!BloomConfig.generatedMaterialsEnabled() && uploaded.isEmpty() && uploadedNormals.isEmpty()) return;
         resourceReload();
         clearPbrTextures();
     }
 
     /** Texture registrations can change without a full resource reload. Rebuild the PBR atlas once. */
     public static void rulesChanged() {
-        if (!aliasesSupported()) return;
-        net.minecraft.client.Minecraft.getInstance().execute(() -> {
-            resourceReload();
-            clearPbrTextures();
-            var minecraft = net.minecraft.client.Minecraft.getInstance();
-            if (minecraft.level != null) minecraft.levelRenderer.allChanged();
-        });
+        if (!BloomConfig.generatedMaterialsEnabled() || !active || !aliasesSupported()) return;
+        net.minecraft.client.Minecraft.getInstance().execute(ShaderEmissionBridge::refreshMaterials);
     }
 
     private static void refreshMaterials() {
@@ -246,7 +245,9 @@ public final class ShaderEmissionBridge {
 
     public static Optional<Resource> resource(ResourceManager resources, ResourceLocation id) {
         Optional<Resource> existing = resources.getResource(id);
+        Session session = pending.get();
         String path = id.getPath();
+        if (session == null && !EmissiveAliases.aliasMap(path)) return existing;
         if (!path.startsWith("textures/") || (!path.endsWith("_s.png") && !path.endsWith("_n.png"))) return existing;
         ResourceLocation sprite = new ResourceLocation(id.getNamespace(), path.substring(9, path.length() - 6));
         ResourceLocation original = EmissiveAliases.original(sprite);
@@ -255,27 +256,39 @@ public final class ShaderEmissionBridge {
             String suffix = path.endsWith("_s.png") ? "_s.png" : "_n.png";
             existing = resources.getResource(new ResourceLocation(original.getNamespace(), "textures/" + original.getPath() + suffix));
         }
-        // Authored maps win independently for each channel. Surface synthesis is separate from
-        // emission eligibility: an unlit casing can receive a material without becoming emissive.
-        if (!BloomConfig.generatedMaterialsEnabled() || pending.get() == null) return existing;
-        ResourceLocation sourceSprite = original == null ? sprite : original;
+        if (session == null || !BloomConfig.generatedMaterialsEnabled()) return existing;
         boolean normal = path.endsWith("_n.png");
-        if (existing.isEmpty()) {
-            Optional<Resource> surface = pending.get().surfaces.resource(resources, sourceSprite, normal);
-            if (surface.isPresent()) {
-                existing = surface;
-                if (normal) pending.get().generatedNormals.add(sprite);
-                else pending.get().generated().add(sprite);
+        if (normal && existing.isPresent()) return existing;
+        // Only the private alias is emissive. Its source, including a connected sprite,
+        // must qualify independently. Never consult the previous pack's marker snapshot.
+        boolean installed = BloomMetadata.installed();
+        boolean emissive = original != null || (installed ? BloomMetadata.matchesTexture(sprite) : BloomRules.texture(sprite));
+        boolean inspect = !installed && !emissive;
+        boolean only = BloomConfig.emissiveOnly();
+        if (!emissive && !inspect && (only || existing.isPresent())) return existing;
+        ResourceLocation sourceSprite = original == null ? sprite : original;
+        // Before the snapshot is ready, avoid querying albedo metadata on the entire normal
+        // atlas. Only a profiled surface can synthesize a normal in the first place.
+        boolean surface = existing.isEmpty() && session.surfaces.supports(resources, sourceSprite, normal);
+        if (!surface && (normal || !inspect && !emissive)) return existing;
+        Optional<Resource> base = session.surfaces.source(resources, sourceSprite);
+        if (base.isEmpty()) return existing;
+        Resource source = base.get();
+        if (inspect && (!normal || only)) emissive = BloomMetadata.marked(sprite, source);
+        if (only && !emissive) return existing;
+        if (surface) {
+            existing = session.surfaces.resource(resources, sourceSprite, source, normal);
+            if (existing.isPresent()) {
+                if (normal) session.generatedNormals.add(sprite);
+                else session.generated().add(sprite);
             }
         }
-        if (normal) return existing;
-        // Existing emission bridge semantics remain independent of the optional surface pass.
-        ResourceLocation baseId = new ResourceLocation(sourceSprite.getNamespace(), "textures/" + sourceSprite.getPath() + ".png");
-        Optional<Resource> base = resources.getResource(baseId);
-        if (base.isEmpty()) return existing;
+        if (normal || !emissive) return existing;
+        return emission(session, sprite, source, existing);
+    }
+
+    private static Optional<Resource> emission(Session session, ResourceLocation sprite, Resource source, Optional<Resource> existing) {
         try {
-            Resource source = base.get();
-            if (original == null && !source.metadata().getSection(SHIMMER).orElse(false) && !BloomRules.texture(sprite)) return existing;
             java.awt.image.BufferedImage albedo;
             try (var input = source.open()) {
                 albedo = LabPbrPixels.decodePng(input.readAllBytes());
@@ -288,8 +301,9 @@ public final class ShaderEmissionBridge {
                 material = LabPbrPixels.alignMaterial(albedo, material);
             }
             double strength = EmissionTuning.strength(source);
-            byte[] png = LabPbrPixels.encodePng(LabPbrPixels.generate(albedo, material, true, strength));
-            pending.get().generated().add(sprite);
+            byte[] png = LabPbrPixels.encodePng(LabPbrPixels.generate(albedo, material, true, strength,
+                    BloomConfig.style(), BloomConfig.contrast()));
+            session.generated().add(sprite);
             return Optional.of(new Resource(source.source(), () -> new ByteArrayInputStream(png), source::metadata));
         } catch (Exception failure) {
             GTLCore.LOGGER.warn("Unable to generate LabPBR for {}; local bloom remains disabled with shaders: {}", sprite, failure.toString());

@@ -1,44 +1,29 @@
 package org.gtlcore.gtlcore.client.bloom;
 
-import java.util.Arrays;
-
-/**
- * Stable quad-aligned GPU slots. Turning a block off keeps its slot reusable.
- * No world/model data is cached here: every notified block is still tessellated.
- */
+/** Stable, quad-aligned GPU slots. Only allocate offset/length pages for occupied block rows. */
 final class VertexSlots {
 
-    private int[] offsets;
-    private int[] lengths;
+    private long[][] pages;
     private int used;
-
-    VertexSlots() {}
-
-    VertexSlots(VertexSlots previous) {
-        if (previous.offsets != null) {
-            offsets = previous.offsets.clone();
-            lengths = previous.lengths.clone();
-        }
-        used = previous.used;
-    }
 
     int reserve(int index, int bytes) {
         if (bytes <= 0 || bytes % 128 != 0) throw new IllegalArgumentException("Complete quads required");
-        if (offsets == null) {
-            offsets = new int[4096];
-            lengths = new int[4096];
-            Arrays.fill(offsets, -1);
-        }
-        if (lengths[index] < bytes) {
-            offsets[index] = used;
-            lengths[index] = bytes;
-            used = Math.addExact(used, bytes);
-        }
-        return offsets[index];
+        if (pages == null) pages = new long[64][];
+        int row = index >>> 6;
+        long[] page = pages[row];
+        if (page == null) pages[row] = page = new long[64];
+        long slot = page[index & 63];
+        if ((int) slot >= bytes) return (int) (slot >>> 32);
+        int offset = used;
+        used = Math.addExact(used, bytes);
+        page[index & 63] = ((long) offset << 32) | bytes;
+        return offset;
     }
 
     int offset(int index) {
-        return offsets == null ? -1 : offsets[index];
+        if (pages == null || pages[index >>> 6] == null) return -1;
+        long slot = pages[index >>> 6][index & 63];
+        return slot == 0 ? -1 : (int) (slot >>> 32);
     }
 
     int used() {

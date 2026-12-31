@@ -26,51 +26,54 @@ import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.Vec3;
 import net.minecraftforge.client.model.data.ModelData;
 
+import com.mojang.blaze3d.systems.RenderSystem;
 import com.mojang.blaze3d.vertex.BufferBuilder;
 import com.mojang.blaze3d.vertex.PoseStack;
 import com.mojang.blaze3d.vertex.VertexFormat;
 import it.unimi.dsi.fastutil.ints.Int2ObjectOpenHashMap;
 import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
 import it.unimi.dsi.fastutil.longs.LongArrayList;
+import it.unimi.dsi.fastutil.objects.ObjectLinkedOpenHashSet;
+import it.unimi.dsi.fastutil.objects.ObjectOpenHashSet;
 import org.joml.Matrix4f;
 
-import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.BitSet;
 import java.util.Comparator;
 import java.util.IdentityHashMap;
-import java.util.List;
 import java.util.Map;
-import java.util.PriorityQueue;
 
 /** Render-thread owned. No worker shares a BufferBuilder or accesses a live block entity. */
 public final class SectionMeshes {
 
     private static final byte[] EMPTY = new byte[0];
+    private static volatile boolean tracking;
+
+    public static boolean tracking() {
+        return tracking;
+    }
+
     private final Long2ObjectOpenHashMap<Entry> entries = new Long2ObjectOpenHashMap<>();
     private final RegionMeshes regions = new RegionMeshes();
-    private static final Comparator<Entry> PRIORITY = Comparator.<Entry>comparingInt(e -> e.sortVisibility)
-            .thenComparingInt(e -> e.sortPriority)
-            .thenComparingLong(e -> e.built ? e.lastServed : 0)
-            .thenComparingDouble(e -> e.sortDistance);
-    private PriorityQueue<Entry> pending = new PriorityQueue<>(PRIORITY);
+    private final TerrainQueue<Entry> pending = new TerrainQueue<>();
+    private final ObjectOpenHashSet<Entry> compiling = new ObjectOpenHashSet<>();
+    private final ObjectLinkedOpenHashSet<Entry> drawable = new ObjectLinkedOpenHashSet<>();
+    private final ObjectLinkedOpenHashSet<Entry> uploads = new ObjectLinkedOpenHashSet<>();
+    private Frustum frameFrustum, selectedFrustum;
+    private boolean selected;
+    private long captureSerial, acceptedBuilds, reusedQuads, staleBuilds;
     private final Map<BlockState, Boolean> candidates = new IdentityHashMap<>();
     private final Map<BlockState, BlockState> alternatives = new IdentityHashMap<>();
     private final EmissionTemplates templates = new EmissionTemplates();
     private final RandomSource candidateRandom = RandomSource.create(0);
     private final BufferBuilder workBuffer = new BufferBuilder(32 * 1024);
     private final LongArrayList stalePositions = new LongArrayList();
-    private final ArrayDeque<Entry> uploads = new ArrayDeque<>();
     private long scannedBlocks, tessellatedBlocks, uploadedBytes, meshAllocations, meshPatches;
     private ClientLevel level;
+    private TerrainCapture.Backend terrain;
     private Job job;
-    private boolean sortPending;
-    private Vec3 lastSortCamera;
-    private int sortFrames;
     private long completedBuilds;
-    private long serviceSerial;
-    private long uploadSerial;
     private int lastDraws;
     private double lastBuildMs;
     private long lastUploadNanos;
@@ -79,14 +82,16 @@ public final class SectionMeshes {
         if (newLevel == level) return;
         clear();
         level = newLevel;
-        if (level != null) discoverLoaded();
+        tracking = level != null;
+        if (tracking) discoverLoaded();
     }
 
     public void rebuildAll() {
         ClientLevel previous = level;
         clear();
         level = previous;
-        if (level != null) discoverLoaded();
+        tracking = level != null;
+        if (tracking) discoverLoaded();
     }
 
     private void discoverLoaded() {
@@ -94,12 +99,22 @@ public final class SectionMeshes {
         int radius = mc.options.getEffectiveRenderDistance() + 2;
         BlockPos camera = mc.gameRenderer.getMainCamera().getBlockPosition();
         int cx = camera.getX() >> 4, cz = camera.getZ() >> 4;
-        for (int x = cx - radius; x <= cx + radius; x++) {
-            for (int z = cz - radius; z <= cz + radius; z++) {
-                LevelChunk chunk = level.getChunkSource().getChunk(x, z, ChunkStatus.FULL, false);
-                if (chunk != null) loadChunk(chunk);
+        // Restore nearby chunks first after enabling local bloom or reloading resources.
+        for (int ring = 0; ring <= radius; ring++) {
+            for (int x = cx - ring; x <= cx + ring; x++) {
+                discover(x, cz - ring);
+                if (ring > 0) discover(x, cz + ring);
+            }
+            for (int z = cz - ring + 1; z < cz + ring; z++) {
+                discover(cx - ring, z);
+                discover(cx + ring, z);
             }
         }
+    }
+
+    private void discover(int x, int z) {
+        LevelChunk chunk = level.getChunkSource().getChunk(x, z, ChunkStatus.FULL, false);
+        if (chunk != null) loadChunk(chunk);
     }
 
     public void loadChunk(LevelChunk chunk) {
@@ -117,18 +132,23 @@ public final class SectionMeshes {
             Entry entry = entries.remove(SectionPos.asLong(x, y, z));
             if (entry != null) {
                 entry.valid = false;
+                pending.remove(entry);
+                compiling.remove(entry);
+                uploads.remove(entry);
                 removeMesh(entry);
                 entry.pieces.clear();
                 entry.work = null;
             }
         }
         if (job != null && !job.entry.valid) cancelJob();
-        pending.removeIf(entry -> !entry.valid);
     }
 
     public void dirty(int x, int y, int z) {
         Entry entry = entry(x, y, z);
         if (entry == null) return;
+        invalidateCapture(entry);
+        entry.capture = null;
+        if (entry.work != null && entry.work.capture != null) entry.work = null;
         entry.dirty.set(0, 4096);
         queueAgain(entry);
     }
@@ -139,16 +159,18 @@ public final class SectionMeshes {
         Entry entry = entry(x >> 4, y >> 4, z >> 4);
         if (entry == null) return;
         entry.directDirty.set(((y & 15) << 8) | ((z & 15) << 4) | (x & 15));
-        sortPending = true;
+        queueAgain(entry);
     }
 
     /** Inclusive block bounds, already expanded by the caller for neighbour-dependent models. */
     public void dirtyArea(int x0, int y0, int z0, int x1, int y1, int z1) {
+        if (level == null) return;
         for (int sx = x0 >> 4; sx <= x1 >> 4; sx++) for (int sy = y0 >> 4; sy <= y1 >> 4; sy++)
             for (int sz = z0 >> 4; sz <= z1 >> 4; sz++) {
                 Entry e = entry(sx, sy, sz);
                 if (e == null) continue;
-                if (!e.built && e.work == null) e.dirty.set(0, 4096);
+                invalidateCapture(e);
+                if (!e.built && e.work == null && e.capture == null) e.dirty.set(0, 4096);
                 else {
                     int ax = Math.max(0, x0 - sx * 16), bx = Math.min(15, x1 - sx * 16);
                     for (int y = Math.max(0, y0 - sy * 16); y <= Math.min(15, y1 - sy * 16); y++)
@@ -156,6 +178,7 @@ public final class SectionMeshes {
                             int from = (y << 8) + (z << 4) + ax, to = (y << 8) + (z << 4) + bx + 1;
                             e.dirty.set(from, to);
                             e.urgentDirty.set(from, to);
+                            if (e.work != null && e.work.capture != null) e.work.capture.local.set(from, to);
                         }
                 }
                 queueAgain(e);
@@ -163,7 +186,7 @@ public final class SectionMeshes {
     }
 
     private Entry entry(int x, int y, int z) {
-        if (level == null || y < level.getMinSection() || y >= level.getMaxSection() || !level.getChunkSource().hasChunk(x, z)) return null;
+        if (level == null || y < level.getMinSection() || y >= level.getMaxSection()) return null;
         long key = SectionPos.asLong(x, y, z);
         Entry existing = entries.get(key);
         if (existing != null) return existing;
@@ -176,37 +199,138 @@ public final class SectionMeshes {
         return created;
     }
 
+    public void bindTerrain(ClientLevel world, TerrainCapture.Backend backend) {
+        if (world == level && terrain != backend) {
+            if (terrain != null) detachTerrain(terrain);
+            terrain = backend;
+        }
+    }
+
+    public void detachTerrain(TerrainCapture.Backend backend) {
+        if (backend != terrain) return;
+        terrain = null;
+        for (Entry entry : entries.values()) {
+            if (entry.waiting || entry.task != null) {
+                invalidateCapture(entry);
+                resume(entry);
+            }
+        }
+    }
+
+    public void terrainReady(int x, int y, int z) {
+        Entry entry = entries.get(SectionPos.asLong(x, y, z));
+        if (entry != null && entry.waiting) resume(entry);
+    }
+
+    private void resume(Entry entry) {
+        entry.waiting = false;
+        if (entry.work != null || entry.capture != null || !entry.dirty.isEmpty()) queueAgain(entry);
+    }
+
+    /** Called on the render thread when Embeddium snapshots a section. */
+    public TerrainCapture beginCapture(int x, int y, int z, TerrainCapture.InFlight task) {
+        if (!tracking || !RenderSystem.isOnRenderThread() || level == null) return null;
+        long key = SectionPos.asLong(x, y, z);
+        Entry entry = entries.get(key);
+        if (entry == null) return null;
+        var chunk = level.getChunkSource().getChunk(x, z, ChunkStatus.FULL, false);
+        if (chunk == null) return null;
+        var section = chunk.getSection(y - level.getMinSection());
+        if (!(section instanceof SectionRevision revision)) return null;
+        entry.waiting = false;
+        entry.ticket = ++captureSerial;
+        entry.task = task;
+        entry.compilingSection = section;
+        compiling.add(entry);
+        pending.remove(entry);
+        return new TerrainCapture(key, entry.ticket, revision.gtlcore$bloomRevision());
+    }
+
+    public void acceptCapture(TerrainCapture capture) {
+        if (!tracking || !RenderSystem.isOnRenderThread() || level == null) return;
+        Entry entry = entries.get(capture.section);
+        if (entry == null || entry.ticket != capture.serial) {
+            staleBuilds++;
+            if (entry != null && entry.waiting) resume(entry);
+            return;
+        }
+        var section = entry.compilingSection;
+        invalidateCapture(entry);
+        var chunk = level.getChunkSource().getChunk(entry.x, entry.z, ChunkStatus.FULL, false);
+        if (chunk == null || chunk.getSection(entry.y - level.getMinSection()) != section || !(section instanceof SectionRevision revision) ||
+                revision.gtlcore$bloomRevision() != capture.revision) {
+            staleBuilds++;
+            dirty(entry.x, entry.y, entry.z);
+            return;
+        }
+        acceptedBuilds++;
+        entry.accepted = true;
+        // The accepted build covers this whole section, including any partially processed
+        // local job. Cancel its pending publication, but retain old pieces for the delta.
+        uploads.remove(entry);
+        entry.work = null;
+        entry.dirty.clear();
+        entry.capture = capture;
+        if (capture.positions.isEmpty() && entry.pieces.isEmpty()) {
+            entry.capture = null;
+            entry.urgentDirty.clear();
+            entry.directDirty.clear();
+            entry.built = true;
+            completedBuilds++;
+            if (entry.mesh != null) uploads.add(entry);
+        } else queueAgain(entry);
+    }
+
+    private void invalidateCapture(Entry entry) {
+        if (entry.task == null) return;
+        compiling.remove(entry);
+        entry.task = null;
+        entry.compilingSection = null;
+        entry.ticket = 0;
+    }
+
+    private void resumeCancelled() {
+        var iterator = compiling.iterator();
+        while (iterator.hasNext()) {
+            Entry entry = iterator.next();
+            if (entry.task.gtlcore$compiling()) continue;
+            iterator.remove();
+            entry.task = null;
+            entry.compilingSection = null;
+            entry.ticket = 0;
+            resume(entry);
+        }
+    }
+
     public void buildSome(Vec3 camera, Frustum frustum) {
-        if (level == null) return;
+        frameFrustum = frustum;
+        selectedFrustum = null;
+        if (level == null || pending.isEmpty() && uploads.isEmpty() && compiling.isEmpty()) {
+            lastBuildMs = 0;
+            return;
+        }
         long start = System.nanoTime();
         long deadline = start + (long) (BloomConfig.buildBudgetMs() * 1_000_000);
-        sortFrames++;
-        // Updated, already built geometry goes ahead of new terrain. An unfinished initial
-        // scan is resumable: it cannot monopolize the queue while a nearby machine switches.
-        if (!pending.isEmpty() && (sortPending || lastSortCamera == null || lastSortCamera.distanceToSqr(camera) >= 4 || sortFrames >= 8)) {
-            List<Entry> sorted = new ArrayList<>(pending);
-            for (Entry e : sorted) {
-                e.sortVisibility = frustum.isVisible(e.bounds) ? 0 : 1;
-                e.sortDistance = e.bounds.getCenter().distanceToSqr(camera);
-                e.sortPriority = e.updatePriority();
-            }
-            // The collection constructor heapifies in linear time. Re-inserting every
-            // dirty section individually made scheduling itself exceed the frame budget.
-            pending = new PriorityQueue<>(sorted);
-            sortPending = false;
-            lastSortCamera = camera;
-            sortFrames = 0;
-        }
+        if (!compiling.isEmpty()) resumeCancelled();
+        if (!pending.isEmpty()) pending.reveal(this::visible);
         // Reserve part of the same frame budget for publication. Coalesce all of a section's
         // changes before packing/uploading it, instead of doing that after every 64 blocks.
         long reserve = Math.min((deadline - start) / 3, Math.max(100_000L, lastUploadNanos));
         long buildDeadline = deadline - reserve;
         while (System.nanoTime() < buildDeadline) {
-            Entry e = pollNext();
+            Entry e = pending.poll();
             if (e == null) break;
-            e.queued = false;
-            e.lastServed = ++serviceSerial;
             if (!e.valid) continue;
+            // Unbuilt terrain cannot contribute to the world pass. Let Embeddium do the
+            // work once, then wake on setInfo even when the task predated local mode.
+            if (terrain != null && !terrain.gtlcore$built(e.x, e.y, e.z)) {
+                e.waiting = true;
+                continue;
+            }
+            if (!pending.isEmpty() && !visible(e) && pending.hasVisible()) {
+                pending.offer(e, false);
+                continue;
+            }
             LevelChunk chunk = level.getChunkSource().getChunk(e.x, e.z, ChunkStatus.FULL, false);
             if (chunk == null) {
                 removeMesh(e);
@@ -223,15 +347,10 @@ public final class SectionMeshes {
                 for (int steps = 0; steps < 64 && !job.todo.isEmpty() && System.nanoTime() < buildDeadline; steps++)
                     job.step();
                 boolean finished = job.todo.isEmpty();
-                if (job.changed) {
+                if (e.reindex || !e.modified.isEmpty()) {
                     // First-time terrain can publish too: a completed visible light must not
                     // wait for thousands of unrelated positions in the rest of its section.
-                    if (!e.uploadPending) {
-                        e.uploadPending = true;
-                        e.uploadOrder = ++uploadSerial;
-                        uploads.add(e);
-                    }
-                    job.changed = false;
+                    uploads.add(e);
                 }
                 if (finished) {
                     e.built = true;
@@ -239,7 +358,7 @@ public final class SectionMeshes {
                     completedBuilds++;
                 }
                 job = null;
-                if (e.work != null || !e.dirty.isEmpty()) queueAgain(e, finished);
+                if (e.work != null || !e.dirty.isEmpty()) queueAgain(e);
             } catch (RuntimeException failure) {
                 GTLCore.LOGGER.error("Cannot update bloom section {}, {}, {}; next update will retry", e.x, e.y, e.z, failure);
                 discardWorkBuffer();
@@ -250,18 +369,10 @@ public final class SectionMeshes {
                 job = null;
             }
         }
-        if (uploads.size() > 1) {
-            List<Entry> ready = new ArrayList<>(uploads);
-            for (Entry e : ready) e.uploadVisibility = frustum.isVisible(e.bounds) ? 0 : 1;
-            ready.sort(Comparator.<Entry>comparingInt(e -> e.uploadVisibility).thenComparingLong(e -> e.uploadOrder));
-            uploads.clear();
-            uploads.addAll(ready);
-        }
         long uploadStart = System.nanoTime();
         int uploaded = 0;
         while (!uploads.isEmpty() && (uploaded == 0 || System.nanoTime() < deadline)) {
             Entry ready = uploads.removeFirst();
-            ready.uploadPending = false;
             if (ready.valid) {
                 upload(ready);
                 uploaded++;
@@ -271,83 +382,72 @@ public final class SectionMeshes {
         lastBuildMs = (System.nanoTime() - start) / 1_000_000.0;
     }
 
-    private void queueAgain(Entry e) {
-        queueAgain(e, true);
+    private boolean visible(Entry entry) {
+        return frameFrustum == null || frameFrustum.isVisible(entry.bounds);
     }
 
-    private Entry pollNext() {
-        // Keep every visible section making progress beside continuously updating machines,
-        // including already-built sections waiting for a background refresh.
-        if ((serviceSerial & 7) == 7 && !pending.isEmpty()) {
-            Entry selected = null;
-            for (Entry e : pending) {
-                if (e.sortVisibility <= pending.peek().sortVisibility &&
-                        (selected == null || e.lastServed < selected.lastServed))
-                    selected = e;
-            }
-            if (selected != null) {
-                pending.remove(selected);
-                return selected;
-            }
+    private void queueAgain(Entry entry) {
+        if (entry.valid && !entry.waiting && entry.task == null) {
+            if (entry.bucket == entry.priority()) return;
+            pending.offer(entry, visible(entry));
         }
-        return pending.poll();
-    }
-
-    private void queueAgain(Entry e, boolean priorityChanged) {
-        if (e.valid && !e.queued) {
-            e.queued = true;
-            e.sortPriority = e.updatePriority();
-            pending.add(e);
-        }
-        if (priorityChanged) sortPending = true;
     }
 
     private void upload(Entry e) {
-        List<Piece> pieces = new ArrayList<>(e.pieces.values());
-        pieces.sort(Comparator.comparingInt(p -> p.index));
-        VertexSlots nextSlots = e.slots;
-        for (Piece p : pieces) nextSlots.reserve(p.index, p.vertices.length);
-        boolean replace = e.mesh == null || nextSlots.used() > e.capacity;
-        if (replace) {
-            // Compact only when a slot grows beyond the arena. Normal on/off cycles reuse
-            // both their block slots and the section's GPU objects.
-            nextSlots = new VertexSlots();
-            for (Piece p : pieces) nextSlots.reserve(p.index, p.vertices.length);
-            int used = nextSlots.used();
-            // Initial partial publication must not repeatedly reallocate at every small batch.
-            // Grow geometrically; tiny sections reserve only eight quads.
-            int capacity = 0;
-            if (used > 0) {
-                capacity = Math.max(1024, e.capacity);
-                while (capacity < used) capacity = Math.multiplyExact(capacity, 2);
-            }
-            RegionMeshes.Slice next = null;
-            if (capacity > 0) {
-                var vertices = org.lwjgl.system.MemoryUtil.memCalloc(capacity);
-                try {
-                    for (Piece p : pieces) {
-                        vertices.position(nextSlots.offset(p.index));
-                        vertices.put(p.vertices);
-                    }
-                    vertices.position(0);
-                    vertices.limit(capacity);
-                    next = regions.upload(e.x, e.y, e.z, vertices);
-                    uploadedBytes += capacity;
-                    meshAllocations++;
-                } finally {
-                    org.lwjgl.system.MemoryUtil.memFree(vertices);
-                }
-            }
+        if (e.pieces.isEmpty()) {
             removeMesh(e);
-            e.mesh = next;
-            e.capacity = capacity;
+            return;
+        }
+        VertexSlots slots = e.slots;
+        var changed = new ArrayList<Piece>(e.modified.cardinality());
+        if (e.mesh != null) {
+            for (int i = e.modified.nextSetBit(0); i >= 0; i = e.modified.nextSetBit(i + 1)) {
+                Piece piece = e.pieces.get(i);
+                if (piece == null) continue;
+                slots.reserve(i, piece.vertices.length);
+                changed.add(piece);
+            }
+        }
+        // Structural edits change the range order. A normal colour/CTM patch only
+        // replaces entries at existing positions, without sorting or copying a section.
+        Piece[] pieces = e.uploaded;
+        if (e.reindex || e.mesh == null) {
+            pieces = e.pieces.values().toArray(Piece[]::new);
+            Arrays.sort(pieces, BY_INDEX);
         } else {
-            // Slot offsets are stable; changed blocks alone reach the driver. Removed
-            // pieces simply disappear from draw ranges, with no buffer upload at all.
-            List<Piece> changed = new ArrayList<>();
-            for (Piece p : pieces) if (e.published.get(p.index) != p) changed.add(p);
-            final VertexSlots plannedSlots = nextSlots;
-            changed.sort(Comparator.comparingInt(p -> plannedSlots.offset(p.index)));
+            for (Piece piece : changed) pieces[Arrays.binarySearch(pieces, piece, BY_INDEX)] = piece;
+        }
+        if (e.mesh == null || slots.used() > e.capacity) {
+            // Compact dead slots before growing. Reuse the allocation, or extend into
+            // the immediately following gap, before allocating a replacement region.
+            slots = new VertexSlots();
+            for (Piece p : pieces) slots.reserve(p.index, p.vertices.length);
+            int capacity = Math.max(1024, e.capacity);
+            while (capacity < slots.used()) capacity = Math.multiplyExact(capacity, 2);
+            var vertices = org.lwjgl.system.MemoryUtil.memCalloc(slots.used());
+            try {
+                for (Piece p : pieces) {
+                    vertices.position(slots.offset(p.index));
+                    vertices.put(p.vertices);
+                }
+                vertices.position(0);
+                if (e.mesh != null && e.mesh.grow(capacity)) {
+                    e.mesh.updateVertices(0, vertices);
+                    meshPatches++;
+                } else {
+                    var next = regions.upload(e.x, e.y, e.z, capacity, vertices);
+                    if (e.mesh != null) e.mesh.close();
+                    e.mesh = next;
+                    meshAllocations++;
+                }
+                uploadedBytes += vertices.remaining();
+                e.capacity = capacity;
+            } finally {
+                org.lwjgl.system.MemoryUtil.memFree(vertices);
+            }
+        } else {
+            final VertexSlots nextSlots = slots;
+            changed.sort(Comparator.comparingInt(p -> nextSlots.offset(p.index)));
             int largest = 0, run = 0, end = -1;
             for (Piece p : changed) {
                 int offset = nextSlots.offset(p.index);
@@ -384,12 +484,16 @@ public final class SectionMeshes {
                 }
             }
         }
-        e.slots = nextSlots;
-        e.uploaded = pieces.toArray(Piece[]::new);
-        e.published.clear();
-        for (Piece p : pieces) e.published.put(p.index, p);
-        e.counts = new int[pieces.size()];
-        e.offsets = new long[pieces.size()];
+        e.slots = slots;
+        drawable.add(e);
+        selectedFrustum = null;
+        e.uploaded = pieces;
+        e.modified.clear();
+        e.reindex = false;
+        if (e.counts.length < pieces.length) {
+            e.counts = new int[pieces.length];
+            e.offsets = new long[pieces.length];
+        }
         e.rangesKnown = false;
     }
 
@@ -467,26 +571,13 @@ public final class SectionMeshes {
 
     public boolean draw(GlProgram shader, Matrix4f view, Frustum frustum, Vec3 camera) {
         lastDraws = 0;
+        if (selectedFrustum != frustum) hasVisibleMeshes(frustum);
+        // A frustum may be reused across frames. A selection is valid for this draw
+        // only, even if a dormant section changed state without entering the build queue.
+        selectedFrustum = null;
+        if (!selected) return false;
         shader.matrix("ModelView", view);
-        stalePositions.clear();
-        regions.beginFrame();
-        for (Entry e : entries.values()) {
-            if (e.mesh == null || e.uploaded.length == 0 || !e.valid || !frustum.isVisible(e.bounds)) continue;
-            LevelChunk chunk = level.getChunkSource().getChunk(e.x, e.z, ChunkStatus.FULL, false);
-            if (chunk == null) continue;
-            var section = chunk.getSection(e.y - level.getMinSection());
-            boolean changed = !rangesCurrent(e, section);
-            if (changed) updateRanges(e, section);
-            if (e.ranges > 0) {
-                e.mesh.select(e.counts, e.offsets, e.ranges, changed);
-            }
-        }
         lastDraws = regions.draw(shader, camera);
-        // Do not insert neighbour entries while iterating the section map.
-        for (long packed : stalePositions) {
-            int x = BlockPos.getX(packed), y = BlockPos.getY(packed), z = BlockPos.getZ(packed);
-            dirtyArea(x - 1, y - 1, z - 1, x + 1, y + 1, z + 1);
-        }
         return lastDraws > 0;
     }
 
@@ -545,42 +636,38 @@ public final class SectionMeshes {
     }
 
     public boolean hasMeshes() {
-        for (Entry entry : entries.values()) if (entry.mesh != null && entry.uploaded.length > 0) return true;
-        return false;
+        return !drawable.isEmpty();
     }
 
-    /** Dormant cached variants must not activate the full-screen bloom pipeline by themselves. */
+    /** Resolve once before depth capture, and reuse this selection in the post pass. */
     public boolean hasVisibleMeshes(Frustum frustum) {
-        for (Entry e : entries.values()) {
-            if (e.mesh == null || !e.valid || !frustum.isVisible(e.bounds)) continue;
+        selectedFrustum = frustum;
+        selected = false;
+        lastDraws = 0;
+        if (drawable.isEmpty()) return false;
+        stalePositions.clear();
+        regions.beginFrame();
+        for (Entry e : drawable) {
+            if (!frustum.isVisible(e.bounds) || terrain != null && !terrain.gtlcore$built(e.x, e.y, e.z)) continue;
             LevelChunk chunk = level.getChunkSource().getChunk(e.x, e.z, ChunkStatus.FULL, false);
             if (chunk == null) continue;
             var section = chunk.getSection(e.y - level.getMinSection());
-            if (rangesCurrent(e, section)) {
-                if (e.ranges > 0) return true;
-                continue;
+            boolean changed = !rangesCurrent(e, section);
+            if (changed) updateRanges(e, section);
+            if (e.ranges > 0) {
+                e.mesh.select(e.counts, e.offsets, e.ranges, changed);
+                selected = true;
             }
-            for (Piece piece : e.uploaded) {
-                int i = piece.index;
-                BlockState current = section.getBlockState(i & 15, i >> 8, (i >> 4) & 15);
-                if (current == piece.state) {
-                    if (piece.primaryBytes > 0) return true;
-                } else if (current == piece.alternate) {
-                    if (piece.vertices.length > piece.primaryBytes) return true;
-                } else {
-                    // Let draw detect and enqueue unnotified state changes even when there
-                    // are no other emitting blocks. It will skip an empty mask afterwards.
-                    return true;
-                }
-            }
-            e.ranges = 0;
-            rememberRanges(e, section);
         }
-        return false;
+        for (long packed : stalePositions) {
+            int x = BlockPos.getX(packed), y = BlockPos.getY(packed), z = BlockPos.getZ(packed);
+            dirtyArea(x - 1, y - 1, z - 1, x + 1, y + 1, z + 1);
+        }
+        return selected;
     }
 
     public int pendingCount() {
-        return pending.size() + uploads.size();
+        return pending.size() + uploads.size() + compiling.size();
     }
 
     public long scannedBlocks() {
@@ -605,17 +692,25 @@ public final class SectionMeshes {
 
     public String status() {
         long bytes = regions.bytes();
-        int meshes = 0;
-        for (Entry e : entries.values()) if (e.mesh != null) {
-            meshes++;
+        int meshes = drawable.size();
+        int ready = 0, accepted = 0, missing = 0, waiting = 0;
+        for (Entry e : entries.values()) {
+            if (e.waiting) waiting++;
+            if (terrain == null || !terrain.gtlcore$built(e.x, e.y, e.z)) continue;
+            ready++;
+            if (e.accepted) accepted++;
+            if (!e.built && e.bucket < 0 && e.task == null) missing++;
         }
         return String.format(java.util.Locale.ROOT,
-                "sections=%d, draws=%d, pending=%d, builds=%d, mesh=%.1f MiB, build/upload CPU=%.2f ms, blocks=%d/%d, GPU allocations/patches=%d/%d, uploaded=%.1f MiB",
+                "sections=%d, draws=%d, pending=%d, builds=%d, mesh=%.1f MiB, build/upload CPU=%.2f ms, blocks=%d/%d, GPU allocations/patches=%d/%d, uploaded=%.1f MiB, terrain builds/quads/stale=%d/%d/%d, ready/captured/missing/waiting=%d/%d/%d/%d",
                 meshes, lastDraws, pendingCount(), completedBuilds, bytes / 1048576.0, lastBuildMs, tessellatedBlocks, scannedBlocks,
-                meshAllocations, meshPatches, uploadedBytes / 1048576.0);
+                meshAllocations, meshPatches, uploadedBytes / 1048576.0, acceptedBuilds, reusedQuads, staleBuilds,
+                ready, accepted, missing, waiting);
     }
 
     public void clear() {
+        tracking = false;
+        terrain = null;
         cancelJob();
         for (Entry e : entries.values()) {
             e.valid = false;
@@ -630,19 +725,20 @@ public final class SectionMeshes {
         templates.clear();
         uploads.clear();
         level = null;
-        sortPending = false;
+        frameFrustum = selectedFrustum = null;
+        selected = false;
+        compiling.clear();
+        drawable.clear();
         lastDraws = 0;
-        lastSortCamera = null;
-        sortFrames = 0;
+        acceptedBuilds = reusedQuads = staleBuilds = 0;
         completedBuilds = 0;
         scannedBlocks = 0;
         tessellatedBlocks = 0;
         uploadedBytes = 0;
         meshAllocations = 0;
         meshPatches = 0;
-        serviceSerial = 0;
-        uploadSerial = 0;
         lastUploadNanos = 0;
+        lastBuildMs = 0;
         stalePositions.clear();
     }
 
@@ -659,7 +755,9 @@ public final class SectionMeshes {
         workBuffer.discard();
     }
 
-    private static void removeMesh(Entry e) {
+    private void removeMesh(Entry e) {
+        drawable.remove(e);
+        selectedFrustum = null;
         if (e.mesh != null) {
             e.mesh.close();
             e.mesh = null;
@@ -670,7 +768,8 @@ public final class SectionMeshes {
         e.rangesKnown = false;
         e.drawnSection = null;
         e.ranges = 0;
-        e.published.clear();
+        e.modified.clear();
+        e.reindex = false;
         e.slots = new VertexSlots();
         e.capacity = 0;
     }
@@ -679,15 +778,17 @@ public final class SectionMeshes {
     // it must not evict the other variant or enqueue a rebuild merely because it is selected.
     private record Piece(int index, BlockState state, BlockState alternate, int primaryBytes, byte[] vertices) {}
 
-    private static final class Entry implements Comparable<Entry> {
+    private static final Comparator<Piece> BY_INDEX = Comparator.comparingInt(Piece::index);
+
+    private static final class Entry extends TerrainQueue.Node {
 
         final int x, y, z;
         final AABB bounds;
-        final Int2ObjectOpenHashMap<Piece> pieces = new Int2ObjectOpenHashMap<>();
+        final Int2ObjectOpenHashMap<Piece> pieces = new Int2ObjectOpenHashMap<>(0);
         final BitSet dirty = new BitSet(4096);
-        final BitSet urgentDirty = new BitSet(4096);
-        final BitSet directDirty = new BitSet(4096);
-        final Int2ObjectOpenHashMap<Piece> published = new Int2ObjectOpenHashMap<>();
+        final BitSet urgentDirty = new BitSet();
+        final BitSet directDirty = new BitSet();
+        final BitSet modified = new BitSet();
         VertexSlots slots = new VertexSlots();
         int capacity;
         Piece[] uploaded = new Piece[0];
@@ -698,21 +799,20 @@ public final class SectionMeshes {
         int ranges;
         boolean rangesKnown;
         Job work;
-        long lastServed, uploadOrder;
-        int sortVisibility, uploadVisibility;
-        int sortPriority = 2;
-        double sortDistance;
-        boolean queued, built, uploadPending, valid = true;
+        boolean built, reindex, accepted, waiting, valid = true;
+        long ticket;
+        TerrainCapture.InFlight task;
+        LevelChunkSection compilingSection;
+        TerrainCapture capture;
         RegionMeshes.Slice mesh;
 
         @Override
-        public int compareTo(Entry other) {
-            return PRIORITY.compare(this, other);
-        }
-
-        int updatePriority() {
+        int priority() {
             if (!directDirty.isEmpty() || work != null && !work.direct.isEmpty()) return 0;
-            return !urgentDirty.isEmpty() || work != null && !work.urgent.isEmpty() ? 1 : 2;
+            if (!urgentDirty.isEmpty() || work != null && !work.urgent.isEmpty()) return 1;
+            // Give visible, partially lit sections a chance to finish before scanning more
+            // unrelated terrain. The queue still services the oldest work under contention.
+            return capture != null || work != null && (work.capture != null || !built && !pieces.isEmpty()) ? 2 : 3;
         }
 
         Entry(int x, int y, int z) {
@@ -730,26 +830,40 @@ public final class SectionMeshes {
         final LevelChunk chunk;
         final LevelChunkSection section;
         final BitSet todo;
-        final BitSet urgent = new BitSet(4096);
-        final BitSet direct = new BitSet(4096);
+        final TerrainCapture capture;
+        final BitSet urgent = new BitSet();
+        final BitSet direct = new BitSet();
         int scanCursor, selection;
-        final PoseStack pose = new PoseStack();
-        final RandomSource random = RandomSource.create();
+        PoseStack pose;
+        RandomSource random;
         final BlockPos.MutableBlockPos pos = new BlockPos.MutableBlockPos();
-        boolean changed;
 
         Job(Entry entry, LevelChunk chunk) {
             this.entry = entry;
             this.chunk = chunk;
             section = chunk.getSection(entry.y - level.getMinSection());
             todo = (BitSet) entry.dirty.clone();
+            capture = entry.capture;
+            entry.capture = null;
+            if (capture != null) {
+                // Only changed positions, previous lights to remove, current visible lights,
+                // dormant variants and exceptional model paths require a visit.
+                capture.local.or(todo);
+                todo.or(capture.positions);
+                var old = entry.pieces.keySet().iterator();
+                while (old.hasNext()) todo.set(old.nextInt());
+            }
             urgent.or(entry.urgentDirty);
             direct.or(entry.directDirty);
+            if (capture != null) {
+                urgent.and(todo);
+                direct.and(todo);
+            }
             entry.dirty.clear();
             entry.urgentDirty.clear();
             entry.directDirty.clear();
-            if (section.hasOnlyAir() || !section.maybeHas(SectionMeshes.this::isPotentialCandidate)) {
-                changed = !entry.pieces.isEmpty();
+            if (section.hasOnlyAir() || capture == null && !section.maybeHas(SectionMeshes.this::isPotentialCandidate)) {
+                entry.reindex |= !entry.pieces.isEmpty();
                 entry.pieces.clear();
                 todo.clear();
                 urgent.clear();
@@ -790,19 +904,31 @@ public final class SectionMeshes {
                 scannedBlocks++;
                 int x = index & 15, z = (index >> 4) & 15, y = index >> 8;
                 BlockState state = section.getBlockState(x, y, z);
+                BlockState current = state;
+                boolean compiled = capture != null && !capture.local.get(index);
+                var block = compiled ? capture.block(index) : null;
+                if (block != null && block.state() != state) compiled = false;
+                if (compiled && !(state.getBlock() instanceof ActiveBlock)) {
+                    byte[] bytes = block == null ? EMPTY : block.vertices();
+                    reusedQuads += bytes.length / 128;
+                    install(index, state, null, bytes.length, bytes);
+                    continue;
+                }
                 BlockState alternate = alternateState(state);
                 if (alternate != null && !state.getValue(ActiveBlock.ACTIVE)) {
                     BlockState swap = state;
                     state = alternate;
                     alternate = swap;
                 }
-                if (!isCandidate(state) && (alternate == null || !isCandidate(alternate))) {
-                    if (entry.pieces.remove(index) != null) changed = true;
+                if (block == null && !isCandidate(state) && (alternate == null || !isCandidate(alternate))) {
+                    if (entry.pieces.remove(index) != null) entry.reindex = true;
                     continue;
                 }
                 pos.set(entry.x * 16 + x, entry.y * 16 + y, entry.z * 16 + z);
-                byte[] primary = vertices(state, x, y, z);
-                byte[] secondary = alternate == null ? EMPTY : vertices(alternate, x, y, z);
+                byte[] captured = block == null ? EMPTY : block.vertices();
+                if (compiled) reusedQuads += captured.length / 128;
+                byte[] primary = compiled && current == state ? captured : vertices(state, x, y, z);
+                byte[] secondary = alternate == null ? EMPTY : compiled && current == alternate ? captured : vertices(alternate, x, y, z);
                 byte[] combined = primary;
                 if (secondary.length > 0) {
                     combined = Arrays.copyOf(primary, primary.length + secondary.length);
@@ -825,6 +951,10 @@ public final class SectionMeshes {
             if (blockEntity != null) data = blockEntity.getModelData();
             data = original.getModelData(level, pos, state, data == null ? ModelData.EMPTY : data);
             var model = new EmissionModel(original, BloomRules.fullBlock(state), level, pos, state);
+            if (pose == null) {
+                pose = new PoseStack();
+                random = RandomSource.create();
+            }
             long seed = state.getSeed(pos);
             random.setSeed(seed);
             workBuffer.begin(VertexFormat.Mode.QUADS, EmissionFormat.BLOCK);
@@ -853,14 +983,15 @@ public final class SectionMeshes {
 
         private void install(int index, BlockState state, BlockState alternate, int primaryBytes, byte[] bytes) {
             if (bytes.length == 0) {
-                if (entry.pieces.remove(index) != null) changed = true;
+                if (entry.pieces.remove(index) != null) entry.reindex = true;
                 return;
             }
             Piece previous = entry.pieces.get(index);
             if (previous == null || previous.state != state || previous.alternate != alternate ||
                     previous.primaryBytes != primaryBytes || !Arrays.equals(previous.vertices, bytes)) {
                 entry.pieces.put(index, new Piece(index, state, alternate, primaryBytes, bytes));
-                changed = true;
+                entry.reindex |= previous == null;
+                entry.modified.set(index);
             }
         }
     }

@@ -31,7 +31,30 @@ public class BloomOptions {
     @Configurable
     public Pbr pbr = new Pbr();
 
+    public enum Quality {
+        PERFORMANCE,
+        QUALITY
+    }
+
     public static class Local {
+
+        @Configurable
+        @Configurable.Comment("config.gtlcore.option.bloomQuality.comment")
+        public Quality bloomQuality = Quality.PERFORMANCE;
+
+        @Configurable
+        @Configurable.Comment("config.gtlcore.option.glowStyle.comment")
+        public GlowStyle glowStyle = GlowStyle.NATURAL;
+
+        @Configurable
+        @Configurable.DecimalRange(min = 0, max = 1)
+        @Configurable.Comment("config.gtlcore.option.glowStyleStrength.comment")
+        public double glowStyleStrength = 1.0;
+
+        @Configurable
+        @Configurable.DecimalRange(min = 0, max = 1)
+        @Configurable.Comment("config.gtlcore.option.bloomOcclusion.comment")
+        public double bloomOcclusion = 0.85;
 
         @Configurable
         @Configurable.DecimalRange(min = 0, max = 6)
@@ -50,6 +73,19 @@ public class BloomOptions {
     }
 
     public static class Pbr {
+
+        @Configurable
+        @Configurable.Comment("config.gtlcore.option.emissiveOnly.comment")
+        public boolean emissiveOnly = false;
+
+        @Configurable
+        @Configurable.Comment("config.gtlcore.option.materialStyle.comment")
+        public PbrStyle materialStyle = PbrStyle.BALANCED;
+
+        @Configurable
+        @Configurable.DecimalRange(min = 0, max = 1)
+        @Configurable.Comment("config.gtlcore.option.emissionContrast.comment")
+        public double emissionContrast = 0.65;
 
         @Configurable
         @Configurable.DecimalRange(min = 0, max = 1)

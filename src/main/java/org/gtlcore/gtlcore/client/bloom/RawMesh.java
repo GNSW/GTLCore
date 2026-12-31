@@ -117,7 +117,7 @@ final class RawMesh implements AutoCloseable {
         }
     }
 
-    /** Animated rings replace their stream, retaining the VAO/VBO and avoiding GPU read hazards. */
+    /** Animated effects replace their stream, retaining the VAO/VBO and avoiding GPU read hazards. */
     void streamTriangles(ByteBuffer data) {
         if (ebo != 0 || data.remaining() % (3 * 32) != 0)
             throw new IllegalArgumentException("Expected complete, non-indexed BLOCK triangles");

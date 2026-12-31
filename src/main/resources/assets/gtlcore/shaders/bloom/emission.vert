@@ -16,7 +16,7 @@ void main() {
     if (SectionOffsets != 0) offset += SectionOffset;
     vec4 position = vec4(Position + offset, 1.0);
     vec4 view = ModelView * position;
-    gl_Position = Projection * ModelView * position;
+    gl_Position = Projection * view;
     vertexColor = Color;
     texCoord = UV0;
     fogDistance = FogShape == 0 ? length(view.xyz) : max(length(view.xz), abs(view.y));

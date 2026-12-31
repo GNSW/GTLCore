@@ -28,6 +28,23 @@ final class RegionSlots {
         return offset;
     }
 
+    boolean grow(int offset, int from, int to) {
+        if (from <= 0 || to < from || to % 128 != 0) throw new IllegalArgumentException("Invalid slot growth");
+        if (from == to) return true;
+        int end = offset + from;
+        int extra = to - from;
+        if (end == used) {
+            if (extra > limit - used) return false;
+            used += extra;
+            return true;
+        }
+        Integer gap = free.get(end);
+        if (gap == null || gap < extra) return false;
+        free.remove(end);
+        if (gap > extra) free.put(end + extra, gap - extra);
+        return true;
+    }
+
     void release(int offset, int bytes) {
         var before = free.lowerEntry(offset);
         if (before != null && before.getKey() + before.getValue() == offset) {

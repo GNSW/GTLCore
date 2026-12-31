@@ -133,7 +133,7 @@
       "height": 16,
       "frame_width": 16,
       "frame_height": 16,
-      "structure": "none"
+      "structure": "panel"
     },
     {
       "sprite": "gtceu:block/casings/solid/machine_casing_clean_stainless_steel_ctm",
@@ -193,7 +193,7 @@
       "height": 16,
       "frame_width": 16,
       "frame_height": 16,
-      "structure": "none"
+      "structure": "panel"
     },
     {
       "sprite": "gtceu:block/casings/voltage/ulv/side",
@@ -203,7 +203,7 @@
       "height": 16,
       "frame_width": 16,
       "frame_height": 16,
-      "structure": "none"
+      "structure": "panel"
     },
     {
       "sprite": "gtceu:block/casings/voltage/ulv/top",
@@ -213,7 +213,7 @@
       "height": 16,
       "frame_width": 16,
       "frame_height": 16,
-      "structure": "none"
+      "structure": "panel"
     },
     {
       "sprite": "gtceu:block/casings/voltage/lv/bottom",
@@ -223,7 +223,7 @@
       "height": 16,
       "frame_width": 16,
       "frame_height": 16,
-      "structure": "none"
+      "structure": "panel"
     },
     {
       "sprite": "gtceu:block/casings/voltage/lv/side",
@@ -233,7 +233,7 @@
       "height": 16,
       "frame_width": 16,
       "frame_height": 16,
-      "structure": "none"
+      "structure": "panel"
     },
     {
       "sprite": "gtceu:block/casings/voltage/lv/top",
@@ -243,7 +243,7 @@
       "height": 16,
       "frame_width": 16,
       "frame_height": 16,
-      "structure": "none"
+      "structure": "panel"
     },
     {
       "sprite": "gtceu:block/casings/voltage/mv/bottom",
@@ -253,7 +253,7 @@
       "height": 16,
       "frame_width": 16,
       "frame_height": 16,
-      "structure": "none"
+      "structure": "panel"
     },
     {
       "sprite": "gtceu:block/casings/voltage/mv/side",
@@ -263,7 +263,7 @@
       "height": 16,
       "frame_width": 16,
       "frame_height": 16,
-      "structure": "none"
+      "structure": "panel"
     },
     {
       "sprite": "gtceu:block/casings/voltage/mv/top",
@@ -273,7 +273,7 @@
       "height": 16,
       "frame_width": 16,
       "frame_height": 16,
-      "structure": "none"
+      "structure": "panel"
     },
     {
       "sprite": "gtceu:block/casings/voltage/hv/bottom",
@@ -283,7 +283,7 @@
       "height": 16,
       "frame_width": 16,
       "frame_height": 16,
-      "structure": "none"
+      "structure": "panel"
     },
     {
       "sprite": "gtceu:block/casings/voltage/hv/side",
@@ -293,7 +293,7 @@
       "height": 16,
       "frame_width": 16,
       "frame_height": 16,
-      "structure": "none"
+      "structure": "panel"
     },
     {
       "sprite": "gtceu:block/casings/voltage/hv/top",
@@ -303,7 +303,7 @@
       "height": 16,
       "frame_width": 16,
       "frame_height": 16,
-      "structure": "none"
+      "structure": "panel"
     },
     {
       "sprite": "gtceu:block/casings/voltage/ev/bottom",
@@ -313,7 +313,7 @@
       "height": 16,
       "frame_width": 16,
       "frame_height": 16,
-      "structure": "none"
+      "structure": "panel"
     },
     {
       "sprite": "gtceu:block/casings/voltage/ev/side",
@@ -323,7 +323,7 @@
       "height": 16,
       "frame_width": 16,
       "frame_height": 16,
-      "structure": "none"
+      "structure": "panel"
     },
     {
       "sprite": "gtceu:block/casings/voltage/ev/top",
@@ -333,7 +333,7 @@
       "height": 16,
       "frame_width": 16,
       "frame_height": 16,
-      "structure": "none"
+      "structure": "panel"
     },
     {
       "sprite": "gtceu:block/casings/voltage/iv/bottom",
@@ -343,7 +343,7 @@
       "height": 16,
       "frame_width": 16,
       "frame_height": 16,
-      "structure": "none"
+      "structure": "panel"
     },
     {
       "sprite": "gtceu:block/casings/voltage/iv/side",
@@ -353,7 +353,7 @@
       "height": 16,
       "frame_width": 16,
       "frame_height": 16,
-      "structure": "none"
+      "structure": "panel"
     },
     {
       "sprite": "gtceu:block/casings/voltage/iv/top",
@@ -363,7 +363,7 @@
       "height": 16,
       "frame_width": 16,
       "frame_height": 16,
-      "structure": "none"
+      "structure": "panel"
     },
     {
       "sprite": "gtceu:block/casings/voltage/luv/bottom",
@@ -373,7 +373,7 @@
       "height": 16,
       "frame_width": 16,
       "frame_height": 16,
-      "structure": "none"
+      "structure": "panel"
     },
     {
       "sprite": "gtceu:block/casings/voltage/luv/side",
@@ -383,7 +383,7 @@
       "height": 16,
       "frame_width": 16,
       "frame_height": 16,
-      "structure": "none"
+      "structure": "panel"
     },
     {
       "sprite": "gtceu:block/casings/voltage/luv/top",
@@ -393,7 +393,7 @@
       "height": 16,
       "frame_width": 16,
       "frame_height": 16,
-      "structure": "none"
+      "structure": "panel"
     },
     {
       "sprite": "gtceu:block/casings/voltage/zpm/bottom",
@@ -403,7 +403,7 @@
       "height": 16,
       "frame_width": 16,
       "frame_height": 16,
-      "structure": "none"
+      "structure": "panel"
     },
     {
       "sprite": "gtceu:block/casings/voltage/zpm/side",
@@ -413,7 +413,7 @@
       "height": 16,
       "frame_width": 16,
       "frame_height": 16,
-      "structure": "none"
+      "structure": "panel"
     },
     {
       "sprite": "gtceu:block/casings/voltage/zpm/top",
@@ -423,7 +423,7 @@
       "height": 16,
       "frame_width": 16,
       "frame_height": 16,
-      "structure": "none"
+      "structure": "panel"
     },
     {
       "sprite": "gtceu:block/casings/voltage/uv/bottom",
@@ -433,7 +433,7 @@
       "height": 16,
       "frame_width": 16,
       "frame_height": 16,
-      "structure": "none"
+      "structure": "panel"
     },
     {
       "sprite": "gtceu:block/casings/voltage/uv/side",
@@ -443,7 +443,7 @@
       "height": 16,
       "frame_width": 16,
       "frame_height": 16,
-      "structure": "none"
+      "structure": "panel"
     },
     {
       "sprite": "gtceu:block/casings/voltage/uv/top",
@@ -453,7 +453,7 @@
       "height": 16,
       "frame_width": 16,
       "frame_height": 16,
-      "structure": "none"
+      "structure": "panel"
     },
     {
       "sprite": "gtceu:block/casings/voltage/uhv/bottom",
@@ -463,7 +463,7 @@
       "height": 32,
       "frame_width": 16,
       "frame_height": 16,
-      "structure": "none"
+      "structure": "panel"
     },
     {
       "sprite": "gtceu:block/casings/voltage/uhv/side",
@@ -473,7 +473,7 @@
       "height": 32,
       "frame_width": 16,
       "frame_height": 16,
-      "structure": "none"
+      "structure": "panel"
     },
     {
       "sprite": "gtceu:block/casings/voltage/uhv/top",
@@ -483,7 +483,7 @@
       "height": 32,
       "frame_width": 16,
       "frame_height": 16,
-      "structure": "none"
+      "structure": "panel"
     },
     {
       "sprite": "gtceu:block/casings/voltage/uev/bottom",
@@ -493,7 +493,7 @@
       "height": 16,
       "frame_width": 16,
       "frame_height": 16,
-      "structure": "none"
+      "structure": "panel"
     },
     {
       "sprite": "gtceu:block/casings/voltage/uev/side",
@@ -503,7 +503,7 @@
       "height": 16,
       "frame_width": 16,
       "frame_height": 16,
-      "structure": "none"
+      "structure": "panel"
     },
     {
       "sprite": "gtceu:block/casings/voltage/uev/top",
@@ -513,7 +513,7 @@
       "height": 16,
       "frame_width": 16,
       "frame_height": 16,
-      "structure": "none"
+      "structure": "panel"
     },
     {
       "sprite": "gtceu:block/casings/voltage/uiv/bottom",
@@ -523,7 +523,7 @@
       "height": 16,
       "frame_width": 16,
       "frame_height": 16,
-      "structure": "none"
+      "structure": "panel"
     },
     {
       "sprite": "gtceu:block/casings/voltage/uiv/side",
@@ -533,7 +533,7 @@
       "height": 16,
       "frame_width": 16,
       "frame_height": 16,
-      "structure": "none"
+      "structure": "panel"
     },
     {
       "sprite": "gtceu:block/casings/voltage/uiv/top",
@@ -543,7 +543,7 @@
       "height": 16,
       "frame_width": 16,
       "frame_height": 16,
-      "structure": "none"
+      "structure": "panel"
     },
     {
       "sprite": "gtceu:block/casings/voltage/uxv/bottom",
@@ -553,7 +553,7 @@
       "height": 16,
       "frame_width": 16,
       "frame_height": 16,
-      "structure": "none"
+      "structure": "panel"
     },
     {
       "sprite": "gtceu:block/casings/voltage/uxv/side",
@@ -563,7 +563,7 @@
       "height": 16,
       "frame_width": 16,
       "frame_height": 16,
-      "structure": "none"
+      "structure": "panel"
     },
     {
       "sprite": "gtceu:block/casings/voltage/uxv/top",
@@ -573,7 +573,7 @@
       "height": 16,
       "frame_width": 16,
       "frame_height": 16,
-      "structure": "none"
+      "structure": "panel"
     },
     {
       "sprite": "gtceu:block/casings/voltage/opv/bottom",
@@ -583,7 +583,7 @@
       "height": 128,
       "frame_width": 16,
       "frame_height": 16,
-      "structure": "none"
+      "structure": "panel"
     },
     {
       "sprite": "gtceu:block/casings/voltage/opv/side",
@@ -593,7 +593,7 @@
       "height": 128,
       "frame_width": 16,
       "frame_height": 16,
-      "structure": "none"
+      "structure": "panel"
     },
     {
       "sprite": "gtceu:block/casings/voltage/opv/top",
@@ -603,7 +603,7 @@
       "height": 128,
       "frame_width": 16,
       "frame_height": 16,
-      "structure": "none"
+      "structure": "panel"
     },
     {
       "sprite": "gtceu:block/casings/voltage/max/bottom",
@@ -613,7 +613,7 @@
       "height": 16,
       "frame_width": 16,
       "frame_height": 16,
-      "structure": "none"
+      "structure": "panel"
     },
     {
       "sprite": "gtceu:block/casings/voltage/max/side",
@@ -623,7 +623,7 @@
       "height": 160,
       "frame_width": 16,
       "frame_height": 16,
-      "structure": "none"
+      "structure": "panel"
     },
     {
       "sprite": "gtceu:block/casings/voltage/max/top",
@@ -633,7 +633,7 @@
       "height": 16,
       "frame_width": 16,
       "frame_height": 16,
-      "structure": "none"
+      "structure": "panel"
     }
   ]
 }

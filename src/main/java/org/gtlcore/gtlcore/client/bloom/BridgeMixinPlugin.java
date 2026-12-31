@@ -35,7 +35,20 @@ public final class BridgeMixinPlugin implements IMixinConfigPlugin {
         }
         if (!mixin.startsWith("org.gtlcore.gtlcore.mixin.bloom.")) return true;
         if (mods != null && mods.getModFileById("gtlbloom") != null) return false;
+        if (mixin.contains(".Embeddium")) {
+            var file = mods == null ? null : mods.getModFileById("embeddium");
+            return file != null && file.getMods().stream().anyMatch(mod -> mod.getModId().equals("embeddium") &&
+                    supportedEmbeddium(mod.getVersion().toString()));
+        }
         return !mixin.contains(".Oculus") || supportedOculus();
+    }
+
+    // These hooks depend on the concrete meshing task and render section layout.
+    static boolean supportedEmbeddium(String version) {
+        return switch (version) {
+            case "0.3.30", "0.3.31", "0.3.30+mc1.20.1", "0.3.31+mc1.20.1" -> true;
+            default -> false;
+        };
     }
 
     public void onLoad(String mixinPackage) {}

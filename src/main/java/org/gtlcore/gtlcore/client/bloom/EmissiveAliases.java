@@ -20,22 +20,19 @@ import net.minecraftforge.client.event.ModelEvent;
 import net.minecraftforge.client.model.BakedModelWrapper;
 import net.minecraftforge.client.model.data.ModelData;
 
-import com.google.gson.JsonElement;
-import com.google.gson.JsonObject;
-import com.google.gson.JsonParser;
 import org.jetbrains.annotations.Nullable;
 
 import java.util.ArrayList;
-import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
-import java.util.TreeSet;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * Gives emissive model faces a private atlas identity without changing the shared source texture.
@@ -46,16 +43,70 @@ public final class EmissiveAliases {
 
     private static final String PREFIX = "block/gtlbloom_pbr_alias/";
     private static final ResourceLocation BLOCK_ATLAS = new ResourceLocation("minecraft", "blocks");
-    // EyeOfHarmonyRenderer draws these additional models directly, never through a blockstate
-    // alias wrapper. Their 8192x4096 / 4096x2048 textures alone added 40 Mi pixels to the atlas.
-    // This is an ownership declaration, not a size limit or a blanket exclusion of OBJ models.
-    private static final Set<ResourceLocation> DIRECT_MODELS = Set.of(
-            GTLCore.id("obj/space"), GTLCore.id("obj/star"));
-    private static final Set<ResourceLocation> DIRECT_TEXTURES = Set.of(
-            GTLCore.id("block/obj/space_layer"), GTLCore.id("block/obj/star_layer"));
+    // Unknown procedural faces cannot be predicted from model JSON. Remember only sprite IDs,
+    // never sprites or baked models from a previous atlas. Worker threads only publish demand.
+    private static final Set<ResourceLocation> observed = ConcurrentHashMap.newKeySet();
+    private static final AtomicBoolean restitch = new AtomicBoolean();
     private static volatile Set<ResourceLocation> discovered = Set.of();
     private static volatile Set<ResourceLocation> fullBlockTargets = Set.of();
-    private static volatile List<Model> awaitingAtlas = List.of();
+    private static final ConcurrentLinkedQueue<ResourceLocation> requests = new ConcurrentLinkedQueue<>();
+    private static volatile Binding binding = new Binding();
+    private static final Direction[] SIDES = Direction.values();
+
+    // The model bake and the atlas upload happen at different times. Keep one shared publication
+    // slot per generation, so a later third-party wrapper cannot hide a model from atlas binding.
+    public static final class Binding {
+
+        private volatile Map<ResourceLocation, TextureAtlasSprite> sprites;
+        private int wrappers;
+        private int direct;
+
+        private Binding() {}
+
+        public List<BakedQuad> replace(List<BakedQuad> input, @Nullable BlockState state) {
+            Map<ResourceLocation, TextureAtlasSprite> available = sprites;
+            if (available == null || input.isEmpty() || !ShaderEmissionBridge.nativeActive() || !BloomConfig.generatedMaterialsEnabled() || !ShaderEmissionBridge.aliasesSupported()) return input;
+            boolean fullBlock = state != null && BloomRules.fullBlock(state);
+            List<BakedQuad> result = null;
+            int i = -1;
+            for (BakedQuad quad : input) {
+                i++;
+                if (!BloomMetadata.conditional(quad, fullBlock)) continue;
+                ResourceLocation sprite = quad.getSprite().contents().name();
+                TextureAtlasSprite replacement = available.get(sprite);
+                if (replacement == null) {
+                    if (this == binding) request(sprite);
+                    continue;
+                }
+                if (replacement == quad.getSprite()) continue;
+                if (result == null) result = new ArrayList<>(input);
+                result.set(i, PoweredCraftingLights.retexture(quad, replacement));
+            }
+            return result == null ? input : result;
+        }
+    }
+
+    /** Only models with the optional Forge return hook get this marker. */
+    public interface Direct {
+
+        boolean gtlcore$bloom$bind(Binding target);
+    }
+
+    private static boolean hasHook(Class<?> type) {
+        // A version with another descriptor still gets its interface when require=0. Also reject
+        // subclasses inheriting the marker but supplying their own getQuads implementation.
+        try {
+            type.getDeclaredMethod("gtlcore$bloom$bind", Binding.class);
+            return type.getDeclaredMethod("getQuads", BlockState.class, Direction.class, RandomSource.class,
+                    ModelData.class, RenderType.class).getReturnType() == List.class;
+        } catch (ReflectiveOperationException | LinkageError unsupported) {
+            return false;
+        }
+    }
+
+    static boolean aliasMap(String texturePath) {
+        return texturePath.startsWith("textures/" + PREFIX);
+    }
 
     static ResourceLocation alias(ResourceLocation source) {
         return new ResourceLocation(source.getNamespace(), PREFIX + source.getPath());
@@ -81,10 +132,17 @@ public final class EmissiveAliases {
     public static void appendSources(ResourceManager resources, ResourceLocation atlas,
                                      List<SpriteSource> sources) {
         if (!BLOCK_ATLAS.equals(atlas)) return;
+        BloomMetadata.beforeStitch();
         // Never retain candidates from a previous resource reload if discovery fails.
         discovered = Set.of();
         fullBlockTargets = Set.of();
+        binding = new Binding();
         if (!ShaderEmissionBridge.aliasesSupported()) return;
+        // A client loaded in OFF / FORCE_LOCAL does not pay for discovery, wrappers or UV space.
+        // Entering PBR for the first time will request the normal resource load on the client.
+        boolean enabled = BloomConfig.generatedMaterialsEnabled();
+        restitch.set(!enabled);
+        if (!enabled) return;
         Set<ResourceLocation> candidates;
         try {
             candidates = discover(resources);
@@ -97,7 +155,10 @@ public final class EmissiveAliases {
             ResourceLocation replacement = alias(source);
             // Do not replace a user-authored asset occupying the reserved alias location.
             if (resources.getResource(texture(replacement)).isPresent()) continue;
-            if (resources.getResource(texture(source)).isEmpty()) continue;
+            var base = resources.getResource(texture(source));
+            // Globally emissive albedo already has its own LabPBR emission, including animated
+            // sprites. Script rules are mutable so only immutable pack metadata allows elision.
+            if (base.isEmpty() || BloomMetadata.marked(source, base.get())) continue;
             // SingleFile's resourceId selects the original PNG AND its animation metadata; spriteId
             // gives the separately allocated sprite its own atlas coordinates and material identity.
             sources.add(new SingleFile(source, Optional.of(replacement)));
@@ -107,236 +168,100 @@ public final class EmissiveAliases {
         GTLCore.LOGGER.info("Emissive aliases: {} independent atlas sprites prepared", added.size());
     }
 
-    private static ResourceLocation texture(ResourceLocation sprite) {
+    static ResourceLocation texture(ResourceLocation sprite) {
         return new ResourceLocation(sprite.getNamespace(), "textures/" + sprite.getPath() + ".png");
     }
 
     /** Resource JSON is only a discovery hint. It never globally marks a source texture emissive. */
     static Set<ResourceLocation> discover(ResourceManager resources) {
-        Map<ResourceLocation, Definition> definitions = new HashMap<>();
-        Set<ResourceLocation> sharedDirectResources = new HashSet<>();
-        resources.listResources("models", id -> id.getPath().endsWith(".json")).forEach((id, resource) -> {
-            try (var reader = resource.openAsReader()) {
-                String path = id.getPath();
-                ResourceLocation model = new ResourceLocation(id.getNamespace(), path.substring(7, path.length() - 5));
-                JsonObject json = JsonParser.parseReader(reader).getAsJsonObject();
-                if (!DIRECT_MODELS.contains(model)) collectDirectReferences(json, sharedDirectResources, 0);
-                definitions.put(model, readDefinition(json));
-            } catch (Exception ignored) {
-                // A malformed or custom model cannot make the resource reload fail here. Minecraft's
-                // own model loader reports its errors; unavailable material conversion never enables shader-on local
-                // bloom.
-            }
-        });
-        // Resource packs can reuse an otherwise renderer-only model as a blockstate variant.
-        // Read every stack entry, just as Minecraft combines multipart/variant definitions.
-        for (ResourceLocation id : resources.listResources("blockstates", file -> file.getPath().endsWith(".json")).keySet()) {
-            for (var resource : resources.getResourceStack(id)) {
-                try (var reader = resource.openAsReader()) {
-                    collectDirectReferences(JsonParser.parseReader(reader), sharedDirectResources, 0);
-                } catch (Exception ignored) {
-                    // Leave malformed blockstate diagnostics to the model loader.
-                }
-            }
-        }
-        Set<ResourceLocation> directTextures = new HashSet<>(DIRECT_TEXTURES);
-        directTextures.removeAll(sharedDirectResources);
-        Set<ResourceLocation> result = new TreeSet<>();
-        Set<ResourceLocation> fullBlockModels = fullBlockModels(resources);
-        for (ResourceLocation model : definitions.keySet()) {
-            Map<String, String> textures = new HashMap<>();
-            List<String> faces = null;
-            List<String> allFaces = null;
-            Set<ResourceLocation> parents = new HashSet<>();
-            ResourceLocation cursor = model;
-            // Descendant keys override parent keys, including #references resolved in this final map.
-            while (cursor != null && parents.size() < 128 && parents.add(cursor)) {
-                Definition definition = definitions.get(cursor);
-                if (definition == null) break;
-                definition.textures.forEach(textures::putIfAbsent);
-                // Vanilla inherits elements if its own elements list is empty.
-                if (faces == null && definition.hasElements) {
-                    faces = definition.emissiveFaces;
-                    allFaces = definition.allFaces;
-                }
-                cursor = definition.parent;
-            }
-            if (faces != null) for (String face : faces) addResolved(result, face, textures);
-            // A different model (including inherited, custom-loader and unused pack models)
-            // referencing the texture makes its use ambiguous: keep the alias conservatively.
-            if (!DIRECT_MODELS.contains(model) || sharedDirectResources.contains(model)) {
-                for (String value : textures.values()) directTextures.remove(resolve(value, textures));
-                if (allFaces != null) for (String value : allFaces) directTextures.remove(resolve(value, textures));
-            }
-            // Allocate all possible texture slots for a rule's blockstate model variants. Runtime
-            // BloomRules.fullBlock(state), not this resource-time superset, chooses emissive instances.
-            if (fullBlockModels.contains(model)) {
-                for (String value : textures.values()) addResolved(result, value, textures);
-                if (allFaces != null) for (String value : allFaces) addResolved(result, value, textures);
-            }
-        }
-        // GTCEu 1.4.4 WorkableOverlayModel discovers *_emissive PNGs programmatically and marks
-        // their faces -101 only when the corresponding emissive-rendering option is enabled.
-        // Pre-stitch those possibilities, but still require the actual runtime tint before switching.
-        // Registrations may place GTCEu-generated overlays in gtlcore, kubejs or other namespaces.
-        resources.listResources("textures/block", id -> id.getPath().endsWith("_emissive.png")).keySet().forEach(id -> {
-            String path = id.getPath();
-            ResourceLocation sprite = new ResourceLocation(id.getNamespace(), path.substring(9, path.length() - 4));
-            if (!reserved(sprite)) result.add(sprite);
-        });
-        // Keep unknown runtime-only textures, all states and all modes preallocated. Only skip
-        // the proven standalone-only copies; originals and their PBR maps remain untouched.
-        resources.listResources("textures/block", id -> id.getPath().endsWith(".png") && !id.getPath().endsWith("_s.png") && !id.getPath().endsWith("_n.png")).keySet().forEach(id -> {
-            String path = id.getPath();
-            ResourceLocation sprite = new ResourceLocation(id.getNamespace(), path.substring(9, path.length() - 4));
-            if (!reserved(sprite) && !directTextures.contains(sprite)) result.add(sprite);
-        });
-        return result;
+        var targets = ConditionalSprites.read(resources, observed);
+        fullBlockTargets = targets.blocks();
+        return targets.sprites();
     }
 
-    private static void collectDirectReferences(JsonElement value, Set<ResourceLocation> references, int depth) {
-        if (depth > 128) return;
-        if (value.isJsonArray()) {
-            for (JsonElement child : value.getAsJsonArray()) collectDirectReferences(child, references, depth + 1);
-        } else if (value.isJsonObject()) {
-            for (JsonElement child : value.getAsJsonObject().asMap().values())
-                collectDirectReferences(child, references, depth + 1);
-        } else if (value.isJsonPrimitive() && value.getAsJsonPrimitive().isString()) {
-            // Custom loaders need not call their material slot "texture" or their model "model".
-            ResourceLocation id = ResourceLocation.tryParse(value.getAsString());
-            if (id != null && (DIRECT_MODELS.contains(id) || DIRECT_TEXTURES.contains(id))) references.add(id);
+    static void addedBlock(ResourceLocation block) {
+        if (!fullBlockTargets.contains(block)) restitch.set(true);
+    }
+
+    /** Called on the client thread. One reload covers all new rules and procedural sprites. */
+    static void applyRequests() {
+        if (!restitch.get() && requests.isEmpty()) return;
+        var minecraft = net.minecraft.client.Minecraft.getInstance();
+        if (minecraft.getOverlay() != null) return;
+        // Wait for the current batch of terrain workers to finish before adding procedural UVs.
+        if (!restitch.get() && minecraft.level != null && !minecraft.levelRenderer.hasRenderedAllChunks()) return;
+        boolean changed = restitch.getAndSet(false);
+        ResourceLocation sprite;
+        while ((sprite = requests.poll()) != null) {
+            if (changed || discovered.contains(sprite) || BloomMetadata.matchesTexture(sprite)) continue;
+            var resources = minecraft.getResourceManager();
+            changed = resources.getResource(texture(sprite)).isPresent() &&
+                    resources.getResource(texture(alias(sprite))).isEmpty();
+        }
+        if (changed) {
+            GTLCore.LOGGER.info("Refreshing atlas for new conditional emissive materials");
+            minecraft.reloadResourcePacks();
         }
     }
 
-    private static void addResolved(Set<ResourceLocation> result, String value, Map<String, String> textures) {
-        ResourceLocation sprite = resolve(value, textures);
-        if (sprite != null && !reserved(sprite)) result.add(sprite);
+    private static void request(ResourceLocation sprite) {
+        // A missing file, unsupported custom sprite or occupied alias can never cause a loop.
+        if (!reserved(sprite) && !sprite.getPath().equals("missingno") && !discovered.contains(sprite) && !observed.contains(sprite) &&
+                !BloomMetadata.matchesTexture(sprite) && observed.add(sprite)) requests.add(sprite);
     }
 
-    private static boolean reserved(ResourceLocation sprite) {
+    static boolean reserved(ResourceLocation sprite) {
         return sprite.getPath().startsWith(PREFIX);
-    }
-
-    private static Set<ResourceLocation> fullBlockModels(ResourceManager resources) {
-        Set<ResourceLocation> blocks = new HashSet<>();
-        Set<ResourceLocation> models = new HashSet<>();
-        try {
-            for (BloomRules.BlockRule rule : BloomRules.read(resources).blocks()) blocks.add(rule.block());
-            for (ResourceLocation block : blocks) {
-                for (var resource : resources.getResourceStack(new ResourceLocation(block.getNamespace(),
-                        "blockstates/" + block.getPath() + ".json"))) {
-                    try (var reader = resource.openAsReader()) {
-                        collectModels(JsonParser.parseReader(reader), models, 0);
-                    } catch (Exception ignored) {
-                        // Runtime block textures are preallocated separately for programmatic blockstates.
-                    }
-                }
-            }
-        } catch (RuntimeException failure) {
-            // Config paths may not yet exist during early/standalone loading. Tint aliases remain usable.
-            GTLCore.LOGGER.debug("Could not discover full-block rule aliases: {}", failure.toString());
-        }
-        fullBlockTargets = Set.copyOf(blocks);
-        return models;
-    }
-
-    private static void collectModels(JsonElement value, Set<ResourceLocation> models, int depth) {
-        if (depth > 128) return;
-        if (value.isJsonArray()) {
-            for (JsonElement child : value.getAsJsonArray()) collectModels(child, models, depth + 1);
-        } else if (value.isJsonObject()) {
-            for (var entry : value.getAsJsonObject().entrySet()) {
-                if (entry.getKey().equals("model") && entry.getValue().isJsonPrimitive()) {
-                    ResourceLocation id = ResourceLocation.tryParse(entry.getValue().getAsString());
-                    if (id != null) models.add(id);
-                } else collectModels(entry.getValue(), models, depth + 1);
-            }
-        }
-    }
-
-    private record Definition(@Nullable ResourceLocation parent, Map<String, String> textures,
-                              boolean hasElements, List<String> emissiveFaces, List<String> allFaces) {}
-
-    private static Definition readDefinition(JsonObject json) {
-        ResourceLocation parent = json.has("parent") ? ResourceLocation.tryParse(json.get("parent").getAsString()) : null;
-        Map<String, String> textures = new LinkedHashMap<>();
-        if (json.has("textures")) json.getAsJsonObject("textures").entrySet().forEach(entry -> {
-            if (entry.getValue().isJsonPrimitive() && entry.getValue().getAsJsonPrimitive().isString())
-                textures.put(entry.getKey(), entry.getValue().getAsString());
-        });
-        List<String> emissiveFaces = new ArrayList<>();
-        List<String> allFaces = new ArrayList<>();
-        boolean hasElements = json.has("elements") && !json.getAsJsonArray("elements").isEmpty();
-        if (hasElements) for (JsonElement element : json.getAsJsonArray("elements")) {
-            JsonObject faces = element.getAsJsonObject().getAsJsonObject("faces");
-            if (faces == null) continue;
-            for (JsonElement value : faces.asMap().values()) {
-                JsonObject face = value.getAsJsonObject();
-                if (face.has("texture")) {
-                    String valueTexture = face.get("texture").getAsString();
-                    allFaces.add(valueTexture);
-                    if (face.has("tintindex") && face.get("tintindex").getAsInt() < -100)
-                        emissiveFaces.add(valueTexture);
-                }
-            }
-        }
-        return new Definition(parent, textures, hasElements, emissiveFaces, allFaces);
-    }
-
-    @Nullable
-    private static ResourceLocation resolve(String value, Map<String, String> textures) {
-        Set<String> visited = new HashSet<>();
-        while (value != null && value.startsWith("#")) {
-            if (!visited.add(value)) return null;
-            value = textures.get(value.substring(1));
-        }
-        return value == null ? null : ResourceLocation.tryParse(value);
     }
 
     static boolean target(ResourceLocation id) {
         return id instanceof ModelResourceLocation model && !model.getVariant().equals("inventory");
     }
 
-    static boolean shouldWrap(BakedModel model) {
+    private static boolean shouldWrap(BakedModel model, RandomSource random) {
+        // The exact LDLib CTM wrapper preserves face tint while changing UVs and light. Inspect
+        // its fixed parent solely for eligibility; always apply aliases to the final CTM quads.
+        model = EmissionTemplates.retainedModel(model);
         if (model.getClass() != SimpleBakedModel.class && !(model instanceof FrameOcclusionModels.Model)) return true;
-        // SectionMeshes deliberately prunes ordinary SimpleBakedModel blocks. Keep their exact
-        // class identity unless a fixed face can actually use one of this reload's aliases.
-        Set<ResourceLocation> candidates = discovered;
-        if (candidates.isEmpty()) return false;
-        RandomSource random = RandomSource.create(0);
-        for (Direction side : Direction.values())
-            if (hasEmissiveFace(model.getQuads(null, side, random), candidates)) return true;
-        return hasEmissiveFace(model.getQuads(null, null, random), candidates);
+        for (Direction side : SIDES)
+            if (hasEmissiveFace(model.getQuads(null, side, random))) return true;
+        return hasEmissiveFace(model.getQuads(null, null, random));
     }
 
-    private static boolean hasEmissiveFace(List<BakedQuad> quads, Set<ResourceLocation> candidates) {
+    private static boolean hasEmissiveFace(List<BakedQuad> quads) {
         for (BakedQuad quad : quads)
-            if (quad.getTintIndex() < -100 && candidates.contains(quad.getSprite().contents().name())) return true;
+            if (BloomMetadata.conditional(quad, false)) return true;
         return false;
     }
 
     public static void modifyModels(ModelEvent.ModifyBakingResult event) {
-        // An unsupported loader has no alias sprites. Do not wrap unrelated models needlessly.
-        if (!ShaderEmissionBridge.aliasesSupported()) {
-            awaitingAtlas = List.of();
-            return;
-        }
-        Map<BakedModel, Model> wrappers = new IdentityHashMap<>();
-        Map<BakedModel, Boolean> eligible = new IdentityHashMap<>();
-        Set<Model> created = Collections.newSetFromMap(new IdentityHashMap<>());
+        if (!BloomConfig.generatedMaterialsEnabled() || !ShaderEmissionBridge.aliasesSupported()) return;
+        Binding target = binding;
+        Map<BakedModel, BakedModel> replacements = new IdentityHashMap<>();
+        var full = fullBlockTargets;
+        Map<Class<?>, Boolean> hooks = new IdentityHashMap<>();
+        RandomSource random = RandomSource.create(0);
         event.getModels().replaceAll((id, original) -> {
-            if (!target(id)) return original;
-            ResourceLocation block = new ResourceLocation(id.getNamespace(), id.getPath());
-            if (!(original instanceof Model) && !fullBlockTargets.contains(block) && !eligible.computeIfAbsent(original, EmissiveAliases::shouldWrap)) return original;
-            Model wrapped = original instanceof Model model ? model : wrappers.computeIfAbsent(original, Model::new);
-            created.add(wrapped);
-            return wrapped;
+            if (!target(id) || original instanceof Model) return original;
+            if (original instanceof Direct direct && hooks.computeIfAbsent(original.getClass(), EmissiveAliases::hasHook)) {
+                if (direct.gtlcore$bloom$bind(target)) target.direct++;
+                return original;
+            }
+            BakedModel cached = replacements.get(original);
+            if (cached instanceof Model) return cached;
+            boolean rule = !full.isEmpty() && full.contains(new ResourceLocation(id.getNamespace(), id.getPath()));
+            if (rule || cached == null && shouldWrap(original, random)) {
+                cached = new Model(original, target);
+                target.wrappers++;
+            } else if (cached == null) cached = original;
+            replacements.put(original, cached);
+            return cached;
         });
-        // Retain the actual instances: another mod may add an outer wrapper after this listener.
-        awaitingAtlas = List.copyOf(created);
     }
 
     public static void bakingCompleted(ModelEvent.BakingCompleted event) {
+        Binding target = binding;
+        if (target.wrappers == 0 && target.direct == 0 && discovered.isEmpty()) return;
         var atlas = event.getModelManager().getAtlas(TextureAtlas.LOCATION_BLOCKS);
         Map<ResourceLocation, TextureAtlasSprite> installed = new HashMap<>();
         for (ResourceLocation source : discovered) {
@@ -344,67 +269,35 @@ public final class EmissiveAliases {
             TextureAtlasSprite sprite = atlas.getSprite(id);
             if (sprite.contents().name().equals(id)) installed.put(source, sprite);
         }
-        int initialized = bindModels(Map.copyOf(installed), event.getModels().values());
-        GTLCore.LOGGER.info("Emissive aliases: {} stitched sprites bound to {} block models", installed.size(), initialized);
+        target.sprites = Map.copyOf(installed);
+        GTLCore.LOGGER.info("Emissive aliases: {} stitched sprites, {} direct models, {} wrappers",
+                installed.size(), target.direct, target.wrappers);
         BloomClient.requestRebuild();
-    }
-
-    static int bindModels(Map<ResourceLocation, TextureAtlasSprite> installed, Iterable<BakedModel> models) {
-        Set<Model> initialized = Collections.newSetFromMap(new IdentityHashMap<>());
-        for (Model wrapped : awaitingAtlas) if (initialized.add(wrapped)) wrapped.install(installed);
-        awaitingAtlas = List.of();
-        for (BakedModel model : models)
-            if (model instanceof Model wrapped && initialized.add(wrapped)) wrapped.install(installed);
-        return initialized.size();
-    }
-
-    /** Shader-on material identity is independent of render-layer classification. */
-    static boolean supportedLayer(@Nullable RenderType layer) {
-        return true;
     }
 
     static final class Model extends BakedModelWrapper<BakedModel> {
 
-        private volatile Map<ResourceLocation, TextureAtlasSprite> sprites = Map.of();
+        private final Binding target;
 
-        Model(BakedModel original) {
+        Model(BakedModel original, Binding target) {
             super(original);
+            this.target = target;
         }
 
         BakedModel localDelegate() {
             return originalModel;
         }
 
-        void install(Map<ResourceLocation, TextureAtlasSprite> value) {
-            sprites = Map.copyOf(value);
-        }
-
-        private List<BakedQuad> replace(List<BakedQuad> input, @Nullable BlockState state, @Nullable RenderType layer) {
-            Map<ResourceLocation, TextureAtlasSprite> available = sprites;
-            if (!BloomConfig.generatedMaterialsEnabled() || available.isEmpty() || !ShaderEmissionBridge.nativeActive() || !ShaderEmissionBridge.aliasesSupported()) return input;
-            boolean fullBlock = state != null && BloomRules.fullBlock(state);
-            List<BakedQuad> result = null;
-            for (int i = 0; i < input.size(); i++) {
-                BakedQuad quad = input.get(i);
-                if (quad.getTintIndex() >= -100 && !fullBlock) continue;
-                TextureAtlasSprite replacement = available.get(quad.getSprite().contents().name());
-                if (replacement == null || replacement == quad.getSprite()) continue;
-                if (result == null) result = new ArrayList<>(input);
-                result.set(i, PoweredCraftingLights.retexture(quad, replacement));
-            }
-            return result == null ? input : result;
-        }
-
         @Override
         public List<BakedQuad> getQuads(@Nullable BlockState state, @Nullable Direction side, RandomSource random) {
             // Shader-on aliases also apply to the legacy API with no layer information.
-            return replace(originalModel.getQuads(state, side, random), state, null);
+            return target.replace(originalModel.getQuads(state, side, random), state);
         }
 
         @Override
         public List<BakedQuad> getQuads(@Nullable BlockState state, @Nullable Direction side, RandomSource random,
                                         ModelData data, @Nullable RenderType layer) {
-            return replace(originalModel.getQuads(state, side, random, data, layer), state, layer);
+            return target.replace(originalModel.getQuads(state, side, random, data, layer), state);
         }
     }
 

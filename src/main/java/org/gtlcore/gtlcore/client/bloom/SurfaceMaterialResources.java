@@ -1,6 +1,7 @@
 package org.gtlcore.gtlcore.client.bloom;
 
 import org.gtlcore.gtlcore.GTLCore;
+import org.gtlcore.gtlcore.config.PbrStyle;
 
 import net.minecraft.client.resources.metadata.animation.AnimationMetadataSection;
 import net.minecraft.resources.ResourceLocation;
@@ -25,18 +26,30 @@ final class SurfaceMaterialResources {
 
     private record Pair(Resource specular, Resource normal) {}
 
-    private record Key(ResourceLocation sprite, double strength, double normalStrength, boolean normals) {}
+    private record Key(ResourceLocation sprite, double strength, double normalStrength, boolean normals, PbrStyle style) {}
 
     private Map<ResourceLocation, Profile> profiles;
     private final Map<Key, Optional<Pair>> cache = new HashMap<>();
 
-    Optional<Resource> resource(ResourceManager manager, ResourceLocation sprite, boolean normal) {
-        if (!BloomConfig.surfaces() || (normal && !BloomConfig.normals())) return Optional.empty();
+    // Bound by the small profile table. Metadata eligibility and both material channels
+    // share one source lookup; never keep a second copy of the block atlas in this cache.
+    private final Map<ResourceLocation, Optional<Resource>> sources = new HashMap<>();
+
+    boolean supports(ResourceManager manager, ResourceLocation sprite, boolean normal) {
+        if (!BloomConfig.surfaces() || normal && !BloomConfig.normals()) return false;
         if (profiles == null) profiles = readProfiles(manager);
         Profile profile = profiles.get(sprite);
-        if (profile == null) return Optional.empty();
-        Key key = new Key(sprite, BloomConfig.surfaceStrength(), BloomConfig.normalStrength(), BloomConfig.normals());
-        Optional<Pair> pair = cache.computeIfAbsent(key, k -> generate(manager, k, profile));
+        return profile != null && (!normal || !profile.structure().equals("none"));
+    }
+
+    Optional<Resource> source(ResourceManager manager, ResourceLocation sprite) {
+        if (profiles == null || !profiles.containsKey(sprite)) return manager.getResource(EmissiveAliases.texture(sprite));
+        return sources.computeIfAbsent(sprite, id -> manager.getResource(EmissiveAliases.texture(id)));
+    }
+
+    Optional<Resource> resource(ResourceManager manager, ResourceLocation sprite, Resource source, boolean normal) {
+        Key key = new Key(sprite, BloomConfig.surfaceStrength(), BloomConfig.normalStrength(), BloomConfig.normals(), BloomConfig.style());
+        Optional<Pair> pair = cache.computeIfAbsent(key, k -> generate(manager, k, profiles.get(sprite), source));
         return pair.map(p -> normal ? p.normal() : p.specular());
     }
 
@@ -54,9 +67,11 @@ final class SurfaceMaterialResources {
                 JsonObject row = element.getAsJsonObject();
                 ResourceLocation sprite = new ResourceLocation(row.get("sprite").getAsString());
                 String category = row.get("category").getAsString(), structure = row.get("structure").getAsString();
-                if (!Set.of("metal", "paint", "glass").contains(category) || !Set.of("none", "height_mask").contains(structure)) throw new IllegalArgumentException("Unknown surface policy");
+                if (!Set.of("metal", "paint", "glass").contains(category) || !Set.of("none", "height_mask", "panel").contains(structure)) throw new IllegalArgumentException("Unknown surface policy");
                 int w = row.get("width").getAsInt(), h = row.get("height").getAsInt(), fw = row.get("frame_width").getAsInt(), fh = row.get("frame_height").getAsInt();
                 if (w < 1 || h < 1 || (long) w * h > 1048576 || fw < 1 || fh < 1 || w % fw != 0 || h % fh != 0) throw new IllegalArgumentException("Invalid surface dimensions");
+                if (structure.equals("panel") && (fw < 7 || fh < 7 || sprite.getPath().endsWith("_ctm") || category.equals("glass")))
+                    throw new IllegalArgumentException("Invalid bevel profile");
                 ResourceLocation mask = null;
                 String mh = null;
                 if (structure.equals("height_mask")) {
@@ -74,15 +89,13 @@ final class SurfaceMaterialResources {
         }
     }
 
-    private static Optional<Pair> generate(ResourceManager manager, Key key, Profile p) {
+    private static Optional<Pair> generate(ResourceManager manager, Key key, Profile p, Resource source) {
         try {
-            Optional<Resource> source = manager.getResource(new ResourceLocation(key.sprite().getNamespace(), "textures/" + key.sprite().getPath() + ".png"));
-            if (source.isEmpty()) return Optional.empty();
-            byte[] bytes = read(source.get(), 4 * 1024 * 1024);
+            byte[] bytes = read(source, 4 * 1024 * 1024);
             if (!sha256(bytes).equals(p.hash())) return Optional.empty();
             BufferedImage base = LabPbrPixels.decodePng(bytes);
             if (base.getWidth() != p.width() || base.getHeight() != p.height()) return Optional.empty();
-            var animation = source.get().metadata().getSection(AnimationMetadataSection.SERIALIZER).orElse(AnimationMetadataSection.EMPTY);
+            var animation = source.metadata().getSection(AnimationMetadataSection.SERIALIZER).orElse(AnimationMetadataSection.EMPTY);
             var frame = animation.calculateFrameSize(p.width(), p.height());
             if (frame.width() != p.frameWidth() || frame.height() != p.frameHeight()) return Optional.empty();
             BufferedImage mask = null;
@@ -100,8 +113,9 @@ final class SurfaceMaterialResources {
             // color-neighborhood derivatives across their atlas boundaries are not meaningful.
             // Keep the semantic uniform finish and no normals for these exact CTM profiles.
             double variation = key.sprite().getPath().endsWith("_ctm") ? 0.0 : key.strength();
-            SurfaceMaterialPixels.Result result = SurfaceMaterialPixels.generate(base, p.category(), p.frameWidth(), p.frameHeight(), mask, variation, key.normalStrength());
-            return Optional.of(new Pair(resource(source.get(), result.specular()), result.normal() == null ? null : resource(source.get(), result.normal())));
+            SurfaceMaterialPixels.Result result = SurfaceMaterialPixels.generate(base, p.category(), p.frameWidth(), p.frameHeight(),
+                    mask, variation, key.normalStrength(), key.style(), key.normals() && p.structure().equals("panel"));
+            return Optional.of(new Pair(resource(source, result.specular()), result.normal() == null ? null : resource(source, result.normal())));
         } catch (Exception failure) {
             GTLCore.LOGGER.warn("Surface material ignored for {}: {}", key.sprite(), failure.toString());
             return Optional.empty();

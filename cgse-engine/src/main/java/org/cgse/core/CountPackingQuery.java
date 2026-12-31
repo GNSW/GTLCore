@@ -3,17 +3,12 @@
 
 package org.cgse.core;
 
-/** Exact short-circuit queries over a word of packing face rows. Charge
+/** Exact short-circuit queries over packing faces (at most 35 rows). Charge
  * every visited coordinate together, before the caller publishes a hint,
  * witness or subtree decision. This keeps the same work and query order
  * without an atomic budget update for every coordinate. */
 final class CountPackingQuery {
     private CountPackingQuery() {}
-
-    static long rowMask(int rows) {
-        if (rows < 1 || rows > Long.SIZE) throw new IllegalArgumentException("Packing row count");
-        return -1L >>> (Long.SIZE - rows);
-    }
 
     /** Exact child bounds and their strict differences from the parent. A child
      * is visited only after its parent passed the SAME query, so unchanged

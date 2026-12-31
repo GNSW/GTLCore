@@ -12,12 +12,16 @@ final class CountDemandProjection implements AutoCloseable {
     private final PlanningBudget.Charges charges = new PlanningBudget.Charges();
     private record Edge(int row, BigInteger coefficient) {}
     private static final class Limit extends RuntimeException {}
+    private static final int MAX_VARIABLES = 8192, MAX_TERMS = 65536, MAX_EXPRESSION = 128;
     private final int variables;
+    private final int expressionLimit;
+    private final int freeVariableLimit;
     private final boolean repairPivots;
     private final List<ExactLinearProgram.Constraint> original;
     private List<ExactLinearProgram.Constraint> proposal;
     private final boolean roundingGuard;
     private final PlanningBudget budget;
+    private final long allowance;
     private long memory, work, projectionBase;
     private final List<List<Edge>> columns = new ArrayList<>();
     // While its only supplier has no ceiling, a material can tighten
@@ -42,8 +46,8 @@ final class CountDemandProjection implements AutoCloseable {
     private final BitSet inCoupledBlock = new BitSet();
     private BitSet relaxedStock;
     private final BitSet nonnegative = new BitSet();
-    private final LinkedHashMap<ExactLinearProgram.RowKey, BigInteger> projected = new LinkedHashMap<>();
-    private final Map<ExactLinearProgram.RowKey, List<Integer>> projectedRoots = new LinkedHashMap<>();
+    private final LinkedHashMap<Map<Integer, BigInteger>, BigInteger> projected = new LinkedHashMap<>();
+    private final Map<Map<Integer, BigInteger>, List<Integer>> projectedRoots = new LinkedHashMap<>();
     private final Map<Integer, ExactLinearProgram.Constraint> neutralRows = new HashMap<>();
     private List<ExactLinearProgram.Constraint> reduced;
     private BigInteger[] costs;
@@ -52,47 +56,58 @@ final class CountDemandProjection implements AutoCloseable {
     private CountDemandProjection roundingRetry;
     private CoupledBlock coupled;
     private CountDemandResidual residual;
-    private BigInteger[] roundingSeed;
+    private BigInteger[] roundedCounts, roundingSeed;
     private BigInteger[] floorSeed;
     private int projectedRows;
     private boolean comparing;
     private long roundingSeedMemory;
     private long neutralMemory;
-    private int phase, block, cursor, validation;
-    private long updates;
-    private final CountDemandOrbit orbit;
-    private static final int REPAIR_FEEDBACK = 10, RESUME_AFFINE = 11;
+    private int phase, block, cursor, updates, validation;
+    private static final int MAX_NEUTRAL_RELEASES = 128;
+    // Rebuild once per wave of conflicts. A single broad numerical ray
+    // should leave room for later independent rows in the same allowance.
+    private static final int RELEASE_WAVE = 32;
+    private int neutralReleases;
     private boolean useFixedStock;
     private long visitStart;
     private boolean done, stockPivoted;
 
     CountDemandProjection(int variables, List<ExactLinearProgram.Constraint> rows,
-                          PlanningBudget budget) {
-        this(variables, rows, budget, false);
+                          PlanningBudget budget, long allowance) {
+        this(variables, rows, budget, allowance, MAX_EXPRESSION);
+    }
+
+    /** A separate candidate may spend more sparse workspace without changing
+     * the ordinary projection's cost or cutoff. Neither limit proves failure. */
+    CountDemandProjection(int variables, List<ExactLinearProgram.Constraint> rows,
+                          PlanningBudget budget, long allowance, int expressionLimit) {
+        this(variables, rows, budget, allowance, expressionLimit, false);
     }
 
     CountDemandProjection(int variables, List<ExactLinearProgram.Constraint> rows,
-                          PlanningBudget budget, boolean wideProjection) {
-        this(variables, rows, budget, wideProjection, null);
+                          PlanningBudget budget, long allowance, int expressionLimit, boolean wideProjection) {
+        this(variables, rows, budget, allowance, expressionLimit, wideProjection, null);
     }
 
     private CountDemandProjection(int variables, List<ExactLinearProgram.Constraint> rows,
-                                  PlanningBudget budget, boolean wideProjection, BitSet active) {
+                                  PlanningBudget budget, long allowance, int expressionLimit,
+                                  boolean wideProjection, BitSet active) {
+        if (expressionLimit < 1 || expressionLimit > 512) throw new IllegalArgumentException("Invalid expression limit");
+        this.expressionLimit = expressionLimit;
+        freeVariableLimit = CountNumericRelaxation.denseColumns(wideProjection);
         repairPivots = wideProjection;
         numeric = new CountNumericRelaxation.Projection(budget, wideProjection);
         this.variables = variables; original = proposal = rows; roundingGuard = active != null;
-        this.budget = budget;
-        orbit = new CountDemandOrbit(budget);
-        if (variables <= 0 || variables > Integer.MAX_VALUE - 8 || rows.size() > Integer.MAX_VALUE - 8) { done = true; return; }
+        this.budget = budget; this.allowance = Math.max(0, allowance);
+        if (variables <= 0 || variables > MAX_VARIABLES || rows.size() > 8192 || allowance <= 0) { done = true; return; }
         visitStart = budget.threadTicks();
         try {
             long terms = 0;
             for (var row : rows) {
                 hit(); terms += row.terms().size(); bounded(row.upper());
+                if (terms > MAX_TERMS) throw new Limit();
             }
-            long base = 4096L + 512L * variables + 256L * rows.size();
-            if (terms > (Long.MAX_VALUE - base) / 128L) throw new Limit();
-            reserve(base + 128L * terms);
+            reserve(4096L + 512L * variables + 256L * rows.size() + 128L * terms);
             if (roundingGuard) {
                 // This is a stricter proposal, never a new caller obligation.
                 // Ceil restoration can add less than one run per active
@@ -164,7 +179,7 @@ final class CountDemandProjection implements AutoCloseable {
                     result = roundingRetry.result(); roundingRetry.close(); roundingRetry = null;
                     if (result != null || roundingSeed == null) done = true;
                     else {
-                        residual = new CountDemandResidual(original, roundingSeed, budget);
+                        residual = new CountDemandResidual(original, roundingSeed, budget, remaining());
                         budget.release(roundingSeedMemory); roundingSeedMemory = 0; roundingSeed = null;
                     }
                 }
@@ -173,10 +188,6 @@ final class CountDemandProjection implements AutoCloseable {
             if (residual != null) {
                 if (residual.step()) { result = residual.result(); done = true; }
                 return done;
-            }
-            if (phase == REPAIR_FEEDBACK) {
-                repairFeedback();
-                return false;
             }
             hit();
             switch (phase) {
@@ -193,8 +204,7 @@ final class CountDemandProjection implements AutoCloseable {
                                 discardActivity();
                                 phase = 7;
                             }
-                        } else if (repairPivots && !roundingGuard && stalled()) missedFeedbackPoint();
-                        else resumeProjection();
+                        } else resumeProjection();
                     }
                 }
                 case 1 -> {
@@ -239,7 +249,7 @@ final class CountDemandProjection implements AutoCloseable {
                 }
                 case 4 -> {
                     if (free.isEmpty()) { restore(new double[0]); phase = 5; break; }
-                    var answer = numeric.solve(reduced, costs, entries);
+                    var answer = numeric.solve(reduced, costs, entries, remaining());
                     if (answer == null) {
                         if (!numeric.pending()) throw new Limit();
                     } else if (answer.point() == null || answer.phaseOneInfeasible()) {
@@ -261,12 +271,10 @@ final class CountDemandProjection implements AutoCloseable {
                         int row = tail.nextRow();
                         if (row >= 0) repair(row);
                     } else if (queued.isEmpty()) {
-                        orbit.close();
                         validation = 0;
                         phase = 6;
                     } else if (!sweepTried && !mixed && free.isEmpty() && updates >= variables) {
                         sweepTried = true;
-                        orbit.close();
                         long bytes = 2048L + 1040L * original.size() + 24L * variables;
                         if (budget.tryReserve(bytes)) {
                             memory += bytes;
@@ -274,7 +282,6 @@ final class CountDemandProjection implements AutoCloseable {
                         }
                     } else if (repairOrder != null && !tailTried && updates >= variables) {
                         tailTried = true;
-                        orbit.close();
                         long bytes = CountTailOrder.bytes(variables, original.size());
                         if (budget.tryReserve(bytes)) {
                             memory += bytes;
@@ -295,8 +302,7 @@ final class CountDemandProjection implements AutoCloseable {
                     if (validation == original.size()) {
                         result = counts; done = true;
                         budget.note("count_demand_projection", "verified; variables=" + variables +
-                                (repairingFeedback ? "; repaired feedback" : adjusting ? "; adjusted" :
-                                        "; projected=" + free.size() + "; rows=" + projectedRows) +
+                                (adjusting ? "; adjusted" : "; projected=" + free.size() + "; rows=" + projectedRows) +
                                 "; repairs=" + updates +
                                 (sweep == null ? "" : "; rounds=" + sweep.rounds + "; jumps=" + sweep.jumps));
                     }
@@ -304,12 +310,10 @@ final class CountDemandProjection implements AutoCloseable {
                 case 7 -> checkFeedbackPoint();
                 case 9 -> checkResidualOrigin();
                 case 8 -> { restoreFloor(); phase = 5; }
-                case RESUME_AFFINE -> resumeProjection();
                 default -> throw new IllegalStateException("projection phase");
             }
         } catch (Limit | ExactRational.PrecisionLimit ignored) {
             budget.failureDetail(detail);
-            orbit.close();
             if (comparing || !retryRounding()) done = true;
         } finally { work += charges.add(budget, visitStart); }
         return done;
@@ -454,7 +458,8 @@ final class CountDemandProjection implements AutoCloseable {
         }
         if (validation < original.size()) {
             if (!holds(original.get(validation), endpoint)) {
-                missedFeedbackPoint();
+                endpoint = null;
+                resumeProjection();
                 return;
             }
             if (++validation < original.size()) return;
@@ -517,7 +522,9 @@ final class CountDemandProjection implements AutoCloseable {
             var rhs = queued.get(r) ? demand[r] : original.get(r).upper();
             if (rhs.signum() < 0) {
                 queued.clear();
-                missedFeedbackPoint();
+                endpoint = null;
+                cursor = 0;
+                resumeProjection();
                 return;
             }
             if (validation < original.size()) return;
@@ -536,51 +543,6 @@ final class CountDemandProjection implements AutoCloseable {
         phase = 1;
     }
 
-    // When feedback jumps or stalls, the forced chain can be nearly paid
-    // except for competing sources. Try the ordinary integer repair on the
-    // lower corner before compiling a second representation of every row.
-    // Do not freeze upper endpoints or feed any choice into the LP bounds.
-    private boolean repairingFeedback;
-
-    private void missedFeedbackPoint() {
-        endpoint = null;
-        cursor = validation = 0;
-        discardActivity();
-        if (!repairPivots) { resumeProjection(); return; }
-        // At most the cost already spent reaching this point, preserving
-        // at least half of what remains for the original affine search.
-        repairingFeedback = true;
-        projectionBase = memory;
-        phase = REPAIR_FEEDBACK;
-    }
-
-    private void repairFeedback() {
-        try {
-            hit();
-            if (counts == null) {
-                budget.note("count_demand_projection", "feedback repair");
-                beginOriginalRepair(low);
-            } else if (!queue.isEmpty()) repair(pop());
-            else { orbit.close(); phase = 6; } // Recheck all original rows and side bounds.
-        } catch (Limit ignored) {
-            // A blocked payment is not a conflict, even for this proposal.
-            leaveFeedbackRepair();
-        }
-    }
-
-    private void leaveFeedbackRepair() {
-        orbit.close();
-        repairingFeedback = false;
-        queue.clear(); queued.clear();
-        counts = debts = null;
-        canonical = supplier = null;
-        gain = null; feedbackCost = null;
-        mixed = false; updates = 0;
-        budget.release(memory - projectionBase);
-        memory = projectionBase;
-        phase = RESUME_AFFINE;
-    }
-
     private void prepareProjection() {
         canonical = new int[variables]; pivot = new int[variables]; Arrays.fill(pivot, -1);
         var signatures = new HashMap<List<Edge>, Integer>();
@@ -591,7 +553,7 @@ final class CountDemandProjection implements AutoCloseable {
         var groupedLow = new BigInteger[variables]; Arrays.fill(groupedLow, BigInteger.ZERO);
         for (int v = 0; v < variables; v++) { hit(); groupedLow[canonical[v]] = groupedLow[canonical[v]].add(low[v]); }
         var produced = new int[variables];
-        var distinct = new LinkedHashMap<ExactLinearProgram.RowKey, BigInteger>();
+        var distinct = new LinkedHashMap<Map<Integer, BigInteger>, BigInteger>();
         for (var row : proposal) {
             var terms = new LinkedHashMap<Integer, BigInteger>();
             for (var t : row.terms().entrySet()) { hit(); terms.put(canonical[t.getKey()], t.getValue()); }
@@ -603,13 +565,12 @@ final class CountDemandProjection implements AutoCloseable {
             // it need not free a whole single-supplier chain in the LP.
             if (repairPivots && row.upper().signum() > 0 && belowSpacing(terms, row.upper()))
                 row = new ExactLinearProgram.Constraint(row.terms(), BigInteger.ZERO);
-            var shape = new ExactLinearProgram.RowKey(terms);
-            BigInteger old = distinct.get(shape);
-            if (old == null) { reserve(192L + 80L * terms.size()); distinct.put(shape, row.upper()); }
-            else if (row.upper().compareTo(old) < 0) distinct.put(shape, row.upper());
+            BigInteger old = distinct.get(terms);
+            if (old == null) { reserve(192L + 80L * terms.size()); distinct.put(terms, row.upper()); }
+            else if (row.upper().compareTo(old) < 0) distinct.put(terms, row.upper());
         }
         for (var entry : distinct.entrySet()) {
-            hit(); var terms = entry.getKey().terms();
+            hit(); var terms = entry.getKey();
             rows.add(new ExactLinearProgram.Constraint(terms, entry.getValue()));
             for (var t : terms.entrySet()) {
                 if (t.getValue().signum() < 0 && ++produced[t.getKey()] > 1) sharedOutputs = true;
@@ -666,30 +627,27 @@ final class CountDemandProjection implements AutoCloseable {
             free.add(v); var expression = new LinkedHashMap<Integer, ExactRational>(); put(expression, v, ExactRational.ONE);
             expressions.put(v, expression);
         }
-        // Compare the unprojected rectangle to the workspace already used
-        // by this symbolic model. A larger rectangle warrants reducing
-        // single-producer stock coordinates before projecting the LP.
-        long rectangle = CountNumericRelaxation.workspaceBytes(free.size(), rows.size());
-        if (repairPivots && !stockPivoted && !free.isEmpty() && rectangle > neutralBytes() &&
-                stockPivots(rectangle > Math.min(projectionBase, budget.availableBytes()))) {
+        boolean wide = free.size() > freeVariableLimit;
+        if (repairPivots && !stockPivoted && free.size() > freeVariableLimit / 4 && stockPivots(wide)) {
             buildExpressions();
             return;
         }
+        // A sparse free space can exceed the dense tableau's column count.
+        // Check the installation floor now and refine it as rows are emitted.
+        if (wide && !sparseFits()) throw new Limit();
         freeIndex = new int[variables]; Arrays.fill(freeIndex, -1);
         for (int i = 0; i < free.size(); i++) freeIndex[free.get(i)] = i;
     }
-
-    private long neutralBytes() { return 256L + 164L * variables; }
 
     private boolean stockPivots(boolean all) {
         // A reserve below the smallest consumption lot can still
         // introduce a free column in each layer. Try neutral production for
         // those rows first, using available stock at fixed demands. Only
-        // apply this to larger reserves when projection memory dominates.
+        // apply this to larger reserves if the LP would otherwise not fit.
         // These assumptions are releasable; validation uses the original rows.
         stockPivoted = true;
-        long bytes = neutralBytes();
-        if (!budget.tryReserveSpare(bytes)) return false;
+        long bytes = 256L + 160L * variables + 4L * variables;
+        if (!budget.tryReserve(bytes)) throw new Limit();
         neutralMemory = bytes;
         int[] produced = new int[variables];
         for (var row : rows) for (var term : row.terms().entrySet()) {
@@ -741,6 +699,7 @@ final class CountDemandProjection implements AutoCloseable {
                 if (originalRow == null) continue;
                 rows.set(pivot[v], originalRow);
                 pivot[v] = -1;
+                neutralReleases++;
                 added--;
             }
         }
@@ -801,7 +760,7 @@ final class CountDemandProjection implements AutoCloseable {
         // bounds can select a row whose fractional equality fixes a producer
         // below zero. Keep that row as an inequality and free its producer;
         // the original integer rows still decide whether any candidate is valid.
-        // Each retry removes a pivot.
+        // Each retry removes a pivot and spends the same finite allowance.
         int first = changed.nextSetBit(0);
         budget.note("count_demand_repivot", "released_optional_equality; variable=" + first + "; row=" +
                 pivot[first] + "; released=" + changed.cardinality());
@@ -964,7 +923,7 @@ final class CountDemandProjection implements AutoCloseable {
                     }
                     return false;
                 }
-                if (!matrix.step(32)) return false;
+                if (!matrix.step((int) Math.min(32L, remaining()))) return false;
                 triangular = true;
                 index = 0;
                 return false;
@@ -1031,16 +990,17 @@ final class CountDemandProjection implements AutoCloseable {
     }
 
     private boolean releaseNeutral(Collection<Integer> roots) {
-        if (neutralRows.isEmpty()) return false;
+        if (neutralRows.isEmpty() || neutralReleases >= MAX_NEUTRAL_RELEASES) return false;
         long bytes = 256L + 40L * variables;
         if (!budget.tryReserve(bytes)) throw new Limit();
         int variable;
         try {
             var changed = new BitSet(variables);
-            nearestNeutral(roots, new BitSet(variables), new ArrayDeque<>(), changed, true);
+            nearestNeutral(roots, new BitSet(variables), new ArrayDeque<>(), changed, 1);
             variable = changed.nextSetBit(0);
         } finally { budget.release(bytes); }
         if (variable < 0) return false;
+        neutralReleases++;
         budget.note("count_demand_stock_release", "variable=" + variable + "; row=" + pivot[variable]);
         releasePivot(variable);
         return true;
@@ -1050,18 +1010,19 @@ final class CountDemandProjection implements AutoCloseable {
     // inventory assumption. A shared ancestor is released once. Continuing
     // past that boundary would make an entire chain free at the same time.
     private void nearestNeutral(Collection<Integer> roots, BitSet seen, ArrayDeque<Integer> pending,
-                                BitSet changed, boolean first) {
+                                BitSet changed, int limit) {
         for (int root : roots) {
             hit();
             if (!seen.get(root)) { seen.set(root); pending.addLast(root); }
         }
-        while (!pending.isEmpty()) {
+        int room = limit - changed.cardinality();
+        while (!pending.isEmpty() && room > 0) {
             hit();
             int v = pending.removeFirst(), r = pivot[v];
             if (r < 0) continue;
             if (neutralRows.containsKey(r)) {
                 changed.set(v);
-                if (first) return;
+                room--;
                 continue;
             }
             for (int k : rows.get(r).terms().keySet()) {
@@ -1073,22 +1034,31 @@ final class CountDemandProjection implements AutoCloseable {
 
     private boolean releaseNumericalAssumption(double[] dual) {
         if (dual == null || dual.length != reduced.size() || neutralRows.isEmpty()) return false;
-        // Release the nearest optional assumptions on each nonzero ray
-        // branch. Each pass removes pivots, never adds them back. The ray
-        // directs the relaxation but cannot rule out any original solution.
-        long bytes = 512L + 40L * variables;
+        int limit = Math.min(RELEASE_WAVE, Math.min(MAX_NEUTRAL_RELEASES - neutralReleases,
+                variables - free.size()));
+        if (limit <= 0) return false;
+        // A numerical ray only ranks assumptions to relax. It never proves a
+        // shortage or infeasibility of the original request. Tiny nonzero
+        // weights remain relevant after scaling very large exact coefficients.
+        long bytes = 512L + 32L * dual.length + 40L * variables;
         if (!budget.tryReserve(bytes)) throw new Limit();
         try {
+            var order = new ArrayList<Integer>();
+            for (int i = 0; i < dual.length; i++) {
+                hit(); if (Double.isFinite(dual[i]) && dual[i] != 0) order.add(i);
+            }
+            order.sort((a, b) -> { hit(); return Double.compare(Math.abs(dual[b]), Math.abs(dual[a])); });
             var changed = new BitSet(variables);
             var seen = new BitSet(variables);
             var pending = new ArrayDeque<Integer>();
-            for (int i = 0; i < dual.length; i++) {
+            for (int i : order) {
                 hit();
-                if (!Double.isFinite(dual[i]) || dual[i] == 0) continue;
-                var roots = projectedRoots.get(reduced.get(i).key());
-                if (roots != null) nearestNeutral(roots, seen, pending, changed, false);
+                var roots = projectedRoots.get(reduced.get(i).terms());
+                if (roots != null) nearestNeutral(roots, seen, pending, changed, limit);
+                if (changed.cardinality() >= limit) break;
             }
             if (changed.isEmpty()) return false;
+            neutralReleases += changed.cardinality();
             budget.note("count_demand_stock_release", "numerical; pivots=" + changed.cardinality());
             boolean rebuild = !useFixedStock;
             useFixedStock = true;
@@ -1117,35 +1087,35 @@ final class CountDemandProjection implements AutoCloseable {
             b = CheckedAmounts.floorDiv(b, common);
         }
         bounded(b);
-        var shape = new ExactLinearProgram.RowKey(integers);
-        BigInteger old = projected.get(shape);
+        BigInteger old = projected.get(integers);
         // Keep one immutable coefficient map for both the row index
         // and the LP, including when a tighter RHS replaces the row.
-        if (old == null) shape = new ExactLinearProgram.Constraint(integers, b).key();
+        if (old == null) integers = new ExactLinearProgram.Constraint(integers, b).terms();
         if (!neutralRows.isEmpty() && (old == null || b.compareTo(old) < 0)) {
             Collection<Integer> roots = phase == 2 ? rows.get(cursor - 1).terms().keySet() : List.of(cursor - 1);
             reserve(128L + 32L * roots.size());
-            projectedRoots.put(shape, List.copyOf(roots));
+            projectedRoots.put(integers, List.copyOf(roots));
         }
         if (old == null) {
             reserve(128L + 192L * integers.size());
             entries += integers.size();
-            projected.put(shape, b);
+            projected.put(integers, b);
         }
-        else if (b.compareTo(old) < 0) projected.put(shape, b);
+        else if (b.compareTo(old) < 0) projected.put(integers, b);
         if (!denseFits() && !sparseFits()) throw new Limit();
     }
 
     private boolean denseFits() {
-        return CountNumericRelaxation.fitsDense(free.size(), projected.size(), budget.memoryLimitBytes());
+        return CountNumericRelaxation.denseShape(free.size(), projected.size(), repairPivots);
     }
 
     private boolean sparseFits() {
-        return CountSparseRelaxation.canStart(free.size(), projected.size(), entries, budget.memoryLimitBytes());
+        return CountSparseRelaxation.canStart(free.size(), projected.size(), entries,
+                remaining() - expressions.size(), budget.availableBytes());
     }
 
     private void finishProjection() {
-        reduced = projected.entrySet().stream().map(e -> new ExactLinearProgram.Constraint(e.getKey().terms(), e.getValue())).toList();
+        reduced = projected.entrySet().stream().map(e -> new ExactLinearProgram.Constraint(e.getKey(), e.getValue())).toList();
         var sum = new LinkedHashMap<Integer, ExactRational>();
         // The objective may have more support than an individual expression.
         for (var e : expressions.values()) for (var t : e.entrySet()) {
@@ -1210,6 +1180,7 @@ final class CountDemandProjection implements AutoCloseable {
         freeIndex = null;
         budget.release(memory - projectionBase);
         memory = projectionBase;
+        if (!roundingGuard && variables <= 128) roundedCounts = counts.clone();
         if (rounded != null && !rounded.isEmpty()) {
             long bytes = 64L + 208L * variables;
             if (budget.tryReserve(bytes)) {
@@ -1220,13 +1191,6 @@ final class CountDemandProjection implements AutoCloseable {
                     floorSeed[v] = counts[v].subtract(BigInteger.ONE);
                 }
             }
-        }
-        // A later retry can use this exact point after releasing all
-        // projection storage. Keep its original 1024-bit count space paid.
-        long bytes = 64L + 208L * variables;
-        if (!roundingGuard && budget.tryReserveSpare(bytes)) {
-            roundingSeedMemory = bytes;
-            roundingSeed = counts.clone();
         }
         beginRepair();
     }
@@ -1240,7 +1204,15 @@ final class CountDemandProjection implements AutoCloseable {
             if (phase != 0 || seed.length != variables) throw new IllegalArgumentException("Invalid repair origin");
             adjusting = true;
             discardActivity();
-            beginOriginalRepair(seed);
+            counts = seed.clone();
+            canonical = new int[variables];
+            for (int i = 0; i < variables; i++) {
+                hit();
+                if (counts[i].signum() < 0) throw new Limit();
+                bounded(counts[i]);
+                canonical[i] = i;
+            }
+            beginRepair();
             phase = 5;
         } catch (Limit ignored) { done = true; }
         catch (RuntimeException | Error error) { close(); throw error; }
@@ -1248,33 +1220,14 @@ final class CountDemandProjection implements AutoCloseable {
         return this;
     }
 
-    private void beginOriginalRepair(BigInteger[] seed) {
-        counts = seed.clone();
-        canonical = new int[variables];
-        for (int i = 0; i < variables; i++) {
-            hit();
-            if (counts[i].signum() < 0) throw new Limit();
-            bounded(counts[i]);
-            canonical[i] = i;
-        }
-        beginRepair();
-    }
-
-    /** Once the first corner passes physical checks, its owner may
+    /** Once the upper rounding passes physical checks, its owner may
      * also ask for a cheaper bill. The first plan stays with the owner. */
     boolean compareFloor() {
-        if (result == null || comparing) return false;
-        if (repairingFeedback) {
-            // The owner has retained this corner as a physical plan. The
-            // affine alternative can still improve a non-empty supply bill.
-            leaveFeedbackRepair();
-        } else {
-            if (floorSeed == null) return false;
-            phase = 8;
-        }
+        if (result == null || floorSeed == null || work >= allowance) return false;
         result = null;
         done = false;
         comparing = true;
+        phase = 8;
         return true;
     }
 
@@ -1291,13 +1244,8 @@ final class CountDemandProjection implements AutoCloseable {
     }
 
     private void beginRepair() {
-        orbit.close();
         debts = new BigInteger[original.size()]; queue.clear(); queued.clear();
-        long indexBytes = 64L + 12L * original.size();
-        if (phase == REPAIR_FEEDBACK) {
-            if (!budget.tryReserveSpare(indexBytes)) throw new Limit();
-            memory += indexBytes;
-        } else reserve(indexBytes);
+        reserve(64L + 12L * original.size());
         supplier = new int[original.size()];
         gain = new double[original.size()];
         for (int r = 0; r < original.size(); r++) {
@@ -1327,8 +1275,8 @@ final class CountDemandProjection implements AutoCloseable {
             debts[r] = value; if (value.signum() > 0) enqueue(r);
         }
         if (!queue.isEmpty() && mixed) {
-            long bytes = 256L + 12L * original.size();
-            if (phase == REPAIR_FEEDBACK ? budget.tryReserveSpare(bytes) : budget.tryReserve(bytes)) {
+            long bytes = 256L + 8L * original.size();
+            if (budget.tryReserve(bytes)) {
                 memory += bytes;
                 feedbackCost = new CountRepairFeedback(original, supplier, debts, this::hit);
             }
@@ -1505,8 +1453,7 @@ final class CountDemandProjection implements AutoCloseable {
 
     private void repair(int row) {
         if (debts[row].signum() <= 0) return;
-        updates++;
-        if (orbit.repeats(row, debts, queue, queued)) throw new Limit();
+        if (++updates > 131072) throw new Limit();
         int best = -1, bestDebts = Integer.MAX_VALUE; double bestWeight = Double.POSITIVE_INFINITY;
         BigInteger runs = null;
         boolean bestReturns = false;
@@ -1527,14 +1474,13 @@ final class CountDemandProjection implements AutoCloseable {
                 hit();
                 BigInteger after = CountBounds.addProduct(debts[e.row()], e.coefficient(), extra);
                 if (after.signum() <= 0) continue;
-                orbit.read(e.row());
                 if (++negative > bestDebts && !bestReturns) break;
                 if (!cyclicLoss && feedbackCost != null && e.coefficient().signum() > 0)
                     cyclicLoss = feedbackCost.directLoss(row, output, e.row(), e.coefficient());
                 weight += after.doubleValue() / gain[e.row()];
             }
             if (negative > bestDebts && !bestReturns) continue;
-            if (!cyclicLoss && feedbackCost != null) cyclicLoss = feedbackCost.pathLoss(row, v, output, orbit);
+            if (!cyclicLoss && feedbackCost != null) cyclicLoss = feedbackCost.pathLoss(row, v, output);
             boolean cheaper = negative < bestDebts || negative == bestDebts &&
                     (weight < bestWeight || weight == bestWeight && (runs == null || extra.compareTo(runs) < 0));
             if (best < 0 || (bestReturns != cyclicLoss ? bestReturns : cheaper)) {
@@ -1567,7 +1513,7 @@ final class CountDemandProjection implements AutoCloseable {
     }
     private void put(Map<Integer, ExactRational> target, int key, ExactRational value) {
         if (value.signum() == 0) { target.remove(key); return; }
-        if (!target.containsKey(key)) reserve(TERM_BYTES);
+        if (!target.containsKey(key)) { if (target.size() >= expressionLimit) throw new Limit(); reserve(TERM_BYTES); }
         target.put(key, value);
     }
     private void divide(Map<Integer, ExactRational> row, ExactRational divisor) {
@@ -1596,7 +1542,9 @@ final class CountDemandProjection implements AutoCloseable {
         else if (!queued.get(row)) { queued.set(row); queue.addLast(row); }
     }
     private int pop() { int row = queue.removeFirst(); queued.clear(row); return row; }
+    private long remaining() { return allowance - work - charges.pending(budget, visitStart); }
     private void hit() {
+        if (remaining() <= 0) { budget.checkpoint(); throw new Limit(); }
         budget.check();
     }
     private void reserve(long bytes) { if (!budget.tryReserve(bytes)) throw new Limit(); memory += bytes; }
@@ -1608,16 +1556,22 @@ final class CountDemandProjection implements AutoCloseable {
         // integer restoration may try this interior point, once, with the
         // same account. Failure of the stricter rows proves nothing about the
         // original model; both repair and final validation still use original.
-        if (adjusting || roundingGuard || roundingRetry != null || counts == null || phase < 5) return false;
+        if (adjusting || roundingGuard || roundingRetry != null || counts == null || phase < 5 || remaining() < 32768) return false;
         try {
             var active = new BitSet(variables);
+            long seedBytes = 128L + 16L * variables;
             for (int v = 0; v < variables; v++) {
                 hit(); if (counts[v].signum() > 0) active.set(v);
+                if (roundedCounts != null) seedBytes += 64L + (roundedCounts[v].bitLength() + 7L) / 8;
             }
-            if (active.isEmpty()) return false;
+            if (active.isEmpty() || remaining() < 32768) return false;
+            if (roundedCounts != null && original.size() <= 1024) {
+                if (budget.tryReserve(seedBytes)) { roundingSeedMemory = seedBytes; roundingSeed = roundedCounts; }
+            }
             clearWorkspace();
             budget.note("count_demand_rounding", "retry_with_consumer_slack; active=" + active.cardinality());
-            roundingRetry = new CountDemandProjection(variables, original, budget, repairPivots, active);
+            roundingRetry = new CountDemandProjection(variables, original, budget, remaining(),
+                    expressionLimit, repairPivots, active);
             roundingRetry.relaxedStock = relaxedStock;
             relaxedStock = null;
             return true;
@@ -1625,7 +1579,6 @@ final class CountDemandProjection implements AutoCloseable {
     }
 
     private void clearWorkspace() {
-        orbit.close();
         if (coupled != null) { coupled.close(); coupled = null; }
         numeric.close(); budget.release(memory); memory = 0;
         columns.clear(); rows.clear(); blocks.clear(); queue.clear(); expressions.clear(); projected.clear(); entries = 0; projectedRoots.clear();
@@ -1635,7 +1588,6 @@ final class CountDemandProjection implements AutoCloseable {
         neutralRows.clear(); budget.release(neutralMemory); neutralMemory = 0;
         free.clear(); reduced = null; costs = null; canonical = pivot = freeIndex = null;
         feedback = null;
-        repairingFeedback = false;
         tail = null;
         repairOrder = null;
         feedbackCost = null;
@@ -1645,7 +1597,7 @@ final class CountDemandProjection implements AutoCloseable {
         activityBytes = 0;
         gain = null;
         floorSeed = null;
-        low = high = debts = endpoint = counts = null; proposal = original;
+        low = high = debts = endpoint = counts = roundedCounts = null; proposal = original;
     }
 
     @Override public void close() {

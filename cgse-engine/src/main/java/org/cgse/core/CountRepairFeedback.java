@@ -21,8 +21,7 @@ import java.util.List;
  */
 final class CountRepairFeedback {
     private final List<ExactLinearProgram.Constraint> rows;
-    private final int[] producer, parent;
-    private final long[] changed;
+    private final int[] producer, parent, changed;
     private final BigInteger[] debts;
     private final Runnable charge;
 
@@ -32,10 +31,10 @@ final class CountRepairFeedback {
         this.debts = debts;
         this.charge = charge;
         parent = new int[rows.size()];
-        changed = new long[rows.size()];
+        changed = new int[rows.size()];
     }
 
-    void raised(int row, int cause, long step) {
+    void raised(int row, int cause, int step) {
         parent[row] = cause;
         changed[row] = step;
     }
@@ -52,12 +51,12 @@ final class CountRepairFeedback {
                 debts[row].multiply(output).add(debts[input].multiply(cost)).signum() > 0;
     }
 
-    boolean pathLoss(int row, int source, BigInteger yield, CountDemandOrbit orbit) {
+    boolean pathLoss(int row, int source, BigInteger yield) {
         int at = row;
         BigInteger price = BigInteger.ONE, debt = debts[row];
         // Strictly decreasing timestamps keep the walk finite, including
         // when the same requirement has been raised more than once.
-        for (long stamp = Long.MAX_VALUE; changed[at] != 0 && changed[at] < stamp; ) {
+        for (int stamp = Integer.MAX_VALUE; changed[at] != 0 && changed[at] < stamp; ) {
             stamp = changed[at];
             int prior = parent[at];
             int v = producer[prior];
@@ -70,7 +69,6 @@ final class CountRepairFeedback {
             var terms = rows.get(prior).terms();
             var delivered = terms.get(v).negate();
             price = price.multiply(cost);
-            orbit.read(prior);
             debt = debt.multiply(delivered).add(price.multiply(debts[prior]));
             yield = yield.multiply(delivered);
             var use = terms.get(source);

@@ -123,7 +123,7 @@ final class CountSupplyEnvelope {
         return before.compareTo(after) > 0;
     }
 
-    boolean step() {
+    boolean step(long allowance) {
         if (correction != null) return correction.step();
         if (queue.isEmpty() || reserve.signum() >= 0 || debt.signum() <= 0) {
             exact = true;
@@ -153,7 +153,8 @@ final class CountSupplyEnvelope {
         exact = debt.signum() <= 0 || debt.equals(best);
         if (!exact && step.bitLength() < 31) {
             long m = step.longValue();
-            if (reserveBytes.test(1024L + 24L * assigned.length + 640L * m)) {
+            long steps = 12 + offers.size() + (2 * m + 6) * m;
+            if (steps <= allowance && reserveBytes.test(1024L + 24L * assigned.length + 640L * m)) {
                 correction = new Correction(move, step, benefit, limit);
                 return false;
             }

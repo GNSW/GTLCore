@@ -34,15 +34,8 @@ public final class PlanCountComputation {
         return indexed ? Collections.unmodifiableSet(counts.keySet()) : null;
     }
 
-    private static final long ENTRY_BYTES = 144L;
-
-    /** Temporary index until the caller takes ownership of the result. */
     long indexBytes() {
-        return weights == null ? 0 : 640L + ENTRY_BYTES * (counts.size() + (long) weights.size());
-    }
-
-    long nextIndexBytes() {
-        return indexBytes() + (indexed ? 0 : ENTRY_BYTES);
+        return 640L + 144L * (counts.size() + (long) weights.size());
     }
 
     public boolean step(PlanningBudget budget) {
@@ -50,8 +43,7 @@ public final class PlanCountComputation {
     }
 
     private boolean advance(PlanningBudget budget, boolean indexOnly) {
-        if (complete) return true;
-        do {
+        for (int operation = 0; operation < 32 && !complete; operation++) {
             if (budget != null) budget.check();
             if (!indexed) {
                 if (stack.isEmpty()) {
@@ -88,9 +80,7 @@ public final class PlanCountComputation {
                         stack.push(new Frame(next));
                     }
                 }
-                // The index owner checks memory at each structural step.
-                // One edge can introduce at most one recipe or one node.
-                return false;
+                continue;
             }
             if (cursor < 0) {
                 complete = true;
@@ -122,7 +112,7 @@ public final class PlanCountComputation {
             }
             cursor--;
             child = 0;
-        } while (!complete && budget != null && budget.continueTurn());
+        }
         return complete;
     }
 
@@ -164,19 +154,6 @@ public final class PlanCountComputation {
     public Map<String, BigInteger> result() {
         if (!complete) throw new IllegalStateException("Counts incomplete");
         return Collections.unmodifiableMap(counts);
-    }
-
-    // Tick-side admission is a bound on distinct program edges. Finishing
-    // a frame or propagating its weight does not encounter another edge.
-    static Map<String, BigInteger> bounded(PlanStep step, int edges) {
-        var computation = new PlanCountComputation(step);
-        while (!computation.stack.isEmpty()) {
-            int nodes = computation.order.size();
-            computation.advance(null, true);
-            if (nodes == computation.order.size() && --edges < 0) return Map.of();
-        }
-        while (!computation.step(null)) { /* each indexed edge at most once */ }
-        return computation.result();
     }
 
     public static Map<String, BigInteger> of(PlanStep step) {

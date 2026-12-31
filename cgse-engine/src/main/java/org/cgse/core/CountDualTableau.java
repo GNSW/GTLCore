@@ -29,7 +29,7 @@ import static org.cgse.core.CheckedAmounts.quotient;
  * transferred to any other formulation or interpreted as infeasibility.
  */
 final class CountDualTableau implements AutoCloseable {
-    private enum Phase { BUILD, NORMALIZE, PROPAGATE, BOUNDS, SHIFT, CHOOSE, LEAVING, DUAL, COVER, CUT, TRAP, DEBIT, CHECK, PRIMAL, RATIO, TRANSLATE, NEXT, ADD, SCALE, DIVIDE, DONE }
+    private enum Phase { BUILD, NORMALIZE, PROPAGATE, BOUNDS, SHIFT, CHOOSE, DUAL, COVER, CUT, TRAP, DEBIT, CHECK, PRIMAL, RATIO, TRANSLATE, NEXT, ADD, SCALE, DIVIDE, DONE }
 
     // One sparse cell belongs to a row and a column. Only rows need a
     // key index. Column scans, removal and the common "take first
@@ -208,9 +208,6 @@ final class CountDualTableau implements AutoCloseable {
     private Cell candidate;
     private Cell rival;
     private boolean widthFirst, observeStall, stalled, ratioTied;
-    private int watchIn, watchOut, watchRows, tiedPivots;
-    private boolean bland;
-    private Iterator<Row> deficits;
     private int improvedAt, leastFractional = Integer.MAX_VALUE;
     private long width, bestWidth;
     private int leftWidth;
@@ -589,23 +586,6 @@ final class CountDualTableau implements AutoCloseable {
 
     record Debit(int variable, BigInteger amount) {}
 
-    /** The physical oracle established that no firing of this action can
-     * open in this stock model. At an integral dictionary with
-     * d*x = b + a*z and x > 0, impose -d*x >= 0. The debit translation
-     * cancels d exactly, so this cuts every positive x, not one basis.
-     * A positive propagated offset already excludes zero in this view. */
-    void excludeUnfunded(int action) {
-        if (!attained || goal >= 0 || action < 0 || action >= variables) throw new IllegalStateException();
-        if (offset[action] != null && offset[action].signum() > 0) {
-            attained = false;
-            phase = Phase.DONE;
-            return;
-        }
-        var source = basis.get(action);
-        if (source == null || source.rhs.signum() <= 0) throw new IllegalStateException();
-        requirePayment(List.of(new Debit(action, source.divisor.negate())), source.rhs, -1, ZERO);
-    }
-
     /**
      * Separate an unpaid prefix in the current integral dictionary. While
      * the protected action count does not decrease, the weighted expression
@@ -741,7 +721,7 @@ final class CountDualTableau implements AutoCloseable {
      * remaining fractional backlog with the observed work per cut and the
      * size of the arithmetic. This can retire a proposal, never a proof.
      */
-    boolean preferExchange(long spent) {
+    boolean preferExchange(long spent, long left) {
         if (tryExchange) return true;
         spentOnBill = spent;
         if (phase == Phase.DONE || attained || goal >= 0 || pricedSupport <= 0 || cuts == 0 ||
@@ -752,9 +732,7 @@ final class CountDualTableau implements AutoCloseable {
         long used = spent - cutStart;
         if (used < 8L * pricedSupport) return false;
         int words = Math.max(1, cost.rhs.bitLength() / Long.SIZE);
-        // Compare another pass at the observed throughput to the cost
-        // already invested here. Other active arms cannot shorten it.
-        if ((double) used * fractional.size() * words <= (double) spent * cuts) return false;
+        if ((double) used * fractional.size() * words <= (double) left * cuts) return false;
         budget.note("stock_balance", "slow_cuts; spent=" + used + "; cuts=" + cuts +
                 "; fractional=" + fractional.size());
         return true;
@@ -961,7 +939,6 @@ final class CountDualTableau implements AutoCloseable {
                     }
                     choose();
                 }
-                case LEAVING -> leaving();
                 case DUAL -> dual();
                 case COVER -> cover();
                 case CUT -> cut();
@@ -981,45 +958,6 @@ final class CountDualTableau implements AutoCloseable {
         return phase == Phase.DONE;
     }
 
-    // A repeated zero-price exchange can indicate a degenerate cycle.
-    // Sample at doubling intervals to catch cycles of any period in
-    // constant space. A repeat changes only the pivot rule.
-    private void observeDegeneratePivot(int in, int out) {
-        if (bland) return;
-        if (price.signum() != 0 || watchRows != basis.size()) tiedPivots = 0;
-        if (price.signum() != 0) return;
-        if (tiedPivots != 0 && watchIn == in && watchOut == out) bland = true;
-        tiedPivots++;
-        if ((tiedPivots & (tiedPivots - 1)) == 0) {
-            watchIn = in;
-            watchOut = out;
-            watchRows = basis.size();
-        }
-    }
-
-    // Dual Bland order. Scan one deficit per charged step. The active
-    // dictionary cannot change until the leaving row has been chosen.
-    private void leaving() {
-        var candidate = deficits.next();
-        if (candidate.basic < pivot.basic) pivot = candidate;
-        if (!deficits.hasNext()) {
-            deficits = null;
-            beginDual();
-        }
-    }
-
-    private void beginDual() {
-        common = pivot.divisor;
-        if (!common.equals(ONE)) {
-            if (!arithmetic(Math.max(common.bitLength(), pivot.rhs.bitLength()))) return;
-            common = gcd(common, pivot.rhs);
-        }
-        entering = -1;
-        largest = ZERO;
-        terms = pivot.first;
-        phase = Phase.DUAL;
-    }
-
     private void choose() {
         if (companion != null) {
             // This row belongs to the very same dictionary. Adding a
@@ -1031,10 +969,15 @@ final class CountDualTableau implements AutoCloseable {
         }
         if (!negative.isEmpty()) {
             pivot = negative.first();
-            if (bland && negative.size() > 1) {
-                deficits = negative.iterator();
-                phase = Phase.LEAVING;
-            } else beginDual();
+            common = pivot.divisor;
+            if (!common.equals(ONE)) {
+                if (!arithmetic(Math.max(common.bitLength(), pivot.rhs.bitLength()))) return;
+                common = gcd(common, pivot.rhs);
+            }
+            entering = -1;
+            largest = ZERO;
+            terms = pivot.first;
+            phase = Phase.DUAL;
         } else if (!rational && !fractional.isEmpty()) {
             // The unweighted sum of purchases is itself integral. Its
             // reduced costs give another valid modular equation, including
@@ -1180,10 +1123,6 @@ final class CountDualTableau implements AutoCloseable {
             int cmp = compareProducts(c, gain, price, q);
             if (cmp > 0) return;
             if (cmp == 0) ratioTied = true;
-            if (cmp == 0 && bland) {
-                if (j > entering) return;
-                cmp = -1;
-            }
             if (cmp == 0 && !widthFirst) {
                 if (!prefer(j, q)) return;
                 cmp = -1;
@@ -1453,7 +1392,6 @@ final class CountDualTableau implements AutoCloseable {
                 return;
             }
         }
-        if (goal < 0) observeDegeneratePivot(entering, pivot.basic);
         untrack(pivot);
         var a = remove(pivot.lookup(entering));
         var d = pivot.divisor;

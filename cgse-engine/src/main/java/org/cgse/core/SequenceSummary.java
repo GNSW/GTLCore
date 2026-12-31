@@ -67,20 +67,6 @@ public record SequenceSummary<K>(Map<K, BigInteger> required, Map<K, BigInteger>
         return owned(required, delta, peak);
     }
 
-    /** Given a paid first run, later runs need only cover the net loss. */
-    static BigInteger batchLimit(BigInteger maximum, BigInteger stock, BigInteger required, BigInteger change) {
-        if (change.signum() >= 0 || maximum.compareTo(BigInteger.ONE) <= 0) return maximum;
-        // Callers have checked stock >= required. A positive first debit
-        // leaves room for the final +1, even at Long.MAX_VALUE.
-        if (required.signum() > 0 && stock.bitLength() <= 63 && change.bitLength() <= 63) {
-            long spent = -change.longValue();
-            if (spent <= 0) return BigInteger.ONE; // abs(Long.MIN_VALUE) exceeds this stock
-            long count = 1L + (stock.longValue() - required.longValue()) / spent;
-            return maximum.bitLength() <= 63 && maximum.longValue() <= count ? maximum : BigInteger.valueOf(count);
-        }
-        return maximum.min(stock.subtract(required).divide(change.negate()).add(BigInteger.ONE));
-    }
-
     public SequenceSummary<K> then(SequenceSummary<K> next) {
         Map<K, BigInteger> need = new LinkedHashMap<>(), change = new LinkedHashMap<>(), maximum = new LinkedHashMap<>();
         Set<K> keys = keys();
@@ -94,15 +80,10 @@ public record SequenceSummary<K>(Map<K, BigInteger> required, Map<K, BigInteger>
     }
 
     public SequenceSummary<K> repeat(long count) {
-        return repeat(BigInteger.valueOf(CheckedAmounts.nonNegative(count)));
-    }
-
-    SequenceSummary<K> repeat(BigInteger n) {
-        if (n.signum() < 0) throw new IllegalArgumentException("Negative repeat");
-        if (n.signum() == 0) return empty();
-        // A leaf may omit zero requirements on pure outputs. Even the
-        // identity repeat must expose the same ordered rows as a word fold.
-        BigInteger preceding = n.subtract(BigInteger.ONE);
+        CheckedAmounts.nonNegative(count);
+        if (count == 0) return empty();
+        BigInteger n = BigInteger.valueOf(count);
+        BigInteger preceding = BigInteger.valueOf(count - 1);
         Map<K, BigInteger> need = new LinkedHashMap<>(), change = new LinkedHashMap<>(), maximum = new LinkedHashMap<>();
         for (K key : keys()) {
             BigInteger delta = delta(key);

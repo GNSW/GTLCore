@@ -7,223 +7,141 @@ import java.math.BigInteger;
 import java.util.*;
 
 /**
- * Retained rank-one separation for a single optimal tableau. The owner
- * keeps the basis alive. A certified violation invalidates this LP point,
- * so return it immediately and let the owner price the new face.
+ * Tableau-guided pure-integer Gomory separation. Recipe counts and slacks of
+ * integral material rows are integers. Fractional slack multipliers yield a
+ * nonnegative rank-one CG combination, independently replayed by CountProof.
  */
-final class CountGomory implements AutoCloseable {
-    private final ExactLinearProgram.Basis basis;
-    private final ExactRational[] point;
-    private final PlanningBudget budget;
-    private final int[] basic;
-    private int cursor, position, source, fractionIndex;
-    private int[] positions;
-    private List<Map<Integer, ExactRational>> columns;
-    private Iterator<Map.Entry<Integer, BigInteger>> terms;
-    private ExactSparseFactor factor;
-    private ExactSparseFactor.Application transpose;
-    private ExactRational[] fractions;
-    private final BitSet contributing = new BitSet();
-    private BigInteger divisor;
-    private ExactLinearProgram.Constraint cut;
-    private long memory, rowMemory;
-    private boolean complete, served;
+final class CountGomory {
 
-    CountGomory(ExactLinearProgram.Basis basis, ExactRational[] point, PlanningBudget budget) {
-        this.basis = basis;
-        this.point = point;
-        this.budget = budget;
-        basic = basis.revised == null ? basis.basic : basis.revised;
-        complete = point == null || point.length != basis.variables || basic == null ||
-                basis.revised == null && basis.table == null;
+    private CountGomory() {}
+
+    private static final class Stop extends RuntimeException {
+
+        Stop() {
+            super(null, null, false, false);
+        }
     }
 
-    ExactLinearProgram.Constraint cut() { return cut; }
-
-    boolean step() {
-        if (complete) return true;
-        served = false;
+    static List<ExactLinearProgram.Constraint> separate(ExactLinearProgram.Basis basis, ExactRational[] point, PlanningBudget budget) {
+        if (basis == null || basis.table == null && basis.revised == null || point == null || basis.variables > 128 || basis.constraints.size() > 512) return List.of();
+        long allowance = Math.min(basis.revised == null ? 32768 : 131072, budget.remainingWork() / 32), started = budget.threadTicks();
+        if (allowance < 2048) return List.of();
+        long bytes = 1024L + 512L * (basis.variables + basis.constraints.size());
+        if (basis.revised != null) bytes += 128L * basis.constraints.stream().mapToLong(row -> row.terms().size()).sum();
+        if (!budget.tryReserve(bytes)) return List.of();
+        List<ExactLinearProgram.Constraint> result = new ArrayList<>();
+        ExactSparseFactor factor = null;
+        Runnable charge = () -> {
+            budget.check();
+            if (budget.workSince(started) >= allowance) throw new Stop();
+        };
         try {
-            while (cursor < basic.length && !fractional(cursor)) {
-                if (!pay()) return false;
-                cursor++;
+            if (basis.revised != null) {
+                List<Map<Integer, ExactRational>> columns = new ArrayList<>();
+                int[] positions = new int[basis.variables];
+                Arrays.fill(positions, -1);
+                for (int r = 0; r < basis.revised.length; r++) {
+                    charge.run();
+                    int id = basis.revised[r];
+                    if (id < basis.variables) {
+                        positions[id] = r;
+                        columns.add(new LinkedHashMap<>());
+                    } else columns.add(Map.of(id - basis.variables, ExactRational.ONE));
+                }
+                for (int r = 0; r < basis.constraints.size(); r++) for (var term : basis.constraints.get(r).terms().entrySet()) {
+                    charge.run();
+                    int column = positions[term.getKey()];
+                    if (column >= 0) columns.get(column).put(r, ExactRational.of(term.getValue()));
+                }
+                factor = ExactSparseFactor.build(columns, budget, allowance - (budget.workSince(started)));
+                if (factor == null) return List.of();
             }
-            if (cursor == basic.length) return complete = true;
-            if (memory == 0 && !reserve(2048L + 1280L * (basis.variables + (long) basis.constraints.size())))
-                return complete = true;
-            if (basis.revised != null && !prepareFactor()) return complete;
-            if (fractions == null) {
-                fractions = new ExactRational[basis.constraints.size()];
+            int[] basic = basis.revised == null ? basis.basic : basis.revised;
+            for (int r = 0; r < basic.length && result.size() < 4 && budget.workSince(started) < allowance; r++) {
+                charge.run();
+                if (basis.revised == null ? basic[r] < 0 || basis.table[r][basis.variables + 1].integral() : basic[r] >= basis.variables || point[basic[r]].integral()) continue;
+                ExactRational[] fractions = new ExactRational[basis.constraints.size()];
                 Arrays.fill(fractions, ExactRational.ZERO);
                 if (factor != null) {
-                    fractions[cursor] = ExactRational.ONE;
-                    transpose = factor.new Application(fractions, true);
+                    // B^-T e_r gives this tableau row's original slack
+                    // coefficients. Basic slacks have integral unit entries,
+                    // so their fractional parts correctly contribute zero.
+                    fractions[r] = ExactRational.ONE;
+                    factor.transpose(fractions, charge);
+                    for (int i = 0; i < fractions.length; i++) {
+                        charge.run();
+                        fractions[i] = fractions[i].subtract(ExactRational.of(fractions[i].floor()));
+                    }
+                } else for (int j = 0; j < basis.nonbasic.length; j++) {
+                    charge.run();
+                    int id = basis.nonbasic[j] - basis.variables;
+                    if (id >= 0) fractions[id] = basis.table[r][j].subtract(ExactRational.of(basis.table[r][j].floor()));
                 }
-                divisor = BigInteger.ONE;
-                fractionIndex = 0;
-            }
-            if (transpose != null) {
-                if (!transpose.advance(this::pay, this::pay)) return false;
-                transpose = null;
-            }
-            if (!collectFractions()) return complete;
-            if (served && budget.yieldRequested()) return false;
-            if (!divisor.equals(BigInteger.ONE)) cut = separate();
-        } catch (ExactRational.PrecisionLimit unsupported) {
-            // A failed factorization affects this basis. An expensive
-            // tableau row does not invalidate any other basic variable.
-            if (fractions == null) return complete = true;
-        }
-        transpose = null;
-        fractions = null;
-        contributing.clear();
-        budget.release(rowMemory);
-        rowMemory = 0;
-        cursor++;
-        return complete = cut != null || cursor == basic.length;
-    }
-
-    private boolean fractional(int r) {
-        int id = basic[r];
-        return id >= 0 && (basis.revised == null ? !basis.table[r][basis.variables + 1].integral() :
-                id < basis.variables && !point[id].integral());
-    }
-
-    private boolean pay() {
-        if (served && budget.yieldRequested()) return false;
-        served = true;
-        budget.check();
-        return true;
-    }
-
-    private boolean reserve(long bytes) {
-        if (!budget.tryReserveSpare(bytes)) { complete = true; return false; }
-        memory += bytes;
-        return true;
-    }
-
-    private boolean prepareFactor() {
-        if (factor == null) {
-            if (columns == null) {
-                columns = new ArrayList<>();
-                positions = new int[basis.variables];
-                Arrays.fill(positions, -1);
-            }
-            while (position < basic.length) {
-                if (!pay()) return false;
-                int id = basic[position];
-                if (id < basis.variables) {
-                    positions[id] = position;
-                    columns.add(new LinkedHashMap<>());
-                } else columns.add(Map.of(id - basis.variables, ExactRational.ONE));
-                position++;
-            }
-            while (source < basis.constraints.size()) {
-                if (terms == null) {
-                    if (!pay()) return false;
-                    var row = basis.constraints.get(source);
-                    if (!reserve(128L * row.terms().size())) return false;
-                    terms = row.terms().entrySet().iterator();
+                BigInteger divisor = BigInteger.ONE;
+                for (ExactRational value : fractions) {
+                    charge.run();
+                    divisor = divisor.multiply(value.denominator().divide(divisor.gcd(value.denominator())));
+                    if (divisor.bitLength() > 256) break;
                 }
-                while (terms.hasNext()) {
-                    if (!pay()) return false;
-                    var term = terms.next();
-                    int column = positions[term.getKey()];
-                    if (column >= 0) columns.get(column).put(source, ExactRational.of(term.getValue()));
+                if (divisor.bitLength() > 256 || divisor.equals(BigInteger.ONE)) continue;
+                List<BigInteger> weights = new ArrayList<>();
+                Map<Integer, BigInteger> sum = new TreeMap<>();
+                BigInteger bound = BigInteger.ZERO;
+                for (int i = 0; i < fractions.length; i++) {
+                    charge.run();
+                    BigInteger weight = fractions[i].numerator().multiply(divisor.divide(fractions[i].denominator()));
+                    weights.add(weight);
+                    if (weight.signum() == 0) continue;
+                    var row = basis.constraints.get(i);
+                    bound = bound.add(row.upper().multiply(weight));
+                    for (var term : row.terms().entrySet()) {
+                        charge.run();
+                        sum.merge(term.getKey(), term.getValue().multiply(weight), BigInteger::add);
+                    }
                 }
-                terms = null;
-                source++;
+                Map<Integer, BigInteger> terms = new TreeMap<>();
+                for (var term : sum.entrySet()) {
+                    charge.run();
+                    BigInteger value = IntegerBounds.floor(term.getValue(), divisor);
+                    if (value.signum() != 0) terms.put(term.getKey(), value);
+                }
+                var cut = new ExactLinearProgram.Constraint(terms, IntegerBounds.floor(bound, divisor));
+                var tableau = CountMirCuts.tableau(basis.constraints, weights, sum, bound, divisor, charge);
+                if (tableau != null) cut = tableau;
+                ExactRational activity = ExactRational.ZERO;
+                for (var term : cut.terms().entrySet()) {
+                    charge.run();
+                    activity = activity.add(point[term.getKey()].multiply(ExactRational.of(term.getValue())));
+                }
+                if (activity.compareTo(ExactRational.of(cut.upper())) <= 0 || result.contains(cut) || basis.constraints.contains(cut)) continue;
+                result.add(cut);
+                if (budget.proofJournal() == null) continue;
+                var published = cut;
+                var scale = divisor;
+                budget.exportProof(sink -> {
+                    if (!sink.prepare(basis.constraints.size() + 2L * basis.variables,
+                            352L * (basis.constraints.size() + (long) basis.variables))) return;
+                    long arity = published.terms().size();
+                    for (var row : basis.constraints) arity += row.terms().size();
+                    if (!sink.prepare(arity, 176L * arity)) return;
+                    List<CountProof.Row> axioms = new ArrayList<>(basis.constraints.stream().map(CountProof::row).toList());
+                    for (int id = 0; id < basis.variables; id++) {
+                        axioms.add(new CountProof.Row(Map.of(id, BigInteger.ONE.negate()), BigInteger.ZERO));
+                        weights.add(BigInteger.ZERO);
+                    }
+                    sink.add(new CountProof.Rounding("tableau_gomory", basis.variables, axioms, weights, scale,
+                            Collections.nCopies(basis.variables, BigInteger.ZERO), CountProof.row(published),
+                            tableau == null ? CountProof.RoundingKind.FLOOR : CountProof.RoundingKind.TABLEAU));
+                });
             }
-            factor = new ExactSparseFactor(columns, budget);
-            columns = null;
-            positions = null;
+        } catch (Stop | ExactRational.PrecisionLimit limit) {
+            // Previously completed cuts remain valid; precision is not a proof.
+        } finally {
+            if (factor != null) factor.close();
+            budget.release(bytes);
         }
-        if (!factor.advance(this::pay)) return false;
-        if (!factor.ready()) complete = true;
-        return !complete;
-    }
-
-    // B^-T e_r gives the original slack coefficients. Keep just their
-    // fractional parts, including zero for every integral basic slack.
-    private boolean collectFractions() {
-        int length = factor == null ? basis.nonbasic.length : fractions.length;
-        while (fractionIndex < length) {
-            if (!pay()) return false;
-            int i = fractionIndex++;
-            int id = factor == null ? basis.nonbasic[i] - basis.variables : i;
-            if (id < 0) continue;
-            var value = factor == null ? basis.table[cursor][i] : fractions[i];
-            value = value.subtract(ExactRational.of(value.floor()));
-            fractions[id] = value;
-            if (value.signum() == 0) continue;
-            contributing.set(id);
-            divisor = divisor.multiply(value.denominator().divide(divisor.gcd(value.denominator())));
-            // The common denominator can exceed an individual rational.
-            // Account for its actual words in scaled weights and both maps.
-            long words = (divisor.bitLength() + 63L) >>> 6;
-            long needed = words * (16L * fractions.length + 64L * basis.variables);
-            if (needed > rowMemory) {
-                if (!budget.tryReserveSpare(needed - rowMemory)) { complete = true; return false; }
-                rowMemory = needed;
-            }
-        }
-        return true;
-    }
-
-    private ExactLinearProgram.Constraint separate() {
-        var active = new ArrayList<ExactLinearProgram.Constraint>();
-        var weights = new ArrayList<BigInteger>();
-        var sum = new TreeMap<Integer, BigInteger>();
-        BigInteger bound = BigInteger.ZERO;
-        for (int i = contributing.nextSetBit(0); i >= 0; i = contributing.nextSetBit(i + 1)) {
-            budget.check();
-            var value = fractions[i];
-            var row = basis.constraints.get(i);
-            var weight = value.numerator().multiply(divisor.divide(value.denominator()));
-            active.add(row);
-            weights.add(weight);
-            bound = bound.add(row.upper().multiply(weight));
-            for (var term : row.terms().entrySet()) {
-                budget.operation(PlanningBudget.Operation.INTEGER, Math.max(weight.bitLength(), term.getValue().bitLength()));
-                sum.merge(term.getKey(), term.getValue().multiply(weight), BigInteger::add);
-            }
-        }
-        var result = CountMirCuts.tableau(active, weights, sum, bound, divisor, budget::check);
-        var kind = CountProof.RoundingKind.TABLEAU;
-        if (result == null) {
-            var terms = new ExactLinearProgram.RowBuilder();
-            for (var term : sum.entrySet()) {
-                budget.check();
-                var value = IntegerBounds.floor(term.getValue(), divisor);
-                if (value.signum() != 0) terms.add(term.getKey(), value);
-            }
-            result = terms.build(IntegerBounds.floor(bound, divisor));
-            kind = CountProof.RoundingKind.FLOOR;
-        }
-        var activity = ExactRational.ZERO;
-        for (var term : result.terms().entrySet()) {
-            budget.check();
-            activity = activity.add(point[term.getKey()].multiply(ExactRational.of(term.getValue())));
-        }
-        if (activity.compareTo(ExactRational.of(result.upper())) <= 0) return null;
-        var axioms = new ArrayList<CountProof.Row>();
-        for (var source : active) { budget.check(); axioms.add(CountProof.row(source)); }
-        for (int i = 0; i < basis.variables; i++) {
-            budget.check();
-            axioms.add(new CountProof.Row(Map.of(i, BigInteger.ONE.negate()), BigInteger.ZERO));
-            weights.add(BigInteger.ZERO);
-        }
-        var proof = new CountProof.Rounding("tableau_gomory", basis.variables, axioms, weights, divisor,
-                Collections.nCopies(basis.variables, BigInteger.ZERO), CountProof.row(result), kind);
-        if (CountProof.replay(proof, budget, CountProof::verify) != CountProof.Verdict.VERIFIED) return null;
-        budget.exportProof(sink -> sink.add(proof));
+        if (!result.isEmpty()) budget.note("count_gomory", "violated_tableau_cuts=" + result.size() + "; work=" + (budget.workSince(started)));
         return result;
     }
 
-    @Override public void close() {
-        if (factor != null) factor.close();
-        factor = null;
-        budget.release(memory + rowMemory);
-        memory = rowMemory = 0;
-    }
 }

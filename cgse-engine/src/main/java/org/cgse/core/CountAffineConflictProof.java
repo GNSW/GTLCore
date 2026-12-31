@@ -34,15 +34,14 @@ public final class CountAffineConflictProof {
 
     static CountProof.Verdict verify(Certificate p, long maximumWork, LongConsumer charged) {
         if (maximumWork <= 0) return CountProof.Verdict.INCOMPLETE;
-        if (p == null || p.source == null || p.originalVariables < 0 || p.originalVariables > 1024 || p.targetVariables < 0 ||
+        if (p == null || p.originalVariables < 0 || p.originalVariables > 1024 || p.targetVariables < 0 ||
                 p.targetVariables > 1024 || p.source.variables() < 0 || p.source.variables() > 1024 ||
                 p.source.forbidden().size() != 1 || p.source.forbidden().get(0).size() > 16 || !p.source.derived().isEmpty() || !p.source.farkas().isEmpty() ||
                 p.originalClause.size() > 16 || p.targetClause.size() > 16 || p.originalAxioms.size() > 4096 || p.targetAxioms.size() > 4096)
             return CountProof.Verdict.INVALID;
         long[] left = { maximumWork };
-        var meter = new CountProof.ReplayMeter(left, charged);
         try {
-            var source = CountProof.verify(p.source, left[0], meter);
+            var source = CountProof.verify(p.source, left[0], spent -> left[0] -= spent);
             if (source != CountProof.Verdict.VERIFIED) return source;
             var from = new ArrayList<CountProof.Row>();
             var to = new ArrayList<CountProof.Row>();
@@ -65,17 +64,17 @@ public final class CountAffineConflictProof {
                     p.originalAxioms != p.source.axioms() || p.originalClause != p.source.forbidden().get(0)) {
                 if (left[0] <= 0) return CountProof.Verdict.INCOMPLETE;
                 var original = CountProof.verify(clause(p.originalVariables, p.originalAxioms, p.originalClause),
-                        left[0], meter);
+                        left[0], spent -> left[0] -= spent);
                 if (original != CountProof.Verdict.VERIFIED) return original;
             }
             if (p.originalVariables == p.targetVariables && p.originalAxioms == p.targetAxioms &&
                     p.originalClause == p.targetClause) return CountProof.Verdict.VERIFIED;
             if (left[0] <= 0) return CountProof.Verdict.INCOMPLETE;
-            return CountProof.verify(clause(p.targetVariables, p.targetAxioms, p.targetClause), left[0], meter);
+            return CountProof.verify(clause(p.targetVariables, p.targetAxioms, p.targetClause), left[0], spent -> left[0] -= spent);
         } catch (CountAffineProof.Limit ignored) {
             return CountProof.Verdict.INCOMPLETE;
         } finally {
-            meter.settle();
+            charged.accept(maximumWork - left[0]);
         }
     }
 

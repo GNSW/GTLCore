@@ -55,19 +55,10 @@ final class CapturedBounds<K> {
 
     record LotCut<K>(Price<K> price, BigInteger gap, Map<K, BigInteger> loss) {}
 
-    /** A verified linear obligation on all purchases in the order, before
-     * lot rounding. Reusable on another physical word without retaining
-     * the mutable proof model. Only positive weights imply necessity. */
-    record Floor<K>(Price<K> price, BigInteger lower) {
-        BigInteger debit(K key, BigInteger amount) {
-            return price.of(key).signum() <= 0 ? null : price.supplied(key).multiply(amount);
-        }
-    }
-
     /** The immutable, order-scoped part of a live publication. */
     record Facts<K>(Set<CapturedProof.Claim> claims, List<Price<K>> prices,
-                    List<CapturedProof.Projection<K>> projections, Floor<K> floor) {
-        Facts(Set<CapturedProof.Claim> claims, List<Price<K>> prices) { this(claims, prices, List.of(), null); }
+                    List<CapturedProof.Projection<K>> projections) {
+        Facts(Set<CapturedProof.Claim> claims, List<Price<K>> prices) { this(claims, prices, List.of()); }
         Facts {
             claims = Set.copyOf(claims);
             prices = List.copyOf(prices);
@@ -80,7 +71,7 @@ final class CapturedBounds<K> {
             // At most one stock discharge, always before any bill obligations.
             return new Facts<>(Set.of(original), prices.isEmpty() ? List.of() : List.of(prices.get(0)),
                     prices.isEmpty() && !projections.isEmpty() && projections.get(0).claim() == original
-                            ? List.of(projections.get(0)) : List.of(), floor);
+                            ? List.of(projections.get(0)) : List.of());
         }
         // The immutable empty snapshot contains no K and is also the
         // initial publication token. A step that earned nothing must not
@@ -98,14 +89,7 @@ final class CapturedBounds<K> {
                     has(CapturedProof.Claim.REFILL_TYPES)) return this;
             var joined = EnumSet.copyOf(claims);
             joined.add(CapturedProof.Claim.REFILL_TYPES);
-            return new Facts<>(joined, prices, projections, floor);
-        }
-
-        Facts<K> tight(Floor<K> checked) {
-            if (floor == null || floor != checked) throw new PlanChannel.Conflict();
-            var joined = EnumSet.copyOf(claims);
-            joined.add(CapturedProof.Claim.REFILL_PARETO);
-            return new Facts<>(joined, prices, projections, floor);
+            return new Facts<>(joined, prices, projections);
         }
     }
 
@@ -361,10 +345,7 @@ final class CapturedBounds<K> {
         }
 
         BigInteger gap(Price<K> price) {
-            return gap(price, deficit(price));
-        }
-
-        BigInteger gap(Price<K> price, BigInteger value) {
+            var value = deficit(price);
             for (var e : price.keys.entrySet()) {
                 tick.run();
                 value = value.add(e.getValue().multiply(unusable(e.getKey(), ZERO)));
@@ -751,8 +732,6 @@ final class CapturedBounds<K> {
     private final class Closure {
         final Map<K, BigInteger> produced = new HashMap<>();
         Links index;
-        K incremented;
-        BigInteger allowance;
         final List<Gate> gates = new ArrayList<>();
         final Deque<Gate> queue = new ArrayDeque<>();
         // Each changed key fans out once per round even with many producers.
@@ -846,17 +825,7 @@ final class CapturedBounds<K> {
                 tick.run();
                 BigInteger stock = available(c.stack().what());
                 if (stock == null) return null;
-                var unit = BigInteger.valueOf(c.stack().amount());
-                BigInteger n = stock.divide(unit);
-                // Check every wave so independent replay sees the same
-                // gate sequence, including any widening. Candidate reads
-                // skipped by a zero bottleneck or an infinite gate do not
-                // participate in that gate's upper bound.
-                if (incremented != null && allowance.signum() > 0 &&
-                        incremented.equals(c.stack().what())) {
-                    tick.run();
-                    if (stock.add(allowance).compareTo(n.add(ONE).multiply(unit)) >= 0) incremented = null;
-                }
+                BigInteger n = stock.divide(BigInteger.valueOf(c.stack().amount()));
                 if (!mixed) n = n.divide(copies);
                 if (n.signum() > 0 && c.configuration()) reads = true;
                 total = total.add(n);
@@ -930,27 +899,6 @@ final class CapturedBounds<K> {
             if (order.target.equals(key)) finalAmount = finalAmount.add(BigInteger.valueOf(order.amount));
             return stock.compareTo(finalAmount) < 0;
         }
-    }
-
-    /** A stock closure also excludes a smaller single-key payment when
-     * the extra units cannot cross any used slot's next lot boundary.
-     * The delivery and reserve predicates must see unchanged quantities.
-     * The verifier still reconstructs the paid challenge independently. */
-    enum ClosureResult { OPEN, BLOCKED, TIGHT }
-
-    ClosureResult stockBound(Map<K, BigInteger> bill) {
-        var test = stock(Map.of(), null, null);
-        if (bill.size() == 1) {
-            var line = bill.entrySet().iterator().next();
-            var key = line.getKey();
-            if (!order.target.equals(key) && !order.required.containsKey(key) &&
-                    !order.external.contains(key) && line.getValue().signum() > 0) {
-                test.incremented = key;
-                test.allowance = line.getValue().subtract(ONE);
-            }
-        }
-        if (!test.impossible(false)) return ClosureResult.OPEN;
-        return test.incremented == null ? ClosureResult.BLOCKED : ClosureResult.TIGHT;
     }
 
     /** For support minimisation, give away every other legal purchase. */

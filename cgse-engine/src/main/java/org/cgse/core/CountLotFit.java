@@ -26,8 +26,8 @@ final class CountLotFit implements AutoCloseable {
     private final double[] estimate, gradient, direction;
     private long bytes;
     private Phase phase = Phase.BUILD;
-    private int row, used, iteration;
-    private double norm, denominator, tolerance, priorViolation = Double.POSITIVE_INFINITY;
+    private int row, used, iteration, corrections;
+    private double norm, denominator, tolerance;
     private double[] swap;
     private int add, increase, decrease;
     private double improvement;
@@ -36,13 +36,12 @@ final class CountLotFit implements AutoCloseable {
     static CountLotFit create(List<ExactLinearProgram.Constraint> rows, int n, int entries,
                               PlanningBudget budget) {
         int m = rows.size();
-        // CGLS also supplies minimum-norm proposals on underdetermined
-        // systems. Admission depends on the sparse arrays, not an assumed
-        // iteration count; convergence may take a single product.
-        if (n <= 0 || m == 0 || m > Integer.MAX_VALUE - 9 || entries < 0 || entries > Integer.MAX_VALUE - 8)
-            return null;
+        // Use the ordinary local integer search directly if even one
+        // Krylov pass would exceed its share of the remaining work.
+        long perStep = 2L * entries + 6L * n + 3L * m;
+        if (m < n || perStep * n > budget.remainingWork() / 2) return null;
         long bytes = 1024L + 16L * entries + 64L * m + 128L * n;
-        return budget.tryReserveSpare(bytes) ? new CountLotFit(rows, n, entries, budget, bytes) : null;
+        return budget.tryReserve(bytes) ? new CountLotFit(rows, n, entries, budget, bytes) : null;
     }
 
     private CountLotFit(List<ExactLinearProgram.Constraint> rows, int n, int entries,
@@ -66,8 +65,7 @@ final class CountLotFit implements AutoCloseable {
     BigInteger[] proposal() { return point; }
 
     boolean step() {
-        if (phase == Phase.DONE) return true;
-        do {
+        for (int pass = 0; pass < 32 && phase != Phase.DONE; pass++) {
             switch (phase) {
                 case BUILD -> build();
                 case TRANSPOSE -> transpose();
@@ -80,7 +78,7 @@ final class CountLotFit implements AutoCloseable {
                 case EXCHANGE -> exchange();
                 default -> throw new IllegalStateException();
             }
-        } while (phase != Phase.DONE && budget.continueTurn());
+        }
         return phase == Phase.DONE;
     }
 
@@ -145,7 +143,7 @@ final class CountLotFit implements AutoCloseable {
         if (!Double.isFinite(alpha)) { round(); return; }
         budget.operations(SCAN, 0, 2 * gradient.length + residual.length);
         for (int j = 0; j < gradient.length; j++) estimate[j] += alpha * direction[j];
-        if (++iteration == Math.min(gradient.length, rows.size())) { round(); return; }
+        if (++iteration == gradient.length) { round(); return; }
         for (int i = 0; i < residual.length; i++) residual[i] -= alpha * product[i];
         Arrays.fill(gradient, 0);
         phase = Phase.TRANSPOSE;
@@ -170,12 +168,7 @@ final class CountLotFit implements AutoCloseable {
         if (++row < rows.size()) return;
         row = 0;
         budget.operations(SCAN, 0, residual.length);
-        double violation = 0;
-        for (double r : residual) violation += Math.max(0, r);
-        // A rounded exchange must actually reduce the recomputed residual.
-        // Stop on stagnation, including floating-point cancellation.
-        if (violation > tolerance && violation < priorViolation) {
-            priorViolation = violation;
+        for (double r : residual) if (r > tolerance && corrections < point.length) {
             // The two Krylov vectors can hold the change in total violation
             // for a unit increment and a unit decrement of each column.
             budget.operations(SCAN, 0, 2 * point.length);
@@ -214,6 +207,7 @@ final class CountLotFit implements AutoCloseable {
             return;
         }
         point[id] = point[id].add(BigInteger.valueOf(sign));
+        corrections++;
         phase = Phase.RESIDUAL;
     }
 
@@ -252,6 +246,7 @@ final class CountLotFit implements AutoCloseable {
         if (increase < 0) { phase = Phase.DONE; return; }
         point[increase] = point[increase].add(BigInteger.ONE);
         point[decrease] = point[decrease].subtract(BigInteger.ONE);
+        corrections += 2;
         phase = Phase.RESIDUAL;
     }
 

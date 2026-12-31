@@ -4,8 +4,7 @@
 package org.cgse.core;
 
 /** Exact suffix table for repeated queries in one Boolean face. All assignments
- * are retained. Forced suffix values are query premises. The owning search
- * has bounded every row activity and bound by 2^60 before this point. */
+ * are retained; forced suffix values are query premises, never global facts. */
 final class CountPackingTail implements AutoCloseable {
     private final PlanningBudget.Charges charges = new PlanningBudget.Charges();
     private final PlanningBudget budget;
@@ -13,7 +12,6 @@ final class CountPackingTail implements AutoCloseable {
     private final int offset, size, dimensions, points;
     private final long[][] coefficients;
     private final CountPackingValues vectors;
-    private final Axis axis;
     private final CountPackingPartition partition = new CountPackingPartition();
     private final long[] minimum, maximum, spread, common, possible, query, stricter;
     private final long[] suffixMinimum, positive, negative;
@@ -24,67 +22,30 @@ final class CountPackingTail implements AutoCloseable {
     private CountPackingProjection projection;
     private boolean projectionAttempted, projected;
     private long queryWork;
-
-    // Leaves use a linear filter on one block. Only wider suffixes
-    // can prune an entire child through a precomputed subtree bound.
-    private static final int LEAF = 8;
-
-    // The point count itself must fit an array index. The full
-    // row-major product is checked separately for non-scalar tables.
-    static final int MAX_WIDTH = Integer.SIZE - 2;
-
-    static int firstWidth() { return Integer.SIZE - Integer.numberOfLeadingZeros(LEAF); }
-    private static int nodes(int points) { return 2 * ((points - 1) / LEAF + 1); }
+    private int queries;
 
     static CountPackingTail create(long[][] coefficients, int offset, PlanningBudget budget) {
-        long allRows = CountPackingQuery.rowMask(coefficients.length);
+        if (coefficients.length < 1 || coefficients.length > 35) throw new IllegalArgumentException("Packing row count");
         int size = coefficients[0].length - offset;
-        if (offset < 0 || size < 1 || coefficients[0].length > Long.SIZE)
-            throw new IllegalArgumentException("Packing tail width");
-        if (size > MAX_WIDTH) return null;
-        int points = 1 << size, nodes = nodes(points);
+        if (offset < 0 || size < 1 || size > 12) throw new IllegalArgumentException("Packing tail width");
+        int points = 1 << size, nodes = 2 * ((points + 7) / 8);
         var width = CountPackingValues.width(coefficients, offset, coefficients[0].length, budget);
-        // Six long vectors per row, the optional axis and query state,
-        // object/array headers and a stack for at most 30 binary levels.
-        long bytes = 2048L + 64L * coefficients.length + 8L * size;
-        if (!budget.tryReserveSpare(bytes)) return null;
-        try {
-            var axis = Axis.project(coefficients, offset, budget);
-            if (axis == null && points > Integer.MAX_VALUE / coefficients.length) {
-                budget.release(bytes);
-                return null;
-            }
-            long table = axis == null ? points * (8L + width.bytes * coefficients.length) +
-                    nodes * (44L + 8L * coefficients.length) : points * (4L + width.bytes);
-            if (!budget.tryReserveSpare(table)) { budget.release(bytes); return null; }
-            bytes += table;
-            return new CountPackingTail(coefficients, offset, budget, bytes, width, allRows, axis);
-        } catch (RuntimeException failure) {
-            budget.release(bytes);
-            throw failure;
-        }
+        long bytes = 8192L + 24L * coefficients.length + points * (8L + width.bytes * coefficients.length) + nodes * (44L + 8L * coefficients.length);
+        if (!budget.tryReserve(bytes)) return null;
+        try { return new CountPackingTail(coefficients, offset, budget, bytes, width); }
+        catch (RuntimeException failure) { budget.release(bytes); throw failure; }
     }
 
-    private CountPackingTail(long[][] coefficients, int offset, PlanningBudget budget, long memory,
-                             CountPackingValues.Width width, long allRows, Axis axis) {
+    private CountPackingTail(long[][] coefficients, int offset, PlanningBudget budget, long memory, CountPackingValues.Width width) {
         this.coefficients = coefficients; this.offset = offset; this.budget = budget; this.memory = memory;
         size = coefficients[0].length - offset; dimensions = coefficients.length; points = 1 << size;
-        this.axis = axis;
-        vectors = new CountPackingValues(axis == null ? points * dimensions : points, width);
-        order = new int[points];
-        if (axis != null) {
-            minimum = maximum = spread = common = possible = query = stricter =
-                    suffixMinimum = positive = negative = null;
-            from = to = left = right = stack = rejected = rejectedPoint = null;
-            return;
-        }
-        int capacity = nodes(points);
-        minimum = new long[capacity * dimensions];
+        int capacity = 2 * ((points + 7) / 8);
+        vectors = new CountPackingValues(points * dimensions, width); minimum = new long[capacity * dimensions];
         maximum = new long[dimensions]; spread = new long[dimensions]; query = new long[dimensions];
         suffixMinimum = new long[dimensions]; positive = new long[dimensions]; negative = new long[dimensions];
         common = new long[capacity]; possible = new long[capacity];
-        stricter = new long[capacity]; stricter[0] = allRows;
-        from = new int[capacity]; to = new int[capacity];
+        stricter = new long[capacity]; stricter[0] = (1L << dimensions) - 1;
+        order = new int[points]; from = new int[capacity]; to = new int[capacity];
         rejectedPoint = new int[points];
         rejected = new int[capacity];
         left = new int[capacity]; right = new int[capacity]; stack = new int[64];
@@ -102,22 +63,10 @@ final class CountPackingTail implements AutoCloseable {
         }
     }
 
-    long queryWork() { return queryWork; }
-    int scalarWidth() { return axis == null ? -1 : axis.width; }
-
-    static long estimatedBuild(int rows, int bits, boolean scalar) {
-        // Each scalar merge costs 3 integer operations and 4 scans per
-        // output (2.5 work). Fewer than twice as many outputs as points
-        // are visited over all levels. General nodes also scan rows at
-        // leaves and joins and partition the order at successive levels.
-        return (1L << bits) * (scalar ? 5 : 4L * rows + 3L * bits);
-    }
-
     /** One table point or one index node, with construction retained on yield. */
     boolean prepare() {
         if (ready) return true;
         budget.checkpoint();
-        if (axis != null) return ready = axis.prepare(vectors, order, budget);
         if (phase == 0) {
             if (cursor == points) {
                 phase = 1; from[0] = 0; to[0] = points; stack[pending++] = 0;
@@ -143,11 +92,6 @@ final class CountPackingTail implements AutoCloseable {
         long mask = (1L << size) - 1;
         fixed = (~(undecided >>> offset)) & mask;
         this.selected = (selected >>> offset) & fixed;
-        complete = feasible = false;
-        if (axis != null) {
-            cursor = axis.begin(vectors, order, slacks, fixed, this.selected, budget);
-            return;
-        }
         // slacks = b - fixed activity - minimum remaining activity. Restore
         // the full suffix RHS, including forced coordinates checked by masks.
         // Construction is complete, so its temporary maxima can hold this
@@ -170,14 +114,17 @@ final class CountPackingTail implements AutoCloseable {
                 bound += Math.abs(coefficients[r][offset + Long.numberOfTrailingZeros(bits)]);
             query[r] = bound;
         }
-        pending = 1; stack[0] = 0;
+        pending = 1; stack[0] = 0; complete = feasible = false;
         projected = false;
+        queries++;
         // Current-query acceleration, not cross-request cache preparation.
-        // Pay for the projection only after the measured traversals
-        // would have amortized its construction. Refusal preserves the
-        // ordinary index and never changes query scope.
+        // Require repeated traversal worth two estimated builds: a short-lived
+        // tail can otherwise finish before its new index repays construction,
+        // and even a small delay can miss the parent's completion opportunity.
+        // Memory refusal preserves the ordinary index.
         long estimate = (long) points * (dimensions + size);
-        if (!projectionAttempted && queryWork >= estimate) {
+        if (!projectionAttempted && queries >= Math.max(32, points / 32) && queryWork >= 2 * estimate &&
+                budget.remainingWork() >= 2 * estimate) {
             projectionAttempted = true;
             for (int r = 0; r < dimensions; r++) {
                 budget.operation(PlanningBudget.Operation.SCAN, 0);
@@ -193,15 +140,6 @@ final class CountPackingTail implements AutoCloseable {
     boolean step() {
         if (complete) return true;
         budget.checkpoint();
-        if (axis != null) {
-            if (cursor == points) return complete = true;
-            budget.wordOperations(2, 2);
-            int id = fixed == points - 1 ? (int) selected : order[cursor++];
-            if (vectors.get(id) > axis.limit) return complete = true;
-            if ((((long) id ^ selected) & fixed) != 0) return false;
-            assignment = (long) id << offset;
-            return feasible = complete = true;
-        }
         if (!projected) {
             if (projection != null) {
                 if (!projection.prepare()) return false;
@@ -240,128 +178,9 @@ final class CountPackingTail implements AutoCloseable {
         return false;
     }
 
-    /** Proportional suffixes have one exact integer activity. Keep all
-     * masks in sorted activity order, including equal sums: a later query
-     * can distinguish them by fixing any subset of the coordinates. */
-    private static final class Axis {
-        private final long[] unit, scale;
-        private int half = 1, plain = 1, shifted = 1, width;
-        private long limit, minimum, maximum;
-
-        private Axis(int size, int rows) {
-            unit = new long[size];
-            scale = new long[rows];
-        }
-
-        // Normalize the last nonzero column to primitive signed scale.
-        // Every proportional integer column is an integral multiple of
-        // this vector (Bezout). Test divisibility and the quotient, so
-        // large coefficients never require a product in a long.
-        static Axis project(long[][] rows, int from, PlanningBudget budget) {
-            int n = rows[0].length;
-            var axis = new Axis(n - from, rows.length);
-            int pivot = -1;
-            for (int j = n - 1; j >= 0; j--) {
-                long multiple;
-                if (pivot < 0) {
-                    multiple = 0;
-                    int divisions = 0;
-                    for (int r = 0; r < rows.length; r++) {
-                        long x = Math.abs(rows[r][j]);
-                        if (x != 0) pivot = r;
-                        while (x != 0) {
-                            long next = multiple % x;
-                            multiple = x; x = next; divisions++;
-                        }
-                    }
-                    budget.wordOperations(divisions, rows.length);
-                    if (pivot >= 0) {
-                        budget.wordOperations(rows.length, rows.length);
-                        for (int r = 0; r < rows.length; r++) axis.scale[r] = rows[r][j] / multiple;
-                    }
-                } else {
-                    multiple = rows[pivot][j] / axis.scale[pivot];
-                    for (int r = 0; r < rows.length; r++) {
-                        long a = rows[r][j], c = axis.scale[r];
-                        if (c == 0 ? a != 0 : a / c != multiple || a % c != 0) {
-                            budget.wordOperations(2 * r + 3, 2 * r + 2);
-                            return j < from ? axis : null;
-                        }
-                    }
-                    budget.wordOperations(2 * rows.length + 1, 2 * rows.length);
-                }
-                if (j >= from) {
-                    axis.unit[j - from] = multiple;
-                    axis.minimum += Math.min(0, multiple);
-                    axis.maximum += Math.max(0, multiple);
-                }
-                axis.width++;
-            }
-            return axis;
-        }
-
-        // Merge the sorted masks and a translated copy backwards in
-        // place. The unconsumed sources occupy at most max(plain,shifted)
-        // cells, so neither head is overwritten before it has been read.
-        boolean prepare(CountPackingValues values, int[] order, PlanningBudget budget) {
-            budget.wordOperations(3, 4);
-            long delta = unit[Integer.numberOfTrailingZeros(half)];
-            int at = plain + shifted - 1;
-            int id = order[shifted - 1];
-            long moved = values.get(id) + delta;
-            if (plain != 0 && values.get(order[plain - 1]) > moved) {
-                order[at] = order[--plain];
-            } else {
-                order[at] = id | half;
-                values.set(id | half, moved);
-                if (--shifted == 0) {
-                    half <<= 1;
-                    if (half == order.length) return true;
-                    plain = shifted = half;
-                }
-            }
-            return false;
-        }
-
-        int begin(CountPackingValues values, int[] order, long[] slacks,
-                  long fixed, long selected, PlanningBudget budget) {
-            // Undo the endpoint implied by each slack once for the
-            // primitive activity. A negative scale reverses the interval.
-            long min = minimum, max = maximum;
-            int holes = Long.bitCount(fixed);
-            budget.wordOperations(4 * holes, holes);
-            for (long bits = fixed; bits != 0; bits &= bits - 1) {
-                int j = Long.numberOfTrailingZeros(bits);
-                long x = (selected & 1L << j) == 0 ? 0 : unit[j];
-                min += x - Math.min(0, unit[j]);
-                max += x - Math.max(0, unit[j]);
-            }
-            long lower = min;
-            limit = max;
-            budget.wordOperations(3 * scale.length, 2 * scale.length);
-            for (int r = 0; r < scale.length; r++) {
-                if (scale[r] > 0) limit = Math.min(limit, min + Math.floorDiv(slacks[r], scale[r]));
-                else if (scale[r] < 0) lower = Math.max(lower, max - Math.floorDiv(-slacks[r], scale[r]));
-                else if (slacks[r] < 0) return order.length;
-            }
-            if (lower > limit) return order.length;
-            if (fixed == order.length - 1) return 0;
-            int lo = 0, hi = order.length;
-            int comparisons = 0;
-            while (lo < hi) {
-                int mid = (lo + hi) >>> 1;
-                comparisons++;
-                if (values.get(order[mid]) < lower) lo = mid + 1;
-                else hi = mid;
-            }
-            budget.wordOperations(comparisons, 2 * comparisons);
-            return lo;
-        }
-    }
-
     private void build(int node) {
         int begin = from[node], end = to[node], start = order[begin];
-        if (end - begin > LEAF) {
+        if (end - begin > 8) {
             if (!partition.step(vectors, order, begin, end, spread, query, maximum, false, budget)) {
                 stack[pending++] = node;
                 return;

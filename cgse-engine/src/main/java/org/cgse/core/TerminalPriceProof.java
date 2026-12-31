@@ -21,6 +21,7 @@ import static java.math.BigInteger.*;
  * allowed catalog. A failed proposal says nothing about feasibility.
  */
 final class TerminalPriceProof<K> implements AutoCloseable {
+    private final PlanningBudget.Charges charges = new PlanningBudget.Charges();
     // Fixed-point rounding is always down. Limit the *proposal* precision
     // and magnitude, never the verification arithmetic or request quantities.
     private static final BigInteger UNIT = ONE.shiftLeft(128);
@@ -30,6 +31,7 @@ final class TerminalPriceProof<K> implements AutoCloseable {
     private final Map<K, Long> stock, required;
     private final Set<K> external;
     private final PlanningBudget budget;
+    private final long allowance;
     private final List<K> order = new ArrayList<>();
     private final Map<K, Integer> id = new HashMap<>();
     private final Map<K, BigInteger> price = new LinkedHashMap<>();
@@ -38,7 +40,7 @@ final class TerminalPriceProof<K> implements AutoCloseable {
     private final Iterator<Map.Entry<K, BigInteger>> bills;
     private Phase phase = Phase.INDEX;
     private int index, producer;
-    private long memory;
+    private long work, memory;
     private K raw;
     private BigInteger ceiling, cost, gap, floor;
     private boolean minimum;
@@ -58,7 +60,8 @@ final class TerminalPriceProof<K> implements AutoCloseable {
         this.external = external;
         this.budget = budget;
         bills = plan.missingExact().entrySet().iterator();
-        if (!bills.hasNext() || !budget.tryReserveSpare(1024)) { phase = Phase.DONE; return; }
+        allowance = budget.remainingWork() / 8;
+        if (!bills.hasNext() || !budget.tryReserve(1024)) { phase = Phase.DONE; return; }
         memory = 1024;
         try {
             add(plan.target());
@@ -70,28 +73,38 @@ final class TerminalPriceProof<K> implements AutoCloseable {
 
     private void add(K k) {
         if (external.contains(k) || id.containsKey(k)) return;
-        if (!budget.tryReserveSpare(448)) { phase = Phase.DONE; return; }
+        if (!budget.tryReserve(448)) { phase = Phase.DONE; return; }
         memory += 448;
         id.put(k, order.size());
         order.add(k);
     }
 
     boolean step() {
-        if (phase == Phase.DONE) return true;
-        do {
-            budget.check();
-            switch (phase) {
-                case INDEX -> index();
-                case NEXT -> next();
-                case PRICE -> price();
-                case RETURN -> returnedStock();
-                case LOOP -> findLoop();
-                case REPRICE -> reprice();
-                case CHECK -> check();
-                default -> throw new IllegalStateException();
+        long start = budget.threadSearchTicks();
+        try {
+            for (int op = 0; phase != Phase.DONE && op < 32; op++) {
+                // Once we have an adequate price, finish checking that
+                // certificate under the ordinary order budget.
+                if (phase != Phase.CHECK && phase != Phase.NEXT && work + charges.pendingSearch(budget, start) >= allowance) {
+                    phase = Phase.DONE;
+                    break;
+                }
+                budget.check();
+                switch (phase) {
+                    case INDEX -> index();
+                    case NEXT -> next();
+                    case PRICE -> price();
+                    case RETURN -> returnedStock();
+                    case LOOP -> findLoop();
+                    case REPRICE -> reprice();
+                    case CHECK -> check();
+                    default -> throw new IllegalStateException();
+                }
             }
-        } while (phase != Phase.DONE && budget.continueTurn());
-        return phase == Phase.DONE;
+            return phase == Phase.DONE;
+        } finally {
+            work += charges.addSearch(budget, start);
+        }
     }
 
     private void index() {
@@ -277,8 +290,7 @@ final class TerminalPriceProof<K> implements AutoCloseable {
     }
 
     private void verifyPrice() {
-        if (gap.compareTo(floor) <= 0 && openings == null && compiler.mode() == GraphMode.FULL &&
-                compiler.producers(raw).isEmpty()) {
+        if (gap.compareTo(floor) <= 0 && openings == null && compiler.producers(raw).isEmpty()) {
             openings = plan.initialExact().keySet().iterator();
             phase = Phase.LOOP;
             return;

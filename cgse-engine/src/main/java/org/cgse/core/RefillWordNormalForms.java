@@ -7,8 +7,7 @@ import java.util.*;
 /** Exact dispatch-trace identities under sequence association, singleton identity
  * and representable nested repeats. Never splits/merges a batch or unfolds a loop.
  * Representatives are existing words; equality is proved by their normalized keys. */
-final class RefillWordNormalForms implements AutoCloseable {
-    private final PlanningBudget budget;
+final class RefillWordNormalForms extends RefillWordScan {
     private record BatchKey(String recipe, long runs) {}
     private record RepeatKey(int body, long times) {}
     private record SequenceKey(int tail) {}
@@ -34,6 +33,7 @@ final class RefillWordNormalForms implements AutoCloseable {
         }
     }
     private final List<PlanStep> reverse;
+    private final long memoryLimit;
     private Map<PlanStep, Entry> known = new IdentityHashMap<>();
     private Map<Object, Entry> nodes = new HashMap<>();
     private Map<Link, Integer> links = new HashMap<>();
@@ -44,15 +44,17 @@ final class RefillWordNormalForms implements AutoCloseable {
     private long memory, outputBytes;
     private boolean allocated, changed, done;
 
-    RefillWordNormalForms(List<PlanStep> reverse, PlanningBudget budget) {
-        this.budget = budget;
+    RefillWordNormalForms(List<PlanStep> reverse, PlanningBudget budget, long allowance) {
+        super(budget, allowance);
         this.reverse = reverse;
+        memoryLimit = Math.min(262144, budget.availableBytes() / 16);
     }
-    boolean step() {
+    @Override boolean scan() {
         if (done) return true;
         try {
             if (!allocated) { reserve(512); allocated = true; }
-            do {
+            for (int i = 0; i < 64; i++) {
+                if (remaining() == 0) return finish(false);
                 budget.check();
                 if (emitting != null) {
                     if (emitted == emitting.reverse().size()) { emitting = null; next++; }
@@ -94,7 +96,7 @@ final class RefillWordNormalForms implements AutoCloseable {
                         else { prepend(f, entry); f.next--; }
                     }
                 }
-            } while (budget.continueTurn());
+            }
             return false;
         } catch (Stop refused) { return finish(false); }
     }
@@ -117,7 +119,7 @@ final class RefillWordNormalForms implements AutoCloseable {
     }
     private void append(PlanStep step) { reserve(32); outputBytes += 32; output.add(step); }
     private void reserve(long bytes) {
-        if (!budget.tryReserveSpare(bytes)) throw new Stop();
+        if (bytes > memoryLimit - memory || !budget.tryReserve(bytes)) throw new Stop();
         memory += bytes;
     }
     private void release(long bytes) { budget.release(bytes); memory -= bytes; }
@@ -128,6 +130,7 @@ final class RefillWordNormalForms implements AutoCloseable {
         release(memory - keep); done = true; return true;
     }
     List<PlanStep> result() { return result; }
+    boolean changed() { return changed; }
     @Override public void close() {
         known = null; nodes = null; links = null; stack = null; output = null; emitting = null;
         release(memory);

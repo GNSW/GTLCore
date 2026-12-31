@@ -19,7 +19,8 @@ import java.util.List;
  */
 @Pseudo
 @Mixin(targets = { "com.lowdragmc.lowdraglib.client.model.forge.LDLRendererModel$RendererBakedModel",
-                   "net.minecraftforge.client.model.CompositeModel$Baked" }, remap = false)
+        "net.minecraftforge.client.model.CompositeModel$Baked" },
+       remap = false)
 public abstract class OculusRendererModelMixin implements EmissiveAliases.Direct {
 
     @Unique
@@ -33,7 +34,8 @@ public abstract class OculusRendererModelMixin implements EmissiveAliases.Direct
     }
 
     @ModifyReturnValue(method = "getQuads(Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/core/Direction;Lnet/minecraft/util/RandomSource;Lnet/minecraftforge/client/model/data/ModelData;Lnet/minecraft/client/renderer/RenderType;)Ljava/util/List;",
-                       at = @At("RETURN"), require = 0)
+                       at = @At("RETURN"),
+                       require = 0)
     private List<BakedQuad> gtlcore$bloom$material(List<BakedQuad> quads, BlockState state) {
         return gtlcore$bloom$binding == null ? quads : gtlcore$bloom$binding.replace(quads, state);
     }

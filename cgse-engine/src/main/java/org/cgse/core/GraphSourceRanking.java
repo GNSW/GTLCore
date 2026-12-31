@@ -5,288 +5,514 @@ package org.cgse.core;
 
 import java.util.*;
 
-/** Positive ranking labels. Missing labels mean unknown and never prune a source. */
+/** Stock-guided source ranking for the main graph planner. */
 final class GraphSourceRanking<K> implements AutoCloseable {
+
     private final GraphCompiler<K> compiler;
     private final PlanningBudget budget;
     private final Map<K, Long> stock;
     private final Set<K> external;
     private final K target;
-    private final boolean force, local, quantitative;
+    private final boolean force;
+    private final long preparationAllowance;
+    private boolean local;
+    private boolean quantitative;
+    private final Set<K> growing = new HashSet<>();
+    private final Map<K, Integer> distance = new HashMap<>();
+    private final Map<K, Double> cost = new HashMap<>();
+    private final Map<K, List<GraphRecipe<K>>> near = new HashMap<>(), cheap = new HashMap<>();
+    private long memory, started, globalTicks;
 
-    private record Label(int depth, double cost, boolean growing) {}
-    private Map<K, Label> labels = new HashMap<>();
-    private long memory, scratch;
-
-    // A local view visits the backward cone up to stock. A global view can
-    // borrow the compiler's existing (full or consumers-only) adjacency.
-    private Deque<K> frontier = new ArrayDeque<>();
-    private Set<K> visited = new HashSet<>();
-    private Set<String> seen = new HashSet<>();
-    private List<GraphRecipe<K>> recipes;
-    private Iterator<GraphRecipe<K>> discovering;
-    private GraphSourceIndex.Builder<K> building;
-    private GraphSourceIndex<K> index;
-    private GraphCatalogIndex<K> catalog;
-    private int[] pending;
-    private int head, tail;
-    private int first;
-    private int[] missing;
-    private boolean indexed, repricing, done;
-
-    private GraphSourceRanking(GraphCompiler<K> compiler, Map<K, Long> stock, Set<K> external, K target,
-                               boolean force, PlanningBudget budget, boolean local, boolean quantitative) {
+    private GraphSourceRanking(GraphCompiler<K> compiler, Map<K, Long> stock, Set<K> external,
+                               K target, boolean force, PlanningBudget budget, long maximumWork) {
         this.compiler = compiler;
         this.stock = stock;
         this.external = external;
         this.target = target;
         this.force = force;
         this.budget = budget;
-        this.local = local;
-        this.quantitative = quantitative;
-        if (local) {
-            recipes = new ArrayList<>();
-            frontier.add(target);
-            visited.add(target);
-        } else {
-            recipes = compiler.catalog();
-            catalog = compiler.catalogIndex();
-            if (catalog == null) index = compiler.sourceIndex();
-        }
+        preparationAllowance = Math.min(maximumWork, Math.min(393_216, budget.remainingWork() / 8));
     }
 
     static <K> GraphSourceRanking<K> create(GraphCompiler<K> compiler, Map<K, Long> stock,
                                             Set<K> external, K target, boolean force, PlanningBudget budget) {
-        return create(compiler, stock, external, target, force, budget, false, false);
+        return create(compiler, stock, external, target, force, budget, 393_216);
+    }
+
+    static <K> GraphSourceRanking<K> create(GraphCompiler<K> compiler, Map<K, Long> stock,
+                                            Set<K> external, K target, boolean force, PlanningBudget budget, long maximumWork) {
+        return create(compiler, stock, external, target, force, budget, maximumWork, false);
     }
 
     static <K> GraphSourceRanking<K> createQuantitative(GraphCompiler<K> compiler, Map<K, Long> stock,
-                                                        Set<K> external, K target, boolean force, PlanningBudget budget) {
-        return create(compiler, stock, external, target, force, budget, false, true);
-    }
-
-    static <K> GraphSourceRanking<K> createLocal(GraphCompiler<K> compiler, Map<K, Long> stock,
-                                                 Set<K> external, K target, boolean force, PlanningBudget budget) {
-        return create(compiler, stock, external, target, force, budget, true, false);
+                                                        Set<K> external, K target, boolean force, PlanningBudget budget, long maximumWork) {
+        return create(compiler, stock, external, target, force, budget, maximumWork, true);
     }
 
     private static <K> GraphSourceRanking<K> create(GraphCompiler<K> compiler, Map<K, Long> stock,
                                                     Set<K> external, K target, boolean force, PlanningBudget budget,
-                                                    boolean local, boolean quantitative) {
-        var result = new GraphSourceRanking<>(compiler, stock, external, target, force, budget, local, quantitative);
-        if (!budget.tryReserve(1024)) return null;
-        result.memory = 1024;
-        return result;
+                                                    long maximumWork, boolean quantitative) {
+        if (budget.remainingWork() < 24_576 || maximumWork < 1024) return null;
+        var result = new GraphSourceRanking<>(compiler, stock, external, target, force, budget, maximumWork);
+        result.quantitative = quantitative;
+        if (!result.reserve(1024)) return null;
+        result.started = budget.threadSearchTicks();
+        try {
+            if (!result.prepareGlobal()) result.prepare();
+            return result;
+        } catch (RuntimeException | Error failure) {
+            result.close();
+            throw failure;
+        }
     }
 
-    /** Each owner visits the shared cursor serially. All state needed on a
-     * later worker belongs to the cursor, including incomplete adjacency. */
-    boolean step() {
-        if (done) return true;
-        budget.checkpoint();
-        if (!indexed) {
-            if (discovering != null || !frontier.isEmpty()) return discover();
-            if (index == null && catalog == null) {
-                if (building == null) building = new GraphSourceIndex.Builder<>(recipes, budget);
-                if (!building.step()) return false;
-                index = building.result();
-                building.close();
-                building = null;
-                if (index == null) return finish();
-                if (!local) compiler.rememberSourceIndex(index);
-            }
-            indexed = true;
+    static <K> GraphSourceRanking<K> createLocal(GraphCompiler<K> compiler, Map<K, Long> stock,
+                                                 Set<K> external, K target, boolean force, PlanningBudget budget,
+                                                 long maximumWork) {
+        if (maximumWork < 1024 || budget.remainingWork() < 24_576) return null;
+        var result = new GraphSourceRanking<>(compiler, stock, external, target, force, budget, Math.min(8192, maximumWork));
+        result.local = true;
+        if (!result.reserve(1024)) return null;
+        result.started = budget.threadSearchTicks();
+        try {
+            result.prepare();
+            return result;
+        } catch (RuntimeException | Error failure) {
+            result.close();
+            throw failure;
         }
-        // Count initially unfunded input incidences before propagating.
-        // A material can wake a consumer only once. In particular, a
-        // self-amplifier cannot schedule another visit just by lowering
-        // its own estimated unit price.
-        if (missing == null) {
-            // A recipe enters the worklist only on its unique transition
-            // to zero missing inputs, including initially funded recipes.
-            if (!temporary(512L + 8L * recipes.size() + (index == null ? 0 : index.bytes))) return finish();
-            missing = new int[recipes.size()];
-            pending = new int[recipes.size()];
-        }
-        if (first < recipes.size()) {
-            int id = first++;
-            if (repricing && missing[id] == 0) return propagate(id);
-            scan();
-            if (repricing) return false;
-            for (var input : recipes.get(id).inputs().entrySet()) {
-                scan();
-                if (!funded(input.getKey(), input.getValue(), null)) missing[id]++;
-            }
-            if (missing[id] == 0) pending[tail++] = id;
-            return false;
-        }
-        if (head < tail) return propagate(pending[head++]);
-        if (repricing) return finish();
-
-        // Once every reachable supplier is known, price its alternatives
-        // against that same closure. Prices order trials only.
-        repricing = true;
-        first = 0;
-        return false;
     }
 
-    private boolean discover() {
+    private boolean tick(long limit) {
+        if (budget.searchSince(started) >= limit) return false;
         budget.check();
-        if (discovering == null || !discovering.hasNext()) {
-            discovering = null;
-            if (!frontier.isEmpty()) {
-                var key = frontier.removeFirst();
-                if (!seeded(key) || force && target.equals(key)) discovering = compiler.producers(key).iterator();
-            }
-            return false;
-        }
-        var source = discovering.next();
-        if (seen.contains(source.id())) return false;
-        if (!temporary(128)) return finish();
-        seen.add(source.id());
-        recipes.add(source);
-        for (K input : source.inputs().keySet()) {
-            budget.check();
-            if (visited.contains(input) || seeded(input)) continue;
-            if (!temporary(128)) return finish();
-            visited.add(input);
-            frontier.addLast(input);
-        }
-        return false;
+        return true;
     }
 
-    /** An improved label wakes only its consumers. A price path with more
-     * firings in series than recipes necessarily repeats a recipe. Do not
-     * chase an amplifying cycle toward a zero price forever. Reachability
-     * and starter eligibility are independent of this heuristic price. */
-    private boolean propagate(int id) {
-        scan();
-        var recipe = recipes.get(id);
+    private boolean scan(long limit) {
+        if (PlanningBudget.units(globalTicks) >= limit) return false;
+        globalTicks += budget.operation(PlanningBudget.Operation.SCAN, 1);
+        return true;
+    }
+
+    /**
+     * Forward AND reachability is linear in input incidences, including paths
+     * outside a small backward cone. Only the adjacency is shared; every order
+     * rebuilds its stock labels, depths and relaxed unit costs.
+     */
+    private boolean prepareGlobal() {
+        if (preparationAllowance < 16_384) return false;
+        long indexAllowance = preparationAllowance / 3;
+        long allowance = preparationAllowance - indexAllowance;
+        var index = GraphSourceIndex.create(compiler, budget, indexAllowance);
+        if (index == null) return false;
+        // Give labels their own fixed share: seeded growth cycles need not
+        // converge, so the useful longer relaxation must be available to both
+        // cold and cached requests. The two shares still fit the caller's total
+        // allowance; caching only saves actual index work, never invents work.
+        long setupWork = (index.recipes.size() + 3L) / 4;
+        if (setupWork >= allowance) return false;
+        long workspace = index.bytes + 1024L + 40L * index.recipes.size();
+        if (!budget.tryReserve(workspace)) return false;
+        try {
+            budget.charge(setupWork);
+            globalTicks += setupWork * PlanningBudget.WORK_SCALE;
+            int[] remaining = index.required.clone();
+            var pending = new ArrayDeque<K>();
+            var announced = new HashSet<K>();
+            if (quantitative) {
+                for (int id = 0; id < remaining.length; id++) {
+                    if (!scan(allowance)) return true;
+                    int deficient = 0;
+                    for (var input : index.recipes.get(id).inputs().entrySet()) {
+                        if (!scan(allowance)) return true;
+                        if (!external.contains(input.getKey()) && stock.getOrDefault(input.getKey(), 0L) < input.getValue()) deficient++;
+                    }
+                    remaining[id] = deficient;
+                    if (deficient == 0 && !announce(index.recipes.get(id), pending, allowance)) return true;
+                }
+            } else {
+                for (K key : index.consumers.keySet()) {
+                    if (!scan(allowance)) return true;
+                    if (seeded(key)) pending.addLast(key);
+                }
+                for (int id : index.unconditional) {
+                    if (!scan(allowance) || !announce(index.recipes.get(id), pending, allowance)) return true;
+                }
+            }
+            while (!pending.isEmpty()) {
+                if (!scan(allowance)) return true;
+                K key = pending.removeFirst();
+                if (!announced.add(key)) continue;
+                int[] consumers = index.consumers.get(key);
+                if (consumers == null) continue;
+                for (int id : consumers) {
+                    if (!scan(allowance)) return true;
+                    if (quantitative && (external.contains(key) || stock.getOrDefault(key, 0L) >= index.recipes.get(id).inputs().get(key))) continue;
+                    if (--remaining[id] == 0 && !announce(index.recipes.get(id), pending, allowance)) return true;
+                }
+            }
+            // Revisit only enabled recipes whose input cost has improved. A
+            // seeded growth cycle may keep reducing its relaxed unit cost, so
+            // this remains bounded and never supplies a negative conclusion.
+            var enabled = new ArrayDeque<Integer>();
+            boolean[] queued = new boolean[remaining.length];
+            for (int id = 0; id < remaining.length; id++) {
+                if (!scan(allowance)) return true;
+                if (remaining[id] == 0) {
+                    enabled.addLast(id);
+                    queued[id] = true;
+                }
+            }
+            while (!enabled.isEmpty()) {
+                if (!scan(allowance)) return true;
+                int id = enabled.removeFirst();
+                queued[id] = false;
+                var recipe = index.recipes.get(id);
+                double total = 0;
+                for (var input : recipe.inputs().entrySet()) {
+                    if (!scan(allowance)) return true;
+                    total += input.getValue() * cost(input.getKey());
+                }
+                if (!Double.isFinite(total)) continue;
+                for (var output : recipe.executionOutputs().entrySet()) {
+                    if (!scan(allowance)) return true;
+                    K key = output.getKey();
+                    double unit = total / output.getValue();
+                    if (!(unit < cost(key) * (1 - 1e-9))) continue;
+                    if (!cost.containsKey(key) && !distance.containsKey(key) && !reserve(128)) return true;
+                    cost.put(key, unit);
+                    int[] consumers = index.consumers.get(key);
+                    if (consumers == null) continue;
+                    for (int next : consumers) {
+                        if (!scan(allowance)) return true;
+                        if (remaining[next] == 0 && !queued[next]) {
+                            queued[next] = true;
+                            enabled.addLast(next);
+                        }
+                    }
+                }
+            }
+            return true;
+        } finally {
+            budget.release(workspace);
+            budget.note("source_ranking", "global_labels; recipes=" + index.recipes.size() + "; reached=" + distance.size() +
+                    "; quantitative=" + quantitative + "; work=" + (budget.searchSince(started)));
+        }
+    }
+
+    private boolean announce(GraphRecipe<K> recipe, Deque<K> pending, long allowance) {
         int depth = 0;
-        double price = 0;
+        double total = 0;
         for (var input : recipe.inputs().entrySet()) {
-            scan();
-            K key = input.getKey();
-            var label = labels.get(key);
-            if (!funded(key, input.getValue(), label)) return false;
-            if (!seeded(key)) depth = Math.max(depth, label.depth());
-            price += input.getValue() * cost(key, label);
+            if (!scan(allowance)) return false;
+            Integer value = distance(input.getKey());
+            if (value == null) return true;
+            depth = Math.max(depth, value);
+            total += input.getValue() * cost(input.getKey());
         }
         for (var output : recipe.executionOutputs().entrySet()) {
-            scan();
+            if (!scan(allowance)) return false;
             K key = output.getKey();
-            if (external.contains(key)) continue;
-            Label old = labels.get(key);
-            int nextDepth = seeded(key) ? 0 : depth + 1;
-            if (old != null) nextDepth = Math.min(nextDepth, old.depth());
-            long consumed = recipe.inputs().getOrDefault(key, 0L) - recipe.configurationInputs().getOrDefault(key, 0L)
-                    + recipe.reusableInputs().getOrDefault(key, 0L);
-            boolean growing = quantitative && (old != null && old.growing() || recipe.outputs().getOrDefault(key, 0L) > consumed);
-            double previous = cost(key, old);
-            double unit = price / output.getValue();
-            boolean cheaper = unit < previous * (1 - 1e-9);
-            if (!cheaper && (old != null ? old.depth() == nextDepth && growing == old.growing() : nextDepth == 0 && !growing))
-                continue;
-            if (old == null) {
-                if (!budget.tryReserve(192)) return finish();
-                memory += 192;
+            if (distance(key) == null) {
+                if (!reserve(256)) return false;
+                distance.put(key, depth + 1);
+                if (!quantitative) pending.addLast(key);
             }
-            labels.put(key, new Label(nextDepth, cheaper ? unit : previous, growing));
-            if (repricing) continue;
-            if (quantitative ? !growing || old != null && old.growing() : seeded(key) || old != null) continue;
-            var consumers = index == null ? catalog.consumers(key) : index.consumers.get(key);
-            if (consumers == null) continue;
-            for (int next : consumers) {
-                scan();
-                // Only a port counted above needs this wake-up. Stock can
-                // satisfy a smaller port of the same key from the start.
-                if (quantitative && funded(key, recipes.get(next).inputs().get(key), null)) continue;
-                if (--missing[next] == 0) pending[tail++] = next;
+            if (quantitative && !external.contains(key) && !growing.contains(key)) {
+                long consumed = recipe.inputs().getOrDefault(key, 0L) - recipe.configurationInputs().getOrDefault(key, 0L) + recipe.reusableInputs().getOrDefault(key, 0L);
+                if (recipe.outputs().getOrDefault(key, 0L) > consumed) {
+                    if (!reserve(96)) return false;
+                    growing.add(key);
+                    pending.addLast(key);
+                }
+            }
+            double unit = total / output.getValue();
+            if (unit < cost(key)) {
+                // Stock keys can improve before they ever need a depth label.
+                if (!cost.containsKey(key) && !distance.containsKey(key) && !reserve(128)) return false;
+                cost.put(key, unit);
             }
         }
-        return false;
+        return true;
+    }
+
+    /**
+     * Visit the requested cone, stopping at stocked keys. This is only a source
+     * ranking: finite stock, omitted producers and unfinished traversal cannot
+     * establish unreachability. Unknown sources are always retained below.
+     */
+    private void prepare() {
+        long discoveryEnd = Math.min(preparationAllowance, budget.searchSince(started) + 4096);
+        long relaxationEnd = Math.min(preparationAllowance, budget.searchSince(started) + 8192);
+        var pending = new ArrayDeque<K>();
+        var keys = new HashSet<K>();
+        var ids = new HashSet<String>();
+        var recipes = new ArrayList<GraphRecipe<K>>();
+        pending.add(target);
+        keys.add(target);
+        discovery:
+        while (!pending.isEmpty()) {
+            if (!tick(discoveryEnd)) break;
+            K key = pending.removeFirst();
+            if (seeded(key) && !(force && target.equals(key))) continue;
+            for (var recipe : compiler.producers(key)) {
+                if (!tick(discoveryEnd) || !reserve(128)) break discovery;
+                if (!ids.add(recipe.id())) continue;
+                recipes.add(recipe);
+                for (K input : recipe.inputs().keySet()) {
+                    if (!tick(discoveryEnd) || !reserve(128)) break discovery;
+                    if (keys.add(input) && !seeded(input)) pending.addLast(input);
+                }
+            }
+        }
+        // Reverse discovery usually propagates funded leaf costs in one pass.
+        // Repeated passes also handle alternative paths and seeded cycles;
+        // their deliberately relaxed quantities are never used as a proof.
+        boolean changed = true;
+        while (changed) {
+            changed = false;
+            for (int i = recipes.size() - 1; i >= 0; i--) {
+                var recipe = recipes.get(i);
+                double value = 0;
+                int depth = 0;
+                for (var input : recipe.inputs().entrySet()) {
+                    if (!tick(relaxationEnd)) return;
+                    Integer d = distance(input.getKey());
+                    if (d == null) {
+                        value = Double.POSITIVE_INFINITY;
+                        break;
+                    }
+                    depth = Math.max(depth, d);
+                    value += input.getValue() * cost(input.getKey());
+                }
+                if (!Double.isFinite(value)) continue;
+                for (var output : recipe.outputs().entrySet()) {
+                    if (!tick(relaxationEnd)) return;
+                    K key = output.getKey();
+                    double unit = value / output.getValue();
+                    Integer oldDepth = distance(key);
+                    if (oldDepth != null && oldDepth <= depth + 1 && unit >= cost(key)) continue;
+                    if (!distance.containsKey(key) && !reserve(256)) return;
+                    if (oldDepth == null || depth + 1 < oldDepth) distance.put(key, depth + 1);
+                    if (unit < cost(key)) cost.put(key, unit);
+                    changed = true;
+                }
+            }
+        }
     }
 
     private boolean seeded(K key) {
+        // Forced crafting still permits target stock to seed a productive loop.
+        // This label ranks inputs; it never discharges the production goal.
         return external.contains(key) || !(local && force && target.equals(key)) && stock.getOrDefault(key, 0L) > 0;
     }
 
-    private boolean funded(K key, long amount, Label label) {
-        if (external.contains(key)) return true;
-        if (quantitative) return stock.getOrDefault(key, 0L) >= amount || label != null && label.growing();
-        return seeded(key) || label != null;
+    private Integer distance(K key) {
+        return seeded(key) ? Integer.valueOf(0) : distance.get(key);
     }
 
-    private double cost(K key, Label label) {
+    private double cost(K key) {
         if (external.contains(key)) return 0;
-        if (label != null) return label.cost();
-        return seeded(key) ? 1.0 / stock.get(key) : Double.POSITIVE_INFINITY;
+        double initial = seeded(key) ? 1.0 / stock.get(key) : Double.POSITIVE_INFINITY;
+        return Math.min(initial, cost.getOrDefault(key, Double.POSITIVE_INFINITY));
     }
 
-    private void scan() {
-        budget.operation(PlanningBudget.Operation.SCAN, 1);
-    }
-
-    private boolean temporary(long bytes) {
+    private boolean reserve(long bytes) {
         if (!budget.tryReserve(bytes)) return false;
-        scratch += bytes;
+        memory += bytes;
         return true;
     }
 
-    private boolean finish() {
-        done = true;
-        if (building != null) building.close();
-        building = null;
-        missing = null;
-        recipes = null;
-        index = null;
-        catalog = null;
-        discovering = null;
-        // Ranking labels may outlive the scan by many turns. Drop the
-        // table storage as well as its entries before refunding scratch.
-        frontier = null; seen = null; visited = null; pending = null;
-        budget.release(scratch);
-        scratch = 0;
-        return true;
+    List<GraphRecipe<K>> sources(K key, boolean byCost) {
+        return sources(key, byCost, 8192);
     }
 
-    record Score(boolean productive, double cost, double depth) implements Comparable<Score> {
-        @Override public int compareTo(Score other) {
-            int viable = Boolean.compare(other.productive, productive);
-            if (viable != 0) return viable;
-            int price = Double.compare(cost, other.cost);
-            return price != 0 ? price : Double.compare(depth, other.depth);
-        }
-    }
-
-    Score score(K key, GraphRecipe<K> recipe, boolean byCost, long needed, boolean batches) {
-        if (!done) throw new IllegalStateException("Unfinished ranking");
-        long gain = recipe.executionOutputs().getOrDefault(key, 0L) - recipe.inputs().getOrDefault(key, 0L);
-        long output = Math.max(1, gain);
-        long runs = needed / output + (needed % output == 0 ? 0 : 1);
-        double score = 0, depth = 0;
-        for (var input : recipe.inputs().entrySet()) {
-            budget.check();
-            var k = input.getKey();
-            var label = labels.get(k);
-            if (!funded(k, input.getValue(), label)) {
-                score = depth = Double.POSITIVE_INFINITY;
-                break;
+    /** An unfinished ranking retains the complete provider order. */
+    List<GraphRecipe<K>> sources(K key, boolean byCost, long maximumWork) {
+        var cache = byCost ? cheap : near;
+        var cached = cache.get(key);
+        if (cached != null) return cached;
+        var original = compiler.producers(key);
+        long available = Math.min(8192, maximumWork);
+        if (original.size() < 2 || available <= 0) return original;
+        long bytes = 128L + 128L * original.size();
+        if (!reserve(bytes)) return original;
+        long firstWork = budget.threadSearchTicks();
+        boolean retained = false;
+        try {
+            var scored = new ArrayList<Source<K>>();
+            for (var recipe : original) {
+                rankingCheck(firstWork, available);
+                double score = 0;
+                double depth = 0;
+                for (var input : recipe.inputs().entrySet()) {
+                    rankingCheck(firstWork, available);
+                    Integer d = distance(input.getKey());
+                    if (d == null || quantitative && !growing.contains(input.getKey()) && !external.contains(input.getKey()) &&
+                            stock.getOrDefault(input.getKey(), 0L) < input.getValue()) {
+                        score = Double.POSITIVE_INFINITY;
+                        depth = Double.POSITIVE_INFINITY;
+                        break;
+                    }
+                    depth += d;
+                    score += byCost ? input.getValue() * cost(input.getKey()) : d;
+                }
+                long gain = recipe.executionOutputs().getOrDefault(key, 0L) - recipe.inputs().getOrDefault(key, 0L);
+                scored.add(new Source<>(recipe, byCost ? score / (local ? recipe.outputs().getOrDefault(key, 1L) : Math.max(1, gain)) : score,
+                        local || gain > 0, local ? 0 : depth));
             }
-            int d = seeded(k) ? 0 : label.depth();
-            depth += d;
-            score += batches ? runs * (double) input.getValue() * cost(k, label) :
-                    byCost ? input.getValue() * cost(k, label) : d;
+            // Stable ties retain the provider's original priority order. An
+            // unknown path is last, never excluded by partial reachability.
+            scored.sort((a, b) -> {
+                rankingCheck(firstWork, available);
+                // A returned container or catalyst cannot close a deficit of
+                // that material by itself. Keep it available for joint routes,
+                // after sources that actually add units of the requested key.
+                int productive = Boolean.compare(b.productive(), a.productive());
+                if (productive != 0) return productive;
+                int score = Double.compare(a.score(), b.score());
+                return score != 0 ? score : Double.compare(a.depth(), b.depth());
+            });
+            var ordered = new ArrayList<GraphRecipe<K>>(scored.size());
+            for (var source : scored) {
+                rankingCheck(firstWork, available);
+                ordered.add(source.recipe());
+            }
+            var result = List.copyOf(ordered);
+            cache.put(key, result);
+            retained = true;
+            return result;
+        } catch (RankingStopped ignored) {
+            return original;
+        } finally {
+            if (!retained) {
+                budget.release(bytes);
+                memory -= bytes;
+            }
         }
-        if (!batches && byCost) score /= local ? recipe.outputs().getOrDefault(key, 1L) : output;
-        return new Score(batches ? gain > 0 : local || gain > 0, score, !batches && local ? 0 : depth);
     }
 
-    long retainedBytes() { return memory + scratch; }
+    /** Batch rounding matters when a request is smaller than an output lot. */
+    List<GraphRecipe<K>> sources(K key, long needed, long maximumWork) {
+        var original = compiler.producers(key);
+        long available = Math.min(8192, maximumWork);
+        if (original.size() < 2 || available <= 0) return original;
+        long bytes = 128L + 128L * original.size();
+        if (!budget.tryReserve(bytes)) return original;
+        long firstWork = budget.threadSearchTicks();
+        try {
+            var scored = new ArrayList<Source<K>>();
+            for (var recipe : original) {
+                rankingCheck(firstWork, available);
+                long gain = recipe.executionOutputs().getOrDefault(key, 0L) - recipe.inputs().getOrDefault(key, 0L);
+                long output = Math.max(1, gain);
+                long runs = needed / output + (needed % output == 0 ? 0 : 1);
+                double score = 0, depth = 0;
+                for (var input : recipe.inputs().entrySet()) {
+                    rankingCheck(firstWork, available);
+                    Integer d = distance(input.getKey());
+                    if (d == null || quantitative && !growing.contains(input.getKey()) && !external.contains(input.getKey()) &&
+                            stock.getOrDefault(input.getKey(), 0L) < input.getValue()) {
+                        score = depth = Double.POSITIVE_INFINITY;
+                        break;
+                    }
+                    depth += d;
+                    score += runs * (double) input.getValue() * cost(input.getKey());
+                }
+                scored.add(new Source<>(recipe, score, gain > 0, depth));
+            }
+            scored.sort((a, b) -> {
+                rankingCheck(firstWork, available);
+                int productive = Boolean.compare(b.productive(), a.productive());
+                if (productive != 0) return productive;
+                int score = Double.compare(a.score(), b.score());
+                return score != 0 ? score : Double.compare(a.depth(), b.depth());
+            });
+            return scored.stream().map(Source::recipe).toList();
+        } catch (RankingStopped ignored) {
+            return original;
+        } finally {
+            budget.release(bytes);
+        }
+    }
 
-    @Override public void close() {
-        if (!done) finish();
-        labels = null;
+    private void rankingCheck(long firstWork, long allowance) {
+        budget.checkpoint();
+        if (budget.searchSince(firstWork) >= allowance) throw RankingStopped.INSTANCE;
+        budget.check();
+    }
+
+    private static final class RankingStopped extends RuntimeException {
+
+        private static final RankingStopped INSTANCE = new RankingStopped();
+
+        private RankingStopped() {
+            super(null, null, false, false);
+        }
+    }
+
+    private record Source<K>(GraphRecipe<K> recipe, double score, boolean productive, double depth) {}
+
+    record Choice<K>(GraphRecipe<K> recipe, int ordinal) {}
+
+    /**
+     * A stock view needs one source, not a sorted copy of every provider. Keep
+     * the best inspected source even if this optional scan is interrupted. The
+     * uninspected suffix remains in the compiler and in all complete searches.
+     * No demand-dependent result is cached as an inventory-independent order.
+     */
+    Choice<K> choose(K key, boolean byCost, long needed, boolean batches, Set<String> excluded,
+                     Set<String> tried, long maximumWork) {
+        var sources = compiler.producers(key);
+        long before = budget.threadSearchTicks();
+        Source<K> best = null;
+        int ordinal = 0, bestOrdinal = 0;
+        try {
+            for (var recipe : sources) {
+                rankingCheck(before, maximumWork);
+                if (excluded.contains(recipe.id())) continue;
+                int current = ordinal++;
+                if (tried.contains(recipe.id())) continue;
+                long gain = recipe.executionOutputs().getOrDefault(key, 0L) - recipe.inputs().getOrDefault(key, 0L);
+                long output = Math.max(1, gain);
+                long runs = needed / output + (needed % output == 0 ? 0 : 1);
+                double score = 0, depth = 0;
+                // A partly scored source must never displace a completed one.
+                for (var input : recipe.inputs().entrySet()) {
+                    rankingCheck(before, maximumWork);
+                    Integer d = distance(input.getKey());
+                    if (d == null || quantitative && !growing.contains(input.getKey()) && !external.contains(input.getKey()) &&
+                            stock.getOrDefault(input.getKey(), 0L) < input.getValue()) {
+                        score = depth = Double.POSITIVE_INFINITY;
+                        break;
+                    }
+                    depth += d;
+                    score += batches ? runs * (double) input.getValue() * cost(input.getKey()) :
+                            byCost ? input.getValue() * cost(input.getKey()) : d;
+                }
+                if (!batches && byCost) score /= local ? recipe.outputs().getOrDefault(key, 1L) : output;
+                var candidate = new Source<>(recipe, score, batches ? gain > 0 : local || gain > 0,
+                        !batches && local ? 0 : depth);
+                if (best == null || better(candidate, best)) {
+                    best = candidate;
+                    bestOrdinal = current;
+                }
+            }
+        } catch (RankingStopped ignored) {
+            // Retain progress instead of reverting to the first unfunded source.
+        }
+        return best == null ? null : new Choice<>(best.recipe(), bestOrdinal);
+    }
+
+    private static boolean better(Source<?> a, Source<?> b) {
+        if (a.productive() != b.productive()) return a.productive();
+        int score = Double.compare(a.score(), b.score());
+        return score < 0 || score == 0 && Double.compare(a.depth(), b.depth()) < 0;
+    }
+
+    @Override
+    public void close() {
         budget.release(memory);
         memory = 0;
     }

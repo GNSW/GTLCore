@@ -36,6 +36,7 @@ final class StateEntityMatching<K> implements AutoCloseable {
     private int depth, unmet, failedSlot;
     private long memory;
     private boolean done, feasible, flowing, totalShortage, hallDeficit;
+    private boolean maximize, partial;
     private boolean partialEligibility, relaxationTried, relaxing, failedFlow;
     private boolean packingTried, wholeKeyFailure;
     private boolean preferenceLoss;
@@ -48,7 +49,7 @@ final class StateEntityMatching<K> implements AutoCloseable {
     boolean canMinimizePreferences() {
         // Whole demands are sorted by amount. Equal-size, entirely whole-key
         // allocations have an exact unit-cohort representation; mixed sizes do not.
-        return demands.size() > 1 && width > 1 &&
+        return demands.size() > 1 && demands.size() <= 32 && width > 1 && width <= 256 && allowed.length <= 1024 &&
                 (fixed == 0 || fixed == demands.size() && demands.get(0).amount() == demands.get(fixed - 1).amount());
     }
 
@@ -103,7 +104,7 @@ final class StateEntityMatching<K> implements AutoCloseable {
         width = supplies.size(); int count = demands.size(), indivisible = 0;
         allowed = new boolean[count * width]; flow = new long[allowed.length];
         priority = preference == null && cost == null ? null : new int[allowed.length];
-        nonMinimum = priority != null && count > 1 && width > 1 ? new boolean[allowed.length] : null;
+        nonMinimum = priority != null && count > 1 && count <= 32 && width > 1 && width <= 256 && allowed.length <= 1024 ? new boolean[allowed.length] : null;
         int[] scores = priority == null ? null : new int[width];
         long[] costs = cost == null ? null : new long[width];
         Integer[] order = priority == null ? null : new Integer[width];
@@ -150,6 +151,19 @@ final class StateEntityMatching<K> implements AutoCloseable {
     }
 
     private static boolean whole(StateEntityAllocation.Demand demand) { return !demand.mixed() && demand.amount() > 1; }
+
+    /** Only for terminal, splittable demand. Exhaust the augmenting paths
+     * even when some inventory is missing. A partial flow is never feasible. */
+    void maximizeAvailable() {
+        if (fixed != 0 || priority != null || flowing || maximize) throw new IllegalStateException("Not a fresh unit flow");
+        maximize = true;
+        if (totalShortage) totalShortage = done = false;
+    }
+
+    List<StateEntityAllocation.Pick<K>> availablePicks() {
+        if (!maximize || !done) throw new IllegalStateException("Unfinished unit flow");
+        return result;
+    }
 
     /** One branch/undo or integral augmentation; quantities never expand into entities. */
     boolean step() {
@@ -228,10 +242,13 @@ final class StateEntityMatching<K> implements AutoCloseable {
                 repairPreference = null; repairCost = null;
                 if (costRepair != null) { result.clear(); return false; }
             }
-            feasible = true;
+            feasible = !partial;
             done = true; return true;
         }
         if (augment(unmet)) return false;
+        // Later augmentations can reroute existing assignments through this
+        // demand but cannot free a new source of supply for it.
+        if (maximize) { partial = true; unmet++; return false; }
         failedSlot = demands.get(unmet).slot();
         if (relaxing || fixed == 0) { hallDeficit = done = true; return true; }
         if (startRelaxation(true)) return false;
@@ -347,15 +364,19 @@ final class StateEntityMatching<K> implements AutoCloseable {
             var deficit = cohorts.deficit();
             if (deficit != null) return new Fragmentation(deficit.slots(), deficit.threshold(), deficit.available());
         }
+        if (demands.size() > 32) return null;
         var slots = new ArrayList<Integer>();
         for (var demand : demands) { budget.check(); slots.add(demand.slot()); }
         return new Fragmentation(List.copyOf(slots), 0, 0);
     }
 
     /** Failed exact or relaxed residual flow exposes a deficient set.
-     * Whole-key branch failures alone are not Hall deficits. */
-    Deficit deficit() {
-        if (!done || feasible || memory == 0 || (!totalShortage && !hallDeficit)) return null;
+     * Whole-key branch failures alone are not Hall deficits. Keep feedback
+     * small even when the allocation itself is much larger. */
+    Deficit deficit() { return deficit(32); }
+
+    Deficit deficit(int maximumSlots) {
+        if (!done || feasible || memory == 0 || (!totalShortage && !hallDeficit) || demands.size() > maximumSlots) return null;
         var slots = new ArrayList<Integer>();
         BigInteger required = BigInteger.ZERO, available = BigInteger.ZERO;
         for (int d = 0; d < demands.size(); d++) {

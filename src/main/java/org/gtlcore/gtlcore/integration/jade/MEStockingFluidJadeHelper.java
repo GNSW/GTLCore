@@ -2,6 +2,8 @@ package org.gtlcore.gtlcore.integration.jade;
 
 import org.gtlcore.gtlcore.api.machine.trait.MEStock.IOptimizedMEList;
 import org.gtlcore.gtlcore.common.machine.multiblock.part.MEDualHatchStockPartMachine;
+import org.gtlcore.gtlcore.common.machine.multiblock.part.ae.MEIOPartMachine;
+import org.gtlcore.gtlcore.common.machine.multiblock.part.ae.MEStockingPatternBufferPartMachine;
 import org.gtlcore.gtlcore.integration.ae2.storage.PreciseInventoryDisplayService;
 import org.gtlcore.gtlcore.mixin.gtm.ae.machine.MEHatchPartMachineAccessor;
 import org.gtlcore.gtlcore.mixin.gtm.ae.machine.MEInputHatchPartMachineAccessor;
@@ -57,6 +59,14 @@ public final class MEStockingFluidJadeHelper {
     private MEStockingFluidJadeHelper() {}
 
     public static @Nullable List<ViewGroup<CompoundTag>> createGroups(MetaMachine machine) {
+        if (machine instanceof MEStockingPatternBufferPartMachine stockingPatternBuffer) {
+            List<CompoundTag> views = createFluidViews(stockingPatternBuffer, stockingPatternBuffer.getStockingFluidMap());
+            if (views.isEmpty()) {
+                return Collections.emptyList();
+            }
+            return List.of(new ViewGroup<>(views));
+        }
+
         ExportOnlyAEFluidList aeFluidHandler = getAeFluidHandler(machine);
         List<CompoundTag> views;
         if (machine instanceof CreativeTankMachine) {
@@ -181,6 +191,37 @@ public final class MEStockingFluidJadeHelper {
         return views;
     }
 
+    private static List<CompoundTag> createFluidViews(MetaMachine machine, @Nullable Object2LongMap<FluidStack> amounts) {
+        if (amounts == null || amounts.isEmpty()) {
+            return Collections.emptyList();
+        }
+
+        List<AEKey> saturated = new ArrayList<>();
+        for (Object2LongMap.Entry<FluidStack> entry : amounts.object2LongEntrySet()) {
+            if (entry.getLongValue() == Long.MAX_VALUE && !entry.getKey().isEmpty()) {
+                saturated.add(AEFluidKey.of(entry.getKey().getFluid(), entry.getKey().getTag()));
+            }
+        }
+        Map<AEKey, BigInteger> exact = exactAmounts(machine, saturated);
+        Set<AEKey> infinite = infiniteAmounts(machine, saturated);
+
+        List<CompoundTag> views = new ArrayList<>(amounts.size());
+        for (Object2LongMap.Entry<FluidStack> entry : amounts.object2LongEntrySet()) {
+            FluidStack fluidStack = entry.getKey();
+            long amount = entry.getLongValue();
+            if (fluidStack.isEmpty() || amount <= 0L) {
+                continue;
+            }
+            JadeFluidObject fluid = JadeFluidObject.of(fluidStack.getFluid(), amount, fluidStack.getTag());
+            CompoundTag view = FluidView.writeDefault(fluid, amount);
+            if (amount == Long.MAX_VALUE) {
+                applyDisplayAmount(view, AEFluidKey.of(fluidStack.getFluid(), fluidStack.getTag()), exact, infinite);
+            }
+            views.add(view);
+        }
+        return views;
+    }
+
     private static void applyDisplayAmount(CompoundTag view, AEKey key, Map<AEKey, BigInteger> exact, Set<AEKey> infinite) {
         if (infinite.contains(key)) {
             view.putBoolean(INFINITE_TAG, true);
@@ -224,6 +265,12 @@ public final class MEStockingFluidJadeHelper {
             return grid == null ? null :
                     new NetworkAccess(grid.getStorageService().getInventory(),
                             ((MEHatchPartMachineAccessor) hatch).getActionSource());
+        }
+        if (machine instanceof MEIOPartMachine ioPart) {
+            IGrid grid = ioPart.getMainNode().getGrid();
+            return grid == null ? null :
+                    new NetworkAccess(grid.getStorageService().getInventory(),
+                            IActionSource.ofMachine(ioPart.getMainNode()::getNode));
         }
         return null;
     }

@@ -15,7 +15,7 @@ import org.cgse.core.ExactLinearProgram.Constraint;
  * incident row sees the total contribution of that table. No negative result
  * or proof may escape a domain refusal or an exhausted search.
  */
-final class CountCarrierTable implements AutoCloseable {
+final class CountCarrierTable implements CountContinuation {
     private enum Stage { INPUT, PRICES, COVER, TABLE, PAIR, LINK, FILTER, CHOOSE, TRY, VERIFY, DONE }
 
     private final PlanningBudget b;
@@ -29,8 +29,9 @@ final class CountCarrierTable implements AutoCloseable {
     private CountCarrierPrices.Check verifier;
     private CountCarrierPrices.Cover cover;
     private boolean flipped;
-    private boolean closed;
-    private long held;
+    private boolean paused, closed;
+    private final PlanningBudget.Meter service = new PlanningBudget.Meter();
+    private long until, held;
     private Stage stage = Stage.INPUT;
     private int position, groupCount, groupIndex;
     private long failures;
@@ -51,46 +52,73 @@ final class CountCarrierTable implements AutoCloseable {
     private long allocatedScratch;
 
     static CountCarrierTable create(List<Constraint> rows, BigInteger[] lower, BigInteger[] upper,
-                                    PlanningBudget budget) {
-        if (lower.length == 0 || rows.isEmpty() || lower.length != upper.length)
+            PlanningBudget budget, long quantum, BigInteger[] prices) {
+        if (lower.length == 0 || rows.isEmpty() || lower.length != upper.length || quantum <= 0
+                || prices != null && prices.length != rows.size())
             return null;
         long bytes = 2048L + 512L * lower.length + 512L * rows.size();
         if (!budget.tryReserve(bytes)) return null;
         try {
-            return new CountCarrierTable(rows, lower, upper, budget, bytes);
+            return new CountCarrierTable(rows, lower, upper, budget, quantum, prices, bytes);
         } catch (RuntimeException | Error failure) {
             budget.release(bytes);
             throw failure;
         }
     }
 
-    private CountCarrierTable(List<Constraint> rows, BigInteger[] lo, BigInteger[] hi,
-                              PlanningBudget budget, long bytes) {
+    private CountCarrierTable(List<Constraint> rows, BigInteger[] lo, BigInteger[] hi, PlanningBudget budget,
+            long quantum, BigInteger[] prices, long bytes) {
         b = budget;
         held = bytes;
         n = lo.length;
         m = rows.size();
+        long setup = b.threadSearchTicks();
         b.wordOperations(0, addExact(m, multiplyExact(2, n)));
         this.rows = List.copyOf(rows);
         this.lo = lo.clone();
         this.hi = hi.clone();
+        this.prices = prices == null ? null : prices.clone();
         lower = new int[n];
         upper = new int[n];
         owner = new int[n];
         index = new int[n];
         assignment = new int[n];
         cells = new Cell[m];
+        until = CountContinuation.deadline(0, quantum, b);
+        service.includeSearchTicks(b.threadSearchTicks() - setup);
     }
+
+    public boolean matches(List<Constraint> source, BigInteger[] lower, BigInteger[] upper) {
+        return !closed && rows.equals(source) && Arrays.equals(lo, lower) && Arrays.equals(hi, upper);
+    }
+
+    public long work() { return service.search(); }
+
+    boolean buildingBlocks() { return stage == Stage.TABLE && position >= 0; }
 
     // A failed branch removes a disjoint part of this finite search.
     // Marginal credit falls as the same depth is revisited.
     public long progress() { return completed + depthMark + (long) StrictMath.sqrt(failures); }
 
+    public boolean paused() { return paused; }
+
     public BigInteger[] counts() { return result == null ? null : result.clone(); }
+
+    public void resume(long quantum) {
+        if (closed || !paused || stage == Stage.DONE) throw new IllegalStateException("Not suspended");
+        try {
+            until = CountContinuation.deadline(work(), quantum, b);
+        } catch (RuntimeException | Error failure) {
+            close();
+            throw failure;
+        }
+        paused = false;
+    }
 
     public void close() {
         if (closed) return;
         closed = true;
+        paused = false;
         rows = null;
         lo = hi = prices = pendingPoint = null;
         certified = null;
@@ -114,8 +142,8 @@ final class CountCarrierTable implements AutoCloseable {
     }
 
     public boolean step() {
-        if (closed || stage == Stage.DONE) return true;
-        try {
+        if (closed || paused || stage == Stage.DONE) return true;
+        try (var ignored = service.enter(b)) {
             b.checkpoint();
             advance();
         } catch (Stop | ArithmeticException refusal) {
@@ -124,7 +152,9 @@ final class CountCarrierTable implements AutoCloseable {
             close();
             throw failure;
         }
-        return stage == Stage.DONE;
+        if (stage == Stage.DONE) return true;
+        paused = work() >= until;
+        return paused;
     }
 
     private void advance() {

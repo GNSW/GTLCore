@@ -10,17 +10,13 @@ import java.util.*;
 record CountConflict(List<ExactLinearProgram.Constraint> assumptions) {
 
     CountConflict {
-        Map<ExactLinearProgram.RowKey, ExactLinearProgram.Constraint> strongest = new LinkedHashMap<>();
+        Map<Map<Integer, BigInteger>, ExactLinearProgram.Constraint> strongest = new LinkedHashMap<>();
         for (var input : assumptions) {
             var row = CountReduction.normalize(input);
-            var old = strongest.get(row.key());
-            if (old == null || row.upper().compareTo(old.upper()) < 0) strongest.put(row.key(), row);
+            var old = strongest.get(row.terms());
+            if (old == null || row.upper().compareTo(old.upper()) < 0) strongest.put(row.terms(), row);
         }
         assumptions = List.copyOf(strongest.values());
-    }
-
-    static ExactLinearProgram.Constraint bound(int variable, BigInteger value, boolean lower) {
-        return new ExactLinearProgram.Constraint(Map.of(variable, lower ? BigInteger.ONE.negate() : BigInteger.ONE), lower ? value.negate() : value);
     }
 
     boolean impliedBy(BigInteger[] lower, BigInteger[] upper, PlanningBudget budget) {
@@ -63,13 +59,8 @@ record CountConflict(List<ExactLinearProgram.Constraint> assumptions) {
         // a temporary premise list, without changing the certificate order.
         List<ExactLinearProgram.Constraint> premises = new ArrayList<>(assumptions.size() - 1);
         for (var row : assumptions) if (row != unresolved) premises.add(row);
-        return new Propagation(opposite(unresolved), premises);
-    }
-
-    /** Complement in integer coordinates, including a nonprimitive row. */
-    static ExactLinearProgram.Constraint opposite(ExactLinearProgram.Constraint row) {
         Map<Integer, BigInteger> terms = new LinkedHashMap<>();
-        row.terms().forEach((key, value) -> terms.put(key, value.negate()));
-        return new ExactLinearProgram.Constraint(terms, row.upper().negate().subtract(BigInteger.ONE));
+        unresolved.terms().forEach((key, value) -> terms.put(key, value.negate()));
+        return new Propagation(new ExactLinearProgram.Constraint(terms, unresolved.upper().negate().subtract(BigInteger.ONE)), premises);
     }
 }

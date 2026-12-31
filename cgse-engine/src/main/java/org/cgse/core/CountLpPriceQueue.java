@@ -3,132 +3,129 @@
 
 package org.cgse.core;
 
-import java.util.Arrays;
-
-/** Price-ordered prefixes. The left table supplies the last coordinate exactly once. */
+/** Retained, price-ordered subsets for a candidate-only LP neighborhood. */
 final class CountLpPriceQueue implements AutoCloseable {
-    private record Prefix(int[] ids, long cost, long order) {}
-    private static final Prefix EMPTY = new Prefix(new int[0], 0, 0);
+    private static final int MAX_PENDING = 32768, MAX_CHANGES = 4;
     private final PlanningBudget budget;
+    private final Runnable check;
     private final long[] prices;
     private final long capacity;
-    private Prefix[] heap = new Prefix[0];
-    private Prefix current = EMPTY;
-    private int size, peak;
-    private long memory, nextOrder;
+    private int[] parts = new int[0];
+    private long[] costs = new long[0];
+    private int size, code, length, peak;
+    private long cost, memory;
     private boolean complete, limited;
 
-    /** Prices are nonnegative and sorted in ascending order by the owner. */
-    CountLpPriceQueue(long[] prices, long capacity, PlanningBudget budget) {
+    CountLpPriceQueue(long[] prices, long capacity, PlanningBudget budget, Runnable check) {
         this.prices = prices;
         this.capacity = capacity;
         this.budget = budget;
+        this.check = check;
     }
 
-    int length() { return current.ids.length; }
-    int at(int index) { return current.ids[index]; }
+    int length() { return length; }
+    int at(int index) { return (code >>> (7 * (length - index - 1))) & 127; }
     boolean complete() { return complete; }
     boolean limited() { return limited; }
     int peak() { return peak; }
 
     boolean permits(int extra) {
+        for (int k = 0; k < length; k++) {
+            charge();
+            if (at(k) == extra) return false;
+        }
         charge();
-        if (extra < 0) return length() == 0;
-        return (length() == 0 || extra > at(length() - 1)) && prices[extra] <= capacity - current.cost;
+        return cost + prices[extra] <= capacity;
     }
 
-    /** The empty prefix handles no change and every singleton. Each increasing
-     * nonempty prefix has exactly one parent, by undoing append or replace. */
+    /** The current subset starts empty; each subsequent subset occurs once. */
     void advance() {
         if (complete) return;
-        if (!limited) {
-            if (length() == 0) offer(0, 1, 0);
-            else {
-                int last = at(length() - 1);
-                offer(last + 1, length(), current.cost - prices[last]);
-                if (!limited) offer(last + 1, length() + 1, current.cost);
+        if (length == 0) {
+            if (prices.length > 0) offer(0, 1, prices[0]);
+        } else {
+            int last = code & 127, following = last + 1;
+            if (following < prices.length) {
+                // Replacing the largest index or appending its successor gives
+                // every increasing subset a unique parent. Sorted nonnegative
+                // prices make both child costs monotone.
+                offer((code & ~127) | following, length, cost - prices[last] + prices[following]);
+                if (length < MAX_CHANGES)
+                    offer((code << 7) | following, length + 1, cost + prices[following]);
             }
         }
-        if (length() != 0) release(bytes(length()));
-        current = EMPTY;
-        // Refusing an extension cannot invalidate already paid prefixes.
-        if (size == 0) { complete = true; return; }
-        current = heap[0];
-        var moved = heap[--size];
-        heap[size] = null;
+        if (limited || size == 0) { complete = true; return; }
+        int part = parts[0];
+        code = part & 0x0fffffff;
+        length = part >>> 28;
+        cost = costs[0];
+        int moved = parts[--size];
+        long movedCost = costs[size];
         int index = 0;
-        while (index < size / 2) {
+        while (index * 2 + 1 < size) {
             int child = index * 2 + 1;
-            if (child + 1 < size && less(heap[child + 1], heap[child])) child++;
-            if (!less(heap[child], moved)) break;
-            heap[index] = heap[child];
+            if (child + 1 < size && less(costs[child + 1], parts[child + 1], costs[child], parts[child])) child++;
+            if (!less(costs[child], parts[child], movedCost, moved)) break;
+            parts[index] = parts[child]; costs[index] = costs[child];
             index = child;
         }
-        if (size > 0) heap[index] = moved;
+        if (size > 0) { parts[index] = moved; costs[index] = movedCost; }
     }
 
-    private void offer(int next, int length, long base) {
+    private void offer(int nextCode, int nextLength, long nextCost) {
         charge();
-        // Every extension needs at least one more coordinate. Descendant
-        // prices cannot decrease, so this also prunes the whole subtree.
-        if (next >= prices.length - 1 || prices[next] > capacity - base) return;
-        long cost = base + prices[next];
-        if (prices[next + 1] > capacity - cost) return;
-        if (!grow() || !reserve(bytes(length))) { limited = true; return; }
-        budget.operations(PlanningBudget.Operation.SCAN, 0, length);
-        var ids = Arrays.copyOf(current.ids, length);
-        ids[length - 1] = next;
-        var added = new Prefix(ids, cost, nextOrder++);
+        if (limited || nextCost > capacity) return;
+        if (size == MAX_PENDING || !grow()) { limited = true; return; }
+        int part = (nextLength << 28) | nextCode;
         int index = size++;
         peak = Math.max(peak, size);
         while (index > 0) {
             int parent = (index - 1) >>> 1;
-            if (!less(added, heap[parent])) break;
-            heap[index] = heap[parent];
+            if (!less(nextCost, part, costs[parent], parts[parent])) break;
+            parts[index] = parts[parent]; costs[index] = costs[parent];
             index = parent;
         }
-        heap[index] = added;
+        parts[index] = part; costs[index] = nextCost;
     }
 
     private boolean grow() {
-        if (size < heap.length) return true;
-        int capacity = (int) Math.min(Integer.MAX_VALUE - 8L, 2L * size + 1);
-        // Both backing arrays are live during the copy.
-        if (capacity <= size || !reserve(24L + 8L * capacity)) return false;
-        if (size > 0) budget.operations(PlanningBudget.Operation.SCAN, 0, size);
-        heap = Arrays.copyOf(heap, capacity);
-        if (size > 0) release(24L + 8L * size);
-        return true;
+        if (size < parts.length) return true;
+        int capacity = Math.min(MAX_PENDING, Math.max(64, parts.length * 2));
+        long bytes = 128L + 12L * capacity;
+        // Both arrays coexist with their replacements during a resize. Reserve
+        // that peak, and retain the array capacity after removals from the heap.
+        if (!budget.tryReserve(bytes)) return false;
+        boolean transferred = false;
+        try {
+            var newParts = new int[capacity];
+            var newCosts = new long[capacity];
+            for (int i = 0; i < size; i++) {
+                charge();
+                newParts[i] = parts[i]; newCosts[i] = costs[i];
+            }
+            budget.release(memory);
+            parts = newParts; costs = newCosts; memory = bytes;
+            transferred = true;
+            return true;
+        } finally {
+            if (!transferred) budget.release(bytes);
+        }
     }
 
-    private boolean less(Prefix a, Prefix b) {
+    private boolean less(long a, int partA, long b, int partB) {
         charge();
-        if (a.cost != b.cost) return a.cost < b.cost;
-        if (a.ids.length != b.ids.length) return a.ids.length < b.ids.length;
-        // Equal-cost prefixes keep their deterministic generation order.
-        return a.order < b.order;
+        return a < b || a == b && partA < partB;
     }
 
-    private static long bytes(int length) { return 64L + 4L * length; }
-
-    private boolean reserve(long bytes) {
-        if (!budget.tryReserveSpare(bytes)) return false;
-        memory += bytes;
-        return true;
+    private void charge() {
+        check.run();
+        budget.operation(PlanningBudget.Operation.INTEGER, 63);
     }
 
-    private void release(long bytes) {
-        memory -= bytes;
-        budget.release(bytes);
-    }
-
-    private void charge() { budget.operation(PlanningBudget.Operation.INTEGER, 63); }
-
-    @Override public void close() {
+    @Override
+    public void close() {
         complete = true;
-        heap = null;
-        current = EMPTY;
-        size = 0;
-        release(memory);
+        parts = new int[0]; costs = new long[0]; size = 0;
+        budget.release(memory); memory = 0;
     }
 }

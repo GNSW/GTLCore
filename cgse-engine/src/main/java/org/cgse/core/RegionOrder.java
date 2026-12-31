@@ -20,13 +20,6 @@ final class RegionOrder<K> {
     private final List<GraphRecipe<K>> ordered = new ArrayList<>();
     private final boolean[] queued, done;
     private int index;
-    private boolean declined, batchSensitive, blocked;
-    private int[] unmet;
-    private int checking, reached;
-    private Iterator<K> outputs = Collections.emptyIterator();
-    private K gained;
-    private Iterator<Integer> unlocking = Collections.emptyIterator();
-    private GraphRecipe<K> active;
     private long memory;
 
     RegionOrder(List<GraphRecipe<K>> recipes, Set<K> internal, Map<K, Long> stock, Set<K> external, PlanningBudget budget) {
@@ -35,37 +28,27 @@ final class RegionOrder<K> {
         this.stock = stock;
         this.external = external;
         this.budget = budget;
-        declined = !reserve(512L + 48L * recipes.size());
-        queued = declined ? null : new boolean[recipes.size()];
-        done = declined ? null : new boolean[recipes.size()];
+        queued = new boolean[recipes.size()];
+        done = new boolean[recipes.size()];
+        reserve(128L + 40L * recipes.size());
     }
 
     boolean step() {
-        if (declined) return true;
         budget.check();
-        if (unmet != null) return activate();
         if (index < recipes.size()) {
             var recipe = recipes.get(index);
-            batchSensitive |= recipe.batchSensitiveInputs();
             for (K key : recipe.inputs().keySet()) if (internal.contains(key) && !external.contains(key)) {
                 budget.check();
-                if (!reserve(128)) {
-                    declined = true;
-                    return true;
-                }
                 consumers.computeIfAbsent(key, ignored -> new ArrayList<>()).add(index);
                 sleeping.merge(key, 1, Integer::sum);
                 available.putIfAbsent(key, PlanningInventory.exactAmount(stock, key));
+                reserve(128);
             }
             if (enabled(recipe)) enqueue(index);
             index++;
             return false;
         }
-        if (ready.isEmpty()) {
-            if (ordered.size() == recipes.size() || batchSensitive) return true;
-            unmet = new int[recipes.size()];
-            return false;
-        }
+        if (ready.isEmpty()) return true;
         int id = ready.removeFirst();
         queued[id] = false;
         var recipe = recipes.get(id);
@@ -129,56 +112,45 @@ final class RegionOrder<K> {
     }
 
     /**
-     * A positive net output of any reachable recipe may pay every later
-     * debit of that material. Ignore all losses, including earlier uses of
-     * the opening stock. This tests full support only, never any subset.
+     * Called after a stalled small-region trial. Ignore all losses and let any
+     * reachable positive gain pay an arbitrary later debit. Induction on first
+     * uses then rules out firing *all* these recipes if one remains unreachable.
+     * This says nothing about subsets, extra feed or alternative purchases.
      */
-    private boolean activate() {
-        if (checking < recipes.size()) {
-            int id = checking++;
-            if (!done[id]) for (var input : recipes.get(id).inputs().entrySet()) {
+    boolean blockedSupport() {
+        for (var recipe : recipes) if (recipe.batchSensitiveInputs()) return false;
+        // The successful prefix is already reachable. Reuse the drained queue's flags.
+        System.arraycopy(done, 0, queued, 0, done.length);
+        int reached = ordered.size(), before;
+        do {
+            before = reached;
+            for (int i = 0; i < recipes.size(); i++) {
+                if (queued[i] || !canActivate(recipes.get(i))) continue;
+                queued[i] = true;
+                reached++;
+            }
+        } while (reached != before);
+        return reached < recipes.size();
+    }
+
+    private boolean canActivate(GraphRecipe<K> recipe) {
+        debit: for (var input : recipe.inputs().entrySet()) {
+            budget.operation(PlanningBudget.Operation.SCAN, 0);
+            K key = input.getKey();
+            if (external.contains(key) || !internal.contains(key) ||
+                    PlanningInventory.exactAmount(stock, key).compareTo(BigInteger.valueOf(input.getValue())) >= 0) continue;
+            for (int j = 0; j < queued.length; j++) if (queued[j]) {
                 budget.operation(PlanningBudget.Operation.SCAN, 0);
-                K key = input.getKey();
-                if (internal.contains(key) && !external.contains(key) && shortOf(key, input.getValue())) unmet[id]++;
-            }
-            if (unmet[id] == 0) ready.addLast(id);
-            return false;
-        }
-        if (unlocking.hasNext()) {
-            int id = unlocking.next();
-            if (unmet[id] > 0 && shortOf(gained, recipes.get(id).inputs().get(gained)) && --unmet[id] == 0)
-                ready.addLast(id);
-            return false;
-        }
-        if (outputs.hasNext()) {
-            gained = outputs.next();
-            if (RecipeCountModel.change(active, gained) > 0) {
-                // The first gain wakes every incidence exactly once.
-                var waiting = consumers.remove(gained);
-                if (waiting != null) unlocking = waiting.iterator();
+                if (RecipeCountModel.change(recipes.get(j), key) > 0) continue debit;
             }
             return false;
         }
-        if (ready.isEmpty()) {
-            blocked = reached < recipes.size();
-            return true;
-        }
-        active = recipes.get(ready.removeFirst());
-        reached++;
-        outputs = active.outputs().keySet().iterator();
-        return false;
-    }
-
-    private boolean shortOf(K key, long cost) {
-        return PlanningInventory.exactAmount(stock, key).compareTo(BigInteger.valueOf(cost)) < 0;
-    }
-
-    boolean blockedSupport() { return blocked; }
-
-    private boolean reserve(long bytes) {
-        if (!budget.tryReserveSpare(bytes)) return false;
-        memory += bytes;
         return true;
+    }
+
+    private void reserve(long bytes) {
+        budget.reserve(bytes);
+        memory += bytes;
     }
 
     void close() {

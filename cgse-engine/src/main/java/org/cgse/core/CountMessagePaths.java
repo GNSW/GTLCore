@@ -11,15 +11,13 @@ import java.util.Arrays;
  * The two numerical passes read the same paths, including holes in the domains.
  */
 final class CountMessagePaths {
-    static final int CACHED_SUM = (1 << Short.SIZE) - 1;
-    private final int stride;
+    private static final int VALUES = CountMessageSearch.MAX_WIDTH + 1;
     private final int[] ids, coefficients, widths, domain;
     private final long[][] live;
     private final int[] first, end;
     private final int minimum, target, words;
     private boolean valid;
-    private int used;
-    private long edges;
+    private int edges, used;
     private short[] sources;
     private int[] start, finish;
     private long retained;
@@ -30,9 +28,6 @@ final class CountMessagePaths {
         this.coefficients = coefficients;
         this.widths = widths;
         int terms = ids.length;
-        int largest = 0;
-        for (int id : ids) largest = Math.max(largest, widths[id]);
-        stride = largest + 1;
         this.minimum = minimum;
         this.target = target;
         words = (target >>> 6) + 1;
@@ -55,14 +50,13 @@ final class CountMessagePaths {
     // just its source sum, since the shift fixes its destination. Store
     // them lazily on the first numerical pass, in ascending sum order.
     void cache(PlanningBudget budget) {
-        if (!valid || edges == 0 || sources != null || target > CACHED_SUM ||
-                edges > Integer.MAX_VALUE - 8 || ids.length > (Integer.MAX_VALUE - 8) / stride) return;
-        int slots = ids.length * stride;
+        if (!valid || edges == 0 || sources != null) return;
+        int slots = ids.length * VALUES;
         long bytes = 96L + 8L * slots + 2L * edges;
-        if (!budget.tryReserveSpare(bytes)) return;
-        retained = bytes;
         budget.charge(2L * slots);
-        sources = new short[(int) edges];
+        if (!budget.tryReserve(bytes)) return;
+        retained = bytes;
+        sources = new short[edges];
         start = new int[slots];
         finish = new int[slots];
     }
@@ -259,7 +253,7 @@ final class CountMessagePaths {
                 double[] prefix, double[] next, double[] adjoint, double[] message, PlanningBudget budget) {
         int span = Math.min(end[k] - first[k], end[k + 1] - first[k + 1]);
         int stop = Math.min(widths[ids[k]] + 1, value + prefix.length / span);
-        long cost = 0;
+        int cost = 0;
         while (value < stop) {
             int v = value++;
             cost++;
@@ -274,7 +268,7 @@ final class CountMessagePaths {
 
     private int cached(int k, int v, int d, double probability, double[] prefix, double[] next,
                        double[] adjoint, double[] message) {
-        int slot = k * stride + v;
+        int slot = k * VALUES + v;
         int cost = 2;
         if (finish[slot] == 0) {
             long[] from = live[k], to = live[k + 1];
@@ -290,13 +284,13 @@ final class CountMessagePaths {
         int a = start[slot], b = finish[slot];
         if (adjoint == null) {
             for (int n = a; n < b; n++) {
-                int s = Short.toUnsignedInt(sources[n]);
+                int s = sources[n];
                 next[s + d] += prefix[s] * probability;
             }
         } else {
             double sum = 0;
             for (int n = a; n < b; n++) {
-                int s = Short.toUnsignedInt(sources[n]);
+                int s = sources[n];
                 sum += prefix[s] * adjoint[s + d];
                 next[s] += probability * adjoint[s + d];
             }
@@ -305,12 +299,12 @@ final class CountMessagePaths {
         return cost + (adjoint == null ? 1 : 2) * (b - a);
     }
 
-    private long accumulate(int k, int v, int d, double probability, double[] prefix, double[] next,
+    private int accumulate(int k, int v, int d, double probability, double[] prefix, double[] next,
                            double[] adjoint, double[] message) {
         long[] from = live[k], to = live[k + 1];
         int start = Math.max(first[k], first[k + 1] - d) >>> 6;
         int last = (Math.min(end[k], end[k + 1] - d) - 1) >> 6;
-        long count = 0;
+        int count = 0;
         double sum = 0;
         for (int w = start; w <= last; w++) {
             int base = w << 6;
@@ -335,40 +329,10 @@ final class CountMessagePaths {
 
     // Exact contribution of each variable to one resource balance.
     // The input row has checked nonnegative total span fitting in an int.
-    // After zero terms have been removed, fixing the first column
-    // of a pair forces the second. This also covers a unary residue.
-    private static int forced(int[] ids, int[] a, int rhs, int[] mask, PlanningBudget budget) {
-        int x = ids[0], left = 0;
-        if (ids.length == 1) {
-            budget.wordOperations(4, 1);
-            long v = (long) rhs / a[0];
-            if (rhs % a[0] != 0 || v < 0 || v >= Integer.SIZE || (mask[x] & (1 << v)) == 0) return -1;
-            if (mask[x] == (1 << v)) return 0;
-            mask[x] = 1 << v;
-            return 1;
-        }
-        int y = ids[1], right = 0;
-        budget.wordOperations(6 * Integer.bitCount(mask[x]), 2);
-        for (int z = mask[x]; z != 0; z &= z - 1) {
-            long rest = rhs - (long) a[0] * Integer.numberOfTrailingZeros(z);
-            long v = rest / a[1];
-            if (v >= 0 && v < Integer.SIZE && rest % a[1] == 0 && (mask[y] & (1 << v)) != 0) {
-                left |= Integer.lowestOneBit(z);
-                right |= 1 << v;
-            }
-        }
-        if (left == 0) return -1;
-        if (mask[x] == left && mask[y] == right) return 0;
-        mask[x] = left;
-        mask[y] = right;
-        return 1;
-    }
-
     // Paths use positions relative to the current minimum. A fixed term
     // contributes no width, and the shorter tail always fits the initial
     // owner's scratch. No mutable state is shared between two solvers.
     static int tight(int[] ids, int[] a, int rhs, int[] mask, long[][] layers, long[] scratch, PlanningBudget budget) {
-        if (ids.length == 1 || ids.length == 2) return forced(ids, a, rhs, mask, budget);
         int terms = 0;
         long low = rhs;
         int span = 0, largest = 0;

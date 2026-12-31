@@ -30,7 +30,7 @@ final class RefillRepeatSizing<K> {
     boolean step() {
         budget.checkpoint();
         if (done) return true;
-        do {
+        for (int i = 0; i < 32; i++) {
             budget.check();
             if (!keys.hasNext()) {
                 result = ceiling == null ? plateau : plateau.min(ceiling);
@@ -45,8 +45,8 @@ final class RefillRepeatSizing<K> {
             if (required.compareTo(limit) > 0) { done = true; return true; }
             if (delta.signum() < 0) {
                 BigInteger loss = delta.negate();
-                BigInteger maximum = limit.subtract(suffix).divide(loss);
-                maximum = SequenceSummary.batchLimit(maximum, limit, required, delta);
+                BigInteger maximum = limit.subtract(required).divide(loss).add(BigInteger.ONE)
+                        .min(limit.subtract(suffix).divide(loss));
                 if (maximum.signum() <= 0) { done = true; return true; }
                 ceiling = ceiling == null ? maximum : ceiling.min(maximum);
             } else if (delta.signum() > 0 && plan.missingExact().containsKey(key)) {
@@ -55,7 +55,7 @@ final class RefillRepeatSizing<K> {
                 BigInteger gap = suffix.subtract(required.max(available)).max(BigInteger.ZERO);
                 plateau = plateau.max(CheckedAmounts.ceilDiv(gap, delta));
             }
-        } while (budget.continueTurn());
+        }
         return false;
     }
 

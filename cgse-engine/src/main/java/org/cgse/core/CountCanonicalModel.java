@@ -9,6 +9,9 @@ import java.util.*;
 /** Bounded, reversible coordinate ordering; it adds no constraint or proof. */
 final class CountCanonicalModel implements AutoCloseable {
 
+    private static final int MAX_VARIABLES = 512, MAX_ROWS = 2048, MAX_TERMS = 131072, MAX_BITS = 4096;
+    private static final long MAX_WORK = 262144;
+
     private final PlanningBudget budget;
     private List<ExactLinearProgram.Constraint> rows, premises;
     private BigInteger[] lower, upper;
@@ -61,17 +64,15 @@ final class CountCanonicalModel implements AutoCloseable {
                                          BigInteger[] lower, BigInteger[] upper, PlanningBudget budget) {
         int n = lower.length;
         long bytes = 192L + 32L * n + 16L * source.size();
-        if (!budget.tryReserveSpare(bytes)) return null;
+        int scans = 3 * n + source.size();
+        if (budget.remainingWork() < PlanningBudget.units((long) scans * PlanningBudget.Operation.SCAN.ticks) ||
+                !budget.tryReserveSpare(bytes)) return null;
         try {
-            budget.wordOperations(0, n);
+            budget.wordOperations(0, scans);
             int[] order = new int[n];
             for (int i = 0; i < n; i++) order[i] = i;
-            budget.wordOperations(0, source.size());
             var rows = List.copyOf(source);
-            budget.wordOperations(0, n);
-            var lo = lower.clone();
-            budget.wordOperations(0, n);
-            var result = new CountCanonicalModel(rows, rows, lo, upper.clone(), order, budget, bytes);
+            var result = new CountCanonicalModel(rows, rows, lower.clone(), upper.clone(), order, budget, bytes);
             bytes = 0;
             return result;
         } finally { budget.release(bytes); }
@@ -82,14 +83,16 @@ final class CountCanonicalModel implements AutoCloseable {
                                       BigInteger[] upper, PlanningBudget budget) {
         budget.checkpoint();
         int n = lower.length;
-        if (n == 0 || upper.length != n) return null;
-        try (Workspace work = new Workspace(budget)) {
+        if (n == 0 || n > MAX_VARIABLES || upper.length != n || source.size() > MAX_ROWS) return null;
+        long allowance = Math.min(MAX_WORK, budget.remainingWork() / 16);
+        if (allowance < 1024) return null;
+        try (Workspace work = new Workspace(budget, allowance)) {
             // Array/list headers, variable order, inverse, costs and sort scratch.
             work.reserve(2048L + 128L * n + 96L * source.size());
             for (int i = 0; i < n; i++) {
                 work.scan();
                 if (lower[i] == null || upper[i] == null || lower[i].signum() < 0 ||
-                        lower[i].compareTo(upper[i]) > 0)
+                        lower[i].compareTo(upper[i]) > 0 || upper[i].bitLength() > MAX_BITS)
                     return null;
             }
             long entries = 0;
@@ -97,12 +100,14 @@ final class CountCanonicalModel implements AutoCloseable {
             for (int r = 0; r < source.size(); r++) {
                 work.scan();
                 var row = source.get(r);
-                if (row.upper() == null) return null;
+                if (row.upper() == null || row.upper().bitLength() > MAX_BITS) return null;
                 entries += row.terms().size();
+                if (entries > MAX_TERMS) return null;
                 boolean positive = true;
                 for (var term : row.terms().entrySet()) {
                     work.scan();
-                    if (term.getKey() < 0 || term.getKey() >= n || term.getValue() == null)
+                    if (term.getKey() < 0 || term.getKey() >= n || term.getValue() == null ||
+                            term.getValue().bitLength() > MAX_BITS)
                         return null;
                     if (term.getValue().signum() <= 0) positive = false;
                 }
@@ -128,9 +133,7 @@ final class CountCanonicalModel implements AutoCloseable {
             }
 
             // Reserve both construction maps and immutable constraint copies.
-            long base = 288L + 64L * n + 136L * source.size();
-            if (entries > (Long.MAX_VALUE / 2 - base) / 128L) return null;
-            long retained = base + 128L * entries;
+            long retained = 288L + 64L * n + 136L * source.size() + 128L * entries;
             work.reserve(2 * retained);
             List<ExactLinearProgram.Constraint> mapped = new ArrayList<>(source.size());
             for (var row : source) {
@@ -143,22 +146,12 @@ final class CountCanonicalModel implements AutoCloseable {
                 mapped.add(new ExactLinearProgram.Constraint(terms, row.upper()));
             }
             mapped.sort((a, b) -> {
-                // Constraints iterate in coordinate order. Merge nonzero
-                // positions, preserving the dense order including missing zeros.
-                var left = a.terms().entrySet().iterator();
-                var right = b.terms().entrySet().iterator();
-                var x = left.hasNext() ? left.next() : null;
-                var y = right.hasNext() ? right.next() : null;
-                while (x != null || y != null) {
-                    int i = x == null ? n : x.getKey();
-                    int j = y == null ? n : y.getKey();
-                    BigInteger first = i <= j ? x.getValue() : BigInteger.ZERO;
-                    BigInteger second = j <= i ? y.getValue() : BigInteger.ZERO;
-                    work.integer(first, second);
-                    int compared = first.compareTo(second);
+                for (int i = 0; i < n; i++) {
+                    BigInteger x = a.terms().getOrDefault(i, BigInteger.ZERO);
+                    BigInteger y = b.terms().getOrDefault(i, BigInteger.ZERO);
+                    work.integer(x, y);
+                    int compared = x.compareTo(y);
                     if (compared != 0) return compared;
-                    if (i <= j) x = left.hasNext() ? left.next() : null;
-                    if (j <= i) y = right.hasNext() ? right.next() : null;
                 }
                 work.integer(a.upper(), b.upper());
                 return a.upper().compareTo(b.upper());
@@ -198,14 +191,9 @@ final class CountCanonicalModel implements AutoCloseable {
             if (tiedTerms == 0) continue;
             // One shape per row. Each incident column retains a coefficient
             // string and references to the same shape, without a joined key.
-            if (shape > Integer.MAX_VALUE - 8L) throw new Declined();
-            long next = 256 + 8 * shape + 32L * row.terms().size();
-            for (var term : row.terms().entrySet()) {
-                work.scan();
-                if (tied[term.getKey()]) next += 128 + 8 * (characters(term.getValue()) + 1);
-            }
-            if (next > Long.MAX_VALUE - temporary) throw new Declined();
-            temporary += next;
+            temporary += 256 + 8 * shape + 32L * row.terms().size();
+            for (var term : row.terms().entrySet()) if (tied[term.getKey()])
+                temporary += 128 + 8 * (characters(term.getValue()) + 1);
         }
         work.reserve(temporary);
         try {
@@ -326,10 +314,12 @@ final class CountCanonicalModel implements AutoCloseable {
     private static final class Workspace implements AutoCloseable {
 
         final PlanningBudget budget;
-        long memory;
+        final long limit;
+        long ticks, memory;
 
-        Workspace(PlanningBudget budget) {
+        Workspace(PlanningBudget budget, long allowance) {
             this.budget = budget;
+            limit = allowance * PlanningBudget.WORK_SCALE;
         }
 
         void scan() {
@@ -341,11 +331,17 @@ final class CountCanonicalModel implements AutoCloseable {
         }
 
         void charge(PlanningBudget.Operation operation, int bits) {
-            budget.operation(operation, bits);
+            int words = (int) Math.max(1, Math.min(32, (Math.max(0, bits) + 63L) / 64));
+            int cost = operation.ticks * (operation == PlanningBudget.Operation.SCAN ? 1 : words);
+            if (cost > limit - ticks) throw new Declined();
+            ticks += budget.operation(operation, bits);
         }
 
         void text(long characters) {
-            budget.charge(1 + characters / 16);
+            long units = 1 + characters / 16;
+            if (units > (limit - ticks) / PlanningBudget.WORK_SCALE) throw new Declined();
+            budget.charge(units);
+            ticks += units * PlanningBudget.WORK_SCALE;
         }
 
         void reserve(long bytes) {

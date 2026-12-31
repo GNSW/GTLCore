@@ -16,7 +16,7 @@ final class CapturedProposalRepair<K> implements AutoCloseable {
     private final List<CapturedCatalog.Entry<K>> entries;
     private final Map<String, BigInteger> previous;
     private final K target;
-    private final long amount;
+    private final long amount, started, allowance;
     private final Map<K, Long> stock, seeds;
     private final Set<K> external;
     private final boolean preserve, force;
@@ -31,15 +31,25 @@ final class CapturedProposalRepair<K> implements AutoCloseable {
     private CountLcg search;
     private CapturedFlowWitness<K> witness;
     private GraphPlan<K> result;
-    private long memory;
+    private long memory, ports;
     private int entry, matched;
     private boolean done;
 
     static <K> CapturedProposalRepair<K> create(List<CapturedCatalog.Entry<K>> entries, Map<String, BigInteger> previous,
             K target, long amount, Map<K, Long> stock, Set<K> external, Map<K, Long> seeds,
             boolean preserve, boolean force, PlanningBudget budget) {
-        if (previous == null || previous.isEmpty()) return null;
-        var repair = new CapturedProposalRepair<>(entries, previous, target, amount, stock, external, seeds, preserve, force, budget);
+        return create(entries, previous, target, amount, stock, external, seeds, preserve, force, budget, Long.MAX_VALUE);
+    }
+
+    /** Additional activation lower bounds are also positive-only hints.
+     * The caller's end-to-end trial allowance includes this count search. */
+    static <K> CapturedProposalRepair<K> create(List<CapturedCatalog.Entry<K>> entries, Map<String, BigInteger> previous,
+            K target, long amount, Map<K, Long> stock, Set<K> external, Map<K, Long> seeds,
+            boolean preserve, boolean force, PlanningBudget budget, long maximumWork) {
+        if (previous == null || previous.isEmpty() || previous.size() > 128 || entries.size() > 128 || budget.remainingWork() < 16_384)
+            return null;
+        if (maximumWork < 1024) return null;
+        var repair = new CapturedProposalRepair<>(entries, previous, target, amount, stock, external, seeds, preserve, force, budget, maximumWork);
         boolean retained = false;
         try {
             long bytes = 1024L + 192L * previous.size();
@@ -71,14 +81,16 @@ final class CapturedProposalRepair<K> implements AutoCloseable {
 
     private CapturedProposalRepair(List<CapturedCatalog.Entry<K>> entries, Map<String, BigInteger> previous,
             K target, long amount, Map<K, Long> stock, Set<K> external, Map<K, Long> seeds,
-            boolean preserve, boolean force, PlanningBudget budget) {
+            boolean preserve, boolean force, PlanningBudget budget, long maximumWork) {
         this.entries = entries; this.previous = previous; this.target = target; this.amount = amount;
         this.stock = stock; this.external = external; this.seeds = seeds; this.preserve = preserve; this.force = force; this.budget = budget;
+        started = budget.nodes(); allowance = Math.min(maximumWork, Math.min(65_536, budget.remainingWork() / 16));
     }
 
     boolean step() {
         if (done) return true;
         budget.checkpoint();
+        if (budget.nodes() - started >= allowance) return finish("local_limit");
         try {
             if (witness != null) {
                 if (!witness.step()) return false;
@@ -101,11 +113,13 @@ final class CapturedProposalRepair<K> implements AutoCloseable {
                     domain = source.recipe().domain(budget);
                     selected = hints.getOrDefault(source.id(), List.of());
                     hint = 0;
+                    if (selected.size() > 128 - recipes.size()) return finish("support_limit");
                 }
                 boolean known = hint < selected.size();
                 BigInteger ordinal = known ? selected.get(hint++) : extraChoice(source.recipe());
                 if (ordinal != null) {
                     if (ordinal.compareTo(domain.size()) >= 0) return finish("changed_domain");
+                    if (recipes.size() == 128) return finish("support_limit");
                     long idBytes = 128L + 2L * source.id().length() + ordinal.bitLength();
                     if (!budget.tryReserve(idBytes)) return finish("workspace");
                     memory += idBytes;
@@ -115,6 +129,8 @@ final class CapturedProposalRepair<K> implements AutoCloseable {
                     long mark = domain.markResolved();
                     var recipe = domain.bind(ordinal, id, source.binding());
                     memory += domain.transferResolved(mark);
+                    ports += recipe.slots().size() + recipe.outputs().size();
+                    if (ports > 2048) return finish("port_limit");
                     recipes.add(recipe);
                     if (known) matched++;
                 }
@@ -133,7 +149,7 @@ final class CapturedProposalRepair<K> implements AutoCloseable {
             for (int i = 0; i < lower.length; i++) { budget.check(); lower[i] = previous.getOrDefault(recipes.get(i).id(), BigInteger.ZERO); }
             // Null upper bounds stay unbounded. These speculative lower bounds
             // cannot exclude any canonical solution or enter a later request.
-            search = CountLcg.proposal(model.constraints, lower, upper, budget, false);
+            search = new CountLcg(model.constraints, lower, upper, budget, Math.min(32_768, allowance / 2));
             return false;
         } catch (PlanningBudget.Exhausted limit) {
             if (limit.limit() != PlanningBudget.Limit.MEMORY_LIMIT) throw limit;
@@ -156,14 +172,18 @@ final class CapturedProposalRepair<K> implements AutoCloseable {
         var choice = CapturedBindingChoice.select(source, domain, stock, external, GraphMode.FULL, budget);
         if (choice == null || !selected.contains(choice)) return choice;
 
+        // Leave space for all remaining prior hints and one choice per
+        // later source. Do not let this retry start a new search allowance.
         int first = recipes.size() - selected.size();
+        if (recipes.size() + (previous.size() - matched) + (entries.size() - entry - 1) >= 128) return null;
         long inputs = 0;
         for (int i = first; i < recipes.size(); i++) {
             budget.check();
             inputs += recipes.get(i).inputs().size();
         }
         long scratch = 256L + 192L * inputs;
-        if (!budget.tryReserve(scratch)) return null;
+        if (2L * inputs + source.structuralSize() > (allowance - (budget.nodes() - started)) / 2 ||
+                !budget.tryReserve(scratch)) return null;
         try {
             var left = new LinkedHashMap<K, BigInteger>();
             for (int i = first; i < recipes.size(); i++) {
@@ -189,7 +209,7 @@ final class CapturedProposalRepair<K> implements AutoCloseable {
                         left.put(key, left.get(key).subtract(runs.multiply(BigInteger.valueOf(net))));
                 }
             }
-            if (left.isEmpty()) return null;
+            if (left.isEmpty() || budget.nodes() - started >= allowance) return null;
             var extra = domain.payable(key -> external.contains(key) ? null :
                     left.containsKey(key) ? left.get(key) : PlanningInventory.exactAmount(stock, key));
             return extra == null || selected.contains(extra) ? null : extra;
@@ -198,7 +218,7 @@ final class CapturedProposalRepair<K> implements AutoCloseable {
 
     private boolean finish(String reason) {
         budget.note("candidate_state_repair", "result=" + reason + "; recipes=" + recipes.size() +
-                "; negative_proofs=false");
+                "; work=" + (budget.nodes() - started) + "; negative_proofs=false");
         close(); return true;
     }
 

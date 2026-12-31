@@ -5,7 +5,6 @@ package org.cgse.core;
 
 import java.math.BigInteger;
 import java.util.*;
-import java.util.function.BooleanSupplier;
 
 /** Inventory-scoped necessary conditions at the first/last firing of a recipe. */
 final class CountExecution<K> implements AutoCloseable {
@@ -19,15 +18,8 @@ final class CountExecution<K> implements AutoCloseable {
     private final List<Pool<K>> pools = new ArrayList<>();
     private final PlanningBudget budget;
     private long memory;
-    private final RecipeCountModel<K> model;
-    private volatile List<Pool<K>> published = List.of();
-    private volatile boolean refining;
-    private boolean busy, closed, prepared;
-    private final List<CountPlaceSets<K>> separators = new ArrayList<>();
-    private AnytimeQueue portfolio;
-    private int omitted;
-    private long incidences;
-    private boolean joint, complements, finished;
+    private boolean separated;
+    private RecipeCountModel<K> pending;
 
     CountExecution(RecipeCountModel<K> model, PlanningBudget budget) {
         this(model, budget, false);
@@ -35,40 +27,24 @@ final class CountExecution<K> implements AutoCloseable {
 
     private CountExecution(RecipeCountModel<K> model, PlanningBudget budget, boolean deferred) {
         this.budget = budget;
-        this.model = model;
+        pending = model;
         if (!deferred) prepare();
     }
 
     // Shared by all branches. Only prepare the physical guards when a
-    // proposal reaches separation. Readers never wait for a builder.
+    // proposal reaches separation. The query methods hold the same lock.
     static <K> CountExecution<K> deferred(RecipeCountModel<K> model, PlanningBudget budget) {
         return new CountExecution<>(model, budget, true);
     }
 
     private void prepare() {
-        synchronized (this) {
-            if (prepared || busy || closed) return;
-            busy = prepared = true;
-        }
-        boolean success = false;
-        try {
-            build();
-            success = true;
-        } finally { releaseBuilder(success); }
-    }
-
-    private void build() {
+        var model = pending;
+        if (model == null) return;
+        pending = null;
         // Reusable tokens are exact read arcs. Consumed configuration inputs
         // depend on push grouping and cannot use a per-firing absence proof.
-        for (var recipe : model.recipes) {
-            budget.check();
-            if (recipe.batchSensitiveInputs()) {
-                finished = true;
-                return;
-            }
-            incidences += (long) recipe.inputs().size() + recipe.outputs().size();
-            if (recipe.inputs().size() > 1) joint = true;
-        }
+        if (model.recipes.stream().anyMatch(GraphRecipe::batchSensitiveInputs)) return;
+        long incidences = model.recipes.stream().mapToLong(r -> (long) r.inputs().size() + r.outputs().size()).sum();
         // Scratch for the filtered key list and returned-key index. Compiled
         // pools retain only their original material ids and nonzero terms.
         long bytes = 512L + 112L * model.keys.size();
@@ -81,12 +57,17 @@ final class CountExecution<K> implements AutoCloseable {
                 if (!model.external.contains(key) && recipe.outputs().containsKey(key)) returned.add(key);
             }
             if (!returned.isEmpty()) {
-                partition(model, returned.stream().map(List::of).toList(), incidences);
+                partition(model, returned.stream().map(List::of).toList(), incidences,
+                        Math.min(262144, budget.remainingWork() / 16));
             }
-            // Overlapping complements can cost a full model scan each.
-            // Nominate them lazily alongside the Boolean separators.
-            complements = keys.size() > 2;
+            // Small overlapping pools, including catalyst forms outside a single component.
+            if (keys.size() > 2 && keys.size() <= 16) for (K omitted : keys) {
+                if (!compile(model, keys.stream().filter(key -> !key.equals(omitted)).toList())) return;
+            }
             compileFeedbackPools(model, keys, incidences);
+        } catch (RuntimeException | Error failure) {
+            close();
+            throw failure;
         } finally { budget.release(bytes); }
     }
 
@@ -175,17 +156,20 @@ final class CountExecution<K> implements AutoCloseable {
      * cost less; otherwise all builders share one sparse incidence scan.
      * Every recipe, including optional replenishment, precedes publication. */
     private void partition(RecipeCountModel<K> model, Collection<List<K>> groups,
-                           long incidences) {
+                           long incidences, long allowance) {
         if (groups.isEmpty()) return;
         long width = 0;
         for (var group : groups) width += group.size();
         long bytes = 512L + 384L * width + 224L * incidences;
         long sparseCost = width * 2 + incidences + groups.size();
-        if (width * (1L + model.recipes.size()) <= sparseCost) {
-            for (var group : groups) if (!compile(model, group)) break;
+        if (width * (1L + model.recipes.size()) <= sparseCost ||
+                sparseCost > allowance || !budget.tryReserve(bytes)) {
+            for (var group : groups) {
+                allowance -= (long) group.size() * (1L + model.recipes.size());
+                if (allowance < 0 || !compile(model, group)) break;
+            }
             return;
         }
-        if (!budget.tryReserve(bytes)) return;
         try {
             var index = new HashMap<K, Builder>();
             var builders = new ArrayList<Builder>();
@@ -222,6 +206,8 @@ final class CountExecution<K> implements AutoCloseable {
     private void compileFeedbackPools(RecipeCountModel<K> model, List<K> keys, long incidences) {
         if (keys.size() < 3 || model.graphMode != GraphMode.FULL) return;
         long started = budget.threadTicks();
+        long allowance = Math.min(131072, budget.remainingWork() / 32);
+        if (2L * model.recipes.size() + incidences + keys.size() > allowance) return;
         long bytes = 1024L + 256L * keys.size() + 8L * model.recipes.size();
         if (!budget.tryReserve(bytes)) return;
         try {
@@ -229,17 +215,18 @@ final class CountExecution<K> implements AutoCloseable {
             var all = new BigInteger[model.recipes.size()];
             Arrays.fill(all, BigInteger.ONE);
             try (var topology = new CountScheduleTopology<>(model, all, budget)) {
-                while (!topology.step()) { /* one structural traversal over the physical arcs */ }
-                if (!topology.available()) return;
+                while (!topology.step()) if (budget.workSince(started) >= allowance) return;
+                if (!topology.available() || budget.workSince(started) + keys.size() >= allowance) return;
                 for (K key : keys) {
                     budget.check();
                     int group = topology.component(key);
                     if (group >= 0) members.computeIfAbsent(group, ignored -> new ArrayList<>()).add(key);
                 }
             }
-            members.values().removeIf(pool -> pool.size() < 2 || pool.size() == keys.size());
+            members.values().removeIf(pool -> pool.size() < 2 || pool.size() == keys.size() ||
+                    (keys.size() <= 16 && pool.size() == keys.size() - 1));
             int before = pools.size();
-            partition(model, members.values(), incidences);
+            partition(model, members.values(), incidences, allowance - (budget.workSince(started)));
             int added = pools.size() - before;
             if (added > 0) budget.note("count_startup_pools", "sparse_feedback_pools=" + added +
                     "; all_sources_checked; work=" + (budget.workSince(started)));
@@ -286,20 +273,20 @@ final class CountExecution<K> implements AutoCloseable {
 
     // Explicit rows are available for independent inspection. Branches query
     // the shared separator instead of retaining a use-by-source expansion.
-    List<Proof<K>> proofs() {
+    synchronized List<Proof<K>> proofs() {
         prepare();
         var result = new ArrayList<Proof<K>>();
-        for (var pool : published) for (var use : pool.uses()) result.add(proof(pool, use));
+        for (var pool : pools) for (var use : pool.uses()) result.add(proof(pool, use));
         return List.copyOf(result);
     }
 
-    CountGuard refinedViolation(ExactRational[] point) {
-        return refining ? violated(point) : null;
+    synchronized CountGuard refinedViolation(ExactRational[] point) {
+        return separated ? violated(point) : null;
     }
 
-    CountGuard violated(ExactRational[] point) {
+    synchronized CountGuard violated(ExactRational[] point) {
         prepare();
-        for (var pool : published) {
+        for (var pool : pools) {
             ExactRational funded = ExactRational.of(pool.stock());
             for (var gain : pool.gains().entrySet()) {
                 budget.check();
@@ -321,106 +308,21 @@ final class CountExecution<K> implements AutoCloseable {
         return null;
     }
 
-    /**
-     * One caller leases the cursor for one operation. Other branches may
-     * continue with the already published guards. A skipped turn says
-     * nothing about whether any further necessary conditions exist.
-     */
-    boolean refine(RecipeCountModel<K> owner) {
-        if (owner != model) throw new IllegalArgumentException("Foreign execution model");
+    /** Difficult scheduling can request richer place sets without charging every easy order. */
+    synchronized void refine(RecipeCountModel<K> model) {
         prepare();
-        synchronized (this) {
-            if (closed || busy || finished) return true;
-            busy = refining = true;
+        if (separated || model.recipes.stream().anyMatch(GraphRecipe::batchSensitiveInputs)) return;
+        separated = true;
+        for (var pool : CountPlaceSets.separate(model, budget)) {
+            Set<K> keys = new HashSet<>(pool);
+            if (pools.stream().anyMatch(old -> old.materials().size() == keys.size() && keys.containsAll(old.materials()))) continue;
+            if (!compile(model, pool)) break;
         }
-        boolean success = false;
-        try {
-            if (portfolio == null) {
-                portfolio = new AnytimeQueue(budget);
-                if (complements) portfolio.add((BooleanSupplier) this::omit);
-                for (var kind : CountPlaceSets.Kind.values()) {
-                    if (!joint && kind == CountPlaceSets.Kind.CONSERVATION) continue;
-                    var sets = new CountPlaceSets<>(model, budget, kind);
-                    separators.add(sets);
-                    portfolio.add((BooleanSupplier) () -> separate(sets));
-                }
-            }
-            var ticket = portfolio.select();
-            if (ticket == null) finished = true;
-            else try (var turn = ticket.begin()) {
-                if (((BooleanSupplier) ticket.key()).getAsBoolean()) ticket.finish();
-            }
-            success = true;
-            return finished;
-        } finally { releaseBuilder(success); }
-    }
-
-    private boolean omit() {
-        K skip = model.keys.get(omitted++);
-        if (!model.external.contains(skip)) install(model.keys, skip);
-        return omitted == model.keys.size();
-    }
-
-    private boolean separate(CountPlaceSets<K> sets) {
-        var found = sets.result();
-        int before = found.size();
-        boolean done = sets.step();
-        if (found.size() > before) install(found.get(before), null);
-        if (done) {
-            separators.remove(sets);
-            sets.close();
-        }
-        return done;
-    }
-
-    private void install(List<K> source, K skip) {
-        long bytes = 192L + 96L * source.size();
-        if (!budget.tryReserve(bytes)) return;
-        try {
-            var keys = new LinkedHashSet<K>();
-            for (K key : source) {
-                budget.check();
-                if (!key.equals(skip) && !model.external.contains(key)) keys.add(key);
-            }
-            for (var old : pools) {
-                budget.check();
-                if (old.materials().size() != keys.size()) continue;
-                budget.charge(keys.size());
-                if (keys.containsAll(old.materials())) return;
-            }
-            partition(model, List.of(List.copyOf(keys)), incidences);
-        } finally { budget.release(bytes); }
-    }
-
-    private void releaseBuilder(boolean success) {
-        List<Pool<K>> next = published;
-        if (success && pools.size() != next.size()) next = List.copyOf(pools);
-        synchronized (this) {
-            busy = false;
-            if (success && !closed) {
-                published = next;
-                return;
-            }
-            closed = true;
-        }
-        discard();
     }
 
     @Override
-    public void close() {
-        synchronized (this) {
-            if (closed) return;
-            closed = true;
-            if (busy) return;
-        }
-        discard();
-    }
-
-    private void discard() {
-        for (var separator : separators) separator.close();
-        separators.clear();
-        portfolio = null;
-        published = List.of();
+    public synchronized void close() {
+        pending = null;
         pools.clear();
         budget.release(memory);
         memory = 0;

@@ -12,123 +12,171 @@ final class CountHall implements AutoCloseable {
     private record Edge(int variable, int resource) {}
 
     private final PlanningBudget budget;
-    private List<ExactLinearProgram.Constraint> rows;
-    private CountHallSupport support;
+    private final List<ExactLinearProgram.Constraint> rows;
     private final BigInteger[] lower, upper;
-    private BitSet active;
+    private final int[] active;
+    private final int[] position;
+    private final boolean localSupport;
     private final List<ExactLinearProgram.Constraint> cuts = new ArrayList<>();
     private final List<ExactLinearProgram.Constraint> capacityCuts = new ArrayList<>();
     private final List<Integer> demands = new ArrayList<>(), capacities = new ArrayList<>();
     private final List<List<Edge>> graph = new ArrayList<>();
     private final List<CountProof.Row> axioms = new ArrayList<>();
-    private int[] owner, resource, matched, mates, components;
+    private int[] owner, resource, matched, covering, mates, components;
     private int[] nonnegativeAxioms, zeroAxioms;
     private BitSet reachesFree;
-    private long memory, matchingBuilds, augmentations, proofWork, supported, repairs;
-    private int group, edge, attempts, matchingGroup;
-    private boolean complete, initialized, matchingReady;
-    private int[] predecessor, via;
+    private long allowance;
+    private long work, memory;
+    private long matchingBuilds, augmentations, proofWork, supported, repairs;
+    private int group, edge, attempts;
+    private boolean complete, initialized, matchingReady, exhausted;
 
     CountHall(List<ExactLinearProgram.Constraint> rows, BigInteger[] lower, BigInteger[] upper, PlanningBudget budget) {
         this.lower = lower;
         this.upper = upper;
         this.budget = budget;
-        long scratch = 1024L + 32L * rows.size() + 8L * lower.length;
-        if (!budget.tryReserve(scratch)) complete = true;
-        else {
-            memory = scratch;
-            support = new CountHallSupport(rows, lower, upper, budget);
+        allowance = Math.min(32768, budget.remainingWork() / 64);
+        boolean direct = lower.length <= 512 && rows.size() <= 2048;
+        for (int j = 0; j < lower.length && direct; j++)
+            direct = lower[j].signum() >= 0 && upper[j] != null && upper[j].compareTo(BigInteger.ONE) <= 0;
+        localSupport = !direct;
+        List<ExactLinearProgram.Constraint> chosen = rows;
+        int[] variables = null;
+        int[] positions = null;
+        try {
+            if (allowance < 4096 || lower.length > 8192 || rows.size() > 32768) complete = true;
+            else if (!direct) {
+                // Indexing remains bounded by the ambient model; the matching
+                // and its quadratic pair workspace depend only on used terms.
+                long scratch = 4096L + 32L * lower.length + 32L * Math.min(2048, rows.size());
+                if (scratch > budget.availableBytes() / 8 || !budget.tryReserve(scratch)) complete = true;
+                else {
+                    memory = scratch;
+                    var support = CountHallSupport.select(rows, lower, upper, budget, Math.min(8192, allowance / 4));
+                    work += support.work();
+                    chosen = support.rows();
+                    variables = support.variables();
+                    complete = chosen.isEmpty();
+                    if (!complete) {
+                        budget.charge((long) lower.length + variables.length);
+                        work += (long) lower.length + variables.length;
+                        positions = new int[lower.length];
+                        Arrays.fill(positions, -1);
+                        for (int i = 0; i < variables.length; i++) positions[variables[i]] = i;
+                        budget.note("count_hall_support", "variables=" + lower.length + "->" + variables.length +
+                                "; rows=" + rows.size() + "->" + chosen.size() + "; complete_rows_original_coordinates");
+                    }
+                }
+            }
+            if (!complete) {
+                long bytes = 4096L + 32L * lower.length + 736L * (direct ? lower.length : variables.length) + 128L * chosen.size();
+                if (!budget.tryReserve(bytes)) complete = true;
+                else memory += bytes;
+            }
+            if (complete) { budget.release(memory); memory = 0; }
+        } catch (RuntimeException | Error failure) {
+            budget.release(memory); memory = 0;
+            throw failure;
         }
+        this.rows = chosen;
+        active = variables;
+        position = positions;
     }
 
     boolean step() {
         if (complete) return true;
-        if (support != null) {
-            if (!support.step()) return false;
-            rows = support.rows;
-            active = support.variables;
-            support = null;
-            if (rows.isEmpty()) return finish();
-            long bytes = 4096L + 32L * lower.length + 736L * active.cardinality() + 128L * rows.size();
-            if (!budget.tryReserve(bytes)) return finish();
-            memory += bytes;
-        }
+        if (work >= allowance || cuts.size() >= 16) return finish();
         if (!initialized) {
             initialized = true;
             prepare();
             return complete;
         }
         if (!matchingReady) {
+            matchingReady = true;
             prepareMatching();
-            return complete;
+            return complete || exhausted && finish();
         }
         while (group < graph.size() && edge == graph.get(group).size()) {
             group++;
             edge = 0;
         }
         if (group == graph.size()) return finish();
-        budget.check();
+        charge();
         var choice = graph.get(group).get(edge++);
         if (upper[choice.variable()].signum() == 0) return false;
-        int r = choice.resource();
-        // Alternating cycles and paths ending at a FREE resource both
-        // support an edge. SCC membership alone is insufficient on a
-        // rectangular graph. Parallel variables may share the same edge.
-        if (mates[group] == r || components[mates[group]] == components[r] || reachesFree.get(r)) {
-            supported++;
-            return false;
-        }
-        int displaced = matched[r];
-        matched[mates[group]] = -1;
-        matched[r] = -1;
-        repairs++;
-        BitSet left = new BitSet(), right = new BitSet();
-        try {
-            if (displaced >= 0 && !augment(displaced, r, left, right))
+        if (covering != null) {
+            int r = choice.resource();
+            // Alternating cycles and paths ending at a FREE resource both
+            // support an edge. SCC membership alone is insufficient on a
+            // rectangular graph. Parallel variables may share the same edge.
+            if (mates[group] == r || components[mates[group]] == components[r] || reachesFree.get(r)) {
+                supported++;
+                return false;
+            }
+            System.arraycopy(covering, 0, matched, 0, matched.length);
+            int displaced = matched[r];
+            matched[mates[group]] = -1;
+            matched[r] = -1;
+            repairs++;
+            BitSet left = new BitSet(), right = new BitSet();
+            if (displaced >= 0 && !augment(displaced, r, left, right) && !exhausted)
                 certifyMeasured(choice, left, right);
-        } finally {
-            matched[mates[group]] = group;
-            matched[r] = displaced;
+            attempts++;
+            return exhausted ? finish() : false;
+        }
+        // Other constraints and fixed-one assignments are deliberately relaxed.
+        // Failing this larger matching problem still proves the edge impossible.
+        Arrays.fill(matched, -1);
+        matchingBuilds++;
+        BitSet left = new BitSet(), right = new BitSet();
+        for (int g = 0; g < graph.size(); g++) if (g != group) {
+            left.clear();
+            right.clear();
+            if (!augment(g, choice.resource(), left, right)) {
+                if (!exhausted) certifyMeasured(choice, left, right);
+                break;
+            }
+            if (work >= allowance) return finish();
         }
         attempts++;
         return false;
     }
 
     private void certifyMeasured(Edge choice, BitSet left, BitSet right) {
-        long before = budget.threadTicks();
+        long before = work;
         try {
             certify(choice, left, right);
         } finally {
-            proofWork += budget.workSince(before);
+            proofWork += work - before;
         }
     }
 
     private void prepareMatching() {
-        if (matchingGroup == 0) {
-            Arrays.fill(matched, -1);
-            matchingBuilds++;
-            predecessor = new int[graph.size()];
-            via = new int[graph.size()];
-            if (graph.size() > matched.length) {
-                BitSet all = new BitSet(), resources = new BitSet();
-                all.set(0, graph.size());
-                resources.set(0, matched.length);
-                certifyMeasured(null, all, resources);
-                finish();
+        Arrays.fill(matched, -1);
+        matchingBuilds++;
+        // The full left side can itself be a deficient Hall set. Sum its
+        // certified demands and capacities directly before looking for a
+        // smaller alternating-tree obstruction.
+        if (graph.size() > matched.length) {
+            BitSet all = new BitSet(), resources = new BitSet();
+            all.set(0, graph.size());
+            resources.set(0, matched.length);
+            certifyMeasured(null, all, resources);
+            if (!cuts.isEmpty()) { finish(); return; }
+        }
+        for (int g = 0; g < graph.size(); g++) {
+            BitSet left = new BitSet(), right = new BitSet();
+            if (!augment(g, -1, left, right)) {
+                // A completed failed augmentation proves a Hall deficit for
+                // the entire relaxation. A cutoff proves nothing. Reuse the
+                // same independently checked row sum instead of spending the
+                // remaining allowance rebuilding this impossible matching.
+                if (!exhausted) certifyMeasured(null, left, right);
+                if (!cuts.isEmpty()) finish();
                 return;
             }
         }
-        if (matchingGroup < graph.size()) {
-            BitSet left = new BitSet(), right = new BitSet();
-            if (!augment(matchingGroup++, -1, left, right)) {
-                // A failed augmentation exposes a deficient set. Only
-                // its independently verified consequence can be used.
-                certifyMeasured(null, left, right);
-                finish();
-            }
-            return;
-        }
-        matchingReady = true;
+        covering = matched.clone();
         mates = new int[graph.size()];
         for (int r = 0; r < matched.length; r++) if (matched[r] >= 0) mates[matched[r]] = r;
 
@@ -141,7 +189,7 @@ final class CountHall implements AutoCloseable {
             reverse.add(new ArrayList<>());
         }
         for (int g = 0; g < graph.size(); g++) for (var e : graph.get(g)) {
-            budget.check();
+            charge();
             forward.get(mates[g]).add(e.resource());
             reverse.get(e.resource()).add(mates[g]);
         }
@@ -152,7 +200,7 @@ final class CountHall implements AutoCloseable {
             pending.add(r);
         }
         while (!pending.isEmpty()) for (int r : reverse.get(pending.removeFirst())) {
-            budget.check();
+            charge();
             if (!reachesFree.get(r)) {
                 reachesFree.set(r);
                 pending.addLast(r);
@@ -169,7 +217,7 @@ final class CountHall implements AutoCloseable {
             components[root] = root;
             pending.add(root);
             while (!pending.isEmpty()) for (int r : reverse.get(pending.removeFirst())) {
-                budget.check();
+                charge();
                 if (components[r] < 0) {
                     components[r] = root;
                     pending.addLast(r);
@@ -180,29 +228,19 @@ final class CountHall implements AutoCloseable {
 
     private void visit(int r, List<List<Integer>> forward, BitSet visited, List<Integer> order) {
         if (visited.get(r)) return;
-        var stack = new ArrayDeque<Integer>();
-        stack.push(r);
-        while (!stack.isEmpty()) {
-            int id = stack.pop();
-            if (id < 0) {
-                order.add(~id);
-            } else if (!visited.get(id)) {
-                visited.set(id);
-                stack.push(~id);
-                var next = forward.get(id);
-                for (int i = next.size() - 1; i >= 0; i--) {
-                    budget.check();
-                    if (!visited.get(next.get(i))) stack.push(next.get(i));
-                }
-            }
+        visited.set(r);
+        for (int next : forward.get(r)) {
+            charge();
+            visit(next, forward, visited, order);
         }
+        order.add(r);
     }
 
     private void prepare() {
         var indices = new HashMap<ExactLinearProgram.Constraint, Integer>();
         int pairs = 0;
         for (int r = 0; r < rows.size(); r++) {
-            budget.check();
+            charge();
             var candidate = rows.get(r);
             indices.put(candidate, r);
             if (candidate.terms().size() == 2 && candidate.upper().equals(BigInteger.ONE) &&
@@ -214,7 +252,7 @@ final class CountHall implements AutoCloseable {
         Arrays.fill(owner, -1);
         Arrays.fill(resource, -1);
         for (int r = 0; r < rows.size(); r++) {
-            budget.check();
+            charge();
             var row = rows.get(r);
             if (!row.upper().equals(BigInteger.ONE.negate()) || row.terms().size() < 2 ||
                     row.terms().entrySet().stream().anyMatch(e -> !e.getValue().equals(BigInteger.ONE.negate()) || owner[e.getKey()] >= 0))
@@ -227,13 +265,18 @@ final class CountHall implements AutoCloseable {
             graph.add(new ArrayList<>());
             row.terms().keySet().forEach(j -> owner[j] = id);
         }
-        if (demands.size() < 2) {
+        if (demands.size() < 2 || demands.size() > 128) {
             finish();
             return;
         }
-        if (pairs > 0) compilePairCapacities(pairs);
+        // A pair expansion costs two visits per edge and eight checks
+        // per pair in its clique certificate. Price that work from actual
+        // unit rows, within the existing Hall and request ceilings.
+        if (pairs > 0) allowance = Math.max(allowance, Math.min(32768L,
+                Math.min(budget.remainingWork(), allowance + 10L * pairs + 4L * lower.length + 128L * demands.size())));
+        compilePairCapacities();
         for (int r = 0; r < rows.size(); r++) {
-            budget.check();
+            charge();
             var row = rows.get(r);
             if (!row.upper().equals(BigInteger.ONE) || row.terms().isEmpty() ||
                     row.terms().values().stream().anyMatch(c -> !c.equals(BigInteger.ONE)))
@@ -241,7 +284,7 @@ final class CountHall implements AutoCloseable {
             int distinct = -1;
             boolean useful = false, overlaps = false;
             for (int j : row.terms().keySet()) {
-                budget.check();
+                charge();
                 if (owner[j] < 0) continue;
                 if (resource[j] >= 0) overlaps = true;
                 if (distinct < 0) distinct = owner[j];
@@ -252,8 +295,8 @@ final class CountHall implements AutoCloseable {
             capacities.add(r);
             row.terms().keySet().forEach(j -> { if (owner[j] >= 0) resource[j] = id; });
         }
-        for (int j = active.nextSetBit(0); j >= 0; j = active.nextSetBit(j + 1)) if (owner[j] >= 0) {
-            budget.check();
+        for (int j = 0; j < owner.length; j++) if (owner[j] >= 0) {
+            charge();
             if (resource[j] < 0) {
                 resource[j] = capacities.size();
                 capacities.add(axioms.size());
@@ -265,7 +308,8 @@ final class CountHall implements AutoCloseable {
         nonnegativeAxioms = new int[lower.length];
         zeroAxioms = new int[lower.length];
         Arrays.fill(zeroAxioms, -1);
-        for (int j = active.nextSetBit(0); j >= 0; j = active.nextSetBit(j + 1)) {
+        for (int j = 0; j < lower.length; j++) {
+            if (localSupport && position[j] < 0) continue;
             nonnegativeAxioms[j] = axioms.size();
             axioms.add(new CountProof.Row(Map.of(j, BigInteger.ONE.negate()), BigInteger.ZERO));
             if (upper[j].signum() == 0) {
@@ -277,13 +321,22 @@ final class CountHall implements AutoCloseable {
     }
 
     /** Disjoint complete conflict components are certified unit-capacity resources. */
-    private void compilePairCapacities(int pairs) {
-        long bytes = 1024L + 128L * active.cardinality() + 256L * pairs;
-        if (!budget.tryReserve(bytes)) return;
+    private void compilePairCapacities() {
+        int n = localSupport ? active.length : lower.length;
+        long bytes = 1024L + 96L * n + 5L * n * n;
+        // Leave room for the original matching and its row-sum certificate.
+        // The pair allowance is shared with the matching and proof phases.
+        long remainingProof = 512L + rows.size() + 4L * n +
+                2L * rows.stream().mapToLong(row -> row.terms().size()).sum();
+        long capacityLimit = Math.max(0, allowance - remainingProof);
+        if (work >= capacityLimit || !budget.tryReserve(bytes)) return;
         try {
-            Map<Integer, Map<Integer, Integer>> adjacent = new TreeMap<>();
+            var adjacent = new BitSet[n];
+            var reasons = new int[n][n];
+            for (int i = 0; i < n; i++) adjacent[i] = new BitSet(n);
             for (int r = 0; r < rows.size(); r++) {
-                budget.check();
+                charge();
+                if (work >= capacityLimit) return;
                 var row = rows.get(r);
                 if (!row.upper().equals(BigInteger.ONE) || row.terms().size() != 2 ||
                         row.terms().values().stream().anyMatch(c -> !c.equals(BigInteger.ONE))) continue;
@@ -292,12 +345,14 @@ final class CountHall implements AutoCloseable {
                 if (owner[a] < 0 || owner[b] < 0 || owner[a] == owner[b] ||
                         lower[a].signum() != 0 || lower[b].signum() != 0 ||
                         !BigInteger.ONE.equals(upper[a]) || !BigInteger.ONE.equals(upper[b])) continue;
-                adjacent.computeIfAbsent(a, unused -> new TreeMap<>()).put(b, r);
-                adjacent.computeIfAbsent(b, unused -> new TreeMap<>()).put(a, r);
+                int pa = localSupport ? position[a] : a, pb = localSupport ? position[b] : b;
+                adjacent[pa].set(pb);
+                adjacent[pb].set(pa);
+                reasons[pa][pb] = reasons[pb][pa] = r;
             }
-            var visited = new BitSet();
-            for (int root : adjacent.keySet()) {
-                if (visited.get(root)) continue;
+            var visited = new BitSet(n);
+            for (int root = 0; root < n && work < capacityLimit; root++) {
+                if (visited.get(root) || adjacent[root].isEmpty()) continue;
                 var component = new ArrayList<Integer>();
                 var pending = new ArrayDeque<Integer>();
                 visited.set(root);
@@ -305,66 +360,76 @@ final class CountHall implements AutoCloseable {
                 while (!pending.isEmpty()) {
                     int id = pending.removeFirst();
                     component.add(id);
-                    for (int next : adjacent.get(id).keySet()) {
-                        budget.check();
+                    for (int next = adjacent[id].nextSetBit(0); next >= 0; next = adjacent[id].nextSetBit(next + 1)) {
+                        charge();
+                        if (work >= capacityLimit) return;
                         if (!visited.get(next)) { visited.set(next); pending.add(next); }
                     }
                 }
                 // A connected component alone is not a capacity. Every pair
                 // must conflict; a single missing edge leaves the old relaxation.
-                if (component.size() < 3 || !CountProof.supportsClique(lower.length, component.size()) ||
-                        component.stream().anyMatch(id -> adjacent.get(id).size() != component.size() - 1)) continue;
-                certifyCapacity(component, adjacent);
+                if (component.size() < 3 || component.size() > 128 ||
+                        component.stream().anyMatch(id -> adjacent[id].cardinality() != component.size() - 1)) continue;
+                certifyCapacity(component, reasons, capacityLimit);
             }
         } finally { budget.release(bytes); }
     }
 
-    private void certifyCapacity(List<Integer> component, Map<Integer, Map<Integer, Integer>> reasons) {
-        var terms = new TreeMap<Integer, BigInteger>();
-        component.forEach(id -> terms.put(id, BigInteger.ONE));
-        var cut = new ExactLinearProgram.Constraint(terms, BigInteger.ONE);
-        var literals = component.stream().map(id -> 2 * id + 1).toList();
-        if (!CountCliques.certify("hall_pair_capacity", rows, lower, upper, literals,
-                (a, b) -> reasons.get(a / 2).get(b / 2), cut, budget)) return;
-        int resourceId = capacities.size();
-        capacities.add(axioms.size());
-        axioms.add(CountProof.row(cut));
-        capacityCuts.add(cut);
-        component.forEach(id -> resource[id] = resourceId);
+    private void certifyCapacity(List<Integer> component, int[][] reasons, long capacityLimit) {
+        long pairs = (long) component.size() * (component.size() - 1) / 2;
+        // Account for the compact pair premises, domain axioms and independent
+        // replay. Do not charge a copy of the unrelated full row catalog here.
+        long checks = 128L + 4L * component.size() + 8L * pairs;
+        long bytes = 1024L + 16L * lower.length + 496L * component.size() + 512L * pairs;
+        if (work + checks > capacityLimit || !budget.tryReserve(bytes)) return;
+        try {
+            var premises = new ArrayList<CountProof.Row>();
+            var witnesses = new ArrayList<Integer>();
+            for (int i = 0; i < component.size(); i++) for (int j = i + 1; j < component.size(); j++) {
+                witnesses.add(premises.size());
+                premises.add(axioms.get(reasons[component.get(i)][component.get(j)]));
+            }
+            var members = localSupport ? component.stream().map(id -> active[id]).toList() : component;
+            for (int id : members) {
+                premises.add(new CountProof.Row(Map.of(id, BigInteger.ONE.negate()), lower[id].negate()));
+                premises.add(new CountProof.Row(Map.of(id, BigInteger.ONE), upper[id]));
+            }
+            var terms = new TreeMap<Integer, BigInteger>();
+            members.forEach(id -> terms.put(id, BigInteger.ONE));
+            var cut = new ExactLinearProgram.Constraint(terms, BigInteger.ONE);
+            var proof = new CountProof.Clique("hall_pair_capacity", lower.length, premises, Arrays.asList(lower),
+                    Arrays.asList(upper), members.stream().map(id -> 2 * id + 1).toList(), witnesses, CountProof.row(cut));
+            budget.charge(checks);
+            work += checks;
+            if (CountProof.verify(proof, checks) != CountProof.Verdict.VERIFIED) return;
+            budget.exportProof(sink -> sink.add(proof));
+            int resourceId = capacities.size();
+            capacities.add(axioms.size());
+            axioms.add(proof.consequence());
+            capacityCuts.add(cut);
+            members.forEach(id -> resource[id] = resourceId);
+        } finally { budget.release(bytes); }
     }
 
     private boolean augment(int g, int forbidden, BitSet left, BitSet right) {
-        var pending = new ArrayDeque<Integer>();
+        if (work >= allowance) {
+            exhausted = true;
+            return false;
+        }
+        augmentations++;
+        charge();
+        if (left.get(g)) return false;
         left.set(g);
-        pending.add(g);
-        while (!pending.isEmpty()) {
-            int current = pending.removeFirst();
-            augmentations++;
-            budget.check();
-            for (var edge : graph.get(current)) {
-                budget.check();
-                int r = edge.resource();
-                if (r == forbidden || right.get(r)) continue;
-                right.set(r);
-                int owner = matched[r];
-                if (owner < 0) {
-                    // Testing a forced edge is a read-only repair query.
-                    if (forbidden >= 0) return true;
-                    // Commit the initial matching path at a free endpoint.
-                    for (;;) {
-                        matched[r] = current;
-                        if (current == g) return true;
-                        r = via[current];
-                        current = predecessor[current];
-                    }
-                }
-                if (!left.get(owner)) {
-                    left.set(owner);
-                    predecessor[owner] = current;
-                    via[owner] = r;
-                    pending.addLast(owner);
-                }
+        for (var e : graph.get(g)) {
+            charge();
+            int r = e.resource();
+            if (r == forbidden || right.get(r)) continue;
+            right.set(r);
+            if (matched[r] < 0 || augment(matched[r], forbidden, left, right)) {
+                matched[r] = g;
+                return true;
             }
+            if (exhausted) return false;
         }
         return false;
     }
@@ -380,7 +445,7 @@ final class CountHall implements AutoCloseable {
             var row = axioms.get(index);
             bound = bound.add(row.upper());
             for (var e : row.terms().entrySet()) {
-                budget.check();
+                charge();
                 terms.merge(e.getKey(), e.getValue(), BigInteger::add);
             }
         }
@@ -401,18 +466,20 @@ final class CountHall implements AutoCloseable {
         if (choice == null ? bound.signum() >= 0 : !BigInteger.ONE.equals(terms.get(forced)) || bound.signum() > 0) return;
         var cut = new ExactLinearProgram.Constraint(choice == null ? Map.of() : Map.of(forced, BigInteger.ONE), bound);
         if (cuts.contains(cut)) return;
-        var premises = new ArrayList<CountProof.Row>();
-        Map<Integer, BigInteger> factors = new TreeMap<>();
-        for (var entry : parents.entrySet()) {
-            budget.check();
-            factors.put(premises.size(), entry.getValue());
-            premises.add(axioms.get(entry.getKey()));
-        }
-        var proof = new CountProof.Derivation(choice == null ? "hall_deficit" : "hall_forced_edge", lower.length, premises,
-                List.of(new CountProof.Combination(factors, BigInteger.ONE, CountProof.row(cut))));
-        if (CountProof.replay(proof, budget, CountProof::verify) != CountProof.Verdict.VERIFIED) return;
+        var proof = new CountProof.Derivation(choice == null ? "hall_deficit" : "hall_forced_edge", lower.length, axioms,
+                List.of(new CountProof.Combination(parents, BigInteger.ONE, CountProof.row(cut))));
+        long checks = 512L + axioms.size() + parents.keySet().stream().mapToLong(i -> 4L + axioms.get(i).terms().size()).sum();
+        if (work + checks > allowance) return;
+        budget.charge(checks);
+        work += checks;
+        if (CountProof.verify(proof, checks) != CountProof.Verdict.VERIFIED) return;
         cuts.add(cut);
         budget.exportProof(sink -> sink.add(proof));
+    }
+
+    private void charge() {
+        budget.check();
+        work++;
     }
 
     private boolean finish() {
@@ -420,7 +487,7 @@ final class CountHall implements AutoCloseable {
         if (!demands.isEmpty()) budget.note("count_hall", "groups=" + demands.size() + "; attempts=" + attempts + "; cuts=" + cuts.size() +
                 "; pair_capacities=" + capacityCuts.size() +
                 "; matching_builds=" + matchingBuilds + "; augmentations=" + augmentations + "; supported=" + supported +
-                "; repairs=" + repairs + "; proof_work=" + proofWork);
+                "; repairs=" + repairs + "; proof_work=" + proofWork + "; work=" + work);
         return true;
     }
 

@@ -24,7 +24,7 @@ public abstract class LevelChunkSectionMixin implements SectionRevision {
     }
 
     @ModifyReturnValue(method = "setBlockState(IIILnet/minecraft/world/level/block/state/BlockState;Z)Lnet/minecraft/world/level/block/state/BlockState;",
-            at = @At("RETURN"))
+                       at = @At("RETURN"))
     private BlockState gtlcore$bloom$changed(BlockState previous, int x, int y, int z, BlockState state, boolean lock) {
         if (previous != state) gtlcore$bloomRevision++;
         return previous;

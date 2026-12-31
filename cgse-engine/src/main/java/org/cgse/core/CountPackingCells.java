@@ -15,10 +15,7 @@ import static org.cgse.core.PlanningBudget.Operation.SCAN;
  * incomplete neighborhood can only return a witness, never exclude a point.
  */
 final class CountPackingCells implements AutoCloseable {
-    // Positive slot indices and a power-of-two mask derived from 4*points.
-    static final int POINT_LIMIT = Integer.MAX_VALUE / 4;
-    private static final int PAGE = 256;
-    private record Block(int[] first, int[] hashes, int[] next, long[] masks, CountPackingValues values) {}
+    static final int MAX_POINTS = 262144;
     static final int PROBE_PAGE = 32;
     // Use half a probe page for adjacent buckets, leaving room for collisions.
     static final int RANKED_AXES = Integer.numberOfTrailingZeros(PROBE_PAGE / 2);
@@ -28,12 +25,9 @@ final class CountPackingCells implements AutoCloseable {
     private static final long GUARD = 0x8000800080008000L;
     private final long seed;
     private final CountPackingExchange.Subsets subsets;
-    private final int[] axes, delta;
-    private final long[] price, width, flip, prefix, rightBase;
-    private final java.util.ArrayList<Block> blocks = new java.util.ArrayList<>();
-    private final CountPackingValues.Width storage;
-    private final int count;
-    private int indexed, slots;
+    private final int[] axes, delta, first, hashes, next;
+    private final long[] price, width, flip, prefix, rightBase, masks;
+    private final CountPackingValues values;
     private long memory;
     private int points, offset, hash, bucket, neighbors, link, currentHash, blocker;
     private long right, solution;
@@ -54,26 +48,26 @@ final class CountPackingCells implements AutoCloseable {
             radius = ranked.radius();
             count = ranked.points();
         }
-        if (count > POINT_LIMIT) return null;
-        int page = Math.min(count, PAGE);
+        if (count > MAX_POINTS) return null;
+        int slots = Integer.highestOneBit(count * 4);
         var storage = CountPackingValues.width(a, 0, half, budget);
-        long bytes = 8192L + b.length * 1024L + 16L * page;
-        if (!budget.tryReserveSpare(bytes)) return null;
+        long bytes = 8192L + b.length * 1024L + 4L * slots;
+        if (!budget.tryReserve(bytes)) return null;
         try {
             long[] units = null;
             if (storage != CountPackingValues.Width.SHORT) {
                 units = factors(a, half, budget);
                 if (units != null) storage = CountPackingValues.Width.SHORT;
             }
-            long table = (page + 1L) * (16 + storage.bytes * b.length);
-            if (!budget.tryReserveSpare(table)) return null;
+            long table = (count + 1L) * (16 + storage.bytes * b.length);
+            if (!budget.tryReserve(table)) return null;
             bytes += table;
-            long padding = (page + 1L) * 2 * (-b.length & 3);
+            long padding = (count + 1L) * 2 * (-b.length & 3);
             boolean pack = storage == CountPackingValues.Width.SHORT && count >= n &&
-                    b.length >= 8 && (padding == 0 || budget.tryReserveSpare(padding));
+                    b.length >= 8 && (padding == 0 || budget.tryReserve(padding));
             if (pack) bytes += padding;
             var result = new CountPackingCells(a, b, seed, flexible, price, radius, budget,
-                    count, storage, ranked, units, pack);
+                    count, slots, storage, ranked, units, pack);
             if (pack && !result.packed && padding != 0) {
                 budget.release(padding);
                 bytes -= padding;
@@ -117,7 +111,7 @@ final class CountPackingCells implements AutoCloseable {
     }
 
     private CountPackingCells(long[][] a, long[] b, long seed, long flexible, long[] price, int radius,
-                              PlanningBudget budget, int count, CountPackingValues.Width storage,
+                              PlanningBudget budget, int count, int slots, CountPackingValues.Width storage,
                               CountPackingSchedule.Ranked ranked, long[] units, boolean pack) {
         this.budget = budget;
         this.seed = seed;
@@ -176,11 +170,7 @@ final class CountPackingCells implements AutoCloseable {
             // Adjacent cells are in the new row units. Retain the raw
             // slack allowance, which also includes b mod u >= 0.
             if (units != null) this.price[axis] = Math.multiplyExact(units[axis], price[axis]);
-            // The unique overflow would mean a width of 2^63. Every row
-            // activity lies strictly within +/- 2^60, so a width of Long.MAX_VALUE
-            // induces the very same two cells, indexed -1 and 0.
-            long reach = gap / this.price[axis] / splits;
-            width[j] = reach == Long.MAX_VALUE ? reach : reach + 1;
+            width[j] = gap / this.price[axis] / splits + 1;
         }
         // Additive hash: all subsets of adjacent cells use the same precomputed shifts.
         delta = new int[1 << size];
@@ -188,13 +178,15 @@ final class CountPackingCells implements AutoCloseable {
             int bit = Integer.numberOfTrailingZeros(i);
             delta[i] = delta[i & (i - 1)] + (int) (0x9e3779b97f4a7c15L * (bit + 1) >>> (bit * 7));
         }
-        this.count = count;
+        first = new int[slots];
+        next = new int[count + 1];
+        masks = new long[count + 1];
+        hashes = new int[count + 1];
         int groups = (dimensions + 3) / 4;
         packed = pack && groups + size < dimensions && combine(groups);
         rows = packed ? groups : dimensions;
         this.stride = rows + (packed ? size : 0) + 1;
-        this.storage = packed ? CountPackingValues.Width.LONG : storage;
-        allocate(Math.min(count, PAGE));
+        values = new CountPackingValues((count + 1) * rows, packed ? CountPackingValues.Width.LONG : storage);
         subsets = new CountPackingExchange.Subsets(0, columns / 2, radius, flexible, budget, ranked != null);
     }
 
@@ -246,54 +238,16 @@ final class CountPackingCells implements AutoCloseable {
         return true;
     }
 
-    // Allocate only for actual left points. An unfinished table still
-    // supplies a legal neighborhood; it cannot prove a negative.
-    private void allocate(int n) {
-        blocks.add(new Block(new int[4 * n], new int[n], new int[n], new long[n],
-                new CountPackingValues(n * rows, storage)));
-    }
-
-    private boolean grow() {
-        int n = Math.min(count - points, PAGE);
-        long bytes = 256L + n * (32L + storage.bytes * rows);
-        if (!budget.tryReserveSpare(bytes)) return false;
-        memory += bytes;
-        allocate(n);
-        return true;
-    }
-
-    private boolean stream() {
-        if (points == 0) return true;
-        slots = Integer.highestOneBit(points * 4);
-        System.arraycopy(rightBase, 0, prefix, 0, stride - 1);
-        subsets.reset(columns / 2, columns);
-        streaming = true;
-        return false;
-    }
-
-    private int head(int h, int insert) {
-        h *= 0x9e3779b9;
-        int slot = (h ^ (h >>> 16)) & (slots - 1);
-        var first = blocks.get(slot / (PAGE * 4)).first;
-        int offset = slot % (PAGE * 4), previous = first[offset];
-        if (insert != 0) first[offset] = insert;
-        return previous;
-    }
-
     boolean step() {
-        if (streaming && indexed < points) {
-            int end = Math.min(points, indexed + PROBE_PAGE);
-            budget.wordOperations(2 * (end - indexed), 4 * (end - indexed));
-            while (indexed < end) {
-                var block = blocks.get(indexed / PAGE);
-                int pos = indexed % PAGE;
-                block.next[pos] = head(block.hashes[pos], ++indexed);
-            }
-            return false;
-        }
         if (probing) return probe();
         long mask = subsets.next();
-        if (mask == -1L) return streaming || stream();
+        if (mask == -1L) {
+            if (streaming || points == 0) return true;
+            System.arraycopy(rightBase, 0, prefix, 0, stride - 1);
+            subsets.reset(columns / 2, columns);
+            streaming = true;
+            return false;
+        }
         int from = subsets.changed * stride;
         int ops = (streaming ? 4 : 2) * axes.length;
         if (subsets.changed < subsets.count) {
@@ -311,7 +265,7 @@ final class CountPackingCells implements AutoCloseable {
             prefix[from + stride - 1] = credit;
         }
         int code = 0, active = 0;
-        budget.wordOperations(ops, streaming ? 0 : rows + 2);
+        budget.wordOperations(ops, streaming ? 0 : rows + 5);
         for (int j = 0; j < axes.length; j++) {
             int i = axes[j];
             long value = prefix[from + (packed ? rows + j : i)], cell = Math.floorDiv(value, width[j]);
@@ -332,14 +286,20 @@ final class CountPackingCells implements AutoCloseable {
             probing = true;
             return probe();
         } else {
-            if (points > 0 && points % PAGE == 0 && !grow()) return stream();
-            var block = blocks.get(points / PAGE);
-            int pos = points++ % PAGE;
-            block.hashes[pos] = code;
-            block.masks[pos] = mask;
-            block.values.put(prefix, from, pos * rows, rows);
+            int slot = slot(code);
+            int p = ++points;
+            hashes[p] = code;
+            masks[p] = mask;
+            next[p] = first[slot];
+            first[slot] = p;
+            values.put(prefix, from, p * rows, rows);
         }
         return false;
+    }
+
+    private int slot(int h) {
+        h *= 0x9e3779b9;
+        return (h ^ (h >>> 16)) & (first.length - 1);
     }
 
     private boolean probe() {
@@ -349,23 +309,22 @@ final class CountPackingCells implements AutoCloseable {
             if (link == 0) {
                 if (bucket < 0) { probing = false; break; }
                 currentHash = hash - delta[bucket];
-                link = head(currentHash, 0);
+                link = first[slot(currentHash)];
                 bucket = bucket == 0 ? -1 : (bucket - 1) & neighbors;
                 probes++;
                 continue;
             }
             visits++;
-            var block = blocks.get((link - 1) / PAGE);
-            int p = (link - 1) % PAGE;
-            link = block.next[p];
-            if (block.hashes[p] != currentHash) continue;
+            int p = link;
+            link = next[p];
+            if (hashes[p] != currentHash) continue;
             int j = 0;
             int base = p * rows;
             // Entries in the same cell often fail on the same row.
             // Start there, wrapping once before accepting a witness.
             int k = blocker;
             while (j < rows) {
-                long left = block.values.get(base + k), limit = prefix[offset + k];
+                long left = values.get(base + k), limit = prefix[offset + k];
                 if (packed ? ((limit - left) & GUARD) != GUARD : left > limit) break;
                 if (++k == rows) k = 0;
                 j++;
@@ -373,7 +332,7 @@ final class CountPackingCells implements AutoCloseable {
             compared += Math.min(rows, j + 1) * (packed ? 2 : 1);
             blocker = k;
             if (j == rows) {
-                solution = seed ^ block.masks[p] ^ right;
+                solution = seed ^ masks[p] ^ right;
                 feasible = true;
                 break;
             }
@@ -385,7 +344,6 @@ final class CountPackingCells implements AutoCloseable {
     boolean feasible() { return feasible; }
     long assignment() { return solution; }
     @Override public void close() {
-        blocks.clear();
         budget.release(memory);
         memory = 0;
     }

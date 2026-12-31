@@ -18,7 +18,8 @@ public final class StorageBusAdapter implements StorageGraphAdapter {
 
     public static boolean nativeHandler(Class<?> type) {
         return type == MEInventoryHandler.class ||
-                type.getName().equals("appeng.parts.storagebus.StorageBusPart$StorageBusInventory");
+                type.getName().equals("appeng.parts.storagebus.StorageBusPart$StorageBusInventory") ||
+                type.getName().equals("com.glodblock.github.extendedae.common.parts.base.PartSpecialStorageBus$StorageBusInventory");
     }
 
     @Override

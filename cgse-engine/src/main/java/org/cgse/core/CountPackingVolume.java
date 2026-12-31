@@ -55,8 +55,8 @@ final class CountPackingVolume implements AutoCloseable {
     private enum Stage { ROWS, TEMPERATURE, MOMENTS, POSTERIOR, ODDS, TABLES, DRAW }
     private Stage stage = Stage.ROWS;
 
-    static CountPackingVolume create(CountPackingStructure s, Prior p, PlanningBudget b, long epoch) {
-        if (p == null || s.span != null) return null;
+    static CountPackingVolume create(CountPackingStructure s, Prior p, PlanningBudget b, long available, long epoch) {
+        if (p == null || s.span != null || available < s.profit.length * 4L) return null;
         double gap = -s.target, mean = 0, loss = 0;
         for (int i = 0; i < s.profit.length; i++) {
             gap += p.point[i] * s.profit[i];
@@ -74,7 +74,6 @@ final class CountPackingVolume implements AutoCloseable {
         if (!(gap > 0) || !(mean > 0) || n < 2) return null;
         int d = s.matrix.length + 2, prefix = Math.max(1, n - TAIL);
         int suffix = 1 << (n - prefix), words = (suffix + 63) >>> 6, groups = (prefix + BLOCK - 1) / BLOCK;
-        if (groups > Integer.MAX_VALUE / WIDTH) return null;
         long bytes = 8192L + 2L * p.rank.length + 160L * (d + n) + 8L * d * (d + 2L * n);
         // Only earlier blocks contribute to each prefix decision. Sum
         // ceil(j / BLOCK) over j in [0, prefix), not a rectangular table.
@@ -82,7 +81,12 @@ final class CountPackingVolume implements AutoCloseable {
         long oddsBlocks = BLOCK * full * (full + 1) / 2 + (full + 1) * partial;
         bytes += (long) WIDTH * (oddsBlocks + (long) groups * (d - 1)) * 8 + 16L * suffix;
         bytes += 8L * (d - 1) * (suffix + (suffix + 1L) * words);
-        if (!b.tryReserveSpare(bytes)) return null;
+        // A complete draw needs, at a minimum, the inverse updates, lookup tables
+        // and one pass over the prefix. Never take a full restart for setup alone.
+        long startup = (long) n * d * d + (long) groups * WIDTH * (d - 1)
+                + (long) prefix * (prefix - 1) * d / 2;
+        // This auxiliary proposal must not evict another unfinished search.
+        if (available < startup || !b.tryReserveSpare(bytes)) return null;
         try {
             var sampler = new CountPackingVolume(s, p, b, n, gap, mean / s.profit.length, epoch, bytes);
             bytes = 0;
@@ -126,13 +130,22 @@ final class CountPackingVolume implements AutoCloseable {
     }
 
     /** One row, factor update or proposal. All work goes to the caller's clock. */
-    // The first prefix reproduces the corner. Later draws alternate an
-    // unconstrained price with a tilted one. Rotate ordering only after
-    // completing both kinds of draw and before starting a fresh prefix.
-    boolean canRotate() { return samples > 2 && cursor == 0; }
-
-    boolean advance() {
-        budget.checkpoint();
+    boolean advance(long grant) {
+        // No new offer, full setup or repeated RNG draw at a budget boundary.
+        // A time-slice pause is handled by the owner, not this trial grant.
+        long remaining = Math.min(grant, budget.remainingWork());
+        if (remaining <= 0) return true;
+        int d = inverse.length;
+        long need = switch (stage) {
+            case ROWS -> fixed.length + n + m;
+            case TEMPERATURE -> 5L * fixed.length;
+            case MOMENTS -> 8L * n + 8;
+            case POSTERIOR -> 3L * d * d + 6L * d + 10;
+            case ODDS -> WIDTH + 2L * BLOCK * d;
+            case TABLES -> cursor < groups ? WIDTH : choices * 6L;
+            case DRAW -> cursor < prefix ? groups + 5L : (long) rows.length * (groups + words + TAIL + 1);
+        };
+        if (remaining < need) return true;
         switch (stage) {
             case ROWS -> {
                 row(index++);
@@ -165,7 +178,7 @@ final class CountPackingVolume implements AutoCloseable {
             }
             case DRAW -> {
                 if (cursor < prefix) {
-                    draw();
+                    draw(remaining);
                 } else {
                     int bits = complete();
                     if (bits >= 0) { finish(bits); return true; }
@@ -322,11 +335,11 @@ final class CountPackingVolume implements AutoCloseable {
         budget.wordOperations(4 * choices, (words + 10) * choices);
     }
 
-    private void draw() {
+    private void draw(long remaining) {
         if (cursor == 0) Arrays.fill(assignment, 0);
         int terms = 0, from = cursor;
-        int stop = Math.min(prefix, cursor + BLOCK);
-        while (cursor < stop) {
+        long limit = Math.min(CountPortfolioPolicy.MIN_QUANTUM, remaining) * 4;
+        while (cursor < prefix) {
             int j = cursor++;
             // The first trial prefix preserves the LP corner. In a zero-cost
             // face, symmetric Bernoulli flips can otherwise destroy a sparse
@@ -340,6 +353,7 @@ final class CountPackingVolume implements AutoCloseable {
                 choose = random.nextDouble() * (1 + Math.exp(-logit)) < 1.;
             }
             if (choose) assignment[j / BLOCK] |= 1 << (j % BLOCK);
+            if (3L * (terms + groups) + 17L * (cursor - from + 1) + groups > limit) break;
         }
         budget.wordOperations(terms + (samples == 0 ? 1 : 8) * (cursor - from), terms + cursor - from + (from == 0 ? groups : 0));
     }

@@ -15,6 +15,7 @@ import static java.math.BigInteger.*;
  * Boundary inputs remain visible to upstream planning in the forward fold.
  */
 final class UniqueRegionPeriod<K> implements AutoCloseable {
+    private final PlanningBudget.Charges charges = new PlanningBudget.Charges();
     private enum Phase { INDEX, INPUTS, RETURNS, RATE, PROPAGATE, GCD, END_STOCK, UNDO, REPLAY, SEEDS, CHECK, DONE }
     private Phase phase = Phase.INDEX;
     private final List<GraphRecipe<K>> recipes;
@@ -31,16 +32,10 @@ final class UniqueRegionPeriod<K> implements AutoCloseable {
     private final Map<K, Long> seeds = new LinkedHashMap<>();
     private final ArrayDeque<Integer> ready = new ArrayDeque<>();
     private final List<PlanStep> reverse = new ArrayList<>();
-    private long memory;
-    private int[] precision;
+    private final long allowance;
+    private long work, memory;
     private BigInteger[] remaining, deficit, held, outputSize;
-    private boolean cyclic, ratesOnly, stocked, multipleUnits, revisited;
-
-    /** A shared producer, another demand on an already priced recipe or a
-     * partially undone batch turns the one-pass proposal into feedback. */
-    boolean feedback() {
-        return shared != null || revisited;
-    }
+    private boolean cyclic, ratesOnly, stocked, multipleUnits;
     private RegionGainCycle<K> rate;
     private int parallelism = 1;
     private Map<K, Long> catalystStock;
@@ -75,10 +70,7 @@ final class UniqueRegionPeriod<K> implements AutoCloseable {
     private boolean fixed;
     private boolean[] queued;
     private BigInteger repeats = ZERO;
-    private int cursor, unfinished;
-    private long updates;
-    private BigInteger[] anchor;
-    private int belowAnchor;
+    private int cursor, updates, unfinished;
     private SummaryComputation<K> replay;
     private SharedReturnPeriod<K> shared;
     private PlanStep body;
@@ -98,12 +90,14 @@ final class UniqueRegionPeriod<K> implements AutoCloseable {
         this.force = force;
         this.budget = budget;
         int n = recipes.size();
-        if (n < 2 || !reserve(4096L + 2048L * n)) {
+        allowance = Math.min(1L << 20, budget.remainingWork() / 8);
+        // A short repeated component often needs just one pass per stage.
+        // Size admission by the actual width, keeping the same work share.
+        if (n < 2 || n > 1024 || allowance < 4L * n || !reserve(4096L + 2048L * n)) {
             phase = Phase.DONE;
             return;
         }
         queued = new boolean[n];
-        precision = new int[n];
         remaining = new BigInteger[n];
         deficit = new BigInteger[n];
         held = new BigInteger[n];
@@ -161,14 +155,21 @@ final class UniqueRegionPeriod<K> implements AutoCloseable {
 
     boolean step() {
         if (phase == Phase.DONE) return true;
-        for (int i = 0; i < 16 && phase != Phase.DONE; i++) {
-            // SummaryComputation already charges its frame and port work.
-            // A resumed replay performs no new regional transition.
-            if (phase != Phase.REPLAY) budget.check();
-            advance();
-            if (phase == Phase.REPLAY || budget.yieldRequested()) break;
+        long start = budget.threadTicks();
+        try {
+            for (int i = 0; i < 16 && phase != Phase.DONE; i++) {
+                if (work + charges.pending(budget, start) >= allowance || budget.remainingWork() < 1024) {
+                    finish("quota");
+                    break;
+                }
+                budget.check();
+                advance();
+                if (phase == Phase.REPLAY) break;
+            }
+            return phase == Phase.DONE;
+        } finally {
+            work += charges.add(budget, start);
         }
-        return phase == Phase.DONE;
     }
 
     private void advance() {
@@ -201,8 +202,9 @@ final class UniqueRegionPeriod<K> implements AutoCloseable {
             case INPUTS -> {
                 if (inputCursor == recipes.size()) { phase = Phase.INDEX; return; }
                 var recipe = recipes.get(inputCursor++);
-                if (!recipe.configurationInputs().isEmpty()) { finish("ports"); return; }
-                if (!reserve(128L * (recipe.inputs().size() + (long) recipe.outputs().size()))) { finish("memory"); return; }
+                if (recipe.inputs().size() > 32 || recipe.outputs().size() > 32 ||
+                        !recipe.configurationInputs().isEmpty()) { finish("ports"); return; }
+                if (!reserve(128L * (recipe.inputs().size() + recipe.outputs().size()))) { finish("memory"); return; }
                 for (K key : recipe.inputs().keySet()) {
                     budget.check();
                     consumed.add(key);
@@ -311,7 +313,10 @@ final class UniqueRegionPeriod<K> implements AutoCloseable {
 
     private void index(int i) {
         var recipe = recipes.get(i);
-        if (!recipe.configurationInputs().isEmpty()) {
+        // The rate calculation and its replay both yield between ports.
+        // Ordinary propagation still visits one whole recipe at a time.
+        if (cyclic && !fixed && recipe.inputs().size() > 32) ratesOnly = true;
+        if ((!ratesOnly && recipe.inputs().size() > 32) || !recipe.configurationInputs().isEmpty()) {
             finish("ports");
             return;
         }
@@ -336,8 +341,8 @@ final class UniqueRegionPeriod<K> implements AutoCloseable {
         stocked |= held[i].signum() > 0;
         multipleUnits |= outputSize[i].compareTo(ONE) > 0;
         deficit[i] = gap(i, ZERO);
-        if (!trackWidth(i, Math.max(remaining[i].bitLength(), Math.max(deficit[i].bitLength(), held[i].bitLength())))) return;
-        if (remaining[i].signum() < 0) finish("range");
+        if (remaining[i].signum() < 0 || remaining[i].bitLength() > 256 ||
+                deficit[i].bitLength() > 256 || held[i].bitLength() > 256) finish("range");
         else if (!fixed && (deficit[i].signum() > 0 || minimumRuns != null && minimumRuns[i] != null)) enqueue(i);
     }
 
@@ -380,20 +385,14 @@ final class UniqueRegionPeriod<K> implements AutoCloseable {
         var more = deficit[i].signum() > 0 ? CheckedAmounts.ceilDiv(deficit[i], outputSize[i]) : ZERO;
         // All products are made by the same runs. A terminal floor and
         // feedback demand overlap, and previous rounds already count.
-        if (minimumRuns != null && minimumRuns[i] != null) {
-            var floor = minimumRuns[i].subtract(remaining[i]);
-            if (more.compareTo(floor) < 0) {
-                // A one-off lower bound can grow the other deficits while
-                // still making progress. Do not compare across that advance.
-                more = floor;
-                anchor = null;
-            }
-        }
-        if (more.signum() <= 0) return;
-        if (remaining[i].signum() > 0) revisited = true;
+        if (minimumRuns != null && minimumRuns[i] != null)
+            more = more.max(minimumRuns[i].subtract(remaining[i]));
         remaining[i] = remaining[i].add(more);
-        if (!trackWidth(i, remaining[i].bitLength())) return;
-        if (!setDeficit(i, deficit[i].subtract(more.multiply(outputSize[i])))) return;
+        if (remaining[i].bitLength() > 256 || ++updates > 128 * recipes.size() + 1024) {
+            finish("propagation_limit");
+            return;
+        }
+        deficit[i] = deficit[i].subtract(more.multiply(outputSize[i]));
         for (var port : recipes.get(i).inputs().entrySet()) {
             budget.check();
             Integer j = producer.get(port.getKey());
@@ -403,59 +402,19 @@ final class UniqueRegionPeriod<K> implements AutoCloseable {
             // complete loop, even when spending that token would save the
             // final return. Never discard surplus produced by earlier runs.
             if (preserve && demandedTerminals != null && !demandedTerminals.isEmpty() &&
-                    remaining[j].signum() == 0 && deficit[j].signum() < 0) {
-                anchor = null;
-                deficit[j] = ZERO;
-            }
-            if (!setDeficit(j, deficit[j].add(more.multiply(valueOf(port.getValue()))))) return;
+                    remaining[j].signum() == 0) deficit[j] = deficit[j].max(ZERO);
+            deficit[j] = deficit[j].add(more.multiply(valueOf(port.getValue())));
             if (deficit[j].signum() > 0) enqueue(j);
         }
-        updates++;
-        if (ready.isEmpty()) return;
-        // Compare the whole outstanding demand with an exponentially spaced
-        // checkpoint. A componentwise return or increase means this proposal
-        // is recycling work. Abandon this candidate only, never derive UNSAT.
-        if (anchor != null && belowAnchor == 0) {
-            finish("noncontracting_feedback");
-        } else if (anchor == null || (updates & (updates - 1)) == 0) {
-            budget.operations(PlanningBudget.Operation.SCAN, 0, deficit.length);
-            anchor = deficit.clone();
-            belowAnchor = 0;
-        }
-    }
-
-    private boolean setDeficit(int i, BigInteger value) {
-        if (!trackWidth(i, value.bitLength())) return false;
-        if (anchor != null) {
-            if (deficit[i].compareTo(anchor[i]) < 0) belowAnchor--;
-            if (value.compareTo(anchor[i]) < 0) belowAnchor++;
-        }
-        deficit[i] = value;
-        return true;
-    }
-
-    private boolean trackWidth(int i, int bits) {
-        // The fixed allocation includes a machine word per scalar; wider
-        // counts, deficits, stock and checkpoint limbs share a high-water mark.
-        if (bits <= Long.SIZE) return true;
-        budget.operations(PlanningBudget.Operation.INTEGER, bits, 1);
-        int words = (bits - 1) / Long.SIZE;
-        if (words > precision[i]) {
-            if (!reserve(64L * (words - precision[i]))) { finish("memory"); return false; }
-            precision[i] = words;
-        }
-        return true;
     }
 
     private void change(int i, BigInteger runs) {
         held[i] = held[i].add(outputSize[i].multiply(runs));
-        if (!trackWidth(i, held[i].bitLength())) return;
         for (var port : recipes.get(i).inputs().entrySet()) {
             budget.check();
             Integer j = producer.get(port.getKey());
             if (j == null) continue;
             held[j] = held[j].subtract(runs.multiply(valueOf(port.getValue())));
-            if (!trackWidth(j, held[j].bitLength())) return;
             if (runs.signum() < 0 && remaining[j].signum() > 0 && held[j].compareTo(outputSize[j]) >= 0) enqueue(j);
         }
     }
@@ -463,14 +422,13 @@ final class UniqueRegionPeriod<K> implements AutoCloseable {
     private void undo(int i) {
         queued[i] = false;
         if (held[i].compareTo(outputSize[i]) < 0) return;
-        if (!reserve(512L + 8L * precision[i])) {
+        if (memory >= (8L << 20) || !reserve(512)) {
             finish("memory");
             return;
         }
         var runs = held[i].divide(outputSize[i]).min(remaining[i]);
         remaining[i] = remaining[i].subtract(runs);
         if (remaining[i].signum() == 0) unfinished--;
-        else revisited = true;
         reverse.add(PlanStep.batch(recipes.get(i).id(), runs));
         change(i, runs.negate());
     }

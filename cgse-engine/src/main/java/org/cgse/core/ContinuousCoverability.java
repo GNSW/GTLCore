@@ -9,9 +9,10 @@ import java.util.*;
 /**
  * Continuous coverability via the state equation and forward/reverse firing
  * supports (Fraca-Haddad characterization). Drains reduce covering to reaching.
- * A positive answer concerns the relaxation alone. Resource refusal is UNKNOWN.
+ * A local cutoff is UNKNOWN; a positive answer is not an integer execution plan.
  */
 final class ContinuousCoverability<K> implements AutoCloseable {
+    private final PlanningBudget.Charges charges = new PlanningBudget.Charges();
 
     enum Result {
         POSSIBLE,
@@ -19,169 +20,95 @@ final class ContinuousCoverability<K> implements AutoCloseable {
         UNKNOWN
     }
 
-    private record Transition(List<Integer> inputs, List<Integer> outputs) {}
+    private record Transition(Map<Integer, BigInteger> inputs, Map<Integer, BigInteger> outputs) {}
 
     private final RecipeCountModel<K> model;
     private final PlanningBudget budget;
     private final List<Transition> transitions = new ArrayList<>();
     private final List<ExactLinearProgram.Constraint> equations = new ArrayList<>();
     private final BitSet active = new BitSet(), support = new BitSet();
-    private ExactLinearProgram.RowBuilder[] net;
     private ExactLinearProgram solving;
-    private ExactRational[] counts;
-    private Closure closure;
-    private BitSet forward;
-    private boolean saturated;
     private Result result;
-    private long memory;
-    private int recipeIndex, drainIndex, equationIndex;
+    private final long allowance;
+    private long work, memory;
 
-    ContinuousCoverability(RecipeCountModel<K> model, PlanningBudget budget, ExactRational[] counts) {
+    ContinuousCoverability(RecipeCountModel<K> model, PlanningBudget budget) {
         this.model = model;
         this.budget = budget;
-        for (K key : model.keys) {
-            budget.check();
-            if (PlanningInventory.exactAmount(model.stock, key).compareTo(model.goal(key)) < 0) {
-                // Transition maps plus both signs of the state equation.
-                // The LP separately owns its tableau, prices and basis.
-                int keys = model.keys.size();
-                long columns = model.recipes.size() + (long) keys + Math.min(keys, model.external.size());
-                long base = 4096L + 1536L * (model.recipes.size() + 3L * keys);
-                // Two signs per balance, at most one zero bound per
-                // transition and two constraints for the support objective.
-                if (columns + 2L * keys + 2 > Integer.MAX_VALUE - 8L ||
-                        model.incidences > (Long.MAX_VALUE - base) / 448L) {
-                    result = Result.UNKNOWN;
-                    return;
-                }
-                long bytes = base + 448L * model.incidences;
-                if (!budget.tryReserveAfterCache(bytes)) result = Result.UNKNOWN;
-                else {
-                    memory = bytes;
-                    if (counts != null && counts.length == model.recipes.size()) this.counts = counts;
-                    net = new ExactLinearProgram.RowBuilder[keys];
-                }
-                return;
-            }
+        allowance = Math.min(750_000, budget.remainingWork() / 4);
+        if (model.recipes.size() > 64 || model.keys.size() > 64 || !budget.tryReserve(512L << 10)) {
+            result = Result.UNKNOWN;
+            return;
         }
-        result = Result.POSSIBLE;
+        memory = 512L << 10;
+        // A work limit or cancellation can interrupt construction before
+        // QuantityAnalysis owns this continuation.
+        try {
+            initialize();
+        } catch (RuntimeException | Error failure) {
+            close();
+            throw failure;
+        }
     }
 
-    private void add(int place, long change) {
-        if (change == 0) return;
-        if (net[place] == null) net[place] = new ExactLinearProgram.RowBuilder();
-        net[place].add(transitions.size(), BigInteger.valueOf(change));
-    }
-
-    /** Record each incident coefficient once, including both directions of
-     * a returned key even when its net change is zero. */
-    private void build() {
-        if (recipeIndex < model.recipes.size()) {
-            if (counts != null) {
-                if (counts[recipeIndex].signum() < 0) {
-                    counts = null;
-                    support.clear();
-                } else if (counts[recipeIndex].signum() > 0) support.set(recipeIndex);
-            }
-            var recipe = model.recipes.get(recipeIndex++);
-            var inputs = new ArrayList<Integer>();
-            var outputs = new ArrayList<Integer>();
-            for (var port : recipe.inputs().entrySet()) {
+    private void initialize() {
+        if (model.keys.stream().allMatch(key -> PlanningInventory.exactAmount(model.stock, key).compareTo(model.goal(key)) >= 0)) {
+            finish(Result.POSSIBLE);
+            return;
+        }
+        for (GraphRecipe<K> recipe : model.recipes) {
+            Map<Integer, BigInteger> inputs = new LinkedHashMap<>(), outputs = new LinkedHashMap<>();
+            for (K key : model.keys) {
                 budget.check();
-                var key = port.getKey();
-                var id = model.ids.get(key);
-                if (id == null) continue;
-                long in = port.getValue() - recipe.configurationInputs().getOrDefault(key, 0L);
-                if (in > 0) inputs.add(id);
-                add(id, RecipeCountModel.change(recipe, key));
-            }
-            for (var port : recipe.executionOutputs().entrySet()) {
-                budget.check();
-                var id = model.ids.get(port.getKey());
-                if (id == null || port.getValue() <= 0) continue;
-                outputs.add(id);
-                if (!recipe.inputs().containsKey(port.getKey())) add(id, port.getValue());
+                long in = recipe.inputs().getOrDefault(key, 0L) - recipe.configurationInputs().getOrDefault(key, 0L);
+                long out = recipe.outputs().getOrDefault(key, 0L);
+                if (in > 0) inputs.put(model.ids.get(key), BigInteger.valueOf(in));
+                if (out > 0) outputs.put(model.ids.get(key), BigInteger.valueOf(out));
             }
             transitions.add(new Transition(inputs, outputs));
-        } else if (drainIndex < model.keys.size()) {
-            int i = drainIndex++;
-            add(i, -1);
-            transitions.add(new Transition(List.of(i), List.of()));
-            if (model.external.contains(model.keys.get(i))) {
-                add(i, 1);
-                transitions.add(new Transition(List.of(), List.of(i)));
-            }
-        } else {
-            int i = equationIndex++;
-            K key = model.keys.get(i);
-            BigInteger difference = model.goal(key).subtract(PlanningInventory.exactAmount(model.stock, key));
-            var row = net[i].build(difference);
-            if (counts != null) extendPoint(row, difference);
-            var opposite = new ExactLinearProgram.RowBuilder();
-            for (var term : row.terms().entrySet()) {
-                budget.operation(PlanningBudget.Operation.SCAN, 0);
-                opposite.add(term.getKey(), term.getValue().negate());
-            }
-            equations.add(row);
-            equations.add(opposite.build(difference.negate()));
-            if (equationIndex == model.keys.size()) {
-                net = null;
-                active.set(0, transitions.size());
-                if (counts != null) {
-                    counts = null;
-                    closure = new Closure(false);
+        }
+        for (int i = 0; i < model.keys.size(); i++) {
+            transitions.add(new Transition(Map.of(i, BigInteger.ONE), Map.of()));
+            if (model.external.contains(model.keys.get(i))) transitions.add(new Transition(Map.of(), Map.of(i, BigInteger.ONE)));
+        }
+        for (int i = 0; i < model.keys.size(); i++) {
+            Map<Integer, BigInteger> terms = new LinkedHashMap<>(), reversed = new LinkedHashMap<>();
+            for (int t = 0; t < transitions.size(); t++) {
+                var transition = transitions.get(t);
+                BigInteger change = transition.outputs().getOrDefault(i, BigInteger.ZERO).subtract(transition.inputs().getOrDefault(i, BigInteger.ZERO));
+                if (change.signum() != 0) {
+                    terms.put(t, change);
+                    reversed.put(t, change.negate());
                 }
             }
+            K key = model.keys.get(i);
+            BigInteger difference = model.goal(key).subtract(PlanningInventory.exactAmount(model.stock, key));
+            equations.add(new ExactLinearProgram.Constraint(terms, difference));
+            equations.add(new ExactLinearProgram.Constraint(reversed, difference.negate()));
         }
-    }
-
-    /** Extend the exact quantity point to the state equation. Only excess
-     * stock may be drained. Only external keys can import a deficit. If the
-     * point cannot be used, start support maximization without any exclusions. */
-    private void extendPoint(ExactLinearProgram.Constraint row, BigInteger difference) {
-        try {
-            var sum = new ExactRational.LinearSum();
-            sum.add(difference.negate(), ExactRational.ONE);
-            int drain = -1, source = -1;
-            for (var term : row.terms().entrySet()) {
-                budget.operation(PlanningBudget.Operation.SCAN, 0);
-                int column = term.getKey();
-                if (column < counts.length) {
-                    if (counts[column].signum() == 0) continue;
-                    budget.check();
-                    sum.add(term.getValue(), counts[column]);
-                } else if (term.getValue().signum() > 0) source = column;
-                else drain = column;
-            }
-            int balance = sum.divide(BigInteger.ONE).signum();
-            if (balance == 0) return;
-            int column = balance > 0 ? drain : source;
-            if (column >= 0) {
-                support.set(column);
-                return;
-            }
-        } catch (ExactRational.PrecisionLimit ignored) {
-            // An oversized sum invalidates only this shortcut.
-        }
-        counts = null;
-        support.clear();
+        active.set(0, transitions.size());
     }
 
     boolean step() {
-        if (result != null) return true;
-        if (closure != null) return refine();
-        if (solving == null) budget.check();
-        if (equationIndex < model.keys.size()) {
-            build();
-            return false;
+        long before = budget.threadTicks();
+        try {
+            return advance();
+        } finally {
+            work += charges.add(budget, before);
         }
+    }
+
+    private boolean advance() {
+        budget.check();
+        if (result != null) return true;
+        if (work >= allowance) return finish(Result.UNKNOWN);
         if (solving == null) {
+            if (support.equals(active)) return refine();
             int slack = transitions.size();
             var constraints = new ArrayList<>(equations);
             Map<Integer, BigInteger> unseen = new LinkedHashMap<>();
             unseen.put(slack, BigInteger.ONE);
             for (int i = 0; i < transitions.size(); i++) {
-                budget.operation(PlanningBudget.Operation.SCAN, 0);
                 if (!active.get(i)) constraints.add(new ExactLinearProgram.Constraint(Map.of(i, BigInteger.ONE), BigInteger.ZERO));
                 else if (!support.get(i)) unseen.put(i, BigInteger.ONE.negate());
             }
@@ -202,91 +129,43 @@ final class ContinuousCoverability<K> implements AutoCloseable {
         solving = null;
         if (status == ExactLinearProgram.Result.INFEASIBLE) return finish(Result.BLOCKED);
         if (status != ExactLinearProgram.Result.OPTIMAL) return finish(Result.UNKNOWN);
-        boolean first = support.isEmpty();
-        for (int i = 0; i < transitions.size(); i++) {
-            budget.operation(PlanningBudget.Operation.SCAN, 0);
-            if (point[i].signum() > 0) support.set(i);
-        }
-        // A complete forward/reverse witness for the first feasible point
-        // suffices. Removing any transition requires the full possible support.
-        saturated = point[transitions.size()].signum() == 0 || support.equals(active);
-        if (first || saturated) closure = new Closure(false);
-        return false;
+        for (int i = 0; i < transitions.size(); i++) if (point[i].signum() > 0) support.set(i);
+        return point[transitions.size()].signum() == 0 ? refine() : false;
     }
 
     private boolean refine() {
-        if (!closure.step()) return false;
-        var reached = closure.fired;
-        closure = null;
-        // An incomplete support can witness feasibility but cannot justify
-        // removing a single transition from the state equation.
-        if (!saturated && (support.isEmpty() || !reached.equals(support))) {
-            forward = null;
-            return false;
-        }
-        if (forward == null) {
-            forward = reached;
-            closure = new Closure(true);
-            return false;
-        }
-        forward.and(reached);
-        if (forward.isEmpty()) return finish(Result.BLOCKED);
-        if (forward.equals(support)) return finish(Result.POSSIBLE);
+        if (support.isEmpty()) return finish(Result.BLOCKED);
+        BitSet remaining = closure(false);
+        remaining.and(closure(true));
+        if (remaining.equals(support)) return finish(Result.POSSIBLE);
+        if (remaining.isEmpty()) return finish(Result.BLOCKED);
         active.clear();
-        active.or(forward);
-        forward = null;
+        active.or(remaining);
         support.clear();
         return false;
     }
 
-    private final class Closure {
-        private final BitSet places = new BitSet(), fired = new BitSet();
-        private final boolean reverse;
-        private int place, next;
-        private boolean changed;
-
-        Closure(boolean reverse) { this.reverse = reverse; }
-
-        boolean step() {
-            while (place < model.keys.size()) {
-                budget.operation(PlanningBudget.Operation.SCAN, 0);
-                K key = model.keys.get(place);
-                if (reverse ? model.goal(key).signum() > 0 :
-                        PlanningInventory.exactAmount(model.stock, key).signum() > 0) places.set(place);
-                place++;
-                if (budget.yieldRequested()) return false;
-            }
-            while (true) {
-                int t = support.nextSetBit(next);
-                if (t < 0) {
-                    if (!changed) return true;
-                    next = 0;
-                    changed = false;
-                    continue;
-                }
-                next = t + 1;
-                if (fired.get(t)) continue;
+    private BitSet closure(boolean reverse) {
+        BitSet places = new BitSet(), fired = new BitSet();
+        for (int i = 0; i < model.keys.size(); i++) {
+            K key = model.keys.get(i);
+            if (reverse ? model.goal(key).signum() > 0 : model.stock.getOrDefault(key, 0L) > 0) places.set(i);
+        }
+        boolean changed;
+        do {
+            changed = false;
+            for (int t = support.nextSetBit(0); t >= 0; t = support.nextSetBit(t + 1)) {
                 budget.check();
+                if (fired.get(t)) continue;
                 var transition = transitions.get(t);
                 var inputs = reverse ? transition.outputs() : transition.inputs();
-                var outputs = reverse ? transition.inputs() : transition.outputs();
-                if (enabled(inputs)) {
-                    fired.set(t);
-                    budget.wordOperations(0, outputs.size());
-                    outputs.forEach(places::set);
-                    changed = true;
-                }
-                if (budget.yieldRequested()) return false;
+                if (inputs.keySet().stream().anyMatch(i -> !places.get(i))) continue;
+                fired.set(t);
+                (reverse ? transition.inputs() : transition.outputs()).keySet().forEach(places::set);
+                changed = true;
             }
-        }
-
-        private boolean enabled(List<Integer> ports) {
-            for (int i : ports) {
-                budget.operation(PlanningBudget.Operation.SCAN, 0);
-                if (!places.get(i)) return false;
-            }
-            return true;
-        }
+        } while (changed);
+        return fired;
     }
 
     Result result() {
@@ -302,13 +181,6 @@ final class ContinuousCoverability<K> implements AutoCloseable {
     @Override
     public void close() {
         if (solving != null) solving.close();
-        solving = null;
-        closure = null;
-        forward = null;
-        net = null;
-        counts = null;
-        equations.clear();
-        transitions.clear();
         budget.release(memory);
         memory = 0;
     }

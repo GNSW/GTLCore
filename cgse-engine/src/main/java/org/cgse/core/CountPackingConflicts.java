@@ -22,7 +22,7 @@ final class CountPackingConflicts implements AutoCloseable {
         // Includes the bounded clause-selection scratch and all incidence/trail
         // arrays. An optional refusal leaves the paid enumeration untouched.
         long bytes = 8192L + 48L * (size + 1);
-        if (depth < 0 || !budget.tryReserveSpare(bytes)) return null;
+        if (depth < 0 || !budget.tryReserve(bytes)) return null;
         CountPackingConflicts result = null;
         try {
             result = new CountPackingConflicts(size, budget, bytes);

@@ -9,6 +9,13 @@ import java.util.*;
 /** Bounded colored-incidence automorphism search and exact Boolean lex leaders. */
 final class CountSymmetry implements AutoCloseable {
 
+    private static final class Stop extends RuntimeException {
+
+        Stop() {
+            super(null, null, false, false);
+        }
+    }
+
     private record Edge(int color, BigInteger coefficient) {}
 
     private record Color(Object previous, List<Edge> edges) {}
@@ -20,19 +27,20 @@ final class CountSymmetry implements AutoCloseable {
     private final List<int[]> generators = new ArrayList<>();
     private final List<ExactLinearProgram.Constraint> leaders = new ArrayList<>();
     private int[] colors, rowColors, image, inverse, order, cursor;
-    private int depth, anchor, target;
-    private long memory;
+    private int depth, anchor, target, attempts;
+    private long work, memory;
     private CountCdcl search;
     private BigInteger[] counts;
     private boolean complete, infeasible, prepared, solving;
+    private final long allowance;
 
-    CountSymmetry(List<ExactLinearProgram.Constraint> rows, BigInteger[] low, BigInteger[] high, PlanningBudget budget) {
+    CountSymmetry(List<ExactLinearProgram.Constraint> rows, BigInteger[] low, BigInteger[] high, PlanningBudget budget, long allowance) {
         this.rows = rows;
         this.low = low;
         this.high = high;
         this.budget = budget;
-        // These are the independently verified symmetry certificate dimensions.
-        if (low.length < 2 || !CountProof.supportsSymmetry(low.length, rows.size(), 1)) {
+        this.allowance = Math.min(allowance, budget.remainingWork() / 8);
+        if (low.length > 192 || rows.size() > 1024 || low.length < 2 || this.allowance < 4096) {
             complete = true;
             return;
         }
@@ -42,7 +50,7 @@ final class CountSymmetry implements AutoCloseable {
         }
         long terms = rows.stream().mapToLong(r -> r.terms().size()).sum();
         long bytes = 2048 + 512L * low.length + 128L * rows.size() + 128L * terms;
-        if (!budget.tryReserve(bytes)) {
+        if (terms > 8192 || !budget.tryReserve(bytes)) {
             complete = true;
             return;
         }
@@ -53,73 +61,75 @@ final class CountSymmetry implements AutoCloseable {
         if (complete) return true;
         if (solving) {
             if (!search.step()) return false;
-            var decoded = search.counts();
+            counts = search.counts();
             infeasible = search.infeasible();
-            if (decoded != null) for (var row : rows) {
+            if (counts != null) for (var row : rows) {
                 var value = BigInteger.ZERO;
                 for (var e : row.terms().entrySet()) {
                     budget.check();
-                    value = value.add(e.getValue().multiply(decoded[e.getKey()]));
+                    value = value.add(e.getValue().multiply(counts[e.getKey()]));
                 }
                 if (value.compareTo(row.upper()) > 0) throw new IllegalStateException("Symmetry witness violates original row");
             }
-            counts = decoded;
             search.close();
             search = null;
             complete = true;
             budget.note("count_symmetry", "generators=" + generators.size() + "; witness=" + (counts != null) + "; proven_infeasible=" + infeasible);
             return true;
         }
-        budget.check();
-        if (!prepared) {
-            refine();
-            prepared = true;
-        }
-        if (image == null && !start()) return beginSolve();
-        if (depth == low.length) {
-            if (automorphism(image)) {
-                var terms = new TreeMap<Integer, BigInteger>();
-                for (int i = 0; i < image.length; i++) {
-                    budget.check();
-                    var weight = BigInteger.ONE.shiftLeft(image.length - i - 1);
-                    terms.merge(i, weight, BigInteger::add);
-                    terms.merge(image[i], weight.negate(), BigInteger::add);
-                }
-                terms.values().removeIf(v -> v.signum() == 0);
-                if (!terms.isEmpty()) {
-                    generators.add(image.clone());
-                    leaders.add(new ExactLinearProgram.Constraint(terms, BigInteger.ZERO));
-                }
-                image = null;
-                // The replay format carries up to 16 verified permutations.
-                if (!CountProof.supportsSymmetry(low.length, rows.size(), generators.size() + 1)) return beginSolve();
-                return false;
+        try {
+            charge();
+            if (!prepared) {
+                refine();
+                prepared = true;
             }
-            undo();
-        }
-        int source = order[depth];
-        while (cursor[depth] < low.length) {
-            budget.check();
-            int position = cursor[depth]++;
-            // Identity first minimizes unrelated motion in a generator.
-            int destination = position == 0 ? source : position <= source ? position - 1 : position;
-            if (inverse[destination] >= 0 || colors[source] != colors[destination]) continue;
-            image[source] = destination;
-            inverse[destination] = source;
-            if (compatible(source)) {
-                depth++;
-                if (depth < low.length) {
-                    order[depth] = choose();
-                    cursor[depth] = 0;
+            if (image == null && !start()) return beginSolve();
+            if (depth == low.length) {
+                if (automorphism(image)) {
+                    var terms = new TreeMap<Integer, BigInteger>();
+                    for (int i = 0; i < image.length; i++) {
+                        charge();
+                        var weight = BigInteger.ONE.shiftLeft(image.length - i - 1);
+                        terms.merge(i, weight, BigInteger::add);
+                        terms.merge(image[i], weight.negate(), BigInteger::add);
+                    }
+                    terms.values().removeIf(v -> v.signum() == 0);
+                    if (!terms.isEmpty()) {
+                        generators.add(image.clone());
+                        leaders.add(new ExactLinearProgram.Constraint(terms, BigInteger.ZERO));
+                    }
+                    image = null;
+                    if (generators.size() == 4) return beginSolve();
+                    return false;
                 }
-                return false;
+                undo();
             }
-            image[source] = -1;
-            inverse[destination] = -1;
+            int source = order[depth];
+            while (cursor[depth] < low.length) {
+                charge();
+                int position = cursor[depth]++;
+                // Identity first minimizes unrelated motion in a generator.
+                int destination = position == 0 ? source : position <= source ? position - 1 : position;
+                if (inverse[destination] >= 0 || colors[source] != colors[destination]) continue;
+                image[source] = destination;
+                inverse[destination] = source;
+                if (compatible(source)) {
+                    depth++;
+                    if (depth < low.length) {
+                        order[depth] = choose();
+                        cursor[depth] = 0;
+                    }
+                    return false;
+                }
+                image[source] = -1;
+                inverse[destination] = -1;
+            }
+            if (depth == 1) image = null;
+            else undo();
+            return false;
+        } catch (Stop stopped) {
+            return beginSolve();
         }
-        if (depth == 1) image = null;
-        else undo();
-        return false;
     }
 
     private void refine() {
@@ -128,7 +138,7 @@ final class CountSymmetry implements AutoCloseable {
         rowColors = new int[m];
         for (int i = 0; i < n; i++) incident.add(new ArrayList<>());
         for (int r = 0; r < m; r++) for (int i : rows.get(r).terms().keySet()) {
-            budget.check();
+            charge();
             incident.get(i).add(r);
         }
         Comparator<Edge> sorted = Comparator.comparingInt(Edge::color).thenComparing(Edge::coefficient);
@@ -138,7 +148,7 @@ final class CountSymmetry implements AutoCloseable {
             for (int r = 0; r < m; r++) {
                 var edges = new ArrayList<Edge>();
                 for (var e : rows.get(r).terms().entrySet()) {
-                    budget.check();
+                    charge();
                     edges.add(new Edge(colors[e.getKey()], e.getValue()));
                 }
                 edges.sort(sorted);
@@ -150,7 +160,7 @@ final class CountSymmetry implements AutoCloseable {
             for (int i = 0; i < n; i++) {
                 var edges = new ArrayList<Edge>();
                 for (int r : incident.get(i)) {
-                    budget.check();
+                    charge();
                     edges.add(new Edge(nextRows[r], rows.get(r).terms().get(i)));
                 }
                 edges.sort(sorted);
@@ -166,15 +176,14 @@ final class CountSymmetry implements AutoCloseable {
 
     private boolean start() {
         while (anchor < low.length) {
-            budget.check();
+            charge();
             if (++target >= low.length) {
-                if (!generators.isEmpty()) return false; // Finished this orbit.
                 anchor++;
                 target = anchor;
                 continue;
             }
             if (colors[anchor] != colors[target]) continue;
-
+            if (++attempts > 8) return false;
             image = new int[low.length];
             inverse = new int[low.length];
             order = new int[low.length];
@@ -196,7 +205,7 @@ final class CountSymmetry implements AutoCloseable {
         for (int i = 0; i < low.length; i++) if (image[i] < 0) {
             int score = 0;
             for (int r : incident.get(i)) for (int j : rows.get(r).terms().keySet()) {
-                budget.check();
+                charge();
                 if (image[j] >= 0) score++;
             }
             if (score > bestScore) {
@@ -212,12 +221,12 @@ final class CountSymmetry implements AutoCloseable {
             boolean found = false;
             var row = rows.get(r);
             for (int s : incident.get(image[source])) {
-                budget.check();
+                charge();
                 if (rowColors[r] != rowColors[s]) continue;
                 var other = rows.get(s);
                 boolean matches = true;
                 for (var e : row.terms().entrySet()) {
-                    budget.check();
+                    charge();
                     int mapped = image[e.getKey()];
                     if (mapped >= 0 && !e.getValue().equals(other.terms().get(mapped))) {
                         matches = false;
@@ -225,7 +234,7 @@ final class CountSymmetry implements AutoCloseable {
                     }
                 }
                 if (matches) for (var e : other.terms().entrySet()) {
-                    budget.check();
+                    charge();
                     int previous = inverse[e.getKey()];
                     if (previous >= 0 && !e.getValue().equals(row.terms().get(previous))) {
                         matches = false;
@@ -247,7 +256,7 @@ final class CountSymmetry implements AutoCloseable {
         for (var row : rows) {
             var mapped = new TreeMap<Integer, BigInteger>();
             for (var e : row.terms().entrySet()) {
-                budget.check();
+                charge();
                 mapped.put(permutation[e.getKey()], e.getValue());
             }
             if (!original.contains(new ExactLinearProgram.Constraint(mapped, row.upper()))) return false;
@@ -269,16 +278,27 @@ final class CountSymmetry implements AutoCloseable {
         }
         var proof = new CountProof.Symmetry("count_symmetry", low.length, rows.stream().map(CountProof::row).toList(),
                 generators.stream().map(p -> Arrays.stream(p).boxed().toList()).toList(), leaders.stream().map(CountProof::row).toList());
-        if (CountProof.replay(proof, budget, CountProof::verify) != CountProof.Verdict.VERIFIED) {
+        long checking = 1024L + 8L * generators.size() * (low.length + rows.stream().mapToLong(r -> r.terms().size()).sum());
+        if (checking > budget.remainingWork() / 16) {
+            complete = true;
+            return true;
+        }
+        budget.charge(checking);
+        if (CountProof.verify(proof, checking) != CountProof.Verdict.VERIFIED) {
             complete = true;
             return true;
         }
         budget.exportProof(sink -> sink.add(proof));
         var input = new ArrayList<>(rows);
         input.addAll(leaders);
-        search = new CountCdcl(input, low, high, budget);
+        search = new CountCdcl(input, low, high, budget, allowance);
         solving = true;
         return false;
+    }
+
+    private void charge() {
+        budget.check();
+        if (++work > Math.min(65536, allowance / 4)) throw new Stop();
     }
 
     BigInteger[] counts() {

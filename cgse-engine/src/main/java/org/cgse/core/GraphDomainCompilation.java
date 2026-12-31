@@ -44,8 +44,6 @@ public final class GraphDomainCompilation<K> implements AutoCloseable {
     private AcyclicOrientation<K> orientation;
     private boolean needsOrientation;
     private long ports;
-    private int confirmed;
-    private AcyclicUnitFlow<K> conversion;
     private AcyclicUnitFlow.Hint<K> unitFlow;
     private record Request<K>(K target, long amount, Map<K, Long> stock, Set<K> external,
                               Map<K, Long> seeds, boolean force) {}
@@ -114,16 +112,29 @@ public final class GraphDomainCompilation<K> implements AutoCloseable {
     }
 
     private void orient() {
-        // A completed DFS without a back edge or displaced coproduct
-        // already respects every port. Don't charge ordinary DAGs twice.
-        if (request == null || recipes.isEmpty() || !needsOrientation) { phase = 2; return; }
-        conversion = AcyclicUnitFlow.open(recipes, request.stock(), request.external(), request.seeds().keySet(),
-                request.target(), request.amount(), request.force(), budget);
-        if (conversion == null) orientNormally();
-        else phase = 6;
-    }
-
-    private void orientNormally() {
+        if (request == null || recipes.isEmpty()) { phase = 2; return; }
+        if (budget.acyclicUnitFlow() && request.seeds().isEmpty()) {
+            var hint = AcyclicUnitFlow.propose(recipes, request.stock(), request.external(), Map.of(),
+                    request.target(), request.amount(), request.force(), budget);
+            if (hint != null && hint.order().size() == order.size()) {
+                // The optional block has at most 64 keys and a delivery.
+                long bytes = 512L + 128L * (hint.counts().size() + hint.order().size() + hint.missing().size());
+                if (budget.tryReserve(bytes)) {
+                    memory += bytes;
+                    int id = 0;
+                    for (K key : hint.order()) {
+                        budget.compilationCheck();
+                        if (order.replace(key, id++) == null) throw new IllegalStateException("Foreign flow key");
+                    }
+                    unitFlow = hint;
+                    phase = 2;
+                    return;
+                }
+            }
+        }
+        // A completed DFS without a back edge or displaced coproduct already
+        // respects every port. Do not tax ordinary DAGs for another partition.
+        if (!needsOrientation) { phase = 2; return; }
         long estimate = 544L * order.size() + 384L * recipes.size() + 32L * ports;
         if (estimate > budget.availableBytes()) {
             budget.note("acyclic_orientation", "structural_fallback; memory=" + estimate);
@@ -179,8 +190,7 @@ public final class GraphDomainCompilation<K> implements AutoCloseable {
                 return true;
             }
             budget.phase(PlanningBudget.Phase.BUILD);
-            // The unit-flow cursor accounts for each of its own transitions.
-            if (phase != 6) budget.compilationCheck();
+            budget.compilationCheck();
             switch (phase) {
                 case 0 -> traverse();
                 case 1 -> {
@@ -196,9 +206,7 @@ public final class GraphDomainCompilation<K> implements AutoCloseable {
                         // Lists remain privately owned and are never mutated after publication.
                         entry.setValue(Collections.unmodifiableList(entry.getValue()));
                     } else {
-                        // Never publish a word that refers to a filtered binding.
-                    if (unitFlow != null && confirmed != unitFlow.bindings().size()) unitFlow = null;
-                    reserve(16L * admitted.size());
+                        reserve(16L * admitted.size());
                         result = new GraphCompiler<>(admitted, Collections.unmodifiableMap(producers),
                                 compiler.verificationCatalog());
                         budget.note("recipe_domain", "ACYCLIC; closure=" + recipes.size() +
@@ -218,28 +226,6 @@ public final class GraphDomainCompilation<K> implements AutoCloseable {
                         orientation.close();
                         orientation = null;
                         phase = 2;
-                    }
-                }
-                case 6 -> {
-                    if (conversion.step()) {
-                        var hint = conversion.result();
-                        if (hint != null && hint.order().size() == order.size()) {
-                            memory += conversion.transferReservation();
-                            unitFlow = hint;
-                        }
-                        conversion.close();
-                        conversion = null;
-                        if (unitFlow == null) orientNormally();
-                        else phase = 7;
-                    }
-                }
-                case 7 -> {
-                    if (cursor == unitFlow.order().size()) {
-                        cursor = 0;
-                        phase = 2;
-                    } else {
-                        K key = unitFlow.order().get(cursor);
-                        if (order.replace(key, cursor++) == null) throw new IllegalStateException("Foreign flow key");
                     }
                 }
                 default -> throw new IllegalStateException();
@@ -316,7 +302,6 @@ public final class GraphDomainCompilation<K> implements AutoCloseable {
         // Publication indexing is itself sliced one physical output at a time.
         reserve(16);
         admitted.add(current);
-        if (unitFlow != null && unitFlow.bindings().get(current.id()) == current) confirmed++;
         outputs = current.executionOutputs().keySet().iterator();
         phase = 4;
     }
@@ -332,8 +317,6 @@ public final class GraphDomainCompilation<K> implements AutoCloseable {
         if (orientation != null) orientation.close();
         orientation = null;
         request = null;
-        if (conversion != null) conversion.close();
-        conversion = null;
         unitFlow = null;
         budget.release(memory);
         memory = 0;

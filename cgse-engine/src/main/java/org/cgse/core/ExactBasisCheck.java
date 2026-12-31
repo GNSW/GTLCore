@@ -9,8 +9,8 @@ import java.util.function.BooleanSupplier;
 
 import static org.cgse.core.ExactRational.*;
 
-/** Independent original-row replay. The exact cursors survive handoffs.
- * A suspended verification publishes no result. */
+/** Independent original-row replay. The visit owns both its exact arithmetic
+ * cursors and allowance; a yield neither funds a restart nor publishes a result. */
 final class ExactBasisCheck implements AutoCloseable {
     record Result(ExactLinearProgram.Result status, ExactRational[] point, ExactRational[] dual) {}
     static final Result UNKNOWN = new Result(ExactLinearProgram.Result.UNKNOWN, null, null);
@@ -32,8 +32,7 @@ final class ExactBasisCheck implements AutoCloseable {
     private final boolean optimum;
     private final BooleanSupplier pay = this::charge;
     private final BooleanSupplier service = this::serve;
-    private long memory;
-    private boolean advanced;
+    private long left, visit, memory;
     private Phase phase;
     private Result result;
     private int cursor, basic, row;
@@ -49,37 +48,64 @@ final class ExactBasisCheck implements AutoCloseable {
 
     private ExactBasisCheck(List<ExactLinearProgram.Constraint> rows, BigInteger[] cost,
                             CountNumericRelaxation.Result hint, int[] basis, int leaving,
-                            PlanningBudget budget) {
+                            PlanningBudget budget, long allowance) {
         this.rows = rows;
         this.cost = cost;
         this.hint = hint;
         this.basis = basis;
         this.leaving = leaving;
         this.budget = budget;
+        this.left = allowance;
         n = cost.length;
         m = rows.size();
         optimum = hint == null ? leaving == -1 : !hint.phaseOneInfeasible();
         found = optimum;
     }
 
+    /** Minimum extra work before the original-row replay. Both a guessed
+     * vector and a reconstructed basis are admissible routes. A Farkas ray
+     * requires at least one nonzero price and cannot exclude a feasible zero. */
+    static long preparationWork(int n, int m, boolean zeroFeasible) {
+        long optimum = Math.min((long) n + m, 3L * m); // GUESS or INDEX + PRICE + COLUMNS
+        return zeroFeasible ? optimum : Math.min(optimum, m + 1L);
+    }
+
     /** Columns 0..n-1 are original variables. Slack r has ID n+r.
      * Pass -1 for maximization, otherwise the ID of the leaving BASIC variable. */
     static ExactBasisCheck checking(int variables, List<ExactLinearProgram.Constraint> rows, BigInteger[] cost,
-                                    int[] basis, int leaving, PlanningBudget budget) {
+                                    int[] basis, int leaving, PlanningBudget budget, long maximumWork) {
         budget.checkpoint();
+        long allowance = Math.min(maximumWork, budget.remainingWork());
         if (rows == null || basis == null || variables < 0 || basis.length != rows.size() ||
                 (long) variables + basis.length > Integer.MAX_VALUE || cost == null || cost.length != variables ||
-                leaving < -1 || leaving >= variables + basis.length) return null;
-        return new ExactBasisCheck(rows, cost, null, basis, leaving, budget);
+                leaving < -1 || leaving >= variables + basis.length ||
+                allowance <= 0 || allowance < variables + 3L * basis.length) return null;
+        return new ExactBasisCheck(rows, cost, null, basis, leaving, budget, allowance);
     }
 
     static ExactBasisCheck replaying(List<ExactLinearProgram.Constraint> rows, BigInteger[] cost,
-                                     CountNumericRelaxation.Result hint, PlanningBudget budget) {
+                                     CountNumericRelaxation.Result hint, PlanningBudget budget, long maximumWork) {
         budget.checkpoint();
-        if (rows == null || cost == null || hint == null ||
+        long allowance = Math.min(maximumWork, budget.remainingWork());
+        if (allowance <= 0 || rows == null || cost == null || hint == null ||
                 hint.dual() == null || hint.dual().length != rows.size() ||
-                !hint.phaseOneInfeasible() && (hint.point() == null || hint.point().length != cost.length)) return null;
-        return new ExactBasisCheck(rows, cost, hint, null, -1, budget);
+                !hint.phaseOneInfeasible() && (hint.point() == null || hint.point().length != cost.length) ||
+                allowance < 2L * cost.length + rows.size()) return null;
+        return new ExactBasisCheck(rows, cost, hint, null, -1, budget, allowance);
+    }
+
+    static Result check(int variables, List<ExactLinearProgram.Constraint> rows, BigInteger[] cost,
+                        int[] basis, int leaving, PlanningBudget budget, long maximumWork) {
+        try (var test = checking(variables, rows, cost, basis, leaving, budget, maximumWork)) {
+            return test == null ? UNKNOWN : test.advance(Long.MAX_VALUE);
+        }
+    }
+
+    static Result replay(List<ExactLinearProgram.Constraint> rows, BigInteger[] cost,
+                         CountNumericRelaxation.Result hint, PlanningBudget budget, long maximumWork) {
+        try (var test = replaying(rows, cost, hint, budget, maximumWork)) {
+            return test == null ? UNKNOWN : test.advance(Long.MAX_VALUE);
+        }
     }
 
     private void reserve(long bytes) {
@@ -87,26 +113,31 @@ final class ExactBasisCheck implements AutoCloseable {
         memory += bytes;
     }
 
-    // A fresh visit always commits at least one cursor update. The reverse
-    // pass needs dispatch service only where forward work was prepaid.
+    // The forward pass funded these rows. Yield to the caller without
+    // consuming the same hard allowance a second time.
     private boolean serve() {
-        if (advanced && budget.yieldRequested()) return false;
+        if (visit <= 0) return false;
         budget.dispatch();
-        return advanced = true;
+        visit--;
+        return true;
     }
 
     private boolean charge() {
-        if (advanced && budget.yieldRequested()) return false;
+        if (left <= 0) throw new Stop();
+        if (visit <= 0) return false;
         budget.check();
-        return advanced = true;
+        visit--;
+        left--;
+        return true;
     }
 
     /** Null means suspended. A null point is never itself evidence of infeasibility. */
-    Result advance() {
+    Result advance(long quantum) {
         if (result != null) return result;
         try {
             budget.checkpoint();
-            advanced = false;
+            left = Math.min(left, budget.remainingWork());
+            visit = quantum;
             if (phase == null) {
                 reserve(2048L + 24L * n + 16L * m);
                 if (hint != null) {
@@ -263,6 +294,7 @@ final class ExactBasisCheck implements AutoCloseable {
                 }
                 if (cursor != basic) return UNKNOWN;
                 if (basic == 0) { expand(); continue; }
+                if (left <= 0) return UNKNOWN;
                 factor = new ExactSparseFactor(columns, budget);
                 columns = null;
                 phase = Phase.FACTOR;

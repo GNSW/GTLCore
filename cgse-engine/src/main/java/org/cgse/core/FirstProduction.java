@@ -12,8 +12,8 @@ import java.util.Set;
 /**
  * A one-sided first-firing test. The forward relaxation can turn the
  * output of a single funded batch into unlimited credit. Follow a deficient
- * chain requiring repeated supply or a startup input supplied only by
- * recipes consuming or producing the target. Ask the independent reverse check
+ * chain requiring repeated supply or a startup input restricted to a
+ * target-consuming producer. Ask the independent reverse check
  * whether even ONE target-producing batch can start. Never bound later
  * production, which may use the target as a new resource.
  */
@@ -88,7 +88,7 @@ final class FirstProduction<K> implements AutoCloseable {
                     var source = suppliers.next();
                     if (source.outputs().getOrDefault(upstream, 0L) <= source.inputs().getOrDefault(upstream, 0L))
                         continue;
-                    if (outsidePrefix(source)) feedsBack = true;
+                    if (source.inputs().containsKey(target)) feedsBack = true;
                     else suppliers = null;
                     continue;
                 }
@@ -125,20 +125,15 @@ final class FirstProduction<K> implements AutoCloseable {
             long shortage = required - stock.getOrDefault(key, 0L);
             if (shortage <= 0) continue;
             var options = compiler.producers(key);
-            // Debit is strictly positive. A partial return from this consumer
-            // cannot supply its own opening lot or fund an extra firing.
-            GraphRecipe<K> source;
-            if (options.size() == 1) source = options.get(0);
-            else if (options.size() == 2 && options.get(0) == row) source = options.get(1);
-            else if (options.size() == 2 && options.get(1) == row) source = options.get(0);
-            else {
+            if (options.size() != 1) {
                 if (replay == null && options.size() > 1 && shared == null) {
                     shared = key;
                     requiredFirst = first;
                 }
                 continue;
             }
-            if (outsidePrefix(source)) {
+            var source = options.get(0);
+            if (source.inputs().containsKey(target)) {
                 if (replay == null) continue;
                 if (!replay.append(key)) return true;
                 checking = true;
@@ -163,10 +158,6 @@ final class FirstProduction<K> implements AutoCloseable {
             inputs = row.inputs().entrySet().iterator();
         }
         return false;
-    }
-
-    private boolean outsidePrefix(GraphRecipe<K> source) {
-        return source.inputs().containsKey(target) || source.executionOutputs().containsKey(target);
     }
 
     GraphRecipe<K> anchor() { return anchor; }
@@ -269,9 +260,6 @@ final class FirstProduction<K> implements AutoCloseable {
                     K key = outputs.next();
                     var link = keys.get(key);
                     if (link == null) continue;
-                    // Still check every physical target source for uniqueness. Its co-products
-                    // arrive after the inputs of the first target batch have been withdrawn.
-                    if (!target.equals(key) && row.executionOutputs().containsKey(target)) continue;
                     if (row.configurationInputs().containsKey(key)) return true;
                     if (row.outputs().get(key) <= row.inputs().getOrDefault(key, 0L)) continue;
                     if (link.source != null || link == tip) return true;

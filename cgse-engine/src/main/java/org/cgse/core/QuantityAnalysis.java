@@ -21,7 +21,9 @@ final class QuantityAnalysis<K> {
     private boolean blocked, needsMultipleSources;
 
     boolean needsMultipleSources() { return needsMultipleSources; }
-    private boolean linearAttempted;
+    private boolean binaryChoices;
+    private boolean largeChoices;
+    private boolean recoveryChoices;
     private RecipeCountModel<K> model;
     private ExactLinearProgram linear;
     private ContinuousCoverability<K> continuous;
@@ -32,6 +34,22 @@ final class QuantityAnalysis<K> {
     private BigInteger[] lower;
     private QuantityPotential<K> potential;
     private final boolean forceCraft;
+
+    private static boolean finiteChoices(BigInteger[] lower, BigInteger[] upper) {
+        return finiteChoices(lower, upper, BigInteger.valueOf(4096));
+    }
+
+    private static boolean finiteChoices(BigInteger[] lower, BigInteger[] upper, BigInteger maximumSpan) {
+        int free = 0;
+        for (int i = 0; i < lower.length; i++) {
+            if (upper[i] == null) return false;
+            BigInteger span = upper[i].subtract(lower[i]);
+            if (span.signum() == 0) continue;
+            if (span.signum() < 0 || maximumSpan != null && span.compareTo(maximumSpan) > 0) return false;
+            free++;
+        }
+        return free >= 4 && free <= (maximumSpan == null ? 512 : 128);
+    }
 
     QuantityAnalysis(GraphCompiler<K> compiler, K target, long amount, Map<K, Long> stock, Set<K> external,
                      Map<K, Long> required, Set<String> excluded, PlanningBudget budget) {
@@ -86,21 +104,9 @@ final class QuantityAnalysis<K> {
             if (conservation.blocked()) return finish(true);
             conservation = null;
         }
-        // The retained phases charge their scans, pivots and closure updates.
-        // Resuming one after a ticket ends does not repeat the analysis.
-        budget.checkpoint();
+        budget.check();
         if (phase == 7) {
-            // The optimistic closure is optional. A partial closure proves
-            // nothing and must not consume the workspace of a live search.
-            // Release it and continue any independent conservation proof.
-            String prior = budget.failureDetail();
-            try {
-                if (!startup.step()) return false;
-            } catch (PlanningBudget.Exhausted failure) {
-                if (failure.limit() != PlanningBudget.Limit.MEMORY_LIMIT) throw failure;
-                budget.failureDetail(prior);
-                return finishBounds();
-            }
+            if (!startup.step()) return false;
             if (startup.blocked()) return finish(true);
             if (model == null) {
                 model = RecipeCountModel.forBounds(compiler, target, amount, stock, goals, external, excluded, budget);
@@ -162,34 +168,45 @@ final class QuantityAnalysis<K> {
                     return finish(true);
                 }
             }
+            BigInteger[] low = lower, high = bounds.upperBounds();
             lower = null;
+            binaryChoices = CountPartition.binaryChoices(low, high, 8) || finiteChoices(low, high);
+            // A single final product can demand enormous intermediate batches.
+            // Scout their finite count domains too; the raw graph may shrink
+            // through recovery macros before the dense solver's size limits.
+            largeChoices = finiteChoices(low, high, null) &&
+                    Arrays.stream(high).anyMatch(value -> value != null && value.bitLength() >= 16);
+            recoveryChoices = !binaryChoices && !largeChoices && CountRecoveryShape.compact(model, low, high, budget);
             bounds.close();
             bounds = null;
             if (returns != null) { returns.close(); returns = null; }
-            // The parent can run physical and count searches as soon as
-            // propagation stops. Shape hints must not gate those frontiers.
+            if ((model.recipes.size() > 192 || model.keys.size() > 128) && !binaryChoices && !largeChoices && !recoveryChoices &&
+                    !QuantityPotential.applicable(model, target, budget)) return finishBounds();
+            // Keep the exact model, but let the caller try cheap executable
+            // witnesses before paying for simplex and continuous coverability.
             phase = 8;
             return false;
         }
         if (phase == 8) {
-            if (QuantityPotential.applicable(model, target) && QuantityPotential.prefer(model))
-                return beginPricing();
-            return beginLinear();
+            if (model.recipes.size() > 192 || model.keys.size() > 128) {
+                if (!QuantityPotential.applicable(model, target, budget)) return finish(false);
+                potential = new QuantityPotential<>(model, target, recipes, budget);
+                phase = 9;
+                return false;
+            }
+            linear = new ExactLinearProgram(model.recipes.size(), model.constraints, model.objective(false), budget);
+            phase = 2;
+            return false;
         }
         if (phase == 2) {
             if (!linear.step()) return false;
             if (linear.result() == ExactLinearProgram.Result.INFEASIBLE) {
                 var weights = model.certificate(linear.certificate());
                 if (deficit(weights) && valid(weights)) return certified(weights);
-            }
-            var point = linear.result() == ExactLinearProgram.Result.OPTIMAL ? linear.point() : null;
-            linear.close();
-            linear = null;
-            if (point == null) {
-                if (potential == null && QuantityPotential.applicable(model, target)) return beginPricing();
                 return finish(false);
             }
-            continuous = new ContinuousCoverability<>(model, budget, point);
+            if (linear.result() != ExactLinearProgram.Result.OPTIMAL) return finish(false);
+            continuous = new ContinuousCoverability<>(model, budget);
             phase = 3;
             return false;
         }
@@ -203,23 +220,9 @@ final class QuantityAnalysis<K> {
             // QuantityPotential receives the exact current goals and stock.
             // It checked the strict deficit and every allowed recipe. Only
             // cache hits on a later request require a fresh deficit check.
-            if (!weights.isEmpty()) return certified(weights);
-            return linearAttempted ? finish(false) : beginLinear();
+            return weights.isEmpty() ? finish(false) : certified(weights);
         }
         return true;
-    }
-
-    private boolean beginLinear() {
-        linearAttempted = true;
-        linear = new ExactLinearProgram(model.recipes.size(), model.constraints, model.objective(false), budget);
-        phase = 2;
-        return false;
-    }
-
-    private boolean beginPricing() {
-        potential = new QuantityPotential<>(model, target, recipes, budget);
-        phase = 9;
-        return false;
     }
 
     private boolean finishBounds() {
@@ -232,9 +235,7 @@ final class QuantityAnalysis<K> {
 
     private boolean certified(Map<K, BigInteger> weights) {
         finish(true);
-        PlanRetention.optional(budget, "quantity_cache", () -> {
-            if (budget.tryCacheScan(weights.size())) compiler.rememberQuantityCertificate(excluded, weights);
-        });
+        PlanRetention.optional(budget, "quantity_cache", () -> compiler.rememberQuantityCertificate(excluded, weights));
         return true;
     }
 
@@ -294,16 +295,37 @@ final class QuantityAnalysis<K> {
         return conservation == null ? null : conservation.takeProposal(forceCraft);
     }
 
-    boolean readyToShare() {
-        return readyForHeavyAnalysis() || phase == 5 && conservation != null && conservation.readyForElimination();
-    }
-
-    boolean eliminating() {
-        return phase == 5 && conservation != null && conservation.eliminating();
-    }
-
     boolean readyForHeavyAnalysis() {
         return phase == 8;
+    }
+
+    boolean scoutCountsBeforeHeavyAnalysis() {
+        // The sparse resource proof is optional. Its admission must not recruit
+        // an unrelated count scout ahead of an executable stock path.
+        return phase == 8 && (binaryChoices || largeChoices || recoveryChoices || model.recipes.size() <= 192 && model.keys.size() <= 128);
+    }
+
+    long quickSearchAllowance() {
+        // Give inexpensive executable paths the work we would otherwise spend
+        // on this optional proof before beginning its bounded search.
+        return scoutCountsBeforeHeavyAnalysis() ? Math.min(16_384L, budget.remainingWork() / 8) : QuantityPotential.workAllowance(budget);
+    }
+
+    boolean sparsePotential() {
+        return phase == 9 || phase == 8 && !binaryChoices && !largeChoices && !recoveryChoices &&
+                (model.recipes.size() > 192 || model.keys.size() > 128);
+    }
+
+    boolean heavyAnalysisActive() {
+        return phase == 8 || phase == 2 || phase == 3 || phase == 9;
+    }
+
+    boolean hasBinaryChoices() {
+        return phase == 8 && binaryChoices;
+    }
+
+    boolean hasLargeChoices() {
+        return phase == 8 && largeChoices;
     }
 
     void discard() {

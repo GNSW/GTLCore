@@ -14,7 +14,6 @@ abstract class RefillComparison<K> {
     private Iterator<? extends Map.Entry<K, ? extends Number>> entries;
     private Map.Entry<K, ? extends Number> pending;
     private boolean reverse;
-    private int shared;
 
     RefillComparison(GraphPlan<K> left, GraphPlan<K> right, PlanningBudget budget) {
         this.budget = budget;
@@ -26,33 +25,32 @@ abstract class RefillComparison<K> {
         right = second;
         entries = first.entrySet().iterator();
         reverse = false;
-        shared = 0;
     }
 
-    final boolean advance() {
-        boolean visited = false;
+    final boolean advance() { return advance(false); }
+
+    final boolean advance(boolean publication) {
+        int visited = 0;
         while (true) {
             if (pending == null && !entries.hasNext()) {
-                if (!reverse && !omitReverse(right, right.size() - shared)) {
+                if (!reverse) {
                     entries = right.entrySet().iterator();
                     reverse = true;
                 } else if (!nextDimension()) return true;
                 continue;
             }
-            if (visited && !budget.continueTurn()) return false;
-            visited = true;
-            budget.check();
+            if (visited++ == 64) return false;
+            if (publication) budget.dispatch();
+            else budget.check();
             if (pending == null) pending = entries.next();
             var e = pending;
             K key = e.getKey();
             var value = amount(e.getValue());
             // A common key has already contributed its exact difference.
             // Its second visit still counts towards source/share statistics.
-            var other = reverse ? null : right.get(key);
             int order = reverse ? (left.containsKey(key) ? 0 : -value.signum())
-                    : value.compareTo(amount(other));
+                    : value.compareTo(amount(right.get(key)));
             observe(key, value, reverse, order);
-            if (other != null) shared++;
             pending = null;
         }
     }
@@ -63,8 +61,5 @@ abstract class RefillComparison<K> {
     }
 
     abstract void observe(K key, BigInteger value, boolean reverse, int order);
-    // Ranking can need every entry. The componentwise order only needs
-    // to know whether the other side has a positive unmatched key.
-    boolean omitReverse(Map<K, ? extends Number> other, int unseen) { return false; }
     boolean nextDimension() { return false; }
 }

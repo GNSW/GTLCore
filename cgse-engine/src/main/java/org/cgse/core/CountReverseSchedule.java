@@ -10,10 +10,12 @@ import java.util.*;
  * the same fixed counts may be easy to order from the opposite endpoint.
  * Every returned word is checked again against the original recipes and stock. */
 final class CountReverseSchedule<K> implements AutoCloseable {
+    private final PlanningBudget.Charges charges = new PlanningBudget.Charges();
     private static final int SINK = 0;
     private final CountScheduleInput<K> original;
     private final BigInteger[] counts;
     private final PlanningBudget budget;
+    private final long allowance;
     private final Map<K, Integer> keys = new LinkedHashMap<>();
     private final Map<Integer, BigInteger> finalStock = new LinkedHashMap<>();
     private Map<String, GraphRecipe<K>> originals = new LinkedHashMap<>();
@@ -30,19 +32,26 @@ final class CountReverseSchedule<K> implements AutoCloseable {
     private BigInteger[] values;
     private PlanStep backwards, proposed, witness;
     private int recipe, phase;
-    private long memory;
+    private long memory, work;
     private boolean done;
 
     CountReverseSchedule(CountScheduleInput<K> original, BigInteger[] counts, PlanningBudget budget) {
+        this(original, counts, budget, Math.min(1_048_576, budget.remainingWork() / 2));
+    }
+
+    CountReverseSchedule(CountScheduleInput<K> original, BigInteger[] counts, PlanningBudget budget, long maximumWork) {
         this.original = original;
         this.budget = budget;
+        allowance = Math.max(0, Math.min(maximumWork, budget.remainingWork()));
         if (counts.length != original.recipes.size()) throw new IllegalArgumentException("Incomplete counts");
         this.counts = counts;
+        if (allowance < 4096) { done = true; return; }
         // Covers the request-local key mapping, exact final amounts, reversed
         // ports and both recipe indices. Subsearches reserve their own state.
-        long ports = 0, bits = 64;
+        long ports = 0, bits = 64, before = budget.threadTicks();
         for (int i = 0; i < counts.length; i++) {
             budget.check();
+            if (budget.workSince(before) >= allowance) { done = true; return; }
             if (counts[i].signum() < 0) { done = true; return; }
             if (counts[i].signum() == 0) continue;
             var rule = original.recipes.get(i);
@@ -50,26 +59,27 @@ final class CountReverseSchedule<K> implements AutoCloseable {
             bits = Math.max(bits, counts[i].bitLength() + 64L);
             for (K key : rule.inputs().keySet()) {
                 budget.check();
+                if (budget.workSince(before) >= allowance) { done = true; return; }
                 if (!original.external.contains(key)) bits = Math.max(bits, PlanningInventory.exactAmount(original.stock, key).bitLength() + 64L);
             }
             for (K key : rule.outputs().keySet()) {
                 budget.check();
+                if (budget.workSince(before) >= allowance) { done = true; return; }
                 if (!original.external.contains(key)) bits = Math.max(bits, PlanningInventory.exactAmount(original.stock, key).bitLength() + 64L);
             }
         }
+        work = charges.add(budget, before);
         long bytes = 4096L + 640L * counts.length + (768L + 4L * ((bits + 7) / 8)) * ports;
         if (!budget.tryReserve(bytes)) { done = true; return; }
         memory = bytes;
     }
 
-    /** Reversing and checking an already constructed word takes precedence
-     * over further attempts to find an order for these same counts. */
-    boolean checkingOrder() { return backwards != null; }
-
     boolean step() {
         if (done) return true;
+        long before = budget.threadTicks();
         try {
             budget.check();
+            if (work >= allowance) return stop();
             if (phase == 0) {
                 if (recipe < counts.length) return prepareRecipe(recipe++);
                 for (var amount : finalStock.values()) {
@@ -86,7 +96,9 @@ final class CountReverseSchedule<K> implements AutoCloseable {
             if (phase == 1) {
                 if (!topology.step()) return false;
                 if (!topology.available()) return stop();
-                schedule = CountSchedule.componentOrdered(model, values, topology, budget);
+                // This is a separately budgeted candidate, not the ordinary
+                // eight-pass preferred-order hint. No old continuation is lost.
+                schedule = CountSchedule.componentOrdered(model, values, topology, budget, 512);
                 topology.close(); topology = null;
                 phase = 2;
                 return false;
@@ -129,6 +141,8 @@ final class CountReverseSchedule<K> implements AutoCloseable {
         } catch (RuntimeException | Error failure) {
             close();
             throw failure;
+        } finally {
+            work += charges.add(budget, before);
         }
     }
 

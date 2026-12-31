@@ -47,13 +47,15 @@ final class CountPackingConsensus implements AutoCloseable {
 
     static CountPackingConsensus create(long[][] a, long[] capacity, long[] profit, long target,
             double[] prices, int width, int voters, int[] incidence,
-            PlanningBudget budget) {
+            PlanningBudget budget, long grant) {
         int n = profit.length, d = a.length + 1;
         // A useful residual core has enough variables to span the material axes,
         // but fits in one machine word of alternatives for each old diagram lane.
         if (a.length == 0 || voters < 2 || width <= 1 ||
                 d > BLOCK + Integer.SIZE - 1 - Integer.numberOfLeadingZeros(width)) return null;
-        long bytes = 1600L + 28L * n + 16L * d;
+        long base = (11L * d + 41) * n;
+        if (Math.min(grant, budget.remainingWork()) <= base / 4) return null;
+        long bytes = 1536L + 24L * n + 8L * d;
         if (!budget.tryReserveSpare(bytes)) return null;
         try {
             var result = new CountPackingConsensus(a, capacity, profit, target, prices,
@@ -68,10 +70,8 @@ final class CountPackingConsensus implements AutoCloseable {
     private CountPackingConsensus(long[][] a, long[] capacity, long[] profit, long target,
             double[] prices, int width, int voters, int[] incidence,
             PlanningBudget budget, long bytes) {
-        // Both the pricing frontier and its parent walk can retire independently.
-        this.incidence = incidence.clone();
-        this.a = a; c = profit; z = prices.clone(); votes = voters;
-        budget.wordOperations(0, incidence.length + prices.length);
+        this.incidence = incidence;
+        this.a = a; c = profit; z = prices; votes = voters;
         this.width = width; this.budget = budget; memory = bytes;
         n = c.length; m = a.length; d = m + 1;
         bound = Arrays.copyOf(capacity, d); bound[m] = -target;
@@ -158,9 +158,10 @@ final class CountPackingConsensus implements AutoCloseable {
         if (l < 0 || omitted <= 1. || count == n - k) stage = Stage.RANK;
     }
 
-    private void rank() {
+    private void rank(long room) {
         stage = Stage.DONE;
-        if (depth > count) return;
+        if (depth > count || d * (count + (long) depth + masks) > room ||
+                count > room / d / count || 4L * d * depth + 12L * d > CountPortfolioPolicy.MIN_QUANTUM) return;
         long bytes = 3072L + 8L * count * (d + 16) + 4L * count * (count - 1) +
                 8L * d * (d + 64 + masks + WORD * (2 + words)) + 8L * words;
         if (!budget.tryReserveSpare(bytes)) return;
@@ -389,18 +390,37 @@ final class CountPackingConsensus implements AutoCloseable {
         found = true; stage = Stage.DONE;
     }
 
-    boolean advance() {
+    boolean advance(long grant) {
         if (stage == Stage.DONE) return true;
         budget.checkpoint();
+        long room = Math.min(grant, budget.remainingWork());
+        if (room <= 0) { stage = Stage.DONE; return true; }
         ops = read = 0;
-        Stage before = stage;
-        for (int item = 0; item < WORD && stage != Stage.DONE; item++) {
-            if (stage != before && 2L * ops + read >= 4) break;
+        while (stage != Stage.DONE) {
+            long need = switch (stage) {
+                case POLL -> 3L;
+                case PICK -> 4L * WORD + 12;
+                case BASE -> 4L * d + 20;
+                case RANK -> 5L * d + count + 50;
+                case CENTER -> 4L * d * d + 8L * d + 15;
+                case CHANGE -> 2L * d * d + 8L * d + 12;
+                case PRODUCT -> 2L * d + 4;
+                case TABLE -> 10L * WORD + 14L * k + 60;
+                case INDEX -> 16L * WORD;
+                case SHELL -> depth + 4L;
+                case SCREEN -> 2L * d * depth + 3L * words * d + 6L * d + 3;
+                case MATCH -> 4L * d + words + 4;
+                case VERIFY -> 2L * d + 2L * k + 2L * depth + 5;
+                case DONE -> 0;
+            };
+            long paid = (2 * ops + read + 3) >>> 2;
+            if (need > CountPortfolioPolicy.MIN_QUANTUM || room - paid < need) { stage = Stage.DONE; break; }
+            if (paid + need > CountPortfolioPolicy.MIN_QUANTUM) break;
             switch (stage) {
                 case POLL -> poll();
                 case BASE -> base();
                 case PICK -> pick();
-                case RANK -> rank();
+                case RANK -> rank(room - paid);
                 case CENTER -> invert();
                 case CHANGE -> change();
                 case PRODUCT -> product();
@@ -413,13 +433,7 @@ final class CountPackingConsensus implements AutoCloseable {
                 case DONE -> {}
             }
         }
-        try {
-            budget.wordOperations(ops, read);
-        } catch (RuntimeException failure) {
-            found = false;
-            close();
-            throw failure;
-        }
+        budget.wordOperations(ops, read);
         return stage == Stage.DONE;
     }
 

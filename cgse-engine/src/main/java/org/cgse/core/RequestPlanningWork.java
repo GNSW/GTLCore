@@ -122,16 +122,7 @@ public final class RequestPlanningWork<K> implements PlanningScheduler.Work<Grap
     // An active ACYCLIC attempt can still supply a witness. Otherwise the
     // original failure outlives the child, including after close().
     private RuntimeException primaryFailure;
-    private boolean advancing, started, closed, expandAllocations;
-
-    /** Also explore mixed lots across sources within the selected domain.
-     * Continues under the ordinary request budget. Neither a completed
-     * attempt nor a proof on one word establishes frontier completeness. */
-    public RequestPlanningWork<K> exploreRefillAllocations() {
-        requireConfigurable();
-        expandAllocations = true;
-        return this;
-    }
+    private boolean advancing, started, closed;
 
     private void requireConfigurable() {
         if (started || closed || primaryFailure != null) throw new IllegalStateException("Planning already started");
@@ -173,7 +164,7 @@ public final class RequestPlanningWork<K> implements PlanningScheduler.Work<Grap
             emitable = new java.util.LinkedHashSet<>(emitable);
             emitable.remove(target);
         }
-        this.emitable = PlanningInventory.externalSnapshot(emitable, target);
+        this.emitable = Set.copyOf(emitable);
         this.checkpoint = checkpoint;
         this.preserve = preserve;
         this.craftLess = craftLess;
@@ -466,7 +457,6 @@ public final class RequestPlanningWork<K> implements PlanningScheduler.Work<Grap
         if (capturedCatalog != null) {
             var captured = capturedCatalog.begin(target, count, available, emitable, recoverySeeds,
                     preserve, checkpoint == null && !directEmission, budget).catalysts(policy).conditionalPreviews(true);
-            if (expandAllocations) captured.exploreRefillAllocations();
             if (!reuseAttempted) {
                 reuseAttempted = true;
                 captured.reuseCandidate(reuseCandidate, localRebind);
@@ -501,7 +491,6 @@ public final class RequestPlanningWork<K> implements PlanningScheduler.Work<Grap
                     var work = new GraphPlanningWork<>(compiler, target, count, available, emitable,
                             recoverySeeds, preserve,
                             checkpoint == null && !directEmission, budget).requestTrial(selectedPolicy);
-                    if (expandAllocations) work.exploreRefillAllocations();
                     // A rejection consumes the proposal only, never an ordinary
                     // search attempt or the remainder of craft-less probes.
                     if (!reuseAttempted) {
@@ -599,7 +588,8 @@ public final class RequestPlanningWork<K> implements PlanningScheduler.Work<Grap
         if (selected.feasible() && selectedIncomplete) {
             // A restricted positive witness is valid, but its seed/material
             // optimality cannot cover routes absent from the captured model.
-                selected = selected.restrictedArchive();
+            selected = selected.restrictedChoice()
+                    .withAlternatives(selected.alternatives().stream().map(GraphPlan::restrictedChoice).toList());
         }
         selected = outcomes.settle(selected);
         if ((fallbackBudget == null ? firstLimit : secondLimit) == null) {
@@ -658,7 +648,6 @@ public final class RequestPlanningWork<K> implements PlanningScheduler.Work<Grap
             var work = capturedCatalog.begin(target, count, available, emitable, recoverySeeds,
                     preserve, checkpoint == null && !directEmission, account)
                     .graphMode(GraphMode.ACYCLIC).catalysts(CatalystPolicy.MINIMAL).conditionalPreviews(true);
-            if (expandAllocations) work.exploreRefillAllocations();
             work.forward(outcomes, PlanChannel.Scope.SUBSET);
             if (account == fallbackBudget) fallbackStep = work::step;
             return new PlanningScheduler.Work<>() {
@@ -677,7 +666,6 @@ public final class RequestPlanningWork<K> implements PlanningScheduler.Work<Grap
         // explicit final inventory requirements, without a seed-policy search.
         var work = new GraphPlanningWork<>(compiler, target, count, available, emitable, recoverySeeds,
                 preserve, checkpoint == null && !directEmission, account, GraphMode.ACYCLIC);
-        if (expandAllocations) work.exploreRefillAllocations();
         work.forward(outcomes, PlanChannel.Scope.SUBSET);
         if (account == fallbackBudget) fallbackStep = work::step;
         return work;
@@ -921,6 +909,6 @@ public final class RequestPlanningWork<K> implements PlanningScheduler.Work<Grap
                         plan.result() != GraphPlan.Result.MISSING_SEED) return plan;
         if (budget.failureDetail().startsWith("PROVEN_INFEASIBLE:"))
             budget.failureDetail("RESTRICTED_PROOF_NOT_TRANSFERRED: bounded input alternatives");
-        return plan.restrictedArchive();
+        return plan.restrictedChoice().withAlternatives(plan.alternatives().stream().map(GraphPlan::restrictedChoice).toList());
     }
 }

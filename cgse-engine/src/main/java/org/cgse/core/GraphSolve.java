@@ -147,10 +147,6 @@ final class GraphSolve<K> implements AutoCloseable {
         return this;
     }
 
-    boolean fundedStartupPending() {
-        return assembly != null && assembly.fundedStartupPending();
-    }
-
     boolean step() {
         if (result != null) { budget.checkCancellation(); return true; }
         budget.phase(PlanningBudget.Phase.SOLVE);

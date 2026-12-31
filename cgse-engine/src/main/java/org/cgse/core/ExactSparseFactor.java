@@ -16,9 +16,16 @@ final class ExactSparseFactor implements AutoCloseable {
     private final PlanningBudget budget;
     private final List<Map<Integer, ExactRational>> lower = new ArrayList<>(), upper = new ArrayList<>();
     private int[] permutation;
-    private long memory;
+    private long memory, left;
     private Builder building;
     private boolean ready;
+
+    static ExactSparseFactor build(List<Map<Integer, ExactRational>> columns, PlanningBudget budget, long allowance) {
+        var factor = new ExactSparseFactor(columns, budget);
+        factor.left = allowance;
+        factor.advance(factor::charge);
+        return factor.ready ? factor : null;
+    }
 
     ExactSparseFactor(List<Map<Integer, ExactRational>> columns, PlanningBudget budget) {
         this.budget = budget;
@@ -221,6 +228,16 @@ final class ExactSparseFactor implements AutoCloseable {
     private void reserve(long bytes) {
         if (!budget.tryReserve(bytes)) throw new Stop();
         memory += bytes;
+    }
+
+    private boolean charge() {
+        if (left <= 0) {
+            budget.checkpoint();
+            throw new Stop();
+        }
+        budget.check();
+        left--;
+        return true;
     }
 
     @Override

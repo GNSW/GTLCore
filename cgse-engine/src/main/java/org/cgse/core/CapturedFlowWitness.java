@@ -11,6 +11,9 @@ import java.util.Set;
 
 /** Reuse an auxiliary count assignment through the canonical scheduling and validation tools. */
 final class CapturedFlowWitness<K> implements AutoCloseable {
+    static final long BASE_ORDER_WORK = 32_768;
+
+
     private final K target;
     private final long amount, started = System.nanoTime();
     private final Map<K, Long> stock, seeds;
@@ -19,6 +22,7 @@ final class CapturedFlowWitness<K> implements AutoCloseable {
     private final GraphMode mode;
     private final PlanningBudget budget;
     private final Map<String, GraphRecipe<K>> recipes = new LinkedHashMap<>();
+    private final long allowance;
     private final PlanningBudget.Meter cost = new PlanningBudget.Meter();
     private CountScheduleInput<K> model;
     private CountSchedule<K> schedule;
@@ -52,8 +56,19 @@ final class CapturedFlowWitness<K> implements AutoCloseable {
         this.mode = mode;
         this.target = target; this.amount = amount; this.stock = stock; this.external = external;
         this.seeds = seeds; this.preserve = preserve; this.force = force; this.budget = budget;
+        // A dense binding can be cheap to find but expensive to restore and replay.
+        // Scale this positive trial by the actual witness, retaining the order cap
+        // and at least three quarters of remaining search for general planning.
+        long work = BASE_ORDER_WORK;
+        for (var recipe : recipes) {
+            budget.compilationCheck();
+            work += 64L * (1L + recipe.slots().size() + recipe.outputs().size());
+        }
+        allowance = Math.min(work, budget.remainingWork() / 4);
         long bytes = 512L + 160L * (recipes.size() + seeds.size());
-        if (!budget.tryReserve(bytes)) { done = true; return; }
+        // Even a small remaining share can schedule a concrete single binding.
+        // NEXT charges the actual schedule, with the same request-wide limits.
+        if (allowance < 1 || !budget.tryReserve(bytes)) { done = true; return; }
         memory = bytes;
         try (var active = cost.enter(budget);
              var costs = budget.trace(PlanningCostTrace.Origin.ALLOCATION, PlanningCostTrace.Stage.PREPARE)) {
@@ -97,6 +112,13 @@ final class CapturedFlowWitness<K> implements AutoCloseable {
     private boolean stepMeasured() {
         if (done) return true;
         budget.phase(assembly == null ? PlanningBudget.Phase.SOLVE : PlanningBudget.Phase.VERIFY);
+        // A scheduling slice limits discovery. Once a physical order exists,
+        // finish assembly and verification under the request's own limits.
+        if (assembly == null && cost.search() >= allowance &&
+                !schedule.checkingOrder()) {
+            budget.note("candidate_flow", "inconclusive; witness_work=" + allowance);
+            finishObservation(PlanningBudget.CandidateOutcome.INCONCLUSIVE); done = true; return true;
+        }
         if (verification != null) {
             if (!verification.step()) return false;
             acceptWitness();

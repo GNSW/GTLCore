@@ -6,198 +6,101 @@ package org.cgse.core;
 import java.math.BigInteger;
 import java.util.*;
 
-/** Cooperative separation. Only a fully rechecked set is visible to callers. */
-final class CountPlaceSets<K> implements AutoCloseable {
-    enum Kind { CONSERVATION, SIPHON, TRAP }
+/** Bounded resource-pool separation over every original transition. */
+final class CountPlaceSets {
 
-    private final RecipeCountModel<K> model;
-    private final PlanningBudget budget;
-    private final Kind kind;
-    private final Map<K, Integer> ids = new HashMap<>();
-    private final List<K> keys = new ArrayList<>();
-    private final List<ExactLinearProgram.Constraint> rows = new ArrayList<>();
-    private final List<List<K>> result = new ArrayList<>();
-    private final List<List<K>> published = Collections.unmodifiableList(result);
-    private final PlanningBudget.Charges charges = new PlanningBudget.Charges();
-    private BigInteger[] low, high;
-    private CountCdcl search;
-    private Set<K> candidate;
-    private GraphRecipe<K> goal;
-    private int recipe, target, checked;
-    private long memory, terms, work;
-    private boolean done;
+    private CountPlaceSets() {}
 
-    CountPlaceSets(RecipeCountModel<K> model, PlanningBudget budget, Kind kind) {
-        this.model = model;
-        this.budget = budget;
-        this.kind = kind;
-    }
-
-    /** Read-only view of the checked prefix, including later publications. */
-    List<List<K>> result() { return published; }
-
-    boolean step() {
-        if (done) return true;
-        long before = budget.threadTicks();
+    static <K> List<List<K>> separate(RecipeCountModel<K> model, PlanningBudget budget) {
+        // Small models already receive complement pools in CountExecution.
+        // In larger models, a joint return above the available seed suggests
+        // pooled startup pressure. Spend the extra separation grant there;
+        // this admission heuristic never establishes an infeasibility claim.
+        var conserved = model.keys.size() > 16 && jointReturn(model, budget)
+                ? CountConservationPools.separate(model, budget) : List.<List<K>>of();
+        if (!conserved.isEmpty()) return conserved;
+        List<K> keys = model.keys.stream().filter(key -> !model.external.contains(key)).toList();
+        if (keys.size() < 3 || keys.size() > 96 || model.recipes.size() > 128 || budget.remainingWork() < 32768) return List.of();
+        long start = budget.threadTicks(), allowance = Math.min(16384, budget.remainingWork() / 32);
+        long bytes = 4096L + 256L * keys.size() * model.recipes.size();
+        if (!budget.tryReserve(bytes)) return List.of();
         try {
-            budget.check();
-            if (low == null) return done = !initialize();
-            if (recipe < model.recipes.size()) {
-                GraphRecipe<K> rule = model.recipes.get(recipe++);
-                if (rule.batchSensitiveInputs() || !original(rule)) return done = true;
-                return false;
-            }
-            if (candidate != null) return done = verify();
-            if (search == null) {
-                if (kind == Kind.CONSERVATION) {
-                    if (target == model.recipes.size()) return done = true;
-                    goal = model.recipes.get(target++);
-                    if (goal.inputs().size() < 2) return false;
-                    for (var pool : result)
-                        if (CountConservationPools.excludes(goal, pool, model.stock, budget)) return false;
-                    var row = CountConservationPools.goal(goal, keys, model.stock, budget);
-                    if (row == null) return false;
-                    // One transient row fits in the per-key scratch space.
-                    rows.add(row);
+            var ids = new HashMap<K, Integer>();
+            for (int i = 0; i < keys.size(); i++) ids.put(keys.get(i), i);
+            var result = new ArrayList<List<K>>();
+            for (boolean trap : new boolean[] { false, true }) {
+                var rows = new ArrayList<ExactLinearProgram.Constraint>();
+                for (var recipe : model.recipes) {
+                    var premise = trap ? recipe.inputs() : recipe.outputs();
+                    var consequence = trap ? recipe.outputs() : recipe.inputs();
+                    for (K place : premise.keySet()) {
+                        budget.check();
+                        Integer id = ids.get(place);
+                        if (id == null) continue;
+                        var terms = new TreeMap<Integer, BigInteger>();
+                        terms.put(id, BigInteger.ONE);
+                        for (K next : consequence.keySet()) {
+                            Integer other = ids.get(next);
+                            if (other != null) terms.merge(other, BigInteger.ONE.negate(), BigInteger::add);
+                        }
+                        terms.values().removeIf(BigInteger.ZERO::equals);
+                        rows.add(new ExactLinearProgram.Constraint(terms, BigInteger.ZERO));
+                    }
                 }
-                search = new CountCdcl(rows, low, high, budget);
-                return false;
+                var members = new TreeMap<Integer, BigInteger>();
+                for (int i = 0; i < keys.size(); i++) members.put(i, BigInteger.ONE);
+                rows.add(new ExactLinearProgram.Constraint(members, BigInteger.valueOf(Math.min(16, keys.size() - 1))));
+                var negative = new TreeMap<Integer, BigInteger>();
+                members.forEach((i, c) -> negative.put(i, c.negate()));
+                rows.add(new ExactLinearProgram.Constraint(negative, BigInteger.TWO.negate()));
+                BigInteger[] low = new BigInteger[keys.size()], high = new BigInteger[keys.size()];
+                Arrays.fill(low, BigInteger.ZERO);
+                Arrays.fill(high, BigInteger.ONE);
+                for (int attempt = 0; attempt < 4 && budget.workSince(start) < allowance; attempt++) {
+                    BigInteger[] selected;
+                    try (var search = new CountCdcl(rows, low, high, budget, Math.min(4096, allowance - (budget.workSince(start))))) {
+                        while (!search.step()) { /* Small bounded Boolean separation; no arithmetic domain expansion. */ }
+                        selected = search.counts();
+                    }
+                    if (selected == null) break;
+                    List<K> pool = new ArrayList<>();
+                    var block = new TreeMap<Integer, BigInteger>();
+                    for (int i = 0; i < keys.size(); i++) if (selected[i].signum() != 0) {
+                        pool.add(keys.get(i));
+                        block.put(i, BigInteger.ONE);
+                    }
+                    if (valid(model.recipes, new HashSet<>(pool), trap, budget)) result.add(List.copyOf(pool));
+                    rows.add(new ExactLinearProgram.Constraint(block, BigInteger.valueOf(pool.size() - 1L)));
+                }
             }
-            if (!search.step()) return false;
-            BigInteger[] selected = search.counts();
-            search.close();
-            search = null;
-            if (kind == Kind.CONSERVATION) rows.remove(rows.size() - 1);
-            // Even UNSAT concerns only this auxiliary Boolean model.
-            if (selected == null) return done = kind != Kind.CONSERVATION;
-            candidate = new LinkedHashSet<>();
-            for (int i = 0; i < selected.length; i++) {
-                budget.check();
-                if (selected[i].signum() > 0) candidate.add(keys.get(i));
-            }
-            if (candidate.isEmpty()) throw new IllegalStateException("Empty resource pool");
-            checked = 0;
-            return false;
+            budget.note("count_place_sets", "siphon_trap_pools=" + result.size() + "; all_original_sources_checked; work=" + (budget.workSince(start)));
+            return List.copyOf(result);
         } finally {
-            work += charges.add(budget, before);
-            if (done && low != null) {
-                if (kind == Kind.CONSERVATION)
-                    budget.note("count_conservation_pools", "verified=" + result.size() + "; work=" + work);
-                else budget.note("count_place_sets", "siphon_trap_pools=" + result.size() +
-                        "; kind=" + kind + "; all_original_sources_checked; work=" + work);
-            }
+            budget.release(bytes);
         }
     }
 
-    private boolean initialize() {
-        if (!reserve(1024L + 512L * model.keys.size())) return false;
-        for (K key : model.keys) {
-            budget.check();
-            if (model.external.contains(key)) continue;
-            ids.put(key, keys.size());
-            keys.add(key);
-        }
-        int n = keys.size();
-        if (model.recipes.isEmpty() || n < (kind == Kind.CONSERVATION ? 2 : 3) ||
-                !CountCdcl.supportsShape(n, 0, 0)) return false;
-        low = new BigInteger[n];
-        high = new BigInteger[n];
-        Arrays.fill(low, BigInteger.ZERO);
-        Arrays.fill(high, BigInteger.ONE);
-        return true;
-    }
-
-    private boolean original(GraphRecipe<K> rule) {
-        if (kind == Kind.CONSERVATION)
-            return add(CountConservationPools.row(rule, ids, budget));
-        boolean trap = kind == Kind.TRAP;
-        var premise = trap ? rule.inputs() : rule.outputs();
-        var consequence = trap ? rule.outputs() : rule.inputs();
-        for (K place : premise.keySet()) {
-            budget.check();
-            Integer id = ids.get(place);
-            if (id == null || consequence.containsKey(place)) continue;
-            var row = new TreeMap<Integer, BigInteger>();
-            row.put(id, BigInteger.ONE);
-            for (K next : consequence.keySet()) {
+    private static <K> boolean jointReturn(RecipeCountModel<K> model, PlanningBudget budget) {
+        // Match the optional separator's size limits before scanning a model
+        // that it cannot admit. All inspections still charge the shared budget.
+        if (model.keys.size() > 96 || model.recipes.size() > 128) return false;
+        for (var recipe : model.recipes) if (recipe.inputs().size() > 1)
+            for (var output : recipe.outputs().entrySet()) {
                 budget.check();
-                Integer other = ids.get(next);
-                if (other != null) row.put(other, BigInteger.ONE.negate());
+                long held = model.stock.getOrDefault(output.getKey(), 0L);
+                if (held > 0 && output.getValue() > held && !model.external.contains(output.getKey())) return true;
             }
-            if (!add(new ExactLinearProgram.Constraint(row, BigInteger.ZERO))) return false;
-        }
-        if (recipe == model.recipes.size()) {
-            var members = new TreeMap<Integer, BigInteger>();
-            var negative = new TreeMap<Integer, BigInteger>();
-            for (int i = 0; i < keys.size(); i++) {
-                budget.check();
-                members.put(i, BigInteger.ONE);
-                negative.put(i, BigInteger.ONE.negate());
-            }
-            return add(new ExactLinearProgram.Constraint(members, BigInteger.valueOf(keys.size() - 1L))) &&
-                    add(new ExactLinearProgram.Constraint(negative, BigInteger.TWO.negate()));
-        }
-        return true;
-    }
-
-    private boolean add(ExactLinearProgram.Constraint row) {
-        terms += row.terms().size();
-        if (!CountCdcl.supportsShape(keys.size(), rows.size() + 1, terms) ||
-                !reserve(192L + 160L * row.terms().size())) return false;
-        rows.add(row);
-        return true;
-    }
-
-    private boolean verify() {
-        if (checked < model.recipes.size()) {
-            var rule = model.recipes.get(checked++);
-            boolean valid = switch (kind) {
-                case CONSERVATION -> CountConservationPools.conserved(rule, candidate, budget);
-                case SIPHON -> !touches(rule.outputs()) || touches(rule.inputs());
-                case TRAP -> !touches(rule.inputs()) || touches(rule.outputs());
-            };
-            if (!valid) throw new IllegalStateException("Invalid resource pool");
-            return false;
-        }
-        // The candidate belongs to the scratch reservation. Pay for each
-        // surviving immutable vector independently of its blocking row.
-        if (!reserve(96L + 8L * candidate.size())) return true;
-        var pool = List.copyOf(candidate);
-        if (kind == Kind.CONSERVATION && !CountConservationPools.excludes(goal, pool, model.stock, budget))
-            throw new IllegalStateException("No initial pool deficit");
-        result.add(pool);
-        candidate = null;
-        if (kind == Kind.CONSERVATION) return false;
-        // Exclude this set and all supersets. The antichain may be
-        // exponential. Consumers need not wait for its enumeration.
-        var block = new TreeMap<Integer, BigInteger>();
-        for (K key : pool) {
-            budget.check();
-            block.put(ids.get(key), BigInteger.ONE);
-        }
-        return !add(new ExactLinearProgram.Constraint(block, BigInteger.valueOf(pool.size() - 1L)));
-    }
-
-    private boolean touches(Map<K, Long> places) {
-        for (K key : places.keySet()) {
-            budget.check();
-            if (candidate.contains(key)) return true;
-        }
         return false;
     }
 
-    private boolean reserve(long bytes) {
-        if (!budget.tryReserve(bytes)) return false;
-        memory += bytes;
+    static <K> boolean valid(List<GraphRecipe<K>> recipes, Set<K> pool, boolean trap, PlanningBudget budget) {
+        if (pool.isEmpty()) return false;
+        for (var recipe : recipes) {
+            budget.check();
+            boolean before = (trap ? recipe.inputs() : recipe.outputs()).keySet().stream().anyMatch(pool::contains);
+            boolean after = (trap ? recipe.outputs() : recipe.inputs()).keySet().stream().anyMatch(pool::contains);
+            if (before && !after) return false;
+        }
         return true;
-    }
-
-    @Override
-    public void close() {
-        done = true;
-        if (search != null) search.close();
-        search = null;
-        budget.release(memory);
-        memory = 0;
     }
 }

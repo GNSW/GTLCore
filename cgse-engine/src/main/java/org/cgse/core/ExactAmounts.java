@@ -24,18 +24,16 @@ public final class ExactAmounts {
         return result;
     }
 
+    @SuppressWarnings("unchecked")
     public static <K> Map<K, BigInteger> copy(Map<K, ? extends Number> amounts) {
-        return copy(amounts, false);
-    }
-
-    static <K> Map<K, BigInteger> copy(Map<K, ? extends Number> amounts, boolean index) {
-        Map<K, BigInteger> result = index ? new ReceiptAmounts<>() : new LinkedHashMap<>();
-        var frozen = amounts instanceof PlanningInventory.FrozenAmounts<?> wide ? wide : null;
+        if (amounts instanceof PlanningInventory.FrozenAmounts<?>)
+            return PlanningInventory.exactAmounts((Map<K, Long>) amounts);
+        Map<K, BigInteger> result = new LinkedHashMap<>();
         amounts.forEach((key, value) -> {
-            BigInteger count = frozen == null ? of(value) : PlanningInventory.exactAmount(frozen, key);
+            BigInteger count = of(value);
             if (count.signum() > 0) result.put(key, count);
         });
-        return ReceiptAmounts.freeze(result);
+        return Collections.unmodifiableMap(result);
     }
 
     public static long capped(BigInteger amount) {

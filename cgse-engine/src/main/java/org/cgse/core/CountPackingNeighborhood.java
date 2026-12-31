@@ -19,7 +19,7 @@ final class CountPackingNeighborhood implements AutoCloseable {
     private CountPackingCells cells;
     private CountCdcl learning;
     private CountPackingLpSearch relaxation;
-    private long memory, assignment, sampled;
+    private long memory, assignment;
     private boolean complete, feasible;
 
     CountPackingNeighborhood(long[][] coefficients, long[] bounds, long seed, PlanningBudget budget,
@@ -75,12 +75,12 @@ final class CountPackingNeighborhood implements AutoCloseable {
         }
         if (coefficients.length == 0) throw new IllegalArgumentException("Empty packing neighborhood");
         int n = coefficients[0].length;
-        if (n < 1 || n > Long.SIZE || coefficients.length != bounds.length)
+        if (n < 1 || n > 64 || coefficients.length != bounds.length || bounds.length > 35)
             throw new IllegalArgumentException("Packing neighborhood shape");
         // Reserve the sparse reconstruction before allocating it. The PB
         // solver separately owns its watches, explanations and learned clauses.
         long bytes = 2048L + 128L * n + (256L + 128L * n) * bounds.length;
-        if (!budget.tryReserveSpare(bytes)) { complete = true; return; }
+        if (!budget.tryReserve(bytes)) { complete = true; return; }
         memory = bytes;
         try {
             var rows = new ArrayList<ExactLinearProgram.Constraint>();
@@ -95,7 +95,7 @@ final class CountPackingNeighborhood implements AutoCloseable {
             }
             var lower = new BigInteger[n]; var upper = new BigInteger[n];
             Arrays.fill(lower, BigInteger.ZERO); Arrays.fill(upper, BigInteger.ONE);
-            learning = new CountCdcl(rows, lower, upper, budget);
+            learning = new CountCdcl(rows, lower, upper, budget, 262144).retained();
             learning.preferPhases(seed);
         } catch (RuntimeException failure) {
             close();
@@ -103,7 +103,7 @@ final class CountPackingNeighborhood implements AutoCloseable {
         }
     }
 
-    void warm(CountPackingLpProjection.Root source) {
+    void warm(CountPackingLpSearch.Root source) {
         if (relaxation != null) relaxation.warm(source);
     }
 
@@ -118,6 +118,10 @@ final class CountPackingNeighborhood implements AutoCloseable {
         if (propagation != null) return complete = propagation.step();
         if (exchange != null) return exchange.step();
         if (!learning.step()) return false;
+        if (learning.paused()) {
+            learning.resume(262144);
+            return false;
+        }
         var values = learning.counts();
         feasible = values != null;
         if (values != null) {
@@ -126,15 +130,6 @@ final class CountPackingNeighborhood implements AutoCloseable {
         }
         complete = true;
         return true;
-    }
-
-    // Geometric intervals amortize rescanning failed imports as CDCL learns.
-    void sample(CountPackingNeighborhood source) {
-        if (source.learning == null) return;
-        long progress = source.learning.progress();
-        if (progress == 0 || progress < 2 * sampled) return;
-        sampled = progress;
-        reuse(source);
     }
 
     /** Identity includes the column order, fixed exterior and any distance row.

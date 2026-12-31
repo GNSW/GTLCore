@@ -16,8 +16,7 @@ import static org.cgse.core.PlanningBudget.Operation.SCAN;
  * coordinates are held at their proposed endpoint only for this search.
  * Failure here must never exclude a count, a branch or a physical schedule.
  */
-final class CountParameterSearch implements CountContinuation {
-    private final PlanningBudget.Meter service = new PlanningBudget.Meter();
+final class CountParameterSearch implements AutoCloseable {
     private enum Phase { MAP, BANDS, INTERIOR, AFFINE, CHECK, DONE }
 
     private final List<ExactLinearProgram.Constraint> source;
@@ -69,20 +68,7 @@ final class CountParameterSearch implements CountContinuation {
 
     CountRatioForest.Proposal result() { return result; }
 
-    @Override public BigInteger[] counts() { return result == null ? null : result.counts(); }
-    @Override public long work() { return service.work(); }
-
-    // Parameters describe a restricted projection, never a transferable
-    // exact search on the original rows.
-    @Override public boolean matches(List<ExactLinearProgram.Constraint> rows, BigInteger[] low, BigInteger[] high) {
-        return false;
-    }
-
-    @Override public boolean step() {
-        try (var visit = service.enter(budget)) { return advance(); }
-    }
-
-    private boolean advance() {
+    boolean step() {
         budget.checkpoint();
         switch (phase) {
             case MAP -> {
@@ -133,7 +119,8 @@ final class CountParameterSearch implements CountContinuation {
                 else if (++cursor == rows.size()) return restore();
             }
             case AFFINE -> {
-            if (!affine.step()) return false;
+                if (affine.paused()) affine.resume(2048);
+                if (!affine.step() || affine.paused()) return false;
                 point = affine.counts();
                 return point == null || restore();
             }
@@ -178,7 +165,7 @@ final class CountParameterSearch implements CountContinuation {
             phase = Phase.DONE;
             return;
         }
-        affine = new CountAffineLattice(rows, low, high, budget);
+        affine = new CountAffineLattice(rows, low, high, budget).retained();
         // Mixed equalities and inequalities generally have zero margin
         // in count space. Center the free coordinates after elimination.
         if (exact < high.length && (hint != null || 2 * exact < rows.size()))

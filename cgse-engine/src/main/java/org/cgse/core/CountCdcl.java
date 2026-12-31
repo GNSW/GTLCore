@@ -113,6 +113,7 @@ final class CountCdcl implements AutoCloseable {
     private Row weightedConflict;
     private long weightedWork;
     private int repairedReasons;
+    private long allowance;
     private List<ExactLinearProgram.Constraint> proofScope;
     private CountProof.Source proofSource;
     private int[] conflict;
@@ -124,73 +125,67 @@ final class CountCdcl implements AutoCloseable {
     private double increment = 1.0;
     private long memory, work;
     private long activityUpdates, materializedReasons;
-    private boolean complete, infeasible;
+    private boolean complete, infeasible, memoryLimit;
+    private boolean retaining, paused;
     private CountDecisionQueue decisionQueue;
     private boolean queueAttempted;
 
     CountCdcl(List<ExactLinearProgram.Constraint> rows, BigInteger[] lower, BigInteger[] upper,
-              PlanningBudget budget) {
-        this(rows, lower, upper, budget, Branching.ACTIVITY);
+              PlanningBudget budget, long maxWork) {
+        this(rows, lower, upper, budget, maxWork, Branching.ACTIVITY);
     }
 
     CountCdcl(List<ExactLinearProgram.Constraint> rows, BigInteger[] lower, BigInteger[] upper,
-              PlanningBudget budget, Branching branching) {
-        this(rows, lower, upper, budget, branching, null);
+              PlanningBudget budget, long maxWork, Branching branching) {
+        this(rows, lower, upper, budget, maxWork, branching, null);
     }
 
     static boolean supportsShape(int variables, int rows, long terms) {
-        return workspace(variables, rows, terms) != Long.MAX_VALUE;
-    }
-
-    /** Initial tables. Materialized propagation reasons are billed only while cached. */
-    static long workspace(int variables, int rows, long terms) {
-        if (variables < 0 || rows < 0 || terms < 0 || 2L * variables + rows > Integer.MAX_VALUE - 8L)
-            return Long.MAX_VALUE;
-        try {
-            long index = 2048L + 416L * variables + 192L * rows;
-            return Math.addExact(index, Math.multiplyExact(160L, terms));
-        } catch (ArithmeticException overflow) {
-            return Long.MAX_VALUE;
-        }
+        return variables <= 1024 && rows <= 4096 && terms <= 65536;
     }
 
     /** Only an owner of the original coordinates may bind this particular Boolean model. */
     CountCdcl(List<ExactLinearProgram.Constraint> rows, BigInteger[] lower, BigInteger[] upper,
-              PlanningBudget budget, Branching branching, CountProof.Source source) {
+              PlanningBudget budget, long maxWork, Branching branching, CountProof.Source source) {
         this.original = rows;
+        this.lower = lower.clone();
+        this.upper = upper.clone();
         this.budget = budget;
         this.branching = branching;
-        budget.operations(PlanningBudget.Operation.SCAN, 0, rows.size());
-        budget.operations(PlanningBudget.Operation.SCAN, 0, lower.length);
+        allowance = Math.min(maxWork, budget.remainingWork() / 8);
+        values = new int[lower.length];
+        levels = new int[lower.length];
+        phase = new int[lower.length];
+        reasons = new int[lower.length][];
+        lazyReasons = new LazyReason[lower.length];
+        positions = new int[lower.length];
+        activity = new double[lower.length];
+        polarity = new double[lower.length];
+        learningRate = new double[lower.length];
+        assignedAt = new int[lower.length];
+        participated = new int[lower.length];
+        lastParticipation = new int[lower.length];
+        Arrays.fill(values, -1);
+        Arrays.fill(phase, -1);
         long terms = rows.stream().mapToLong(r -> r.terms().size()).sum();
-        long bytes = workspace(lower.length, rows.size(), terms);
+        if (!supportsShape(lower.length, rows.size(), terms) || allowance < 1024) {
+            complete = true;
+            return;
+        }
         for (int i = 0; i < lower.length; i++) {
             if (lower[i].equals(upper[i])) continue;
             if (!IntegerBounds.consecutive(lower[i], upper[i])) {
-                bytes = Long.MAX_VALUE;
-                break;
+                complete = true;
+                return;
             }
             branchable++;
         }
-        complete = bytes == Long.MAX_VALUE || !budget.tryReserve(bytes);
-        int n = complete ? 0 : lower.length;
-        this.lower = complete ? lower : lower.clone();
-        this.upper = complete ? upper : upper.clone();
-        values = new int[n];
-        levels = new int[n];
-        phase = new int[n];
-        reasons = new int[n][];
-        lazyReasons = new LazyReason[n];
-        positions = new int[n];
-        activity = new double[n];
-        polarity = new double[n];
-        learningRate = new double[n];
-        assignedAt = new int[n];
-        participated = new int[n];
-        lastParticipation = new int[n];
-        Arrays.fill(values, -1);
-        Arrays.fill(phase, -1);
-        if (complete) return;
+        // Includes all live lazy explanations, each containing at most n literals.
+        long bytes = 2048 + 8L * lower.length * lower.length + 416L * lower.length + 160L * terms + 192L * rows.size();
+        if (!budget.tryReserve(bytes)) {
+            complete = true;
+            return;
+        }
         memory = bytes;
         for (int i = 0; i < lower.length; i++) {
             affected.add(new ArrayList<>());
@@ -210,6 +205,12 @@ final class CountCdcl implements AutoCloseable {
         }
     }
 
+    /** Preserve queues and learned clauses across cooperative portfolio slices. */
+    CountCdcl retained() {
+        retaining = true;
+        return this;
+    }
+
     /** Preferred Boolean endpoints only; never fix a domain or attach a clause. */
     void preferPhases(long mask) {
         if (phase.length > 64 || work != 0 || cursor != 0)
@@ -218,12 +219,22 @@ final class CountCdcl implements AutoCloseable {
         for (int i = 0; i < phase.length; i++) phase[i] = (mask & (1L << i)) != 0 ? 1 : 0;
     }
 
+    boolean paused() {
+        return paused;
+    }
+
+    void resume(long quantum) {
+        if (!retaining || !paused || quantum <= 0) throw new IllegalStateException("Boolean search is not paused");
+        allowance = work + Math.min(quantum, budget.requireSearchRoom());
+        paused = false;
+    }
+
     long progress() {
         return conflicts + 4L * weightedRows.size();
     }
 
     boolean step() {
-        if (complete) return true;
+        if (complete || paused) return true;
         // A root conflict closes the model during propagation. Publishing it
         // needs neither another service turn nor conflict-analysis workspace.
         if (!rootConflict() && advance()) return true;
@@ -238,8 +249,13 @@ final class CountCdcl implements AutoCloseable {
     }
 
     private boolean advance() {
-        // Return only between complete propagation or analysis operations.
-        // A partially updated watch list cannot cross a service handoff.
+        // Local handoffs happen only between complete propagation/analysis
+        // operations. Stopping inside a watched-list update would lose work
+        // and make the retained continuation unsound.
+        if (retaining && work >= allowance) {
+            paused = true;
+            return true;
+        }
         try {
             charge();
             if (conflict != null) {
@@ -297,7 +313,7 @@ final class CountCdcl implements AutoCloseable {
             return finish("verified_witness");
         } catch (Stop stop) {
             counts = null;
-            return finish("memory_limit");
+            return finish(memoryLimit ? "memory_limit" : "work_limit");
         }
     }
 
@@ -362,9 +378,9 @@ final class CountCdcl implements AutoCloseable {
     }
 
     private int choose() {
-        // The first decision uses the direct scan. Build the optional
-        // priority index only when more selections could reuse it.
-        if (decisionQueue == null && !queueAttempted && decisions > 0 && branchable - trail.size() > 1) {
+        // Root propagation and short scouts need no queue preparation. Retain
+        // the index only after repeated scans on a nontrivial Boolean model.
+        if (decisionQueue == null && !queueAttempted && values.length >= 64 && decisions >= 2) {
             queueAttempted = true;
             long bytes = CountDecisionQueue.bytes(values.length);
             if (budget.tryReserve(bytes)) {
@@ -515,20 +531,10 @@ final class CountCdcl implements AutoCloseable {
     private int[] reason(int id) {
         LazyReason why = lazyReasons[id];
         if (reasons[id] == null && why != null) {
-            int[] reason = explanation(why.row, why.forced, why.prefix);
+            reasons[id] = explanation(why.row, why.forced, why.prefix);
             materializedReasons++;
-            long bytes = reasonBytes(reason);
-            if (budget.tryReserve(bytes)) {
-                memory += bytes;
-                reasons[id] = reason;
-            }
-            return reason;
         }
         return reasons[id];
-    }
-
-    private static long reasonBytes(int[] reason) {
-        return 24L + 4L * reason.length;
     }
 
     private int[] explanation(Row row, int forced, int prefix) {
@@ -561,6 +567,7 @@ final class CountCdcl implements AutoCloseable {
             finish("proven_infeasible");
             return;
         }
+        int derived = resolveWeightedConflict();
         if (highest < level) backtrack(highest);
         BitSet seen = new BitSet();
         List<Integer> learnedClause = new ArrayList<>();
@@ -594,7 +601,7 @@ final class CountCdcl implements AutoCloseable {
         learnedClause.add(0, pivot ^ 1);
         BitSet retained = new BitSet();
         learnedClause.forEach(literal -> retained.set(literal / 2));
-        Minimizer minimizer = null;
+        long recursiveAllowance = Math.min(16384, allowance / 32) - minimizationWork;
         // Remove a literal only when its antecedents are already represented.
         for (int i = learnedClause.size() - 1; i > 0; i--) {
             int id = learnedClause.get(i) / 2;
@@ -608,11 +615,12 @@ final class CountCdcl implements AutoCloseable {
                     break;
                 }
             }
-            if (!redundant) {
-                if (minimizer == null) minimizer = new Minimizer();
+            if (!redundant && recursiveAllowance > 0) {
                 long before = work;
-                redundant = minimizer.redundant(id, retained);
-                minimizationWork += work - before;
+                redundant = recursiveRedundant(id, retained, work + Math.min(512, recursiveAllowance));
+                long used = work - before;
+                minimizationWork += used;
+                recursiveAllowance -= used;
                 if (redundant) recursivelyMinimized++;
             }
             if (redundant) {
@@ -629,9 +637,8 @@ final class CountCdcl implements AutoCloseable {
             if (i > 0) back = Math.max(back, at);
         }
         int[] literals = learnedClause.stream().mapToInt(Integer::intValue).toArray();
-        reserve(96L + 4L * literals.length);
         remember(literals);
-        int derived = resolveWeightedConflict();
+        reserve(96L + 4L * literals.length);
         Clause clause = new Clause(literals, true, distinctLevels.cardinality());
         backtrack(back);
         conflict = null;
@@ -651,40 +658,37 @@ final class CountCdcl implements AutoCloseable {
     }
 
     /**
-     * One iterative walk per reason in this conflict. Edges go strictly
-     * backwards on the trail. Removing a retained literal only replaces it
-     * by proven earlier antecedents, so successful walks remain valid.
+     * Resolve through intermediate reasons, stopping at the retained frontier.
+     * The walk is iterative and local: an unresolved decision or a work cutoff
+     * keeps the literal. No current-branch assumption becomes a root fact.
      */
-    private final class Minimizer {
-        final int[] path = new int[values.length], next = new int[values.length];
-        final BitSet implied = new BitSet(), blocked = new BitSet();
-
-        boolean redundant(int candidate, BitSet retained) {
-            int top = 0;
-            path[0] = candidate;
-            next[0] = 0;
-            while (top >= 0) {
+    private boolean recursiveRedundant(int candidate, BitSet retained, long until) {
+        int[] pending = new int[values.length];
+        BitSet visited = new BitSet();
+        int size = 0;
+        pending[size++] = candidate;
+        visited.set(candidate);
+        while (size > 0) {
+            if (work >= until) return false;
+            charge();
+            int id = pending[--size];
+            int[] antecedents = reason(id);
+            if (antecedents == null) return false;
+            for (int literal : antecedents) {
+                if (work >= until) return false;
                 charge();
-                int id = path[top];
-                int[] why = reason(id);
-                if (why == null) break;
-                if (next[top] == why.length) {
-                    implied.set(id);
-                    top--;
-                    continue;
+                int other = literal / 2;
+                if (other == id || levels[other] == 0 || retained.get(other) && other != candidate) continue;
+                // Reasons must precede the implied value on the trail. Keep
+                // the original clause if an unexpected dependency is present.
+                if (positions[other] >= positions[id]) return false;
+                if (!visited.get(other)) {
+                    visited.set(other);
+                    pending[size++] = other;
                 }
-                int other = why[next[top]++] / 2;
-                if (other == id || levels[other] == 0) continue;
-                if (positions[other] >= positions[id]) break;
-                if (retained.get(other) || implied.get(other)) continue;
-                if (blocked.get(other)) break;
-                path[++top] = other;
-                next[top] = 0;
             }
-            if (top < 0) return true;
-            while (top >= 0) blocked.set(path[top--]);
-            return false;
         }
+        return true;
     }
 
     /**
@@ -693,48 +697,86 @@ final class CountCdcl implements AutoCloseable {
      * resolvent falls back to the independently sound first-UIP clause path.
      */
     private int resolveWeightedConflict() {
-        if (weightedConflict == null) return -1;
+        long available = Math.min(32768, allowance / 32) - weightedWork;
+        if (weightedConflict == null || weightedRows.size() >= 128 ||
+                weightedConflict.source.terms().size() > 256 || available <= 0)
+            return -1;
         long started = work;
         try {
-            return resolveWeightedRows();
+            return resolveWeightedConflict(available, started);
         } finally {
             weightedWork += work - started;
         }
     }
 
-    private int resolveWeightedRows() {
+    private int resolveWeightedConflict(long available, long started) {
         var current = weightedConflict.source;
         int parent = weightedConflict.proofIndex, result = -1;
-        for (int at = trail.size() - 1; at >= 0; at--) {
+        for (int at = trail.size() - 1, rounds = 0; at >= 0 && rounds < 8 && weightedRows.size() < 128 && work - started < available; at--) {
             charge();
-            if ((long) weightedBase() + weightedRows.size() + 1 > Integer.MAX_VALUE) break;
             int id = trail.get(at) / 2;
             LazyReason why = lazyReasons[id];
-            if (why == null || !current.terms().containsKey(id)) continue;
-            var resolved = cancel(current, parent, why.row.source, why.row.proofIndex, id);
-            if (resolved == null || knownRows.contains(resolved.consequence())) continue;
-            Weighted repaired = null;
-            if (!conflicting(resolved.consequence())) {
-                // Weaken only with declared domain bounds. A decision
-                // on the current trail must never become an axiom.
-                repaired = repairReason(why.row, why.row.source.terms().get(id).abs());
+            BigInteger a = current.terms().get(id);
+            if (why == null || a == null) continue;
+            BigInteger b = why.row.source.terms().get(id);
+            if (b == null || a.signum() == b.signum()) continue;
+            BigInteger common = a.gcd(b), left = b.abs().divide(common), right = a.abs().divide(common);
+            Map<Integer, BigInteger> terms = new TreeMap<>();
+            for (var term : current.terms().entrySet()) {
+                charge();
+                terms.put(term.getKey(), term.getValue().multiply(left));
+            }
+            for (var term : why.row.source.terms().entrySet()) {
+                charge();
+                terms.merge(term.getKey(), term.getValue().multiply(right), BigInteger::add);
+            }
+            terms.values().removeIf(value -> value.signum() == 0);
+            if (terms.size() > 256 || terms.values().stream().anyMatch(value -> value.bitLength() > 512)) continue;
+            BigInteger divisor = BigInteger.ZERO;
+            for (BigInteger value : terms.values()) divisor = divisor.gcd(value);
+            if (divisor.signum() == 0) divisor = BigInteger.ONE;
+            BigInteger bound = current.upper().multiply(left).add(why.row.source.upper().multiply(right));
+            BigInteger[] qr = bound.divideAndRemainder(divisor);
+            bound = qr[1].signum() < 0 ? qr[0].subtract(BigInteger.ONE) : qr[0];
+            BigInteger gcd = divisor;
+            terms.replaceAll((key, value) -> value.divide(gcd));
+            var candidate = new ExactLinearProgram.Constraint(terms, bound);
+            if (knownRows.contains(candidate)) continue;
+            BigInteger minimum = BigInteger.ZERO;
+            for (var term : terms.entrySet()) {
+                charge();
+                int variable = term.getKey();
+                BigInteger endpoint = values[variable] < 0 ? (term.getValue().signum() > 0 ? lower[variable] : upper[variable]) :
+                        lower[variable].add(BigInteger.valueOf(values[variable]));
+                minimum = minimum.add(term.getValue().multiply(endpoint));
+            }
+            if (minimum.compareTo(bound) <= 0) {
+                // A raw cancellation can lose the conflict. Weaken to a
+                // multiple of the reason's pivot using only declared domain
+                // bounds, then divide. This reduces slack without inventing
+                // assumptions from the current assignment.
+                if (weightedRows.size() > 125 || work - started >= available) continue;
+                var repaired = repairReason(why.row, b.abs());
                 if (repaired == null) continue;
-                resolved = cancel(current, parent, repaired.consequence(), weightedBase() + weightedRows.size(), id);
-                if (resolved == null || !conflicting(resolved.consequence()) || knownRows.contains(resolved.consequence()))
-                    continue;
-            }
-            // Weighted resolution is optional. Reserve both proof steps
-            // together before publishing either, preserving the UIP path.
-            long bytes = weightedBytes(resolved) + (repaired == null ? 0 : weightedBytes(repaired));
-            if (!budget.tryReserve(bytes)) break;
-            memory += bytes;
-            if (repaired != null) {
+                var resolved = cancel(current, parent, repaired.consequence(), weightedBase() + weightedRows.size(), id);
+                if (resolved == null || !conflicting(resolved.consequence()) || knownRows.contains(resolved.consequence())) continue;
                 appendWeighted(repaired);
+                result = appendWeighted(resolved);
                 repairedReasons++;
+                parent = weightedBase() + result;
+                current = resolved.consequence();
+                rounds++;
+                continue;
             }
-            result = appendWeighted(resolved);
+            var step = new CountProof.Combination(Map.of(parent, left, why.row.proofIndex, right), divisor, CountProof.row(candidate));
+            reserve(512L + 288L * terms.size());
+            weightedSteps.add(step);
+            result = weightedRows.size();
+            weightedRows.add(candidate);
+            knownRows.add(candidate);
             parent = weightedBase() + result;
-            current = resolved.consequence();
+            current = candidate;
+            rounds++;
         }
         return result;
     }
@@ -781,7 +823,7 @@ final class CountCdcl implements AutoCloseable {
             terms.merge(term.getKey(), term.getValue().multiply(right), BigInteger::add);
         }
         terms.values().removeIf(v -> v.signum() == 0);
-        if (terms.values().stream().anyMatch(v -> v.bitLength() > 512)) return null;
+        if (terms.size() > 256 || terms.values().stream().anyMatch(v -> v.bitLength() > 512)) return null;
         BigInteger divisor = BigInteger.ZERO;
         for (var value : terms.values()) divisor = divisor.gcd(value);
         if (divisor.signum() == 0) divisor = BigInteger.ONE;
@@ -803,11 +845,8 @@ final class CountCdcl implements AutoCloseable {
         return minimum.compareTo(row.upper()) > 0;
     }
 
-    private static long weightedBytes(Weighted value) {
-        return 512L + 288L * value.consequence().terms().size();
-    }
-
     private int appendWeighted(Weighted value) {
+        reserve(512L + 288L * value.consequence().terms().size());
         weightedSteps.add(value.proof());
         int result = weightedRows.size();
         weightedRows.add(value.consequence());
@@ -839,11 +878,6 @@ final class CountCdcl implements AutoCloseable {
             values[id] = -1;
             if (decisionQueue != null) decisionQueue.update(id, score(id));
             levels[id] = 0;
-            if (lazyReasons[id] != null && reasons[id] != null) {
-                long bytes = reasonBytes(reasons[id]);
-                memory -= bytes;
-                budget.release(bytes);
-            }
             reasons[id] = null;
             lazyReasons[id] = null;
         }
@@ -874,16 +908,18 @@ final class CountCdcl implements AutoCloseable {
     }
 
     private void remember(int[] literals) {
+        if (learned.size() >= 128 && proofScope == null) return;
         List<ExactLinearProgram.Constraint> assumptions = new ArrayList<>();
         for (int literal : literals) assumptions.add(bound(literal / 2,
                 lower[literal / 2].add((literal & 1) == 0 ? BigInteger.ONE : BigInteger.ZERO), (literal & 1) == 0));
-        long bytes = 128L + 144L * assumptions.size();
-        if (proofScope == null || assumptions.isEmpty()) {
-            if (!budget.tryReserve(bytes)) return;
-            memory += bytes;
-        } else reserve(bytes);
+        // The checker already proves the final contradiction from the
+        // preceding clauses. A copy of the empty clause is an optional hint.
+        if (assumptions.isEmpty()) {
+            if (!budget.tryReserve(128)) return;
+            memory += 128;
+        } else reserve(128L + 144L * assumptions.size());
         var clause = new CountConflict(assumptions);
-        learned.add(clause);
+        if (learned.size() < 128) learned.add(clause);
         if (proofScope != null) proofSteps.add(clause);
     }
 
@@ -914,6 +950,7 @@ final class CountCdcl implements AutoCloseable {
 
     private void reserve(long bytes) {
         if (!budget.tryReserve(bytes)) {
+            memoryLimit = true;
             throw new Stop();
         }
         memory += bytes;
@@ -921,7 +958,7 @@ final class CountCdcl implements AutoCloseable {
 
     private void charge() {
         budget.check();
-        work++;
+        if (++work > allowance && !retaining) throw new Stop();
     }
 
     private boolean finish(String detail) {
@@ -957,10 +994,11 @@ final class CountCdcl implements AutoCloseable {
 
     /**
      * A bounded snapshot for the owner's identical Boolean face, not a global
-     * proof export. Prefer short live clauses from the current face.
+     * proof export. Prefer live short clauses, including useful later clauses
+     * absent from the first 128 externally reported conflicts.
      */
     int copyBooleanConflicts(int variables, long[] masks, long[] ones) {
-        if (values.length != variables || variables > 64 || masks.length != ones.length || masks.length == 0 || masks.length > 64) return 0;
+        if (values.length != variables || variables > 64 || masks.length != ones.length || masks.length > 64) return 0;
         for (int i = 0; i < values.length; i++) {
             budget.check();
             if (lower[i].signum() != 0 || !upper[i].equals(BigInteger.ONE)) return 0;
@@ -972,22 +1010,21 @@ final class CountCdcl implements AutoCloseable {
             return compared != 0 ? compared : Long.compare(b.used, a.used);
         };
         var best = new PriorityQueue<Clause>(Math.max(1, masks.length), order.reversed());
-        for (int at = clauses.size() - 1; at >= 0; at--) {
+        long started = budget.threadTicks();
+        for (int at = clauses.size() - 1; at >= 0 && budget.workSince(started) < 8192; at--) {
             budget.check();
             var clause = clauses.get(at);
-            if (!clause.learned || clause.deleted) continue;
+            if (!clause.learned || clause.deleted || masks.length == 0) continue;
             if (best.size() < masks.length) best.add(clause);
             else if (order.compare(clause, best.peek()) < 0) { best.remove(); best.add(clause); }
         }
         // Binary implications live directly in the watch lists, not in the
         // clause database. Visit each pair once despite watch-order swaps.
-        // All watched pairs have the same rank. Once the least useful
-        // selected clause is binary or shorter a later pair cannot improve it.
-        pairs: for (int literal = 0; literal < watches.size(); literal++) {
+        for (int literal = 0; literal < watches.size() && budget.workSince(started) < 8192; literal++) {
             for (var entry : watches.get(literal)) {
-                if (best.size() == masks.length && best.peek().literals.length <= 2) break pairs;
+                if (budget.workSince(started) >= 8192) break;
                 budget.check();
-                if (!(entry instanceof int[] pair) || literal != Math.min(pair[0], pair[1]))
+                if (!(entry instanceof int[] pair) || literal != Math.min(pair[0], pair[1]) || masks.length == 0)
                     continue;
                 var clause = new Clause(pair, true, 2);
                 if (best.size() < masks.length) best.add(clause);
@@ -1015,7 +1052,8 @@ final class CountCdcl implements AutoCloseable {
     }
 
     boolean learn(CountConflict value, CountFactCursor cursor) {
-        if (complete || imported.contains(value)) return false;
+        if (!retaining || complete || imported.size() >= 64 || imported.contains(value) || value.assumptions().size() > 16)
+            return false;
         BitSet literals = new BitSet(2 * values.length);
         for (var row : value.assumptions()) {
             charge();
@@ -1043,13 +1081,13 @@ final class CountCdcl implements AutoCloseable {
             long before = budget.threadTicks();
             var proof = CountAffineConflictProof.clause(values.length, axioms,
                     value.assumptions().stream().map(CountProof::row).toList());
-            var verdict = CountProof.replay(proof, budget, CountProof::verify);
+            var verdict = CountProof.verify(proof, Math.min(16384, budget.remainingWork() / 32), budget::charge);
             work += charges.add(budget, before);
             if (verdict != CountProof.Verdict.VERIFIED) return false;
         }
         long bytes = 256L + 512L * value.assumptions().size();
-        if (cursor == null ? !budget.tryReserve(bytes) :
-                !cursor.reserve(budget, bytes)) return false;
+        if (cursor == null ? bytes > budget.availableBytes() / 8 || !budget.tryReserve(bytes) :
+                !cursor.reserve(budget, bytes, 8)) return false;
         memory += bytes;
         imported.add(value);
         if (proofScope != null) proofSteps.add(value);

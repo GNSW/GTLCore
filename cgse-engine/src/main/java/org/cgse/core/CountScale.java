@@ -18,28 +18,33 @@ final class CountScale implements AutoCloseable {
     private final List<ExactLinearProgram.Constraint> rows;
     private final BigInteger[] lower, upper;
     private final boolean factor;
+    private final boolean retaining;
     private CountQuickSolve search;
     private final Deque<BigInteger> factors = new ArrayDeque<>();
     private BigInteger scale;
     private BigInteger[] counts;
-    private long work;
-    private boolean prepared;
+    private long work, allowance;
+    private long completionLimit;
+    private boolean paused;
+    private boolean completionExtended;
 
     CountScale(List<ExactLinearProgram.Constraint> rows, BigInteger[] lower, BigInteger[] upper, PlanningBudget budget) {
         this(rows, lower, upper, budget, true);
     }
 
     CountScale(List<ExactLinearProgram.Constraint> rows, BigInteger[] lower, BigInteger[] upper, PlanningBudget budget, boolean factor) {
+        this(rows, lower, upper, budget, factor, false);
+    }
+
+    CountScale(List<ExactLinearProgram.Constraint> rows, BigInteger[] lower, BigInteger[] upper, PlanningBudget budget,
+               boolean factor, boolean retaining) {
         this.budget = budget;
         this.factor = factor;
+        this.retaining = retaining;
         this.rows = rows;
         this.lower = lower;
         this.upper = upper;
-    }
-
-    private void prepare() {
-        prepared = true;
-        if (lower.length == 0) return;
+        if (lower.length == 0 || lower.length > 128 || rows.size() > 512) return;
         BigInteger divisor = BigInteger.ZERO, negative = BigInteger.ZERO, positive = BigInteger.ZERO;
         BigInteger coupledNegative = BigInteger.ZERO, coupledPositive = BigInteger.ZERO;
         for (var row : rows) {
@@ -68,7 +73,14 @@ final class CountScale implements AutoCloseable {
         addFactors(candidates, coupledPositive);
         // Small factors are useful too when they expose a small-domain model.
         // Admission depends on that reduction, not the requested quantity alone.
+        if (candidates.isEmpty()) return;
+        allowance = Math.min(1_048_576, budget.remainingWork() / 8);
+        // An admitted finite table may earn one estimated completion turn.
+        // Keep at least two thirds of the current order budget for other paths;
+        // later turns retain progress without renewing this initial allowance.
+        completionLimit = Math.min(8_388_608, budget.remainingWork() / 3);
         factors.addAll(candidates);
+        beginNext();
     }
 
     private void addFactors(LinkedHashSet<BigInteger> candidates, BigInteger divisor) {
@@ -84,7 +96,7 @@ final class CountScale implements AutoCloseable {
         candidates.add(divisor);
         // The largest common factor may force every source group to choose one
         // source exclusively. Smaller factors retain mixed allocations such as
-        // one third from A and two thirds from B.
+        // one third from A and two thirds from B, still within the same quota.
         for (int part = 2; part <= 16; part++) {
             BigInteger[] divided = divisor.divideAndRemainder(BigInteger.valueOf(part));
             if (divided[1].signum() == 0 && !candidates.contains(divided[0]) && usefulFactor(divided[0])) candidates.add(divided[0]);
@@ -101,8 +113,8 @@ final class CountScale implements AutoCloseable {
             BigInteger width = upper[i].subtract(lower[i]);
             if (width.signum() == 0) continue;
             free++;
-            BigInteger low = IntegerBounds.floor(lower[i].negate(), divisor).negate();
-            BigInteger high = IntegerBounds.floor(upper[i], divisor);
+            BigInteger low = lower[i].add(divisor).subtract(BigInteger.ONE).divide(divisor);
+            BigInteger high = upper[i].divide(divisor);
             if (low.compareTo(high) > 0) return false;
             if (width.compareTo(BigInteger.ONE) > 0 && high.subtract(low).compareTo(BigInteger.valueOf(3)) <= 0) narrowed++;
         }
@@ -113,7 +125,7 @@ final class CountScale implements AutoCloseable {
     }
 
     private boolean beginNext() {
-        while (!factors.isEmpty()) {
+        while (!factors.isEmpty() && work < allowance) {
             scale = factors.removeFirst();
             if (begin()) return true;
         }
@@ -131,16 +143,21 @@ final class CountScale implements AutoCloseable {
         BigInteger[] lo = new BigInteger[lower.length], hi = new BigInteger[upper.length];
         for (int i = 0; i < lo.length; i++) {
             budget.check();
-            lo[i] = IntegerBounds.floor(lower[i].negate(), scale).negate();
-            if (upper[i] != null) hi[i] = IntegerBounds.floor(upper[i], scale);
+            lo[i] = lower[i].add(scale).subtract(BigInteger.ONE).divide(scale);
+            if (upper[i] != null) hi[i] = upper[i].divide(scale);
             if (hi[i] != null && lo[i].compareTo(hi[i]) > 0) return false;
         }
-        search = new CountQuickSolve(reduced, lo, hi, budget, false, factor);
+        // A retained outer turn limits actual work. Let the matcher keep its
+        // table across those turns rather than exhausting the same first slice
+        // twice (here and inside the quick portfolio).
+        long matchingWork = retaining ? Math.min(12_000_000, budget.remainingWork() / 2) : allowance - work;
+        search = new CountQuickSolve(reduced, lo, hi, budget, false, factor, matchingWork);
         budget.note("count_scale", "candidate_factor=" + scale + "; variables=" + lo.length);
         return true;
     }
 
     boolean step() {
+        if (search == null || paused) return true;
         long before = budget.threadTicks();
         try {
             return advance();
@@ -150,8 +167,24 @@ final class CountScale implements AutoCloseable {
     }
 
     private boolean advance() {
-        if (!prepared) prepare();
-        if (search == null && !beginNext()) return true;
+        if (work >= allowance) {
+            if (retaining && !completionExtended) {
+                completionExtended = true;
+                long extra = search.finiteContinuationWork();
+                if (extra > 0 && work < completionLimit) {
+                    allowance = work + Math.min(extra, completionLimit - work);
+                    budget.note("count_scale", "finite_table_continuation; factor=" + scale + "; allowance=" + allowance);
+                    return false;
+                }
+            }
+            if (retaining) {
+                budget.note("count_scale", "local_pause; factor=" + scale + "; work=" + work);
+                return paused = true;
+            }
+            budget.note("count_scale", "candidate_work_limit; original_domain_retained");
+            close();
+            return true;
+        }
         BigInteger[] value = null;
         try {
             if (!search.step()) return false;
@@ -179,7 +212,7 @@ final class CountScale implements AutoCloseable {
         budget.note("count_scale", "witness=" + (counts != null) + "; work=" + work + "; original_domain_retained");
         search.close();
         search = null;
-        if (counts == null && !factors.isEmpty()) return false;
+        if (counts == null && beginNext()) return false;
         close();
         return true;
     }
@@ -188,14 +221,26 @@ final class CountScale implements AutoCloseable {
         return counts;
     }
 
+    boolean paused() {
+        return paused;
+    }
+
     boolean finiteProbing() {
         return search != null && search.finiteProbing();
+    }
+
+    void resume(long quantum) {
+        if (!paused || quantum <= 0) throw new IllegalStateException("Scaled search is not paused");
+        budget.check();
+        allowance = work + Math.min(quantum, budget.remainingWork());
+        paused = false;
     }
 
     @Override
     public void close() {
         if (search != null) search.close();
         search = null;
+        paused = false;
         factors.clear();
     }
 }

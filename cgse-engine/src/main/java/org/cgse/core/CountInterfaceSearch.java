@@ -16,11 +16,14 @@ import java.util.*;
 final class CountInterfaceSearch implements AutoCloseable {
     private final PlanningBudget.Charges charges = new PlanningBudget.Charges();
 
+    private static final class Stop extends RuntimeException {
+        Stop() { super(null, null, false, false); }
+    }
+
     private static final class Block {
         final int[] variables;
         final List<ExactLinearProgram.Constraint> rows = new ArrayList<>();
         int[] interfaceVariables;
-        long terms;
         final Map<List<BigInteger>, Local> answers = new HashMap<>();
 
         Block(int[] variables) { this.variables = variables; }
@@ -30,172 +33,145 @@ final class CountInterfaceSearch implements AutoCloseable {
     private static final class Local {
         CountConditionalSearch search;
         BigInteger[] values;
-        boolean impossible, diverged;
-        long projectionBytes;
-    }
-
-    private static final class Tuple {
-        final BigInteger[] assignment;
-        int cursor;
-        Local solving;
-
-        Tuple(BigInteger[] assignment) { this.assignment = assignment; }
+        boolean impossible, retryable;
+        int round = -1;
+        long quantum;
     }
 
     private final List<ExactLinearProgram.Constraint> original;
     private final BigInteger[] lower, upper;
     private final PlanningBudget budget;
+    private long allowance;
+    private boolean retaining, paused;
     private final List<Block> blocks = new ArrayList<>();
     private final List<ExactLinearProgram.Constraint> interfaceRows = new ArrayList<>();
-    private AnytimeQueue queue;
-    private AnytimeQueue.Ticket producer;
-    private BigInteger[] next, counts;
-    private int[] cutset;
-    private long memory, work, stepStarted, hits, calls, unknown, rejected, tupleBytes;
-    private int open, running;
-    private final Deque<AnytimeQueue.Ticket> waiting = new ArrayDeque<>();
-    private boolean prepared, complete, infeasible;
+    private final Deque<Local> suspended = new ArrayDeque<>();
+    private final BitSet pending = new BitSet(), retry = new BitSet(), rejected = new BitSet();
+    private BigInteger[] assignment, counts;
+    private int[] cutset, domains;
+    private Local solving;
+    private int states = 1, state, cursor, round;
+    private long memory, work, stepStarted, hits, calls, unknown, resumed, evicted;
+    private long retentionFloor;
+    private boolean prepared, tupleStarted, complete, retryVisit, infeasible;
 
     CountInterfaceSearch(List<ExactLinearProgram.Constraint> rows, BigInteger[] lower, BigInteger[] upper,
-                         PlanningBudget budget) {
+                         PlanningBudget budget, long maximumWork) {
         original = rows;
+        this.lower = lower.clone();
+        this.upper = upper.clone();
         this.budget = budget;
-        queue = new AnytimeQueue(budget);
+        allowance = Math.min(maximumWork, budget.remainingWork() / 16);
         long terms = rows.stream().mapToLong(row -> row.terms().size()).sum();
-        int n = lower.length;
-        long bytes = 2048L + 448L * n + 192L * terms + 128L * rows.size() + ((n + 63L) / 64) * 16L * n;
-        if (bytes < 0 || !budget.tryReserve(bytes)) complete = true;
+        long bytes = 2048L + 448L * lower.length + 192L * terms + 128L * rows.size() + 8L * lower.length * lower.length;
+        if (lower.length > 256 || rows.size() > 2048 || allowance < 4096 || !budget.tryReserve(bytes)) complete = true;
         else memory = bytes;
-        this.lower = complete ? null : lower.clone();
-        this.upper = complete ? null : upper.clone();
     }
 
     boolean step() {
-        if (complete) return true;
+        if (complete || paused) return true;
         budget.checkpoint();
+        if (retaining && work >= allowance) return paused = true;
         stepStarted = budget.threadSearchTicks();
         try {
+            // A conditional step pays for its scans. The forwarding call
+            // still consumes time on the scheduler's service clock.
+            if (solving == null) charge();
+            else if (work >= allowance) throw new Stop();
+            else budget.dispatch();
             if (!prepared) {
                 prepared = true;
                 prepare();
                 return complete;
             }
-            var ticket = queue.select();
-            if (ticket == null) return finish("incomplete");
-            try (var turn = ticket.begin()) {
-                if (ticket == producer) {
-                    emit();
+            if (solving != null) {
+                if (!solving.search.step()) return false;
+                var local = solving;
+                var values = local.search.counts();
+                local.impossible = local.search.infeasible();
+                local.retryable = local.search.paused();
+                solving = null;
+                var block = blocks.get(cursor);
+                if (local.retryable) {
+                    // Retain the trail, clauses and propagation queue. A pause
+                    // does not eliminate this tuple or any equivalent local key.
+                    suspended.addLast(local);
+                    trimSuspended();
+                    retry.set(state);
                 } else {
-                    var tuple = (Tuple) ticket.key();
-                    if (advance(tuple, ticket)) {
-                        ticket.finish();
-                        release(tupleBytes);
-                        open--;
-                        if (producer != null) producer.ready(true);
-                        if (counts != null) return finish("witness");
-                        if (open == 0 && producer == null) {
-                            infeasible = unknown == 0;
-                            return finish(infeasible ? "interfaces_exhausted" : "interfaces_incomplete");
-                        }
-                    }
+                    local.search.close();
+                    local.search = null;
+                    if (values != null) remember(local, values);
                 }
-                return complete;
+                if (values == null) {
+                    if (local.impossible) return rejectTuple();
+                    unknown++;
+                    nextTuple();
+                } else {
+                    apply(block, values);
+                    cursor++;
+                }
+                return false;
             }
+            if (state < 0) {
+                if (retry.isEmpty()) return finish("interfaces_incomplete");
+                pending.or(retry);
+                retry.clear();
+                round++;
+                retryVisit = false;
+                state = pending.nextSetBit(0);
+                return false;
+            }
+            if (!tupleStarted) {
+                assignment = lower.clone();
+                int code = state;
+                for (int i = 0; i < cutset.length; i++) {
+                    charge();
+                    assignment[cutset[i]] = lower[cutset[i]].add(BigInteger.valueOf(code % domains[i]));
+                    code /= domains[i];
+                }
+                tupleStarted = true;
+                if (!valid(interfaceRows, assignment)) return rejectTuple();
+            }
+            if (cursor == blocks.size()) {
+                if (!valid(original, assignment)) throw new IllegalStateException("Invalid interface composition");
+                counts = assignment.clone();
+                return finish("witness");
+            }
+            var block = blocks.get(cursor);
+            var key = Arrays.stream(block.interfaceVariables).mapToObj(i -> assignment[i]).toList();
+            var answer = block.answers.get(key);
+            if (answer != null && (answer.values != null || answer.impossible)) {
+                hits++;
+                if (answer.impossible) return rejectTuple();
+                apply(block, answer.values);
+                cursor++;
+                return false;
+            }
+            if (answer != null && (!answer.retryable || answer.round == round)) {
+                // Each distinct local condition receives at most one visit per
+                // round, regardless of how many global tuples share that key.
+                if (answer.retryable) retry.set(state);
+                nextTuple();
+                return false;
+            }
+            if (answer == null) {
+                long bytes = 192L + 64L * key.size();
+                for (var value : key) bytes += (value.bitLength() + 7L) / 8;
+                if (!budget.tryReserve(bytes)) throw new Stop();
+                memory += bytes;
+                answer = new Local();
+                block.answers.put(key, answer);
+            }
+            begin(block, answer);
+            return false;
+        } catch (Stop stopped) {
+            return finish("local_limit");
         } finally {
             work += charges.addSearch(budget, stepStarted);
         }
     }
 
-    // Generate one assignment per visit. No Cartesian table or fixed product
-    // bound is needed. If another tuple can release workspace, wait for it.
-    private void emit() {
-        charge();
-        if (!budget.tryReserve(tupleBytes)) {
-            if (open == 0) finish("tuple_memory");
-            else producer.ready(false);
-            return;
-        }
-        memory += tupleBytes;
-        producer.ready(false);
-        queue.add(new Tuple(next.clone()));
-        open++;
-        for (int id : cutset) {
-            charge();
-            if (next[id].compareTo(upper[id]) < 0) {
-                next[id] = next[id].add(BigInteger.ONE);
-                return;
-            }
-            next[id] = lower[id];
-        }
-        producer.finish();
-        producer = null;
-    }
-
-    private boolean advance(Tuple tuple, AnytimeQueue.Ticket ticket) {
-        if (tuple.solving == null) {
-            charge();
-            if (tuple.cursor == 0 && !valid(interfaceRows, tuple.assignment)) return reject();
-            if (tuple.cursor == blocks.size()) {
-                if (!valid(original, tuple.assignment)) throw new IllegalStateException("Invalid interface composition");
-                counts = tuple.assignment;
-                return true;
-            }
-            var block = blocks.get(tuple.cursor);
-            var key = Arrays.stream(block.interfaceVariables).mapToObj(i -> tuple.assignment[i]).toList();
-            var local = block.answers.get(key);
-            if (local != null) hits++;
-            else {
-                local = begin(block, tuple.assignment, key);
-                if (local == null) {
-                    if (producer != null) producer.ready(false);
-                    if (open > 1 && running > 0) {
-                        ticket.ready(false);
-                        waiting.addLast(ticket);
-                        return false;
-                    }
-                    unknown++;
-                    return true;
-                }
-            }
-            tuple.solving = local;
-        }
-        var local = tuple.solving;
-        if (local.search != null) {
-            budget.dispatch();
-            if (!local.search.step()) {
-                if (producer != null && !local.diverged && local.search.offerAnotherTuple()) {
-                    local.diverged = true;
-                    producer.ready(true);
-                }
-                return false;
-            }
-            local.values = local.search.counts();
-            local.impossible = local.search.infeasible();
-            local.search.close();
-            local.search = null;
-            running--;
-            release(local.projectionBytes);
-            while (!waiting.isEmpty()) waiting.removeFirst().ready(true);
-        }
-        tuple.solving = null;
-        if (local.impossible) return reject();
-        if (local.values == null) {
-            unknown++;
-            return true;
-        }
-        apply(blocks.get(tuple.cursor++), local.values, tuple.assignment);
-        return false;
-    }
-
-    private boolean reject() {
-        rejected++;
-        return true;
-    }
-
-    private void release(long bytes) {
-        budget.release(bytes);
-        memory -= bytes;
-    }
     private void prepare() {
         BitSet live = new BitSet();
         BitSet[] graph = new BitSet[lower.length];
@@ -221,10 +197,12 @@ final class CountInterfaceSearch implements AutoCloseable {
                 graph[id].clear(id);
             }
         }
+        int initialSize = live.cardinality();
         var removed = new ArrayList<Integer>();
         var parts = components(graph, live);
-        while (live.cardinality() > 2) {
-            var eligible = new BigInteger[lower.length];
+        while (!useful(parts, initialSize)) {
+            if (removed.size() == 3) { finish("no_small_interface"); return; }
+            int[] eligible = new int[lower.length];
             int candidates = 0;
             long edges = 0;
             for (int id = live.nextSetBit(0); id >= 0; id = live.nextSetBit(id + 1)) {
@@ -232,21 +210,22 @@ final class CountInterfaceSearch implements AutoCloseable {
                 edges += graph[id].cardinality();
                 if (upper[id] == null) continue;
                 var width = upper[id].subtract(lower[id]);
-                eligible[id] = width;
+                if (width.signum() < 0 || width.compareTo(BigInteger.valueOf(31)) > 0) continue;
+                int domain = width.intValueExact() + 1;
+                if (domain > 256 / states) continue;
+                eligible[id] = domain;
                 candidates++;
             }
-            if (candidates == 0) break;
+            if (candidates == 0) { finish("no_small_interface"); return; }
             // Score all deletions with low links when that avoids repeated
             // traversals. For one eligible vertex or a dense graph, the old
             // bitset connectivity pass can be cheaper than visiting every edge.
             int size = live.cardinality();
-            if (removed.isEmpty() && edges == (long) size * (size - 1)) { finish("clique"); return; }
             int[] largestParts = 2L * candidates * size > 3L * size + edges ?
                     CountCutset.largestParts(graph, live, this::charge) : null;
-            int best = -1, bestLargest = Integer.MAX_VALUE, bestDegree = -1;
-            BigInteger bestDomain = null;
+            int best = -1, bestLargest = Integer.MAX_VALUE, bestDegree = -1, bestDomain = 0;
             for (int id = live.nextSetBit(0); id >= 0; id = live.nextSetBit(id + 1)) {
-                if (eligible[id] == null) continue;
+                if (eligible[id] == 0) continue;
                 charge();
                 int largest;
                 if (largestParts == null) {
@@ -254,28 +233,23 @@ final class CountInterfaceSearch implements AutoCloseable {
                     largest = largest(components(graph, live));
                     live.set(id);
                 } else largest = largestParts[id];
-                int degree = graph[id].cardinality();
-                BigInteger domain = eligible[id];
+                int degree = graph[id].cardinality(), domain = eligible[id];
                 if (largest < bestLargest || largest == bestLargest && (degree > bestDegree ||
-                        degree == bestDegree && domain.compareTo(bestDomain) < 0)) {
+                        degree == bestDegree && domain < bestDomain)) {
                     best = id;
                     bestLargest = largest;
                     bestDegree = degree;
                     bestDomain = domain;
                 }
             }
-            // Once the blocks separate, add another coordinate only if
-            // its entire domain costs less than the gain in block width.
-            // Every choice is still covered by the mixed-radix generator.
-            if (best < 0 || parts.size() >= 2 && bestDomain.add(BigInteger.ONE)
-                    .multiply(BigInteger.valueOf(bestLargest)).compareTo(BigInteger.valueOf(largest(parts))) >= 0)
-                break;
+            if (best < 0) { finish("no_small_interface"); return; }
             live.clear(best);
             removed.add(best);
+            states *= bestDomain;
             parts = components(graph, live);
         }
-        if (parts.size() < 2) { finish("inseparable"); return; }
         cutset = removed.stream().mapToInt(i -> i).toArray();
+        domains = Arrays.stream(cutset).map(i -> upper[i].subtract(lower[i]).intValueExact() + 1).toArray();
         int[] owner = new int[lower.length];
         Arrays.fill(owner, -1);
         for (var part : parts) {
@@ -292,10 +266,7 @@ final class CountInterfaceSearch implements AutoCloseable {
                 destination = next;
             }
             if (destination < 0) interfaceRows.add(row);
-            else {
-                blocks.get(destination).rows.add(row);
-                blocks.get(destination).terms += row.terms().size();
-            }
+            else blocks.get(destination).rows.add(row);
         }
         for (var block : blocks) {
             BitSet touched = new BitSet();
@@ -305,12 +276,16 @@ final class CountInterfaceSearch implements AutoCloseable {
             }
             block.interfaceVariables = Arrays.stream(cutset).filter(touched::get).toArray();
         }
-        tupleBytes = 256L + 8L * lower.length + 64L * cutset.length;
-        next = lower.clone();
-        producer = queue.add(this);
-        budget.note("count_interface", "admitted; interface=" + cutset.length +
+        pending.set(0, states);
+        retentionFloor = budget.availableBytes() / 2;
+        budget.note("count_interface", "admitted; interface=" + cutset.length + "; states=" + states +
                 "; blocks=" + blocks.size() + "; largest=" + largest(parts));
     }
+
+    private boolean useful(List<int[]> parts, int initialSize) {
+        return parts.size() >= 2 && largest(parts) * 4 <= initialSize * 3;
+    }
+
     private static int largest(List<int[]> parts) {
         return parts.stream().mapToInt(part -> part.length).max().orElse(0);
     }
@@ -336,16 +311,24 @@ final class CountInterfaceSearch implements AutoCloseable {
         return result;
     }
 
-    private Local begin(Block block, BigInteger[] assignment, List<BigInteger> key) {
-        long projection = 512L + 16L * block.variables.length + 160L * block.rows.size() + 160L * block.terms;
-        long bytes = projection + 224L + 64L * (key.size() + (long) block.variables.length);
-        for (var value : key) bytes += (value.bitLength() + 7L) / 8;
-        long matrix = CountLcg.workspaceBytes(block.variables.length, block.rows.size(), block.terms);
-        if (budget.availableBytes() - bytes < matrix || !budget.tryReserve(bytes)) return null;
-        memory += bytes;
-        var local = new Local();
-        local.projectionBytes = projection;
-        block.answers.put(key, local);
+    private void begin(Block block, Local local) {
+        long remaining = retaining ? Math.max(1024, allowance - used()) : allowance - used();
+        long fair = Math.max(4096, remaining / Math.max(1, blocks.size() + pending.cardinality()));
+        long doubled = local.quantum > remaining / 2 ? remaining : local.quantum * 2;
+        // A retained frontier needs another fair slice, not an exponentially
+        // larger one. Only an evicted/restarted search must cover its old prefix.
+        long quantum = Math.min(remaining, local.search == null ? Math.max(fair, doubled) : fair);
+        if (quantum < 1024) throw new Stop();
+        local.quantum = quantum;
+        local.round = round;
+        if (local.search != null) {
+            suspended.remove(local);
+            local.search.resume(quantum);
+            solving = local;
+            resumed++;
+            return;
+        }
+        trimSuspended();
         int[] ids = new int[lower.length];
         Arrays.fill(ids, -1);
         BigInteger[] low = new BigInteger[block.variables.length], high = new BigInteger[low.length];
@@ -372,13 +355,36 @@ final class CountInterfaceSearch implements AutoCloseable {
             }
             rows.add(new ExactLinearProgram.Constraint(terms, bound));
         }
-        local.search = new CountConditionalSearch(rows, low, high, budget);
+        quantum = Math.min(quantum, retaining ? Math.max(1024, allowance - used()) : allowance - used());
+        if (quantum < 1024) throw new Stop();
+        local.search = new CountConditionalSearch(rows, low, high, budget, quantum);
+        solving = local;
         calls++;
-        running++;
-        return local;
     }
 
-    private void apply(Block block, BigInteger[] values, BigInteger[] assignment) {
+    private void trimSuspended() {
+        // Optional reuse must leave room for other portfolio arms. A fixed
+        // entry count evicted an entire early interface round even when its
+        // small factorizations comfortably fit. Bound retained state by the
+        // shared byte account; the finite interface enumeration bounds keys.
+        // Eviction discards only a frontier, never proving infeasibility.
+        while (!suspended.isEmpty() && budget.availableBytes() < retentionFloor) {
+            var local = suspended.removeFirst();
+            local.search.close();
+            local.search = null;
+            evicted++;
+        }
+    }
+
+    private void remember(Local local, BigInteger[] values) {
+        long bytes = 32L + 48L * values.length;
+        for (var value : values) bytes += (value.bitLength() + 7L) / 8;
+        if (!budget.tryReserve(bytes)) return;
+        memory += bytes;
+        local.values = values;
+    }
+
+    private void apply(Block block, BigInteger[] values) {
         for (int i = 0; i < values.length; i++) {
             charge();
             int id = block.variables[i];
@@ -401,9 +407,41 @@ final class CountInterfaceSearch implements AutoCloseable {
         return true;
     }
 
-    private long used() { return work + charges.pendingSearch(budget, stepStarted); }
+    private boolean rejectTuple() {
+        // Tuple IDs encode the entire bounded cutset (at most 256).
+        // An unresolved key, a retry and a cache miss never count. Hand
+        // the last contradiction up before charging the next iteration.
+        rejected.set(state);
+        if (rejected.cardinality() == states) {
+            infeasible = true;
+            return finish("interfaces_exhausted");
+        }
+        nextTuple();
+        return false;
+    }
 
+    private void nextTuple() {
+        pending.clear(state);
+        // Interleave a continuation with fresh interfaces. Waiting for every
+        // first visit could spend the entire local cap on factorizations and
+        // never take even one move in any retained kernel. Fresh interfaces
+        // keep alternate turns, so an inconclusive early tuple cannot monopolize.
+        if (!retryVisit && !retry.isEmpty()) {
+            state = retry.nextSetBit(0);
+            retry.clear(state);
+            round++;
+            retryVisit = true;
+        } else {
+            state = pending.nextSetBit(0);
+            retryVisit = false;
+        }
+        cursor = 0;
+        tupleStarted = false;
+    }
+    private long used() { return work + charges.pendingSearch(budget, stepStarted); }
     private void charge() {
+        budget.checkpoint();
+        if (!retaining && used() >= allowance) throw new Stop();
         budget.check();
     }
     private void integerCost(BigInteger a, BigInteger b) {
@@ -411,20 +449,32 @@ final class CountInterfaceSearch implements AutoCloseable {
     }
     private boolean finish(String reason) {
         complete = true;
-        budget.note("count_interface", reason + "; calls=" + calls + "; hits=" + hits +
-                "; rejected=" + rejected + "; unknown=" + unknown +
+        budget.note("count_interface", reason + "; calls=" + calls + "; hits=" + hits + "; rejected=" + rejected.cardinality() +
+                "; unknown=" + unknown + "; resumed=" + resumed + "; evicted=" + evicted + "; rounds=" + (round + 1) +
                 "; work=" + used() + "; infeasible=" + infeasible);
         return true;
     }
+    CountInterfaceSearch retained() { retaining = true; return this; }
+    boolean paused() { return paused; }
+    // The parent can pause before our next step sees the old deadline.
+    // Its remaining grant replaces that deadline, even on an active child.
+    void inheritTurn(long room) {
+        if (!retaining || room <= 0) throw new IllegalStateException("Invalid parent turn");
+        if (complete) return;
+        allowance = work + Math.min(room, Long.MAX_VALUE - work);
+        paused = false;
+    }
     BigInteger[] counts() { return counts == null ? null : counts.clone(); }
     boolean infeasible() { return infeasible; }
+    long cacheHits() { return hits; }
+    long resumptions() { return resumed; }
+    long evictions() { return evicted; }
     @Override public void close() {
         complete = true;
+        paused = false;
         for (var block : blocks) for (var local : block.answers.values()) if (local.search != null) local.search.close();
-        queue = null;
-        producer = null;
-        next = null;
-        waiting.clear();
+        solving = null;
+        suspended.clear();
         blocks.clear();
         interfaceRows.clear();
         budget.release(memory);

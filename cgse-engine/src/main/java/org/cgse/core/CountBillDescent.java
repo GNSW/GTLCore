@@ -37,7 +37,6 @@ final class CountBillDescent<K> implements AutoCloseable {
     private final int size;
     private final Map<String, Integer> active = new HashMap<>();
     private int[] order;
-    private int ordered;
     private Iterator<String> firstUse;
     private PlanCountComputation counting;
     private Map<String, BigInteger> times;
@@ -45,7 +44,7 @@ final class CountBillDescent<K> implements AutoCloseable {
     private Arc[] inputs;
     private Offer[] suppliers;
     private Iterator<Map.Entry<Integer, BigInteger>> terms;
-    private long memory, indexBytes;
+    private long memory;
     private int index, variable, other, moved, reductions, repairs;
     private BigInteger up, down, steps, delta;
     private Offer offer, wake;
@@ -58,7 +57,7 @@ final class CountBillDescent<K> implements AutoCloseable {
     private final BitSet produces = new BitSet(), coproduct = new BitSet();
     private enum Phase {
         COUNTS, PLAN, ORDER, ROWS, PAIR, TEST, DISCOUNT, RAISE, LOWER,
-        QUEUE, TRIM, REDUCE, REPAIR, FUND, APPEND, DONE, FAIL
+        QUEUE, TRIM, REDUCE, REPAIR, FUND, DONE, FAIL
     }
     private Phase phase = Phase.COUNTS;
 
@@ -83,27 +82,32 @@ final class CountBillDescent<K> implements AutoCloseable {
         else phase = Phase.PLAN;
     }
 
-    int active() { return ordered; }
+    int active() { return order.length; }
     int column(int position) { return order[position]; }
-    BigInteger[] result() {
-        // This operator proposes a change of counts. A failed exchange
-        // leaves the original verified word in the archive. Alternate
-        // orders of that word are considered independently.
-        if (priceRaw && moved == 0 && reductions == 0 && repairs == 0 &&
-                (split == null || !split.solved())) return null;
-        return phase == Phase.DONE ? count : null;
-    }
+    BigInteger[] result() { return phase == Phase.DONE ? count : null; }
 
     boolean step() {
         if (phase == Phase.DONE || phase == Phase.FAIL) return true;
-        if (split != null && phase != Phase.APPEND) {
+        if (split != null) {
             if (!split.step()) return false;
-            if (!split.solved()) { phase = Phase.DONE; return true; }
-            index = 0;
-            phase = Phase.APPEND;
+            if (split.solved()) {
+                // Keep the reverse first-use order of the existing word.
+                // Append newly activated suppliers to the inverse scan.
+                budget.wordOperations(0, size * 2);
+                int n = order.length;
+                for (int j = 0; j < size; j++)
+                    if (count[j].signum() > 0 && limit[j].signum() == 0) n++;
+                int cursor = order.length;
+                order = Arrays.copyOf(order, n);
+                for (int j = 0; j < size; j++)
+                    if (count[j].signum() > 0 && limit[j].signum() == 0) order[cursor++] = j;
+                budget.note("stock_split", "reassigned=" + n);
+            }
+            phase = Phase.DONE;
+            return true;
         }
         budget.checkpoint();
-        do {
+        for (int i = 0; i < 64; i++) {
             budget.check();
             if (wake != null) {
                 var candidate = wake;
@@ -116,14 +120,9 @@ final class CountBillDescent<K> implements AutoCloseable {
             }
             switch (phase) {
                 case COUNTS -> {
-                    long next = counting.nextIndexBytes();
-                    if (next > indexBytes && !reserve(next - indexBytes)) return true;
-                    indexBytes = Math.max(next, indexBytes);
+                    if (!reserve(32L * 256)) return true;
                     if (counting.step(budget)) {
                         times = counting.result();
-                        // The active-column reservation owns the completed map.
-                        budget.release(indexBytes);
-                        memory -= indexBytes;
                         counting = null;
                         phase = Phase.PLAN;
                     }
@@ -132,15 +131,15 @@ final class CountBillDescent<K> implements AutoCloseable {
                 case PLAN -> {
                     var id = pattern.apply(index);
                     var x = times.getOrDefault(id, ZERO);
-                    if (!reserve(CountViewFacts.words(x))) return true;
+                    if (x.bitLength() > 1024) { phase = Phase.FAIL; return true; }
                     if (x.signum() > 0) active.put(id, index);
                     count[index] = limit[index] = x;
                     if (++index == size) {
                         // Changes are local to columns of this exact witness.
                         if (active.size() != times.size()) { phase = Phase.FAIL; return true; }
                         firstUse = times.keySet().iterator();
-                        order = new int[size];
-                        index = ordered = active.size();
+                        order = new int[active.size()];
+                        index = order.length;
                         phase = Phase.ORDER;
                     }
                 }
@@ -161,19 +160,9 @@ final class CountBillDescent<K> implements AutoCloseable {
                     repair();
                     if (split != null) return false;
                 }
-                case APPEND -> {
-                    // Keep the original reverse first-use order, then append
-                    // the newly active suppliers in one interruptible pass.
-                    if (count[index].signum() > 0 && limit[index].signum() == 0) order[ordered++] = index;
-                    if (++index == size) {
-                        phase = Phase.DONE;
-                        budget.note("stock_split", "reassigned=" + ordered);
-                        return true;
-                    }
-                }
                 case DONE, FAIL -> { return true; }
             }
-        } while (budget.continueTurn());
+        }
         return false;
     }
 
@@ -261,11 +250,7 @@ final class CountBillDescent<K> implements AutoCloseable {
         } else if (shared && steps.signum() > 0) {
             moved++;
             var extra = steps.multiply(up);
-            var ceiling = limit[variable].add(extra);
-            long growth = CountViewFacts.words(ceiling);
-            if (limit[variable] != count[variable]) growth -= CountViewFacts.words(limit[variable]);
-            if (growth > 0 && !reserve(growth)) return;
-            limit[variable] = ceiling;
+            limit[variable] = limit[variable].add(extra);
             change(extra, Phase.RAISE);
         } else if (priceRaw && phase == Phase.TEST && steps.signum() > 0 &&
                 !coproduct.get(variable) && !coproduct.get(other)) {
@@ -288,7 +273,7 @@ final class CountBillDescent<K> implements AutoCloseable {
     private void trim() {
         if (variable < 0) {
             if (tail != null && tail.preparing()) return;
-            if (!tried && reductions >= ordered && !pending.isEmpty()) {
+            if (!tried && reductions >= order.length && !pending.isEmpty()) {
                 tried = true;
                 long bytes = CountTailOrder.bytes(size, materials.size());
                 if (budget.tryReserve(bytes)) {
@@ -372,11 +357,7 @@ final class CountBillDescent<K> implements AutoCloseable {
 
     private void change(BigInteger value, Phase next) {
         var n = count[variable].add(value);
-        if (n.signum() < 0) { phase = Phase.FAIL; return; }
-        long growth = CountViewFacts.words(n);
-        if (limit[variable] != count[variable]) growth -= CountViewFacts.words(count[variable]);
-        if (growth > 0 && !reserve(growth)) return;
-        if (growth < 0) { budget.release(-growth); memory += growth; }
+        if (n.signum() < 0 || n.bitLength() > 1024) { phase = Phase.FAIL; return; }
         count[variable] = n;
         delta = value;
         arc = inputs[variable];

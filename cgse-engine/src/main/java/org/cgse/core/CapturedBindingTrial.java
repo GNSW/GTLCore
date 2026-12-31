@@ -27,7 +27,7 @@ final class CapturedBindingTrial<K> implements AutoCloseable {
     private GraphDomainCompilation<K> domain;
     private boolean checked;
     private long bytes;
-    private long fingerprint, bindings;
+    private long fingerprint;
 
     CapturedBindingTrial(PlanningBudget budget) {
         this.budget = budget;
@@ -37,13 +37,6 @@ final class CapturedBindingTrial<K> implements AutoCloseable {
     private void reserve(long amount) {
         budget.reserve(amount);
         bytes += amount;
-    }
-
-    static final class BindingOverflow extends ArithmeticException {
-        BindingOverflow(ArithmeticException cause) {
-            super("Per-firing raw amount is not representable");
-            initCause(cause);
-        }
     }
 
     int size() { return recipes.size(); }
@@ -96,15 +89,10 @@ final class CapturedBindingTrial<K> implements AutoCloseable {
             long before = choices.markResolved();
             try {
                 recipe = choices.bind(ordinal, id, source.binding());
-            } catch (ArithmeticException amount) {
-                counts.remove(id);
-                throw new BindingOverflow(amount);
             } finally {
                 // Return the domain to its pre-trial state, transferring
                 // the binding reservation to this workspace until close.
-                long charged = choices.transferResolved(before);
-                bytes += charged;
-                bindings += charged;
+                bytes += choices.transferResolved(before);
             }
             ordinals.computeIfAbsent(index, unused -> new ArrayList<>()).add(ordinal);
         } else if (!recipe.id().equals(id)) throw new IllegalArgumentException("Mismatched singleton");
@@ -165,7 +153,7 @@ final class CapturedBindingTrial<K> implements AutoCloseable {
 
     /** Recompute deficits against the original inventory after physical replay. */
     GraphPlan<K> bill(GraphPlan<K> plan, Map<K, Long> stock, Set<K> external, Map<K, BigInteger> loans) {
-        var gaps = new ReceiptAmounts<K, BigInteger>();
+        var gaps = new LinkedHashMap<K, BigInteger>();
         for (var use : plan.initialExact().entrySet()) {
             budget.check();
             var key = use.getKey();
@@ -178,16 +166,6 @@ final class CapturedBindingTrial<K> implements AutoCloseable {
         }
         return gaps.isEmpty() ? plan : GraphPlan.ownedRefill(plan, plan.steps(), plan.recipes(), plan.initialExact(), gaps,
                 GraphPlan.Result.INCOMPLETE_MODEL, budget.nodes());
-    }
-
-    /** Transfer only the immutable receipt. Funded inventory was charged
-     * at 320 bytes per key and ordered bindings at least 512 per firing.
-     * The retained exact maps and batch list share keys and values. */
-    long retainReceipt(GraphPlan<K> plan) {
-        long retained = Math.min(bytes, bindings + 1024L + 320L * recipes.size() +
-                192L * (plan.initialExact().size() + plan.missingExact().size() + plan.seeds().size()));
-        bytes -= retained;
-        return retained;
     }
 
     @Override public void close() {

@@ -13,61 +13,52 @@ final class CountObbt implements AutoCloseable {
     private final BigInteger[] lower, upper;
     private final PlanningBudget budget;
     private final List<Integer> variables = new ArrayList<>();
+    private final long allowance;
     private ExactLinearProgram linear;
     private BigInteger[] counts;
     private int cursor, side;
     private final PlanningBudget.Meter service = new PlanningBudget.Meter();
-    private long memory;
+    private long memory, certificateWork;
     private boolean complete, infeasible;
 
     CountObbt(List<ExactLinearProgram.Constraint> rows, BigInteger[] lower, BigInteger[] upper, ExactRational[] point, PlanningBudget budget) {
         this.lower = lower;
         this.upper = upper;
         this.budget = budget;
-        budget.wordOperations(0, lower.length);
-        if (!CountBounds.supports(lower) || rows.size() + 3L * lower.length > Integer.MAX_VALUE - 8L) {
+        allowance = Math.min(65536, budget.remainingWork() / 32);
+        if (lower.length > 64 || rows.size() > 256 || allowance < 4096 || !CountBounds.supports(lower)) {
             complete = true;
             return;
         }
-        // The retained rows include both interval endpoints. A certificate
-        // can add the nonnegativity axiom and one multiplier per column.
-        budget.wordOperations(0, rows.size());
-        long bytes = 2048L + 1536L * lower.length + 320L * rows.size();
+        long bytes = 2048L + 512L * lower.length + 32L * rows.size();
         if (!budget.tryReserve(bytes)) {
             complete = true;
             return;
         }
         memory = bytes;
-        try {
-            this.rows.addAll(rows);
-            var integral = new ArrayList<Integer>();
-            for (int i = 0; i < lower.length; i++) {
-                budget.operation(PlanningBudget.Operation.SCAN, 0);
-                this.rows.add(bound(i, lower[i], true));
-                if (upper[i] != null) this.rows.add(bound(i, upper[i], false));
-                if (!lower[i].equals(upper[i])) {
-                    if (point != null && point[i].integral()) integral.add(i);
-                    else variables.add(i);
-                }
-            }
-            variables.addAll(integral);
-        } catch (RuntimeException | Error failed) {
-            close();
-            throw failed;
+        this.rows.addAll(rows);
+        for (int i = 0; i < lower.length; i++) {
+            this.rows.add(bound(i, lower[i], true));
+            if (upper[i] != null) this.rows.add(bound(i, upper[i], false));
+            if (!lower[i].equals(upper[i])) variables.add(i);
         }
+        // Building a dual certificate scans each multiplier, term and
+        // column once. Reserve room for the independent check as well.
+        certificateWork = this.rows.size() + lower.length +
+                this.rows.stream().mapToLong(row -> row.terms().size()).sum();
+        if (point != null) variables.sort(Comparator.<Integer>comparingInt(i -> point[i].integral() ? 1 : 0).thenComparingInt(i -> i));
     }
 
     boolean step() {
         if (complete) return true;
-        try (var ignored = service.enter(budget)) {
-            if (cursor >= variables.size()) {
+        try (var turn = service.enter(budget)) {
+            if (turn.search() >= allowance || cursor >= Math.min(6, variables.size())) {
                 budget.checkpoint();
                 return finish();
             }
             budget.check();
             int id = variables.get(cursor);
             if (linear == null) {
-                budget.wordOperations(0, lower.length);
                 BigInteger[] objective = new BigInteger[lower.length];
                 Arrays.fill(objective, BigInteger.ZERO);
                 objective[id] = side == 0 ? BigInteger.ONE.negate() : BigInteger.ONE;
@@ -86,12 +77,14 @@ final class CountObbt implements AutoCloseable {
                 if (counts != null) return finish();
                 BigInteger endpoint = side == 0 ? point[id].ceil() : point[id].floor();
                 if (side == 0 ? endpoint.compareTo(lower[id]) > 0 : upper[id] == null || endpoint.compareTo(upper[id]) < 0) {
+                    if (remaining() <= certificateWork) return finish();
                     var dual = linear.optimumDual();
-                    if (dual == null) return finish();
+                    if (dual == null || remaining() <= certificateWork) return finish();
                     var cut = bound(id, endpoint, side == 0);
                     var proof = certificate(id, side == 0, dual, cut);
-                    if (proof != null &&
-                            CountProof.replay(proof, budget, CountProof::verify) == CountProof.Verdict.VERIFIED) {
+                    long limit = remaining();
+                    if (proof != null && limit > 0 &&
+                            CountProof.verify(proof, limit, budget::charge) == CountProof.Verdict.VERIFIED) {
                         cuts.add(cut);
                         budget.exportProof(sink -> sink.add(proof));
                     }
@@ -102,12 +95,14 @@ final class CountObbt implements AutoCloseable {
             if (++side == 2) {
                 side = 0;
                 cursor++;
-                // The next LP should see both bounds just proved. Return
-                // them before probing another axis on the stale domain.
-                if (!cuts.isEmpty() || cursor == variables.size()) return finish();
             }
+            if (remaining() == 0) return finish();
             return false;
         }
+    }
+
+    private long remaining() {
+        return Math.min(Math.max(0, allowance - service.search()), budget.remainingWork());
     }
 
     private CountProof.Rounding certificate(int variable, boolean minimum, ExactRational[] dual, ExactLinearProgram.Constraint cut) {

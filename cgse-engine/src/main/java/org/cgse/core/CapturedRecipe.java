@@ -55,7 +55,6 @@ public final class CapturedRecipe<K> {
     private final int size;
     private final boolean bounded;
     private final boolean captureBounded;
-    private final boolean hasRemaining;
 
     public CapturedRecipe(List<Input<K>> inputs, List<Amount<K>> outputs, boolean external, boolean bounded) {
         this.inputs = List.copyOf(inputs);
@@ -63,12 +62,8 @@ public final class CapturedRecipe<K> {
         this.external = external;
         // A family represents further exact states which the finite candidate
         // list intentionally does not enumerate. That list cannot prove closure.
-        boolean returns = false;
-        for (var input : this.inputs) for (var candidate : input.candidates()) {
+        for (var input : this.inputs) for (var candidate : input.candidates())
             bounded |= candidate.family() != null;
-            returns |= candidate.remaining() != null;
-        }
-        hasRemaining = returns;
         this.captureBounded = bounded;
         choices = new int[this.inputs.size()];
         int product = 1;
@@ -121,9 +116,6 @@ public final class CapturedRecipe<K> {
     List<Amount<K>> outputs() { return outputs; }
 
     boolean external() { return external; }
-
-    /** Only physical container returns add producers beyond the output table. */
-    boolean hasRemaining() { return hasRemaining; }
 
     /** Incomplete host capture is distinct from a complete but large alternative domain. */
     public boolean captureBounded() { return captureBounded; }

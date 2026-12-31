@@ -49,10 +49,7 @@ final class CountEquationPeel implements AutoCloseable {
         for (int i = 0; i < low.length; i++) {
             budget.check();
             width[i] = high[i].subtract(low[i]);
-            // A column absent from every equation may still have an exact
-            // domain too wide for the floating center. Keep its lower end.
-            double size = width[i].doubleValue();
-            center[i] = Double.isFinite(size) ? size / 2 : 0;
+            center[i] = width[i].doubleValue() / 2;
             bits = Math.max(bits, width[i].bitLength());
         }
         precision = bits;

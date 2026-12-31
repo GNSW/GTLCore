@@ -15,7 +15,7 @@ final class CountSubsetLattice implements AutoCloseable {
     private static final ExactRational HALF = new ExactRational(BigInteger.ONE, BigInteger.TWO);
     private static final ExactRational DELTA = new ExactRational(BigInteger.valueOf(99), BigInteger.valueOf(100));
     private final PlanningBudget budget;
-    private final long target;
+    private final long target, limit;
     private long[] coefficients;
     private int[] order;
     private final List<BigInteger[]> basis = new ArrayList<>();
@@ -26,17 +26,18 @@ final class CountSubsetLattice implements AutoCloseable {
     private int[] directions;
     private ExactRational radius;
     private int n, phase, pivot = 1, reduceColumn, reduceStage, candidateRow;
-    private int block, width = 8, tour, changes, end, depth;
+    private int block, width = 8, tour, changes, end, depth, nodes;
     private boolean entering, done, complementAll;
     private int insertStage, unit, position, adding;
     private long memory, work, progress, candidate = -1, insertions;
 
-    CountSubsetLattice(long[] coefficients, long target, PlanningBudget budget) {
+    CountSubsetLattice(long[] coefficients, long target, PlanningBudget budget, long maximumWork) {
         this.budget = budget;
         this.target = target;
+        limit = Math.min(maximumWork, budget.remainingWork());
         n = coefficients.length;
         long bytes = 8192L + 4096L * (n + 1) * (n + 1);
-        if (n < 4 || n >= Long.SIZE - 1 || !budget.tryReserve(bytes)) { done = true; return; }
+        if (n < 4 || n > 52 || limit < 1024 || !budget.tryReserve(bytes)) { done = true; return; }
         memory = bytes;
         try {
             this.coefficients = coefficients.clone();
@@ -53,7 +54,7 @@ final class CountSubsetLattice implements AutoCloseable {
 
     /** Low density is an admission hint, never a completeness or infeasibility rule. */
     static boolean eligible(long[] values, PlanningBudget budget) {
-        if (values.length < 4 || values.length >= Long.SIZE - 1) return false;
+        if (values.length <= 40 || values.length > 52) return false;
         int bits = 0;
         for (long value : values) {
             budget.check();
@@ -72,6 +73,7 @@ final class CountSubsetLattice implements AutoCloseable {
     boolean step() {
         if (done) return true;
         budget.checkpoint();
+        if (work >= limit) return finish();
         try {
             if (phase == 0) prepare();
             else if (phase == 1) {
@@ -207,11 +209,11 @@ final class CountSubsetLattice implements AutoCloseable {
         depth = end - 1; radius = norms[block].multiply(DELTA);
         distances[end] = ExactRational.ZERO;
         Arrays.fill(choices, block, end, BigInteger.ZERO);
-        best = null; entering = true; phase = 4;
+        best = null; nodes = 0; entering = true; phase = 4;
     }
 
     private void enumerate() {
-        if (depth == end) { phase = 5; return; }
+        if (depth == end || nodes >= 200_000) { phase = 5; return; }
         if (entering) {
             ExactRational center = ExactRational.ZERO;
             for (int j = depth + 1; j < end; j++) {
@@ -222,7 +224,7 @@ final class CountSubsetLattice implements AutoCloseable {
             directions[depth] = center.compareTo(ExactRational.of(choices[depth])) >= 0 ? 1 : -1;
             offsets[depth] = BigInteger.ZERO; entering = false;
         }
-        charge();
+        charge(); nodes++;
         var difference = ExactRational.of(choices[depth]).subtract(centers[depth]);
         var distance = distances[depth + 1].add(difference.multiply(difference).multiply(norms[depth]));
         if (distance.compareTo(radius) > 0) { depth++; if (depth < end) next(); return; }
@@ -306,6 +308,7 @@ final class CountSubsetLattice implements AutoCloseable {
     }
     long candidate() { return candidate; }
     long work() { return work; }
+    long remainingWork() { return done ? 0 : Math.max(0, limit - work); }
     long progress() { return progress; }
     public void close() {
         done = true; basis.clear(); gram = null; mu = null; norms = centers = distances = null;

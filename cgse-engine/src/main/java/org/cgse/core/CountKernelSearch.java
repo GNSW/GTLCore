@@ -8,6 +8,7 @@ import java.util.*;
 
 /** Search a reduced integer kernel; only original-coordinate witnesses escape. */
 final class CountKernelSearch implements AutoCloseable {
+    private final PlanningBudget.Charges charges = new PlanningBudget.Charges();
     private static final class Stop extends RuntimeException {
         Stop() { super(null, null, false, false); }
     }
@@ -16,6 +17,7 @@ final class CountKernelSearch implements AutoCloseable {
     private final BigInteger[] lower, upper, point;
     private final List<BigInteger[]> basis;
     private final PlanningBudget budget;
+    private long allowance;
     private final ExactRational[][] mu;
     private final ExactRational[] norms;
     private ExactRational[][] orthogonal, dual;
@@ -30,12 +32,12 @@ final class CountKernelSearch implements AutoCloseable {
     void tryInterior() { center = true; }
     private CountRangedKernel ranged;
     private BigInteger[] counts;
-    private long memory, checkpoints;
-    private boolean complete;
+    private long memory, work, started, checkpoints;
+    private boolean complete, retaining, paused;
 
     CountKernelSearch(List<ExactLinearProgram.Constraint> rows, BigInteger[] lower, BigInteger[] upper,
                       BigInteger[] point, List<BigInteger[]> basis, ExactRational[][] mu, ExactRational[] norms,
-                      PlanningBudget budget) {
+                      PlanningBudget budget, long maximumWork) {
         original = rows;
         this.lower = lower;
         this.upper = upper;
@@ -44,16 +46,10 @@ final class CountKernelSearch implements AutoCloseable {
         this.budget = budget;
         this.mu = mu;
         this.norms = norms;
+        allowance = CountContinuation.firstGrant(budget.remainingWork() / 16, maximumWork, 2048);
         int n = lower.length, d = basis.size();
-        // Dense kernel coordinates need two rational matrices, projected
-        // rows and endpoint bands. Overflow is an unrepresentable workspace.
-        if (d < 2 || d >= n) { complete = true; return; }
-        long bytes;
-        try {
-            bytes = Math.addExact(Math.addExact(4096L, Math.multiplyExact(2048L * n, d)),
-                    Math.multiplyExact(256L * (rows.size() + 2L * n), d + 1L));
-        } catch (ArithmeticException overflow) { complete = true; return; }
-        if (!budget.tryReserve(bytes)) {
+        long bytes = 4096L + 2048L * n * d + 256L * (rows.size() + 2L * n) * (d + 1L);
+        if (d < 2 || d >= n || d > 48 || n > 128 || rows.size() > 512 || allowance <= 0 || !budget.tryReserve(bytes)) {
             complete = true;
             return;
         }
@@ -141,11 +137,15 @@ final class CountKernelSearch implements AutoCloseable {
     }
 
     private void beginJump(BigInteger[] initial) {
+        long remaining = allowance - work - charges.pending(budget, started);
+        if (retaining) remaining = Math.max(1, remaining);
+        else if (remaining < 1024) throw new Stop();
         if (initial == null) {
             initial = new BigInteger[basis.size()];
             Arrays.fill(initial, BigInteger.ZERO);
         }
-        search = new CountJump(projected, low, high, budget, initial);
+        search = new CountJump(projected, low, high, budget, remaining, initial);
+        if (retaining) search.retained();
         phase = 3;
         budget.note("count_kernel", "admitted; original=" + lower.length + "; coordinates=" + basis.size() + "; rows=" + projected.size());
     }
@@ -179,9 +179,14 @@ final class CountKernelSearch implements AutoCloseable {
     }
 
     boolean step() {
-        if (complete) return true;
+        if (complete || paused) return true;
+        started = budget.threadTicks();
         try {
             budget.checkpoint();
+            if (work >= allowance) {
+                if (retaining) return paused = true;
+                return complete = true;
+            }
             if (phase < 3) { prepareStep(); return false; }
             if (phase == 7) {
                 if (!interior.step()) return false;
@@ -207,10 +212,14 @@ final class CountKernelSearch implements AutoCloseable {
             }
             if (phase == 3) {
                 if (!search.step()) return false;
-                // No new projected bounds can arrive inside this immutable
-                // local problem. A whole unchanged perturbation epoch yields
-                // no proposal; it never certifies infeasibility.
-                if (search.paused()) return complete = true;
+                if (search.paused()) {
+                    // The parent projection may have used part of an earlier
+                    // grant before yielding. Keep its remaining work available
+                    // when the inner walk subsequently reaches that deadline.
+                    long remaining = allowance - work - charges.pending(budget, started);
+                    if (remaining > 0) { search.resume(remaining); return false; }
+                    return paused = true;
+                }
                 values = search.counts();
                 if (values == null) return complete = true;
                 restored = point.clone();
@@ -243,9 +252,11 @@ final class CountKernelSearch implements AutoCloseable {
             counts = restored;
             return complete = true;
         } catch (Stop | ExactRational.PrecisionLimit failure) { return complete = true; }
+        finally { work += charges.add(budget, started); }
     }
 
     private void check() {
+        if (!retaining && work + charges.pending(budget, started) >= allowance) throw new Stop();
         budget.check();
     }
     private void integerCost(BigInteger a, BigInteger b) {
@@ -254,12 +265,21 @@ final class CountKernelSearch implements AutoCloseable {
     private void rationalCost(ExactRational a, ExactRational b) {
         budget.operation(PlanningBudget.Operation.RATIONAL, Math.max(Math.max(a.numerator().bitLength(), a.denominator().bitLength()),
                 Math.max(b.numerator().bitLength(), b.denominator().bitLength())));
+        if (!retaining && work + charges.pending(budget, started) >= allowance) throw new Stop();
     }
     private ExactRational add(ExactRational a, ExactRational b) { rationalCost(a, b); return a.add(b); }
     private ExactRational subtract(ExactRational a, ExactRational b) { rationalCost(a, b); return a.subtract(b); }
     private ExactRational multiply(ExactRational a, ExactRational b) { rationalCost(a, b); return a.multiply(b); }
     BigInteger[] counts() { return counts; }
+    CountKernelSearch retained() { retaining = true; return this; }
+    boolean paused() { return paused; }
     long progress() { return checkpoints + (search == null ? 0 : search.progress()) + (ranged == null ? 0 : ranged.progress()); }
+    void resume(long quantum) {
+        if (!retaining || !paused || complete) throw new IllegalStateException("Kernel search is not paused");
+        allowance = CountContinuation.deadline(work, quantum, budget);
+        if (search != null && search.paused()) search.resume(allowance - work);
+        paused = false;
+    }
     @Override public void close() {
         if (interior != null) interior.close();
         interior = null;
@@ -272,5 +292,6 @@ final class CountKernelSearch implements AutoCloseable {
         budget.release(memory);
         memory = 0;
         complete = true;
+        paused = false;
     }
 }

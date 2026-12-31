@@ -94,6 +94,15 @@ final class CapturedAllocationRecovery<K> implements AutoCloseable {
      * choice says nothing about startup. A later trial rotates one of the
      * remaining slot runs against the first variable slot, preserving counts.
      */
+    int prioritize(Map<K, Long> stock, Set<K> external, Map<K, BigInteger> credit, int retry) {
+        return prioritize(stock, external, credit, retry, Map.of());
+    }
+
+    int prioritize(Map<K, Long> stock, Set<K> external, Map<K, BigInteger> credit, int retry,
+                   Map<K, List<Integer>> producers) {
+        return prioritize(stock, external, credit, retry, producers, false);
+    }
+
     int prioritize(Map<K, Long> stock, Set<K> external, Map<K, BigInteger> credit, int retry,
                    Map<K, List<Integer>> producers, boolean sourceFirst) {
         if (done) return 0;

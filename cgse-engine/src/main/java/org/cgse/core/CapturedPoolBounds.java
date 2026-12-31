@@ -68,7 +68,7 @@ final class CapturedPoolBounds<K> implements AutoCloseable {
     private boolean tightens;
     private long rowBytes;
     private final int[] liveOutputs;
-    private long memory, retained, incidences;
+    private long left, memory, retained, incidences;
     private Phase phase = Phase.INDEX;
     private int rule, output, anchor, slot, candidate, depth, cursor, last;
     private Material first;
@@ -82,7 +82,7 @@ final class CapturedPoolBounds<K> implements AutoCloseable {
 
     CapturedPoolBounds(int size, IntFunction<CapturedRecipe<K>> recipes, IntUnaryOperator columns,
                        K target, Function<K, BigInteger> available, Set<K> external, Map<K, Long> seeds,
-                       Map<K, Integer> supplies, PlanningBudget budget) {
+                       Map<K, Integer> supplies, PlanningBudget budget, long allowance) {
         this.size = size;
         this.recipes = recipes;
         this.columns = columns;
@@ -92,7 +92,8 @@ final class CapturedPoolBounds<K> implements AutoCloseable {
         this.seeds = seeds;
         this.supplies = supplies;
         this.budget = budget;
-        if (!reserve(2048L + 4L * size)) {
+        left = Math.min(allowance, budget.remainingCompilationWork() / 2);
+        if (left <= 0 || !reserve(2048L + 4L * size)) {
             liveOutputs = null;
             phase = Phase.DONE;
         } else {
@@ -105,6 +106,10 @@ final class CapturedPoolBounds<K> implements AutoCloseable {
     boolean step() {
         try {
             for (int i = 0; i < 32 && phase != Phase.DONE; i++) {
+                if (left-- <= 0 || budget.remainingCompilationWork() == 0) {
+                    phase = Phase.DONE;
+                    break;
+                }
                 budget.compilationCheck();
                 switch (phase) {
                     case INDEX -> index();
@@ -496,9 +501,11 @@ final class CapturedPoolBounds<K> implements AutoCloseable {
         if (cuts.isEmpty()) return false;
         rows += cuts.size();
         terms += incidences;
+        long work = budget.remainingWork() / 8;
         long keep = retained + preferenceBytes();
         long need = 32L * variables + CountLcg.workspaceBytes(variables, rows, terms);
-        return CountModelViews.admissible(variables, rows, terms, budget) &&
+        return (work >= 1024 || work > variables + (long) rows + terms) &&
+                CountModelViews.admissible(variables, rows, terms, budget) &&
                 need - (memory - keep) <= budget.availableBytes();
     }
 

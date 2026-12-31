@@ -6,254 +6,252 @@ package org.cgse.core;
 import java.math.BigInteger;
 import java.util.*;
 
-import static org.cgse.core.CountLpProjection.finite;
-import static org.cgse.core.CountLpProjection.bounded;
+import static org.cgse.core.CountLpLearning.MAX_BITS;
+import static org.cgse.core.CountLpLearning.MAX_COLUMNS;
+import static org.cgse.core.CountLpLearning.MAX_ROWS;
+import static org.cgse.core.CountLpLearning.bounded;
 
 /** Bounded integer LP proposals on complete sparse row supports, never a numerical proof. */
 final class CountIntegerLpLearning implements AutoCloseable {
 
-    private final CountLpLearning.Session numerical = new CountLpLearning.Session(true);
+    // Lower numerical visit plus room to lift an exact explanation.
+    private static final long LIFT = 1024;
+    static final long MIN_VISIT = CountLpLearning.MIN_VISIT + LIFT;
+    private static final int MAX_TERMS = 4096;
+    private CountLpLearning.Session numerical = new CountLpLearning.Session(true);
     private PlanningBudget budget;
     private List<ExactLinearProgram.Constraint> sources = List.of(), projected = List.of();
     private int[] columns = new int[0], rowIds = new int[0];
-    private BitSet blocked;
     private int variables;
-    private long memory, builds, hits;
+    private long memory, started, allowance, checkLimit, builds, hits;
+
+    private static final class Stop extends RuntimeException {
+        Stop() { super(null, null, false, false); }
+    }
 
     /** The numerical kernel needs a complete bounded row, not finite
      * bounds on unrelated variables. Return the row we actually inspected;
      * a missed or interrupted scan has no proof meaning. */
     static int support(List<ExactLinearProgram.Constraint> rows, BigInteger[] low, BigInteger[] high,
-                       PlanningBudget budget) {
-        if (low.length != high.length || low.length < 2) return -1;
+                       PlanningBudget budget, long grant) {
+        grant = Math.min(grant, budget.remainingWork());
+        if (grant <= 0 || low.length != high.length || low.length < 2) return -1;
+        long started = budget.threadTicks();
         for (int r = 0; r < rows.size(); r++) {
+            if (budget.workSince(started) >= grant) break;
             budget.check();
             var row = rows.get(r);
-            if (row.terms().size() > 1 && support(row, low, high, budget, null) == Support.INTEGER) return r;
+            if (row.terms().size() < 2 || row.terms().size() > MAX_COLUMNS || row.upper().bitLength() > MAX_BITS) continue;
+            boolean integer = false, weighted = false;
+            for (var term : row.terms().entrySet()) {
+                if (budget.workSince(started) >= grant) return -1;
+                budget.check();
+                int id = term.getKey();
+                if (id < 0 || id >= low.length || !bounded(low[id], high[id]) || term.getValue().bitLength() > MAX_BITS) {
+                    integer = false;
+                    break;
+                }
+                if (!low[id].equals(high[id])) {
+                    integer |= !IntegerBounds.binary(low[id], high[id]);
+                    weighted |= term.getValue().abs().compareTo(BigInteger.ONE) > 0;
+                }
+            }
+            if (integer && weighted) return r;
         }
         return -1;
     }
 
-    private enum Support { NONE, BOUNDED, WEIGHTED, INTEGER }
-
-    private static Support support(ExactLinearProgram.Constraint row, BigInteger[] low, BigInteger[] high,
-                                   PlanningBudget budget, BitSet blocked) {
-        if (row.terms().isEmpty() || !finite(row.upper())) return Support.NONE;
-        boolean integer = false, weighted = false;
-        for (var term : row.terms().entrySet()) {
-            budget.check();
-            int id = term.getKey();
-            if (id < 0 || id >= low.length || !finite(term.getValue())) return Support.NONE;
-            if (!bounded(low[id], high[id])) {
-                // One missing endpoint keeps the entire row out of the projection.
-                if (blocked != null) blocked.set(id);
-                return Support.NONE;
-            }
-            if (!low[id].equals(high[id])) {
-                integer |= !IntegerBounds.binary(low[id], high[id]);
-                weighted |= term.getValue().abs().compareTo(BigInteger.ONE) > 0;
-            }
-        }
-        return !weighted ? Support.BOUNDED : integer ? Support.INTEGER : Support.WEIGHTED;
-    }
-
     CountLpLearning.Result solve(List<ExactLinearProgram.Constraint> rows, BigInteger[] low, BigInteger[] high,
-                                 int focus, PlanningBudget budget) {
+                                 int focus, PlanningBudget budget, long maximumWork) {
         if (this.budget != budget) {
             close();
             this.budget = budget;
+            // Large ambient models can repeatedly exceed one numerical visit
+            // even after complete-row support projection. Keep their cold basis
+            // continuation without changing the established small-model arm.
+            numerical = new CountLpLearning.Session(true, low.length > MAX_COLUMNS);
         }
-        if (low.length != high.length) { clearKernel(); return null; }
+        started = budget.threadTicks();
+        allowance = Math.min(maximumWork, budget.remainingWork());
+        checkLimit = allowance / 3;
+        if (allowance < MIN_VISIT || low.length != high.length) return null;
         try {
             if (!matches(rows, low, high, focus)) {
                 clearKernel();
                 if (!prepare(rows, low, high, focus)) return null;
             } else hits++;
+            checkLimit = allowance;
             var lower = new BigInteger[columns.length];
             var upper = new BigInteger[columns.length];
             for (int i = 0; i < columns.length; i++) {
-                budget.check();
+                check();
                 lower[i] = low[columns[i]];
                 upper[i] = high[columns[i]];
             }
-            return lift(numerical.solve(projected, lower, upper, budget));
-        } catch (RuntimeException | Error failure) {
-            close();
-            throw failure;
+            try (var result = numerical.solve(projected, lower, upper, budget, allowance - spent() - LIFT)) {
+                if (result == null) return null;
+                long bytes = 256L + 16L * low.length + 192L * columns.length + (result.cut == null ? 0 :
+                        512L * result.cut.row().terms().size() + 256L * result.cut.parents().size());
+                if (!budget.tryReserve(bytes)) return null;
+                try {
+                    double[] point = null;
+                    BigInteger[] integerPoint = result.integerPoint == null ? null : new BigInteger[low.length];
+                    if (result.point != null) {
+                        point = new double[low.length];
+                        // Unrepresented columns have no LP suggestion. They are not zero.
+                        Arrays.fill(point, Double.NaN);
+                        for (int i = 0; i < columns.length; i++) {
+                            check();
+                            point[columns[i]] = result.point[i];
+                            if (integerPoint != null) integerPoint[columns[i]] = result.integerPoint[i];
+                        }
+                    }
+                    CountLpLearning.Cut cut = null;
+                    if (result.cut != null) {
+                        Map<Integer, BigInteger> terms = new TreeMap<>(), parents = new TreeMap<>();
+                        for (var term : result.cut.row().terms().entrySet()) {
+                            check();
+                            terms.put(columns[term.getKey()], term.getValue());
+                        }
+                        for (var parent : result.cut.parents().entrySet()) {
+                            check();
+                            parents.put(rowIds[parent.getKey()], parent.getValue());
+                        }
+                        cut = new CountLpLearning.Cut(new ExactLinearProgram.Constraint(terms, result.cut.row().upper()),
+                                parents, result.cut.divisor());
+                    }
+                    var lifted = new CountLpLearning.Result(point, cut, result.numericalInfeasible, result.numericalWork, budget, bytes, integerPoint);
+                    bytes = 0;
+                    return lifted;
+                } finally { budget.release(bytes); }
+            }
+        } catch (Stop ignored) {
+            return null;
         }
     }
 
     boolean pending() { return numerical.pending(); }
 
-    /** This continuation owns both the projection and its inverse. */
-    CountLpLearning.Result resume() {
-        try {
-            return lift(numerical.resume());
-        } catch (RuntimeException | Error failure) {
-            close();
-            throw failure;
-        }
+    long continuationWork() {
+        return Math.min(65536, numerical.continuationWork() + LIFT + 2L * (columns.length + rowIds.length));
     }
 
-    private CountLpLearning.Result lift(CountLpLearning.Result result) {
-        try (result) {
-            if (result == null) return null;
-            long bytes = 256L + 16L * variables + 192L * columns.length + (result.cut == null ? 0 :
-                    512L * result.cut.row().terms().size() + 256L * result.cut.parents().size());
-            if (!budget.tryReserveAfterCache(bytes)) return null;
-            try {
-                double[] point = null;
-                BigInteger[] integerPoint = result.integerPoint == null ? null : new BigInteger[variables];
-                if (result.point != null) {
-                    point = new double[variables];
-                    // Unrepresented columns have no LP suggestion. They are not zero.
-                    Arrays.fill(point, Double.NaN);
-                    for (int i = 0; i < columns.length; i++) {
-                        budget.check();
-                        point[columns[i]] = result.point[i];
-                        if (integerPoint != null) integerPoint[columns[i]] = result.integerPoint[i];
-                    }
-                }
-                CountLpLearning.Cut cut = null;
-                if (result.cut != null) {
-                    Map<Integer, BigInteger> terms = new TreeMap<>(), parents = new TreeMap<>();
-                    for (var term : result.cut.row().terms().entrySet()) {
-                        budget.check();
-                        terms.put(columns[term.getKey()], term.getValue());
-                    }
-                    for (var parent : result.cut.parents().entrySet()) {
-                        budget.check();
-                        parents.put(rowIds[parent.getKey()], parent.getValue());
-                    }
-                    cut = new CountLpLearning.Cut(new ExactLinearProgram.Constraint(terms, result.cut.row().upper()),
-                            parents, result.cut.divisor());
-                }
-                var lifted = new CountLpLearning.Result(point, cut, result.numericalInfeasible, result.numericalWork, budget, bytes, integerPoint);
-                bytes = 0;
-                return lifted;
-            } finally { budget.release(bytes); }
-        }
+    void abandonPending() {
+        if (numerical.pending()) numerical.close();
     }
 
     private boolean matches(List<ExactLinearProgram.Constraint> rows, BigInteger[] low, BigInteger[] high, int focus) {
-        if (projected.isEmpty() || variables != low.length || sources.size() != rows.size()) return false;
-        // A replaced row or a new finite bound can connect a previously
-        // separate component, even when every retained row is unchanged.
-        if (sources != rows) for (int i = 0; i < sources.size(); i++) {
-            budget.check();
-            if (sources.get(i) != rows.get(i)) return false;
-        }
-        for (int id = blocked.nextSetBit(0); id >= 0; id = blocked.nextSetBit(id + 1)) {
-            budget.check();
-            if (bounded(low[id], high[id])) return false;
-        }
+        if (projected.isEmpty() || variables != low.length) return false;
         boolean focused = focus < 0 || focus >= rows.size();
-        if (!focused) for (int id : rowIds) {
-            budget.check();
-            if (id == focus) { focused = true; break; }
+        for (int i = 0; i < rowIds.length; i++) {
+            check();
+            if (rowIds[i] >= rows.size() || sources.get(i) != rows.get(rowIds[i])) return false;
+            focused |= rowIds[i] == focus;
         }
         for (int id : columns) {
-            budget.check();
+            check();
             if (!bounded(low[id], high[id])) return false;
         }
         return focused;
     }
 
-    /** Retain the full finite component of the triggering row. A reverse-ordered
-     * chain can connect arbitrarily late rows. Never omit a term inside a row. */
+    /** Omitting entire rows is a relaxation; omitting terms from an included row would not be. */
     private boolean prepare(List<ExactLinearProgram.Constraint> rows, BigInteger[] low, BigInteger[] high, int focus) {
-        long scratch = 4096L + 4L * low.length + 4L * rows.size() + (low.length + 7L) / 8;
-        if (!budget.tryReserveAfterCache(scratch)) return false;
+        long scratch = 4096L + 32L * low.length + 8L * rows.size();
+        if (scratch > budget.availableBytes() / 8 || !budget.tryReserve(scratch)) return false;
         try {
-            int[] parent = new int[low.length], first = new int[rows.size()];
-            Arrays.fill(parent, -1);
-            Arrays.fill(first, -1);
-            var missing = new BitSet(low.length);
             int anchor = -1;
-            for (int r = 0; r < rows.size(); r++) {
-                budget.check();
+            if (focus >= 0 && focus < rows.size() && eligible(rows.get(focus), low, high)) anchor = focus;
+            if (anchor < 0) for (int r = 0; r < rows.size(); r++) {
+                check();
                 var row = rows.get(r);
-                var kind = support(row, low, high, budget, missing);
-                if (kind == Support.NONE) continue;
-                if (row.terms().size() > 1 && (r == focus || anchor < 0 && kind != Support.BOUNDED)) anchor = r;
-                for (int id : row.terms().keySet()) {
-                    budget.check();
-                    if (first[r] < 0) first[r] = id;
-                    else connect(parent, first[r], id);
+                if (row.terms().size() < 2 || row.terms().size() > MAX_COLUMNS || !eligible(row, low, high)) continue;
+                boolean weighted = false;
+                for (var term : row.terms().entrySet()) {
+                    check();
+                    weighted |= term.getValue().abs().compareTo(BigInteger.ONE) > 0 && !low[term.getKey()].equals(high[term.getKey()]);
                 }
+                if (weighted) { anchor = r; break; }
             }
             if (anchor < 0) return false;
-            int root = find(parent, first[anchor]);
-            int width = -parent[root], count = 0;
-            if (width < 2) return false;
-            long terms = 0;
-            for (int r = 0; r < rows.size(); r++) {
-                budget.check();
-                if (first[r] >= 0 && find(parent, first[r]) == root) {
-                    count++;
-                    terms += rows.get(r).terms().size();
-                } else first[r] = -1;
-            }
-            long base = 4096L + 256L * width + 192L * count + 16L * rows.size() + (low.length + 7L) / 8;
-            if (terms > (Long.MAX_VALUE - base) / 256L) return false;
-            long bytes = base + 256L * terms;
-            if (!budget.tryReserveAfterCache(bytes)) return false;
-            memory = bytes;
-            variables = low.length;
-            columns = new int[width];
-            rowIds = new int[count];
-            // Component membership is now frozen. Reuse the parent array as
-            // the inverse map, with the triggering row first in both orders.
-            int[] indices = parent;
-            Arrays.fill(indices, -1);
-            int next = 0, mapped = 0;
-            var reduced = new ArrayList<ExactLinearProgram.Constraint>(count);
-            for (int r = anchor; next < count; r = r + 1 == rows.size() ? 0 : r + 1) {
-                budget.check();
-                if (first[r] < 0) continue;
-                rowIds[next++] = r;
-                var row = rows.get(r);
-                var remapped = new ExactLinearProgram.RowBuilder();
-                for (var term : row.terms().entrySet()) {
-                    budget.check();
-                    int id = term.getKey();
-                    if (indices[id] < 0) {
-                        columns[mapped] = id;
-                        indices[id] = mapped++;
+            Set<Integer> selected = new LinkedHashSet<>(), selectedRows = new LinkedHashSet<>();
+            selected.addAll(rows.get(anchor).terms().keySet());
+            selectedRows.add(anchor);
+            long terms = rows.get(anchor).terms().size();
+            // Bounded closure around the triggering row. Each selected row retains
+            // ALL of its boundary variables, even if they do not occur in the anchor.
+            // Keep enough preparation work to remap every term already
+            // selected. Disconnected rows after a useful block do not
+            // invalidate the relaxation. Never truncate a row itself.
+            closure:
+            for (int pass = 0; pass < 4 && selectedRows.size() < MAX_ROWS; pass++) {
+                int before = selectedRows.size();
+                for (int offset = 0; offset < rows.size() && selectedRows.size() < MAX_ROWS; offset++) {
+                    int r = (anchor + offset) % rows.size();
+                    long slack = checkLimit - spent() - terms - selected.size();
+                    if (slack <= 0) break closure;
+                    check();
+                    if (selectedRows.contains(r)) continue;
+                    var row = rows.get(r);
+                    int width = row.terms().size();
+                    if (width > MAX_COLUMNS || terms + width > MAX_TERMS || slack <= 4L * width) continue;
+                    int added = 0;
+                    boolean connected = low.length <= MAX_COLUMNS;
+                    for (int id : row.terms().keySet()) {
+                        check();
+                        if (selected.contains(id)) connected = true;
+                        else added++;
                     }
-                    remapped.add(indices[id], term.getValue());
+                    if (!connected || selected.size() + added > MAX_COLUMNS || !eligible(row, low, high)) continue;
+                    selectedRows.add(r);
+                    selected.addAll(row.terms().keySet());
+                    terms += row.terms().size();
                 }
-                reduced.add(remapped.build(row.upper()));
+                if (before == selectedRows.size()) break;
             }
-            blocked = missing;
-            sources = List.copyOf(rows);
-            projected = List.copyOf(reduced);
-            builds++;
-            budget.note("count_integer_lp_support", "variables=" + columns.length + "/" + low.length +
-                    "; rows=" + rowIds.length + "/" + rows.size() + "; complete_row_support");
-            return true;
+            if (selected.size() < 2) return false;
+            long bytes = 4096L + 512L * selected.size() + 512L * selectedRows.size() + 384L * terms;
+            if (bytes > budget.availableBytes() / 8 || !budget.tryReserve(bytes)) return false;
+            memory = bytes;
+            try {
+                variables = low.length;
+                columns = selected.stream().mapToInt(Integer::intValue).toArray();
+                rowIds = selectedRows.stream().mapToInt(Integer::intValue).toArray();
+                Map<Integer, Integer> indices = new HashMap<>();
+                for (int i = 0; i < columns.length; i++) { check(); indices.put(columns[i], i); }
+                var input = new ArrayList<ExactLinearProgram.Constraint>();
+                var reduced = new ArrayList<ExactLinearProgram.Constraint>();
+                for (int r : rowIds) {
+                    var row = rows.get(r);
+                    Map<Integer, BigInteger> remapped = new TreeMap<>();
+                    for (var term : row.terms().entrySet()) { check(); remapped.put(indices.get(term.getKey()), term.getValue()); }
+                    input.add(row);
+                    reduced.add(new ExactLinearProgram.Constraint(remapped, row.upper()));
+                }
+                sources = List.copyOf(input);
+                projected = List.copyOf(reduced);
+                builds++;
+                budget.note("count_integer_lp_support", "variables=" + columns.length + "/" + low.length +
+                        "; rows=" + rowIds.length + "/" + rows.size() + "; complete_row_support");
+                return true;
+            } catch (RuntimeException | Error failure) { clearKernel(); throw failure; }
         } finally { budget.release(scratch); }
     }
 
-    private static int find(int[] parent, int id) {
-        while (parent[id] >= 0) {
-            int next = parent[id];
-            if (parent[next] >= 0) parent[id] = parent[next];
-            id = next;
+    private boolean eligible(ExactLinearProgram.Constraint row, BigInteger[] low, BigInteger[] high) {
+        if (row.terms().size() > MAX_COLUMNS || row.upper().bitLength() > MAX_BITS) return false;
+        for (var term : row.terms().entrySet()) {
+            check();
+            int id = term.getKey();
+            if (id < 0 || id >= low.length || term.getValue().bitLength() > MAX_BITS || !bounded(low[id], high[id])) return false;
         }
-        return id;
+        return true;
     }
 
-    private static void connect(int[] parent, int i, int j) {
-        int a = find(parent, i), b = find(parent, j);
-        if (a == b) return;
-        if (parent[a] > parent[b]) {
-            int tmp = a;
-            a = b;
-            b = tmp;
-        }
-        parent[a] += parent[b];
-        parent[b] = a;
+    private long spent() { return budget.workSince(started); }
+    private void check() {
+        if (spent() >= checkLimit) throw new Stop();
+        budget.check();
     }
 
     private void clearKernel() {
@@ -264,7 +262,6 @@ final class CountIntegerLpLearning implements AutoCloseable {
         if (budget != null) budget.release(memory);
         memory = 0;
         sources = projected = List.of();
-        blocked = null;
         columns = rowIds = new int[0];
     }
 

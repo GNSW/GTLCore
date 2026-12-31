@@ -7,15 +7,15 @@ import java.math.BigInteger;
 import java.util.*;
 
 /**
- * Builds an executable prefix before repeating it. Failed orderings
- * produce no exclusion. A returned word still needs physical verification.
+ * Builds an executable prefix before repeating it. This bounded allocation
+ * heuristic can represent nested returns; its result still needs verification.
  */
-final class DemandExpansion<K> implements AutoCloseable {
+final class DemandExpansion<K> {
 
     private final Map<String, GraphRecipe<K>> recipes;
     private final Map<K, List<GraphRecipe<K>>> producers = new HashMap<>();
     private final Map<K, BigInteger> held;
-    private Map<K, BigInteger> goals;
+    private final Map<K, BigInteger> goals;
     private final PlanningBudget budget;
     private final Iterator<GraphRecipe<K>> indexing;
     private final Deque<Frame> frames = new ArrayDeque<>();
@@ -23,10 +23,9 @@ final class DemandExpansion<K> implements AutoCloseable {
     private final List<Change<K>> undo = new ArrayList<>();
     private final List<PlanStep> path = new ArrayList<>();
     private final Map<PlanStep, SequenceSummary<K>> summaries = new IdentityHashMap<>();
-    private final Map<K, Object> observed = new HashMap<>();
-    private final Revisit roots = new Revisit();
-    private long memory;
-    private int phase;
+    private final long allowance;
+    private long memory, expansionTicks, summaryTicks;
+    private int phase, rootPasses;
     private boolean failed;
     private boolean protectFinalGoals;
     private final Set<K> external;
@@ -45,22 +44,35 @@ final class DemandExpansion<K> implements AutoCloseable {
         this.goals = goals;
         this.budget = budget;
         indexing = recipes.values().iterator();
+        allowance = Math.min(1_000_000L, 32_768L + 256L * recipes.size());
         // The prefix and external ports become one lease, including on admission failure.
         external = Set.copyOf(supplied);
         reserve(256L + 96L * (held.size() + (long) goals.size()) + (external.isEmpty() ? 0 : 64L + 48L * external.size()));
+    }
+
+    boolean step() {
+        long before = budget.threadTicks(), summariesBefore = summaryTicks;
+        try {
+            return advance();
+        } finally {
+            expansionTicks += budget.threadTicks() - before - (summaryTicks - summariesBefore);
+        }
     }
 
     /** Optional executable ordering: reserve other final goals at each root
      * delivery, while internal production may still borrow and return them. */
     DemandExpansion<K> protectFinalGoals() { protectFinalGoals = true; return this; }
 
-    boolean step() {
+    private boolean advance() {
         budget.check();
-        if (failed || result != null) return true;
+        // A local strategy allowance counts its own continuation steps. Using
+        // the shared budget delta also counted scheduler/parent steps, making
+        // a plan fail depending on slice boundaries or the worker count.
+        // All arithmetic and summary work still charge the global budget.
+        if (failed || PlanningBudget.units(expansionTicks) > allowance) return true;
         if (phase == 0) {
             if (indexing.hasNext()) {
                 GraphRecipe<K> recipe = indexing.next();
-                for (K key : recipe.inputs().keySet()) observe(key);
                 for (K key : recipe.executionOutputs().keySet()) {
                     budget.check();
                     producers.computeIfAbsent(key, ignored -> new ArrayList<>()).add(recipe);
@@ -68,7 +80,6 @@ final class DemandExpansion<K> implements AutoCloseable {
                 }
                 return false;
             }
-            for (K key : goals.keySet()) observe(key);
             phase = 1;
         }
         if (satisfiedAncestor != null) {
@@ -88,7 +99,7 @@ final class DemandExpansion<K> implements AutoCloseable {
             for (var goal : goals.entrySet()) {
                 budget.check();
                 if (!external.contains(goal.getKey()) && amount(goal.getKey()).compareTo(goal.getValue()) < 0) {
-                    if (roots.stalled(goal.getKey())) return failed = true;
+                    if (++rootPasses > 64) return true;
                     push(goal.getKey(), goal.getValue());
                     return false;
                 }
@@ -98,7 +109,10 @@ final class DemandExpansion<K> implements AutoCloseable {
         }
         Frame frame = frames.peek();
         if (frame.summary != null) {
-            if (!frame.summary.step()) return false;
+            long before = budget.threadTicks();
+            boolean complete = frame.summary.step();
+            summaryTicks += budget.threadTicks() - before;
+            if (!complete) return false;
             SequenceSummary<K> summary = frame.summary.result();
             frame.summary = null;
             if (summaries.putIfAbsent(frame.body, summary) == null)
@@ -194,7 +208,7 @@ final class DemandExpansion<K> implements AutoCloseable {
             frame.peeledPrefix = null;
             frame.body = null;
             frame.unitStarted = false;
-            if (!frame.prefixSummary && frames.size() == 1 && frame.unitPath > frame.originalPath &&
+            if (!frame.prefixSummary && frames.size() == 1 && frame.iterations > 1 &&
                     amount(frame.key).compareTo(frame.wanted) < 0) {
                 // A shared cycle may alternate several different input routes:
                 // each individual iteration drains a finite intermediate, while
@@ -221,7 +235,10 @@ final class DemandExpansion<K> implements AutoCloseable {
             frame.recipe = frame.alternatives.get(frame.producer++);
         }
         if (!frame.unitStarted) {
-            frame.children.reset();
+            if (++frame.iterations > 256) {
+                pop(false);
+                return false;
+            }
             frame.unitStarted = true;
             frame.unitUndo = undo.size();
             frame.unitPath = path.size();
@@ -236,7 +253,7 @@ final class DemandExpansion<K> implements AutoCloseable {
                 wanted = wanted.add(goals.getOrDefault(input.getKey(), BigInteger.ZERO)
                         .subtract(BigInteger.valueOf(frame.recipe.outputs().getOrDefault(input.getKey(), 0L))).max(BigInteger.ZERO));
             if (amount(input.getKey()).compareTo(wanted) >= 0) continue;
-            if (active.containsKey(input.getKey()) || frame.children.stalled(input.getKey())) reject(frame);
+            if (active.containsKey(input.getKey()) || frames.size() >= 4096) reject(frame);
             else push(input.getKey(), wanted);
             return false;
         }
@@ -260,52 +277,6 @@ final class DemandExpansion<K> implements AutoCloseable {
         reserve(64L + 8L * unit.size());
         frame.summary = new SummaryComputation<>(frame.body, recipes, budget, summaries);
         return false;
-    }
-
-    private void observe(K key) {
-        budget.operation(PlanningBudget.Operation.SCAN, 0);
-        if (!external.contains(key) && observed.putIfAbsent(key, this) == null) reserve(64);
-    }
-
-    // Only inputs and final balances influence demand expansion. Check the
-    // first old value of every such coordinate touched since the checkpoint.
-    // The identity tag deduplicates the undo log without copying inventory.
-    private boolean unchanged(int mark) {
-        Object visit = new Object();
-        for (int i = mark; i < undo.size(); i++) {
-            budget.check();
-            var change = undo.get(i);
-            Object tag = observed.replace(change.key(), visit);
-            if (tag != null && tag != visit && !amount(change.key()).equals(change.previous())) return false;
-        }
-        return true;
-    }
-
-    // Brent cycle detection needs one checkpoint per active producer.
-    // Repeating a demand with the same spendable stock retires only this
-    // ordering. A different producer or changed allocation starts afresh.
-    private final class Revisit {
-        private K requested;
-        private String loan;
-        private int mark = -1;
-        private long period, distance;
-
-        boolean stalled(K next) {
-            // A one-run predecessor can be reopened with the next demand.
-            String tail = !path.isEmpty() && path.get(path.size() - 1) instanceof PlanStep.Batch batch &&
-                    batch.runs() == 1 ? batch.recipe() : null;
-            if (mark >= 0 && Objects.equals(next, requested) && Objects.equals(loan, tail) && unchanged(mark)) return true;
-            if (mark < 0 || ++distance == period) {
-                period = mark < 0 ? 1 : period * 2;
-                requested = next;
-                loan = tail;
-                mark = undo.size();
-                distance = 0;
-            }
-            return false;
-        }
-
-        void reset() { mark = -1; }
     }
 
     private BigInteger amount(K key) {
@@ -447,24 +418,7 @@ final class DemandExpansion<K> implements AutoCloseable {
         return result;
     }
 
-    /** A delivered word may have spent part of the circulating stock.
-     * Continue from its actual marking for a tighter final requirement.
-     * The earlier immutable word stays valid under its own contract.
-     */
-    boolean replenish(K key, BigInteger retained) {
-        if (result == null || external.contains(key) || retained.compareTo(amount(key)) <= 0 ||
-                retained.compareTo(goals.getOrDefault(key, BigInteger.ZERO)) <= 0 ||
-                !producers.containsKey(key)) return false;
-        reserve(160L + 64L * goals.size());
-        goals = new LinkedHashMap<>(goals);
-        goals.put(key, retained);
-        roots.reset();
-        observe(key);
-        result = null;
-        return true;
-    }
-
-    @Override public void close() {
+    void close() {
         for (Frame frame : frames) if (frame.summary != null) frame.summary.close();
         budget.release(memory);
         memory = 0;
@@ -490,8 +444,7 @@ final class DemandExpansion<K> implements AutoCloseable {
         final BigInteger wanted;
         final List<GraphRecipe<K>> alternatives;
         final int originalUndo = undo.size(), originalPath = path.size();
-        final Revisit children = new Revisit();
-        int producer, unitUndo, unitPath;
+        int producer, unitUndo, unitPath, iterations;
         boolean unitStarted, prefixSummary, reentry;
         GraphRecipe<K> recipe;
         PlanStep body;

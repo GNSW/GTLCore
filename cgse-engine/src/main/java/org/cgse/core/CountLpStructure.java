@@ -33,17 +33,17 @@ final class CountLpStructure implements AutoCloseable {
 
     static CountLpStructure create(List<ExactLinearProgram.Constraint> rows, int variables,
                                    PlanningBudget budget, Runnable check) {
-        if (rows.size() >= Integer.MAX_VALUE - 8) return null;
         long terms = 0;
         for (var row : rows) {
             check.run();
             terms += row.terms().size();
-            if (!CountLpProjection.finite(row.upper()) || terms > Integer.MAX_VALUE - 8L) return null;
+            if (row.upper().bitLength() > 1024 || terms > (long) rows.size() * variables) return null;
         }
         // Includes the retained source row references, CSR arrays, and exact
         // row sums, not just the primitive array payloads.
         long bytes = 4096L + 256L * terms + 512L * rows.size() + 64L * variables;
-        if (!budget.tryReserveSpare(bytes)) return null;
+        if (bytes > budget.availableBytes() / 8) return null;
+        if (!budget.tryReserve(bytes)) return null;
         try {
             var offsets = new int[rows.size() + 1];
             var columns = new int[(int) terms];
@@ -59,7 +59,7 @@ final class CountLpStructure implements AutoCloseable {
                     check.run();
                     int column = term.getKey();
                     var value = term.getValue();
-                    if (column < 0 || column >= variables || !CountLpProjection.finite(value)) return null;
+                    if (column < 0 || column >= variables || value.bitLength() > 1024) return null;
                     columns[cursor] = column;
                     coefficients[cursor++] = value;
                     if (value.signum() <= 0) positive = false;

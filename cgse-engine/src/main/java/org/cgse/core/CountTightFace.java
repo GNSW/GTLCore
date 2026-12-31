@@ -47,26 +47,29 @@ final class CountTightFace implements CountContinuation {
     private final BitSet[] columns;
     private final BitSet free;
     private final BitSet single = new BitSet();
-    private final int[] width, degree, offset, digits;
-    private long memory;
-    private int cursor, loaded, carrying;
+    private final int[] width, degree, offset;
+    private final long allowance;
+    private long memory, limit, index, volume;
+    private int cursor, loaded;
     private Row pivot;
     private BigInteger[] point;
-    private boolean solved, assigned;
+    private boolean solved, paused;
 
     private enum Stage { LOAD, CHOOSE, ADD, ASSIGN, RESTORE, CHECK, DONE }
 
     private Stage stage = Stage.LOAD;
 
     static CountTightFace open(List<Constraint> rows, BitSet price, BigInteger[] lo, BigInteger[] hi,
-            PlanningBudget budget) {
+            PlanningBudget budget, long limit, long first) {
         long before = budget.threadTicks();
         int n = lo.length, m = price.cardinality(), active = 0;
-        if (m < 2 || price.length() > rows.size() || lo.length != hi.length) return null;
+        if (m < 2 || price.length() > rows.size() || limit < n + (long) m) return null;
+        // The owner has already screened the row and column dimensions.
+        // Its positive prices imply at least one dependent equation.
         budget.wordOperations(n, n);
         long wide = 0;
         for (int i = 0; i < n; i++) {
-            if (lo[i] == null || hi[i] == null || hi[i].compareTo(lo[i]) < 0) return null;
+            if (hi[i] == null || hi[i].compareTo(lo[i]) < 0) return null;
             int bits = Math.max(hi[i].bitLength(), lo[i].bitLength());
             if (bits > Long.SIZE) {
                 wide += bits / 8L + 1;
@@ -76,16 +79,17 @@ final class CountTightFace implements CountContinuation {
             if (hi[i].subtract(lo[i]).compareTo(MOD) >= 0) return null;
             active++;
         }
-        if (active == 0) return null;
+        // Even two values per independent free interval can already
+        // put full restoration outside this visit.
+        if (active == 0 || active - m + 1 > 63 - Long.numberOfLeadingZeros(limit)) return null;
         // Matrix, incidence in both directions, queue nodes, index and
         // the restored point. Never allocate the matrix before admission.
-        long base = 4096L + wide + 256L * n + 384L * m;
-        if (n > (Long.MAX_VALUE - base) / (5L * m)) return null;
-        long bytes = base + 5L * n * m;
+        long bytes = 4096L + wide + 256L * n + 384L * m + 5L * n * m;
         if (!budget.tryReserve(bytes)) return null;
         try {
-            var out = new CountTightFace(rows, price, lo, hi, budget, bytes, m);
+            var out = new CountTightFace(rows, price, lo, hi, budget, limit, bytes, m);
             out.meter.includeSearchTicks(budget.threadTicks() - before);
+            out.resume(first);
             return out;
         } catch (RuntimeException | Error e) {
             budget.release(bytes);
@@ -94,16 +98,16 @@ final class CountTightFace implements CountContinuation {
     }
 
     private CountTightFace(List<Constraint> rows, BitSet price, BigInteger[] lo, BigInteger[] hi, PlanningBudget budget,
-            long bytes, int m) {
+            long allowance, long bytes, int m) {
         this.rows = rows;
-        this.lo = lo.clone();
-        this.hi = hi.clone();
+        this.lo = lo;
+        this.hi = hi;
+        this.allowance = allowance;
         this.budget = budget;
-        tight = (BitSet) price.clone();
+        tight = price;
         n = lo.length;
         memory = bytes;
         offset = new int[n];
-        digits = new int[n];
         width = new int[n];
         degree = new int[n];
         columns = new BitSet[n];
@@ -115,7 +119,6 @@ final class CountTightFace implements CountContinuation {
         for (int j = 0; j < n; j++) {
             columns[j] = new BitSet(m);
             width[j] = hi[j].subtract(lo[j]).intValueExact();
-            offset[j] = width[j] / 2;
             if (width[j] > 0) free.set(j);
         }
     }
@@ -124,14 +127,22 @@ final class CountTightFace implements CountContinuation {
 
     @Override public long progress() { return (long) loaded + trail.size(); }
 
+    @Override public boolean paused() { return paused; }
+
     @Override public boolean matches(List<Constraint> source, BigInteger[] low, BigInteger[] high) {
-        return memory != 0 && rows == source && Arrays.equals(lo, low) && Arrays.equals(hi, high);
+        return rows == source && Arrays.equals(lo, low) && Arrays.equals(hi, high);
+    }
+
+    @Override public void resume(long quantum) {
+        limit = CountContinuation.deadline(work(), quantum, budget);
+        paused = false;
     }
 
     @Override public boolean step() {
         if (stage == Stage.DONE) return true;
         try (var ignored = meter.enter(budget)) {
             budget.checkpoint();
+            if (meter.work() >= limit) return paused = true;
             switch (stage) {
                 case LOAD -> load();
                 case CHOOSE -> choose();
@@ -250,7 +261,21 @@ final class CountTightFace implements CountContinuation {
                 stop();
                 return;
             }
-            carrying = free.nextSetBit(0);
+            volume = 1;
+            // A cheap factorization must not disqualify a small box.
+            // Price the visit against normal portfolio service or the
+            // cost of rebuilding the elimination, whichever is larger.
+            // No additional work is granted here.
+            long service = Math.max(CountPortfolioPolicy.MIN_QUANTUM, meter.work());
+            long room = Math.min(allowance, service) / (free.cardinality() + 1L);
+            for (int i = free.nextSetBit(0); i >= 0; i = free.nextSetBit(i + 1)) {
+                budget.check();
+                if (width[i] + 1L > room / volume) {
+                    stop();
+                    return;
+                }
+                volume *= width[i] + 1L;
+            }
             stage = Stage.ASSIGN;
             return;
         }
@@ -316,30 +341,19 @@ final class CountTightFace implements CountContinuation {
         enqueue(row);
     }
 
-    // Carry digits directly. The Cartesian product can be larger than
-    // a long even when the first centered tuple is already a solution.
+    // Mixed radix on the few remaining intervals, nearest the center first.
     private void assign() {
-        if (assigned) {
-            while (carrying >= 0) {
-                budget.check();
-                int i = carrying;
-                int d = ++digits[i];
-                if (d <= width[i]) {
-                    offset[i] = width[i] / 2 + ((d & 1) == 0 ? -d / 2 : d / 2 + 1);
-                    carrying = free.nextSetBit(0);
-                    cursor = trail.size();
-                    stage = Stage.RESTORE;
-                    return;
-                }
-                digits[i] = 0;
-                offset[i] = width[i] / 2;
-                carrying = free.nextSetBit(i + 1);
-                if (budget.yieldRequested()) return;
-            }
+        if (index == volume) {
             stop();
             return;
         }
-        assigned = true;
+        long code = index++;
+        budget.wordOperations(4 * free.cardinality(), free.cardinality());
+        for (int i = free.nextSetBit(0); i >= 0; i = free.nextSetBit(i + 1)) {
+            int d = (int) (code % (width[i] + 1L));
+            code /= width[i] + 1L;
+            offset[i] = width[i] / 2 + ((d & 1) == 0 ? -d / 2 : d / 2 + 1);
+        }
         cursor = trail.size();
         stage = Stage.RESTORE;
     }
@@ -377,6 +391,5 @@ final class CountTightFace implements CountContinuation {
     @Override public void close() {
         budget.release(memory);
         memory = 0;
-        stage = Stage.DONE;
     }
 }

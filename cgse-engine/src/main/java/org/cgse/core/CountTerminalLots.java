@@ -34,9 +34,11 @@ final class CountTerminalLots<K> {
     private int row, index, last;
     private boolean search, back, skipped;
     private long paths = 1;
+    private final PlanningBudget.Meter service = new PlanningBudget.Meter();
+    private final boolean priced;
+    private boolean large;
     private final BigInteger[] stride;
-    private int raw, build = -1;
-    private long window;
+    private int raw, build = -1, window;
     private List<List<Cut>> cuts;
     private List<List<Floor>> floors;
     private Map<Integer, Rate> suffix = Map.of();
@@ -48,6 +50,7 @@ final class CountTerminalLots<K> {
         this.budget = budget;
         prices = physical.price;
         loss = physical.loss;
+        priced = rates.balanced();
         bound = physical.value();
         lower = rates.bill().max(bound).max(ZERO);
         stride = new BigInteger[materials.size()];
@@ -128,17 +131,18 @@ final class CountTerminalLots<K> {
         if (m.raw) raw++;
         if (choices > 1) {
             reorder(last - choices);
-            // Estimate only whether the suffix table saves work. Saturate at
-            // the number of columns rather than rejecting a large search.
-            for (int i = 1; paths <= lot.length && i < choices; i++) {
-                var combinations = volume[m.index].add(valueOf(i)).multiply(valueOf(paths)).divide(valueOf(i));
-                paths = combinations.min(valueOf(lot.length + 1L)).longValueExact();
+            BigInteger batches = volume[m.index];
+            large |= batches.bitLength() > 31;
+            for (int i = 1; !large && i < choices; i++) {
+                paths = paths * (batches.longValue() + i) / i;
+                large = paths > Math.min(CountPortfolioPolicy.MAX_QUANTUM, budget.remainingWork() / 8);
             }
         }
         if (row == materials.size()) {
             if (last != lot.length) return skipped = true;
             search = true;
-            if (paths > lot.length) {
+            if (large && priced) return skipped = true;
+            if (large || paths > lot.length) {
                 cuts = lists(lot.length);
                 floors = lists(need.length);
                 build = lot.length;
@@ -257,10 +261,11 @@ final class CountTerminalLots<K> {
     private boolean retreat() {
         if (--index >= 0) return false;
         if (best != null || window == 0) return true;
-        if (window == raw && raw > 1) {
+        if (window == raw) {
             window *= raw;
             ceiling = lower.add(valueOf(window + 1L));
         } else {
+            if (large) return skipped = true;
             window = 0;
             ceiling = null;
         }
@@ -271,8 +276,15 @@ final class CountTerminalLots<K> {
 
     boolean step() {
         if (!search) return load();
+        try (var turn = service.enter(budget)) {
+            return advance();
+        }
+    }
+
+    private boolean advance() {
         if (build > 0) { coefficients(); return false; }
         budget.check();
+        if (priced && service.search() >= CountPortfolioPolicy.MIN_QUANTUM) return skipped = true;
         if (!back) {
             int owner = owner(index);
             var max = limit[index] = ceil(need[owner], lot[order[index]]);
@@ -307,8 +319,6 @@ final class CountTerminalLots<K> {
         }
         return false;
     }
-
-    boolean branching() { return search && back; }
 
     boolean skipped() { return skipped; }
     BigInteger[] counts() { return best; }

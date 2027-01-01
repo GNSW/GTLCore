@@ -9,6 +9,7 @@
     "gtm.cover.TagFilterGuiMixin",
     "mc.client.C2FirstClickMixin",
     "mc.client.CubicSamplerMixin",
+    "mc.client.PauseOnLostFocusMixin",
     "mc.client.MultiLineEditBoxAccessor",
     "mc.client.IndexCompoundTagAccessor",
     "mc.client.IndexStackTagMixin",

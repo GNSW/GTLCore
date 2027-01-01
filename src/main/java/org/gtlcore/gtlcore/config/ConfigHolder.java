@@ -567,6 +567,10 @@ public class ConfigHolder {
     public static class InteractionOptions {
 
         @Configurable
+        @Configurable.Comment("config.gtlcore.option.preventPauseOnLostFocus.comment")
+        public boolean preventPauseOnLostFocus = true;
+
+        @Configurable
         @Configurable.Range(min = 100, max = 5000)
         @Configurable.Comment("config.gtlcore.option.ae2CgseNextProgressMs.comment")
         public int ae2CgseNextProgressMs = 500;

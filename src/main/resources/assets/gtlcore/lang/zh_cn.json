@@ -1643,6 +1643,8 @@
   "config.gtlcore.option.graphics": "画面与预览",
   "config.gtlcore.option.diagnostics": "诊断与调试",
   "config.gtlcore.option.interaction": "提示与交互",
+  "config.gtlcore.option.preventPauseOnLostFocus": "阻止切屏调出暂停页面",
+  "config.gtlcore.option.preventPauseOnLostFocus.comment": "游戏窗口失去焦点时不自动打开暂停菜单。单人游戏会继续运行，仍可按 Esc 手动暂停。关闭后遵循原版 F3 + P 设置。",
   "config.gtlcore.option.jei": "JEI 设置",
   "config.gtlcore.option.manipulator": "物质操纵者",
   "config.gtlcore.option.jeiTagGrouping": "按标签折叠物品",

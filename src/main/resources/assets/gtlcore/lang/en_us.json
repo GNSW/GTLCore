@@ -1643,6 +1643,8 @@
   "config.gtlcore.option.graphics": "Graphics and Preview",
   "config.gtlcore.option.diagnostics": "Diagnostics and Debugging",
   "config.gtlcore.option.interaction": "Notifications and Interaction",
+  "config.gtlcore.option.preventPauseOnLostFocus": "Prevent pause on focus loss",
+  "config.gtlcore.option.preventPauseOnLostFocus.comment": "Keep the pause menu closed when the game window loses focus. Singleplayer keeps running. Press Esc to pause manually. Disable to follow the vanilla F3 + P setting.",
   "config.gtlcore.option.jei": "JEI Settings",
   "config.gtlcore.option.manipulator": "Matter Manipulator",
   "config.gtlcore.option.jeiTagGrouping": "Group Items by Tag",

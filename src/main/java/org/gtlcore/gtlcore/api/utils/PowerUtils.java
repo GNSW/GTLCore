@@ -9,6 +9,10 @@ import net.minecraft.ChatFormatting;
 import net.minecraft.network.chat.Component;
 import net.minecraft.network.chat.MutableComponent;
 
+import org.jetbrains.annotations.Nullable;
+
+import java.math.BigDecimal;
+import java.math.MathContext;
 import java.util.Locale;
 
 public final class PowerUtils {
@@ -30,6 +34,19 @@ public final class PowerUtils {
         }
         MutableComponent text = Component.literal(formatAmps((double) absPower / voltage) + "A ").withStyle(ChatFormatting.RED);
         appendTier(text, tier, extension);
+        return text;
+    }
+
+    /** 按指定电压等级折算实际功率的电流并显示该等级；等级或功率无效时返回 null。 */
+    @Nullable
+    public static MutableComponent approxAmpsTextAtTier(double absPower, int tier) {
+        if (!Double.isFinite(absPower) || absPower <= 0D || tier < 0 || tier > GTValues.MAX) return null;
+        double amps = absPower / GTValues.V[tier];
+        // 低于 1A 时两位小数会显示成 0A，改用四位有效数字。
+        String formatted = amps >= 1D ? formatAmps(amps) :
+                BigDecimal.valueOf(amps).round(new MathContext(4)).stripTrailingZeros().toPlainString();
+        MutableComponent text = Component.literal(formatted + "A ").withStyle(ChatFormatting.RED);
+        appendTier(text, tier, 0);
         return text;
     }
 

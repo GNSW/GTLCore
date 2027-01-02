@@ -62,7 +62,8 @@ public final class EmissiveAliases {
         public List<BakedQuad> replace(List<BakedQuad> input, @Nullable BlockState state) {
             Map<ResourceLocation, TextureAtlasSprite> available = sprites;
             if (available == null || input.isEmpty() || this != binding ||
-                    !ShaderEmissionBridge.nativeActive() || !BloomConfig.generatedMaterialsEnabled()) return input;
+                    !ShaderEmissionBridge.nativeActive() || !BloomConfig.generatedMaterialsEnabled())
+                return input;
             boolean fullBlock = state != null && BloomRules.fullBlock(state);
             List<BakedQuad> result = null;
             int i = -1;
@@ -183,7 +184,8 @@ public final class EmissiveAliases {
     // resource load picks up this ID. No world/queue polling or resource I/O on workers.
     private static void observe(ResourceLocation sprite) {
         if (!reserved(sprite) && !sprite.getPath().equals("missingno") && !discovered.contains(sprite) &&
-                !observed.contains(sprite) && !BloomMetadata.matchesTexture(sprite)) observed.add(sprite);
+                !observed.contains(sprite) && !BloomMetadata.matchesTexture(sprite))
+            observed.add(sprite);
     }
 
     static boolean reserved(ResourceLocation sprite) {

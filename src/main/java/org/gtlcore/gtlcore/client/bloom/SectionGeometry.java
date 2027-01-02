@@ -70,7 +70,8 @@ final class SectionGeometry implements AutoCloseable {
             occupied.set(index);
             reindex = true;
         } else if (previous.state == state && previous.alternate == alternate && previous.primaryBytes == primaryBytes &&
-                Arrays.equals(previous.vertices, vertices)) return;
+                Arrays.equals(previous.vertices, vertices))
+            return;
         pieces.put(index, new Piece(index, state, alternate, primaryBytes, vertices));
         modified.set(index);
     }

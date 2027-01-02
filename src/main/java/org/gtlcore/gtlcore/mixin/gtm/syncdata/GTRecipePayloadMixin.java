@@ -15,11 +15,13 @@ import net.minecraft.network.FriendlyByteBuf;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.world.item.crafting.RecipeManager;
 import net.minecraft.world.item.crafting.SmeltingRecipe;
+import net.minecraftforge.server.ServerLifecycleHooks;
 
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
 import org.jetbrains.annotations.Nullable;
 import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.Unique;
 
 @Mixin(GTRecipePayload.class)
 public abstract class GTRecipePayloadMixin extends ObjectTypedPayload<GTRecipe> {
@@ -27,6 +29,8 @@ public abstract class GTRecipePayloadMixin extends ObjectTypedPayload<GTRecipe> 
     @Nullable
     @Override
     public Tag serializeNBT() {
+        // 未改动的注册配方只存 ID，避免每次持久化都编码整份配方；修改过的副本仍走完整 NBT。
+        if (this.isRegisteredOriginal(payload)) return StringTag.valueOf(payload.id.toString());
         CompoundTag tag = new CompoundTag();
         tag.putString("id", payload.id.toString());
         tag.put("recipe", GTRecipeSerializer.CODEC.encodeStart(NbtOps.INSTANCE, payload).result().orElse(new CompoundTag()));
@@ -35,6 +39,14 @@ public abstract class GTRecipePayloadMixin extends ObjectTypedPayload<GTRecipe> 
         tag.putInt("batchSize", IGTRecipe.of(payload).getBatchSize());
         tag.putInt("ocTier", payload.ocTier);
         return tag;
+    }
+
+    @Unique
+    private boolean isRegisteredOriginal(GTRecipe recipe) {
+        if (recipe == null || recipe.id == null) return false;
+        var server = ServerLifecycleHooks.getCurrentServer();
+        if (server == null || Thread.currentThread() != server.getRunningThread()) return false;
+        return server.getRecipeManager().byKey(recipe.id).orElse(null) == recipe;
     }
 
     @Override

@@ -1,9 +1,13 @@
 package org.gtlcore.gtlcore.integration.monitor;
 
 import org.gtlcore.gtlcore.api.recipe.ingredient.LongIngredient;
+import org.gtlcore.gtlcore.config.ConfigHolder;
 import org.gtlcore.gtlcore.utils.NumberUtils;
 
+import com.gregtechceu.gtceu.api.GTValues;
 import com.gregtechceu.gtceu.api.capability.recipe.*;
+import com.gregtechceu.gtceu.api.machine.feature.IRecipeLogicMachine;
+import com.gregtechceu.gtceu.api.machine.feature.ITieredMachine;
 import com.gregtechceu.gtceu.api.machine.feature.multiblock.IMultiController;
 import com.gregtechceu.gtceu.api.machine.feature.multiblock.IMultiPart;
 import com.gregtechceu.gtceu.api.machine.trait.IRecipeHandlerTrait;
@@ -24,8 +28,22 @@ import java.util.*;
 public final class MachineMonitorEntries {
 
     public static final String BATCH_INPUTS = "gtlcore_monitor_inputs";
+    public static final String JADE_MAX_RECIPE_TIER = "gtlcore_max_recipe_tier";
+    // 以下 Jade 输出折叠逻辑迁移自 GTLAdditions（原 MachineMonitorEntriesMixin，提交 b51b854）。
+    public static final String JADE_OUTPUT_FOLDED = "gtlcore_output_folded";
+    private static final String[] JADE_OUTPUT_TAGS = {
+            "OutputItems", "OutputFluids", "ChancedOutputItems", "ChancedOutputFluids"
+    };
 
     private MachineMonitorEntries() {}
+
+    /** 写入 Jade 耗能显示用的最大配方等级；无法取得时不写，客户端保持原显示。 */
+    public static void writeJadeMaxRecipeTier(CompoundTag data, IRecipeLogicMachine machine) {
+        if (!(machine instanceof ITieredMachine tiered)) return;
+        int tier = tiered.getTier();
+        if (tier < GTValues.ULV || tier > GTValues.MAX) return;
+        data.putInt(JADE_MAX_RECIPE_TIER, tier);
+    }
 
     public static ListTag inputs(GTRecipe recipe) {
         if (recipe.data.contains(BATCH_INPUTS)) return recipe.data.getList(BATCH_INPUTS, Tag.TAG_COMPOUND).copy();
@@ -240,5 +258,30 @@ public final class MachineMonitorEntries {
         if (!fluids.isEmpty()) data.put("OutputFluids", fluids);
         if (!chancedItems.isEmpty()) data.put("ChancedOutputItems", chancedItems);
         if (!chancedFluids.isEmpty()) data.put("ChancedOutputFluids", chancedFluids);
+        truncateJadeOutputs(data);
+    }
+
+    /** Jade 的四类输出共用同一显示配额；超出的条目只计数，不传给客户端。迁移自 GTLAdditions。 */
+    private static void truncateJadeOutputs(CompoundTag data) {
+        if (!ConfigHolder.INSTANCE.jade.truncateJadeOutputs) return;
+        int remaining = ConfigHolder.INSTANCE.jade.jadeOutputLimit;
+        int folded = 0;
+        for (String key : JADE_OUTPUT_TAGS) {
+            if (!data.contains(key, Tag.TAG_LIST)) continue;
+            ListTag list = data.getList(key, Tag.TAG_COMPOUND);
+            int keep = Math.max(0, Math.min(remaining, list.size()));
+            if (keep < list.size()) {
+                folded += list.size() - keep;
+                if (keep == 0) {
+                    data.remove(key);
+                } else {
+                    ListTag truncated = new ListTag();
+                    for (int i = 0; i < keep; i++) truncated.add(list.getCompound(i).copy());
+                    data.put(key, truncated);
+                }
+            }
+            remaining -= keep;
+        }
+        if (folded > 0) data.putInt(JADE_OUTPUT_FOLDED, folded);
     }
 }

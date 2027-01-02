@@ -1,5 +1,6 @@
 package org.gtlcore.gtlcore.mixin.gtm;
 
+import org.gtlcore.gtlcore.integration.monitor.MachineMonitorEntries;
 import org.gtlcore.gtlcore.utils.GTLUtil;
 import org.gtlcore.gtlcore.utils.NumberUtils;
 
@@ -56,7 +57,7 @@ public abstract class RecipeOutputProviderMixin extends CapabilityBlockProvider<
         if (recipeLogic.isWorking()) {
             data.putBoolean("Working", true);
             var recipe = recipeLogic.getLastRecipe();
-            if (recipe != null) org.gtlcore.gtlcore.integration.monitor.MachineMonitorEntries.writeJadeOutputs(data, recipe);
+            if (recipe != null) MachineMonitorEntries.writeJadeOutputs(data, recipe);
         }
     }
 
@@ -114,6 +115,11 @@ public abstract class RecipeOutputProviderMixin extends CapabilityBlockProvider<
             addFluidTooltips(tooltip, outputFluids);
             gTLCore$addItemTooltips(tooltip, chancedItems, true);
             gTLCore$addChancedFluidTooltips(tooltip, chancedFluids);
+        }
+        // 折叠计数与提示迁移自 GTLAdditions 的 RecipeOutputProviderMixin。
+        int folded = capData.getInt(MachineMonitorEntries.JADE_OUTPUT_FOLDED);
+        if (folded > 0) {
+            tooltip.add(Component.translatable("gtlcore.jade.outputs_folded", folded).withStyle(ChatFormatting.GRAY));
         }
     }
 

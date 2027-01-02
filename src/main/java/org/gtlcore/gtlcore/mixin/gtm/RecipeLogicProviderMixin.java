@@ -3,6 +3,8 @@ package org.gtlcore.gtlcore.mixin.gtm;
 import org.gtlcore.gtlcore.api.machine.ISteamMachine;
 import org.gtlcore.gtlcore.api.machine.trait.IRecipeStatus;
 import org.gtlcore.gtlcore.api.utils.PowerUtils;
+import org.gtlcore.gtlcore.config.ConfigHolder;
+import org.gtlcore.gtlcore.integration.monitor.MachineMonitorEntries;
 import org.gtlcore.gtlcore.utils.NumberUtils;
 
 import com.gregtechceu.gtceu.api.blockentity.MetaMachineBlockEntity;
@@ -12,6 +14,7 @@ import com.gregtechceu.gtceu.integration.jade.provider.RecipeLogicProvider;
 import com.gregtechceu.gtceu.utils.FormattingUtil;
 
 import net.minecraft.nbt.CompoundTag;
+import net.minecraft.nbt.Tag;
 import net.minecraft.network.chat.Component;
 import net.minecraft.network.chat.MutableComponent;
 import net.minecraft.resources.ResourceLocation;
@@ -47,6 +50,7 @@ public abstract class RecipeLogicProviderMixin extends CapabilityBlockProvider<R
             if (status.getWorkingStatus() != null && status.getWorkingStatus().reason() != null)
                 data.putString("work_reason", Component.Serializer.toJson(status.getWorkingStatus().reason()));
         }
+        MachineMonitorEntries.writeJadeMaxRecipeTier(data, capability.machine);
     }
 
     /**
@@ -78,15 +82,24 @@ public abstract class RecipeLogicProviderMixin extends CapabilityBlockProvider<R
                         text = Component.literal(FormattingUtil.formatNumbers(EUt) + " mB/t").withStyle(GREEN);
                     } else {
                         long absEUt = Math.abs(EUt);
+                        MutableComponent amps = null;
+                        if (isInput && ConfigHolder.INSTANCE.jade.jadeAmpsByMaxRecipeTier &&
+                                capData.contains(MachineMonitorEntries.JADE_MAX_RECIPE_TIER, Tag.TAG_INT)) {
+                            amps = PowerUtils.approxAmpsTextAtTier((double) absEUt,
+                                    capData.getInt(MachineMonitorEntries.JADE_MAX_RECIPE_TIER));
+                        }
+                        if (amps == null) amps = PowerUtils.ampsText(absEUt);
                         text = Component.literal(NumberUtils.formatLong(absEUt)).withStyle(RED)
                                 .append(Component.literal(" EU/t").withStyle(RESET)
                                         .append(Component.literal(" (").withStyle(GREEN)
-                                                .append(PowerUtils.ampsText(absEUt))
+                                                .append(amps)
                                                 .append(Component.literal(")").withStyle(GREEN))));
                     }
 
                     if (isInput) {
-                        tooltip.add(Component.translatable("gtceu.top.energy_consumption").append(" ").append(text));
+                        var component = isSteam ? Component.translatable("gtceu.jade.steam_consumption") :
+                                Component.translatable("gtceu.top.energy_consumption");
+                        tooltip.add(component.append(" ").append(text));
                     } else {
                         tooltip.add(Component.translatable("gtceu.top.energy_production").append(" ").append(text));
                     }

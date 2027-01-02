@@ -58,6 +58,9 @@ public class ConfigHolder {
     public JeiOptions jei = new JeiOptions();
 
     @Configurable
+    public JadeOptions jade = new JadeOptions();
+
+    @Configurable
     public ManipulatorOptions manipulator = new ManipulatorOptions();
 
     public static class ManipulatorOptions {
@@ -177,6 +180,23 @@ public class ConfigHolder {
                 "minecraft:enchantable/*", "forge:tools", "forge:ingots", "forge:nuggets", "forge:dusts",
                 "forge:gems", "forge:plates", "forge:rods", "forge:storage_blocks"
         };
+    }
+
+    /** Jade 显示选项；其中输出折叠相关配置迁自 GTLAdditions。 */
+    public static class JadeOptions {
+
+        @Configurable
+        @Configurable.Comment("config.gtlcore.option.truncateJadeOutputs.comment")
+        public boolean truncateJadeOutputs = true;
+
+        @Configurable
+        @Configurable.Range(min = 10, max = 50)
+        @Configurable.Comment("config.gtlcore.option.jadeOutputLimit.comment")
+        public int jadeOutputLimit = 20;
+
+        @Configurable
+        @Configurable.Comment("config.gtlcore.option.jadeAmpsByMaxRecipeTier.comment")
+        public boolean jadeAmpsByMaxRecipeTier = false;
     }
 
     public static class GameplayOptions {

@@ -1,5 +1,6 @@
 package org.gtlcore.gtlcore.common.item.manipulator;
 
+import org.gtlcore.gtlcore.common.item.GtlTerminalConfig;
 import org.gtlcore.gtlcore.common.item.MatterManipulatorBehavior;
 import org.gtlcore.gtlcore.config.ConfigHolder;
 import org.gtlcore.gtlcore.integration.ae2.manipulator.ManipulatorNetwork;
@@ -30,6 +31,7 @@ import net.minecraft.world.level.block.Blocks;
 import net.minecraftforge.api.distmarker.Dist;
 import net.minecraftforge.api.distmarker.OnlyIn;
 
+import org.jetbrains.annotations.Nullable;
 import org.lwjgl.glfw.GLFW;
 
 import java.util.ArrayList;
@@ -385,6 +387,15 @@ public final class ManipulatorUI extends WidgetGroup {
                 }),
                 action("mm.cancel_bind", () -> tool.removeTagKey("ManipulatorBindNext")),
                 action("mm.unbind", () -> ManipulatorNetwork.LINK.unlink(tool))), this::showModes);
+        radial.setNotice(() -> networkNotice(GtlTerminalConfig.get(player)));
+    }
+
+    @Nullable
+    static Component networkNotice(GtlTerminalConfig config) {
+        if (!config.sharingAe()) return null;
+        // The remark belongs to the selected node, which can differ from its wireless access point.
+        var bound = config.boundAE();
+        return bound == null ? null : Component.translatable("mm.network_proxy", config.aeDisplayName(bound));
     }
 
     private void showPlans() {
@@ -537,7 +548,8 @@ public final class ManipulatorUI extends WidgetGroup {
         }
         panel.addWidget(new LabelWidget(8, 267, () -> {
             var electric = GTCapabilityHelper.getElectricItem(tool);
-            return electric.getCharge() + " / " + electric.getMaxCharge() + " EU / " + Component.translatable(tool.hasTag() && tool.getTag().contains("ManipulatorNetwork") ? "mm.network_linked" : "mm.network_unlinked").getString();
+            return electric.getCharge() + " / " + electric.getMaxCharge() + " EU / " + Component.translatable(
+                    ManipulatorNetwork.binding(tool).isEmpty() ? "mm.network_unlinked" : "mm.network_linked").getString();
         }));
         return panel;
     }

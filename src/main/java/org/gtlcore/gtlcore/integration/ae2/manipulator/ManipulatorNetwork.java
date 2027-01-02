@@ -3,6 +3,7 @@ package org.gtlcore.gtlcore.integration.ae2.manipulator;
 import org.gtlcore.gtlcore.common.data.GTLItems;
 import org.gtlcore.gtlcore.common.item.manipulator.ManipulatorResources;
 import org.gtlcore.gtlcore.common.item.manipulator.ManipulatorTask;
+import org.gtlcore.gtlcore.integration.ae2.TerminalAeLinks;
 
 import com.gregtechceu.gtceu.api.capability.GTCapabilityHelper;
 import com.gregtechceu.gtceu.api.capability.compat.FeCompat;
@@ -46,10 +47,7 @@ public final class ManipulatorNetwork implements ICraftingRequester {
         }
 
         public void link(ItemStack stack, GlobalPos pos) {
-            CompoundTag tag = new CompoundTag();
-            tag.putString("Dimension", pos.dimension().location().toString());
-            tag.putLong("Pos", pos.pos().asLong());
-            stack.getOrCreateTag().put("ManipulatorNetwork", tag);
+            stack.getOrCreateTag().put("ManipulatorNetwork", encodeBinding(pos));
             stack.removeTagKey("ManipulatorBindNext");
         }
 
@@ -63,6 +61,19 @@ public final class ManipulatorNetwork implements ICraftingRequester {
         GridLinkables.register(GTLItems.MATTER_MANIPULATOR, LINK);
     }
 
+    private static CompoundTag encodeBinding(GlobalPos pos) {
+        CompoundTag tag = new CompoundTag();
+        tag.putString("Dimension", pos.dimension().location().toString());
+        tag.putLong("Pos", pos.pos().asLong());
+        return tag;
+    }
+
+    public static CompoundTag binding(ItemStack stack) {
+        var shared = TerminalAeLinks.override(stack);
+        if (shared != null) return encodeBinding(shared);
+        return stack.hasTag() ? stack.getTag().getCompound("ManipulatorNetwork") : new CompoundTag();
+    }
+
     public static IWirelessAccessPoint accessPoint(ServerPlayer player, CompoundTag binding) {
         if (!binding.contains("Dimension")) return null;
         var dimension = ResourceKey.create(Registries.DIMENSION, new ResourceLocation(binding.getString("Dimension")));
@@ -74,8 +85,7 @@ public final class ManipulatorNetwork implements ICraftingRequester {
     }
 
     public static IGrid grid(ServerPlayer player, ItemStack stack) {
-        if (!stack.hasTag()) return null;
-        var access = accessPoint(player, stack.getTag().getCompound("ManipulatorNetwork"));
+        var access = accessPoint(player, binding(stack));
         return access == null || access.getGrid() == null || !access.getGrid().getEnergyService().isNetworkPowered() ? null : access.getGrid();
     }
 

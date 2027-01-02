@@ -94,7 +94,7 @@ public final class ManipulatorTask {
         this.planMode = planMode;
         this.creativeBuild = player.isCreative();
         undo = new ManipulatorUndo(true);
-        binding = tool.getOrCreateTag().getCompound("ManipulatorNetwork").copy();
+        binding = ManipulatorNetwork.binding(tool).copy();
         network = new ManipulatorNetwork(this, new CompoundTag());
         plans = new ManipulatorPlanService(this, network);
     }
@@ -175,12 +175,12 @@ public final class ManipulatorTask {
         refundBudget.begin(player.server.getTickCount(), deadline);
         if (cancelled) {
             if (!escrow.isEmpty()) {
-                refund(player, binding.equals(tool.getOrCreateTag().getCompound("ManipulatorNetwork")) ? network.connect(player) : null, true);
+                refund(player, binding.equals(ManipulatorNetwork.binding(tool)) ? network.connect(player) : null, true);
                 if (escrow.isEmpty()) disconnect();
             }
             return;
         }
-        if (!binding.equals(tool.getOrCreateTag().getCompound("ManipulatorNetwork"))) {
+        if (!binding.equals(ManipulatorNetwork.binding(tool))) {
             paused = true;
             status("mm.error.binding_changed");
             network.close();

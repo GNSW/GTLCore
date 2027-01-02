@@ -71,7 +71,8 @@ public final class MatterManipulatorBehavior extends ComponentItem {
     public InteractionResult onItemUseFirst(ItemStack stack, UseOnContext context) {
         Player player = context.getPlayer();
         if (player == null || isMarker(stack)) return InteractionResult.FAIL;
-        if (stack.hasTag() && stack.getTag().getBoolean("ManipulatorBindNext")) {
+        // Suspend a pending manual link while the terminal supplies the network.
+        if (stack.hasTag() && stack.getTag().getBoolean("ManipulatorBindNext") && !GtlTerminalConfig.get(player).sharingAe()) {
             if (context.getLevel().isClientSide) return InteractionResult.SUCCESS;
             if (!(context.getLevel().getBlockEntity(context.getClickedPos()) instanceof IWirelessAccessPoint)) {
                 player.displayClientMessage(Component.translatable("mm.error.access_point"), true);
@@ -286,7 +287,7 @@ public final class MatterManipulatorBehavior extends ComponentItem {
         tooltip.add(Component.translatable("mm.tooltip.functions").withStyle(ChatFormatting.AQUA));
         tooltip.add(Component.translatable("mm.tooltip.mode",
                 Component.translatable("mm.mode." + ManipulatorSettings.read(stack).mode.name().toLowerCase(java.util.Locale.ROOT)).withStyle(ChatFormatting.GREEN)).withStyle(ChatFormatting.GRAY));
-        boolean linked = stack.hasTag() && stack.getTag().contains("ManipulatorNetwork");
+        boolean linked = !ManipulatorNetwork.binding(stack).isEmpty();
         tooltip.add(Component.translatable("mm.tooltip.network", Component.translatable(linked ? "mm.network_linked" : "mm.network_unlinked")
                 .withStyle(linked ? ChatFormatting.GREEN : ChatFormatting.YELLOW)).withStyle(ChatFormatting.GRAY));
         if (stack.hasTag() && stack.getTag().contains("ManipulatorStatus")) {

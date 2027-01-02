@@ -6,6 +6,11 @@
   "refmap": "gtlcore-refmap.json",
   "plugin": "org.gtlcore.gtlcore.client.bloom.BridgeMixinPlugin",
   "client": [
+    "mc.client.TerminalHotbarGuiMixin",
+    "mc.client.TerminalHotbarInputMixin",
+    "mc.client.TerminalHotbarMouseMixin",
+    "mc.client.TerminalInventoryScreenMixin",
+    "mc.client.TerminalLocalPlayerMixin",
     "gtm.cover.TagFilterGuiMixin",
     "mc.client.C2FirstClickMixin",
     "mc.client.CubicSamplerMixin",
@@ -190,6 +195,8 @@
     "gtm.client.PipeBlockItemTooltipMixin"
   ],
   "mixins": [
+    "mc.TerminalInventoryMixin",
+    "mc.TerminalPlayerMixin",
     "skyblock.TeamNamesMixin",
     "skyblock.TeamProfileCacheAccessor",
     "skyblock.TeamProfileNetworkMixin",
@@ -256,6 +263,7 @@
     "ae2.PortableCellItemMixin",
     "ae2.TooltipsMixin",
     "ae2.ViewCellItemMixin",
+    "ae2.WirelessTerminalItemMixin",
     "ae2.crafting.AECraftingPatternAccessor",
     "ae2.crafting.AECraftingPatternMixin",
     "ae2.crafting.ChildCraftingSimulationStateAccessor",

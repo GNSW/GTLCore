@@ -1,7 +1,9 @@
 package org.gtlcore.gtlcore.network.packet;
 
 import org.gtlcore.gtlcore.api.pattern.StructureDetection;
-import org.gtlcore.gtlcore.common.item.UltimateTerminalBehavior;
+import org.gtlcore.gtlcore.common.item.GtlTerminalConfig;
+import org.gtlcore.gtlcore.common.item.TerminalBuildBehavior;
+import org.gtlcore.gtlcore.integration.terminal.TerminalAccess;
 
 import com.gregtechceu.gtceu.api.machine.MetaMachine;
 import com.gregtechceu.gtceu.api.machine.feature.multiblock.IMultiController;
@@ -10,13 +12,12 @@ import net.minecraft.core.BlockPos;
 import net.minecraft.network.FriendlyByteBuf;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.entity.player.Player;
-import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.phys.Vec3;
 
 import com.glodblock.github.glodium.network.packet.IMessage;
 
 /**
- * Sent by the client when the ultimate terminal is used with Ctrl held on a multiblock controller.
+ * Sent by the client when a build terminal is used with the sprint key held on a multiblock controller.
  */
 public class CStructureDetect implements IMessage<CStructureDetect> {
 
@@ -42,15 +43,14 @@ public class CStructureDetect implements IMessage<CStructureDetect> {
 
     @Override
     public void onMessage(Player player) {
-        if (!(player instanceof ServerPlayer) || pos == null) return;
-        ItemStack held = player.getMainHandItem();
-        if (!UltimateTerminalBehavior.isUltimateTerminal(held)) return;
+        if (!(player instanceof ServerPlayer) || pos == null || !player.isAlive() || player.isSpectator()) return;
+        if (!TerminalBuildBehavior.canDetect(player)) return;
         var level = player.level();
-        if (!level.isLoaded(pos)) return;
+        if (!TerminalAccess.canInteract(player, level, pos)) return;
         if (player.getEyePosition().distanceToSqr(Vec3.atCenterOf(pos)) > MAX_DETECT_DISTANCE * MAX_DETECT_DISTANCE) return;
         if (MetaMachine.getMachine(level, pos) instanceof IMultiController controller) {
-            StructureDetection.detect(player, controller, UltimateTerminalBehavior.getIsFlip(held),
-                    UltimateTerminalBehavior.getRepeatCount(held));
+            var config = GtlTerminalConfig.get(player);
+            StructureDetection.detect(player, controller, config.flipped(), config.repeatCount());
         }
     }
 

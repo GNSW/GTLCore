@@ -63,6 +63,41 @@ public class ConfigHolder {
     @Configurable
     public ManipulatorOptions manipulator = new ManipulatorOptions();
 
+    @Configurable
+    public TerminalOptions terminal = new TerminalOptions();
+
+    public static class TerminalOptions {
+
+        @Configurable
+        @Configurable.Comment("config.gtlcore.option.appScale.comment")
+        @Configurable.Range(min = 10, max = 200)
+        public int appScale = 100;
+
+        @Configurable
+        @Configurable.Comment("config.gtlcore.option.appAnchor.comment")
+        public Anchor appAnchor = Anchor.TOP_LEFT;
+
+        @Configurable
+        @Configurable.Comment("config.gtlcore.option.appLayout.comment")
+        public String appLayout = "";
+
+        public enum Anchor {
+
+            TOP_LEFT,
+            TOP_RIGHT,
+            BOTTOM_LEFT,
+            BOTTOM_RIGHT;
+
+            public boolean right() {
+                return this == TOP_RIGHT || this == BOTTOM_RIGHT;
+            }
+
+            public boolean bottom() {
+                return this == BOTTOM_LEFT || this == BOTTOM_RIGHT;
+            }
+        }
+    }
+
     public static class ManipulatorOptions {
 
         @Configurable

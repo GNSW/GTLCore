@@ -20,6 +20,8 @@ import org.gtlcore.gtlcore.integration.kjs.events.C2Events;
 import org.gtlcore.gtlcore.integration.kjs.recipes.C2Recipes;
 import org.gtlcore.gtlcore.integration.kjs.world.C2World;
 import org.gtlcore.gtlcore.network.GTLNetworkHandler;
+import org.gtlcore.gtlcore.network.GtlTerminalHotbarPackets;
+import org.gtlcore.gtlcore.network.GtlTerminalPackets;
 import org.gtlcore.gtlcore.network.InfiniteSprayCanPackets;
 
 import com.gregtechceu.gtceu.api.GTCEuAPI;
@@ -70,6 +72,8 @@ public class CommonProxy {
         WirelessAePackets.register();
         org.gtlcore.gtlcore.network.ManipulatorPackets.register();
         InfiniteSprayCanPackets.register();
+        GtlTerminalPackets.register();
+        GtlTerminalHotbarPackets.register();
         org.gtlcore.gtlcore.network.PlushieHeadPackets.register();
         MinecraftForge.EVENT_BUS.addListener(org.gtlcore.gtlcore.common.command.WineJumpCommand::register);
         MinecraftForge.EVENT_BUS.addListener(org.gtlcore.gtlcore.common.structure.material.StructureMaterials::onItemTooltip);
